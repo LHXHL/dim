@@ -110,6 +110,8 @@ impl ExecutionSettingsRead for ExecutionSettingsOwner {
 struct BackendView {
     available: bool,
     strict_workspace: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    write_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
 }
@@ -159,13 +161,20 @@ impl DynPlugin for ExecutionBackendPlugin {
                         match method.as_str() {
                             "host.execution.backend" => {
                                 let _: Empty = params(value)?;
-                                let (available, reason) = match platform.sandbox_backend() {
-                                    SandboxBackend::Available => (true, None),
-                                    SandboxBackend::Unavailable { reason } => (false, Some(reason)),
-                                };
+                                let (available, write_only, reason) =
+                                    match platform.sandbox_backend() {
+                                        SandboxBackend::Available => (true, false, None),
+                                        SandboxBackend::WriteOnly { reason } => {
+                                            (true, true, Some(reason))
+                                        }
+                                        SandboxBackend::Unavailable { reason } => {
+                                            (false, false, Some(reason))
+                                        }
+                                    };
                                 reply(BackendView {
                                     available,
                                     strict_workspace: platform.has_strict_boundary(),
+                                    write_only,
                                     reason,
                                 })
                             }

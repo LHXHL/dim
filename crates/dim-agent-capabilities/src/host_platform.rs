@@ -31,6 +31,8 @@ pub(crate) mod output;
 mod task;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+#[cfg(windows)]
+mod windows_sandbox;
 
 pub use output::{Decoder, OutputPage, OutputPageError, truncate_preview};
 pub(crate) use task::{OutputRecord, TaskKind, TaskRecord, TaskStatus, Terminal};
@@ -50,9 +52,9 @@ pub const EXEC_SHELL_UNAVAILABLE: &str = "EXEC_SHELL_UNAVAILABLE";
 
 const SHELL_COMMAND_STOP_WAIT_MS: u64 = 2_000;
 
-#[cfg(windows)]
-const WINDOWS_SANDBOX_UNAVAILABLE: &str =
-    "The sandbox has no backend on Windows; turn it off in /settings > Command sandbox";
+pub(crate) const WRITE_ONLY_NETWORK_OFF_UNSUPPORTED: &str = "Kernel network-off isolation is unsupported on the legacy Windows write-only sandbox; keep network enabled or use Windows 11 container isolation";
+pub(crate) const WRITE_ONLY_STRICT_UNSUPPORTED: &str =
+    "Strict read/write workspace isolation is unsupported on the legacy Windows write-only sandbox";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Os {
@@ -405,6 +407,10 @@ pub struct HostPlatform {
     product_home: Option<PathBuf>,
     protected_files: Vec<PathBuf>,
     strict_boundary: bool,
+    #[cfg(any(test, feature = "testing"))]
+    backend_override: Option<SandboxBackend>,
+    #[cfg(windows)]
+    windows_backend: Arc<std::sync::OnceLock<windows_sandbox::WindowsBackend>>,
 }
 
 struct ResolvedShell {
@@ -442,18 +448,70 @@ pub struct ProcessSpecError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "state", rename_all = "lowercase")]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum SandboxBackend {
     Available,
+    WriteOnly { reason: &'static str },
     Unavailable { reason: &'static str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaunchBoundary {
+pub enum LaunchBoundary {
     Open,
     Workspace,
+    WriteOnlyWorkspace,
     StrictWorkspace,
     Refused { reason: &'static str },
+}
+
+pub fn launch_boundary(
+    backend: SandboxBackend,
+    strict_boundary: bool,
+    settings: &crate::execution_settings::Switches,
+) -> LaunchBoundary {
+    if !settings.sandbox {
+        return LaunchBoundary::Open;
+    }
+    match backend {
+        SandboxBackend::Available if strict_boundary => LaunchBoundary::StrictWorkspace,
+        SandboxBackend::Available => LaunchBoundary::Workspace,
+        SandboxBackend::WriteOnly { .. } if !settings.network => LaunchBoundary::Refused {
+            reason: WRITE_ONLY_NETWORK_OFF_UNSUPPORTED,
+        },
+        SandboxBackend::WriteOnly { .. } if strict_boundary => LaunchBoundary::Refused {
+            reason: WRITE_ONLY_STRICT_UNSUPPORTED,
+        },
+        SandboxBackend::WriteOnly { .. } => LaunchBoundary::WriteOnlyWorkspace,
+        SandboxBackend::Unavailable { reason }
+            if settings.strict || (cfg!(unix) && strict_boundary) =>
+        {
+            LaunchBoundary::Refused { reason }
+        }
+        SandboxBackend::Unavailable { .. } => LaunchBoundary::Open,
+    }
+}
+
+pub(crate) struct PreparedProcess {
+    pub(crate) spec: ProcessSpec,
+    pub(crate) temporary: Option<TemporaryDirectory>,
+    #[cfg(windows)]
+    pub(crate) sandbox: Option<windows_sandbox::WindowsSandboxLaunch>,
+}
+
+impl PreparedProcess {
+    pub(crate) fn direct(spec: ProcessSpec) -> Self {
+        Self {
+            spec,
+            temporary: None,
+            #[cfg(windows)]
+            sandbox: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_temporary(spec: ProcessSpec, temporary: Option<TemporaryDirectory>) -> Self {
+        Self { spec, temporary }
+    }
 }
 
 pub(crate) struct TemporaryDirectory {
@@ -969,7 +1027,17 @@ impl HostPlatform {
             product_home: None,
             protected_files: Vec::new(),
             strict_boundary: false,
+            #[cfg(any(test, feature = "testing"))]
+            backend_override: None,
+            #[cfg(windows)]
+            windows_backend: Arc::new(std::sync::OnceLock::new()),
         })
+    }
+    #[cfg(windows)]
+    fn windows_backend(&self) -> windows_sandbox::WindowsBackend {
+        *self
+            .windows_backend
+            .get_or_init(windows_sandbox::probe_backend)
     }
     pub fn has_strict_boundary(&self) -> bool {
         self.strict_boundary
@@ -995,6 +1063,30 @@ impl HostPlatform {
     }
     pub(crate) fn spawn_tree_with_stdin(&self, spec: ProcessSpec) -> io::Result<ProcessTree> {
         ProcessTree::spawn(Self::command(&spec, Stdio::piped()))
+    }
+    pub(crate) fn spawn_prepared_tree(
+        &self,
+        prepared: PreparedProcess,
+        stdin: SpawnStdin,
+    ) -> io::Result<ProcessTree> {
+        let mut tree = {
+            #[cfg(windows)]
+            if let Some(launch) = prepared.sandbox {
+                windows_sandbox::spawn_tree(prepared.spec, launch, stdin)?
+            } else {
+                match stdin {
+                    SpawnStdin::Null => self.spawn_tree(prepared.spec)?,
+                    SpawnStdin::Pipe => self.spawn_tree_with_stdin(prepared.spec)?,
+                }
+            }
+            #[cfg(not(windows))]
+            match stdin {
+                SpawnStdin::Null => self.spawn_tree(prepared.spec)?,
+                SpawnStdin::Pipe => self.spawn_tree_with_stdin(prepared.spec)?,
+            }
+        };
+        tree.hold(prepared.temporary);
+        Ok(tree)
     }
     pub async fn spawn_confined(
         &self,
@@ -1200,7 +1292,7 @@ impl HostPlatform {
         stdin: Vec<u8>,
     ) -> io::Result<ProcessTree> {
         let mut tree = ProcessTree::spawn(Self::command(&spec, Stdio::piped()))?;
-        if let Some(mut pipe) = tree.child.stdin.take() {
+        if let Some(mut pipe) = tree.stdin() {
             tokio::spawn(async move {
                 let _ = pipe.write_all(&stdin).await;
             });
@@ -1246,18 +1338,28 @@ impl HostPlatform {
 
     #[cfg(windows)]
     pub fn sandbox_backend(&self) -> SandboxBackend {
-        SandboxBackend::Unavailable {
-            reason: WINDOWS_SANDBOX_UNAVAILABLE,
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(backend) = self.backend_override {
+            return backend;
         }
+        windows_sandbox::sandbox_backend(self.windows_backend())
     }
 
     #[cfg(target_os = "macos")]
     pub fn sandbox_backend(&self) -> SandboxBackend {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(backend) = self.backend_override {
+            return backend;
+        }
         SandboxBackend::Available
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn sandbox_backend(&self) -> SandboxBackend {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(backend) = self.backend_override {
+            return backend;
+        }
         match isolation::bubblewrap(&self.env) {
             Some(_) => SandboxBackend::Available,
             None => SandboxBackend::Unavailable {
@@ -1270,19 +1372,7 @@ impl HostPlatform {
         &self,
         settings: &crate::execution_settings::Switches,
     ) -> LaunchBoundary {
-        if !settings.sandbox {
-            return LaunchBoundary::Open;
-        }
-        match self.sandbox_backend() {
-            SandboxBackend::Available if self.strict_boundary => LaunchBoundary::StrictWorkspace,
-            SandboxBackend::Available => LaunchBoundary::Workspace,
-            SandboxBackend::Unavailable { reason }
-                if settings.strict || (cfg!(unix) && self.strict_boundary) =>
-            {
-                LaunchBoundary::Refused { reason }
-            }
-            SandboxBackend::Unavailable { .. } => LaunchBoundary::Open,
-        }
+        launch_boundary(self.sandbox_backend(), self.strict_boundary, settings)
     }
 
     fn exec_root_path(&self) -> PathBuf {
@@ -2265,23 +2355,44 @@ impl HostPlatform {
     async fn prepare_isolated_process(
         &self,
         mut spec: ProcessSpec,
-        _workspaces: &[PathBuf],
-        _output_dir: Option<&Path>,
-        _grants: &[SandboxGrant],
-    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>), ProcessSpecError> {
+        workspaces: &[PathBuf],
+        output_dir: Option<&Path>,
+        grants: &[SandboxGrant],
+    ) -> Result<PreparedProcess, ProcessSpecError> {
         let settings = self.execution_settings().await?;
         if !settings.sandbox {
-            return Ok((spec, None));
+            return Ok(PreparedProcess::direct(spec));
         }
-        if let LaunchBoundary::Refused { reason } = self.launch_boundary(&settings) {
-            return Err(ProcessSpecError {
+        match self.launch_boundary(&settings) {
+            LaunchBoundary::Open => {
+                spec.env
+                    .retain(|(name, value)| is_agent_allowed_env(name, value, &settings.env));
+                Ok(PreparedProcess::direct(spec))
+            }
+            LaunchBoundary::Refused { reason } => Err(ProcessSpecError {
                 code: "isolation_unavailable",
                 reason: reason.into(),
-            });
+            }),
+            LaunchBoundary::Workspace
+            | LaunchBoundary::WriteOnlyWorkspace
+            | LaunchBoundary::StrictWorkspace => {
+                let (spec, temporary, launch) = windows_sandbox::prepare_plan(
+                    self,
+                    spec,
+                    workspaces,
+                    output_dir,
+                    grants,
+                    &settings,
+                    self.windows_backend(),
+                )
+                .await?;
+                Ok(PreparedProcess {
+                    spec,
+                    temporary: Some(temporary),
+                    sandbox: Some(launch),
+                })
+            }
         }
-        spec.env
-            .retain(|(name, value)| is_agent_allowed_env(name, value, &settings.env));
-        Ok((spec, None))
     }
 }
 
@@ -2878,8 +2989,114 @@ pub(crate) fn env_var<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option
         .map(|(_, value)| value.as_os_str())
 }
 
+#[cfg(unix)]
+pub type ProcessStdout = ChildStdout;
+#[cfg(unix)]
+pub type ProcessStderr = ChildStderr;
+#[cfg(unix)]
+pub(crate) type ProcessStdin = ChildStdin;
+
+#[cfg(windows)]
+enum WindowsPipeRead {
+    Stdout(ChildStdout),
+    Stderr(ChildStderr),
+    File(tokio::fs::File),
+}
+
+#[cfg(windows)]
+impl AsyncRead for WindowsPipeRead {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Stdout(pipe) => std::pin::Pin::new(pipe).poll_read(cx, buf),
+            Self::Stderr(pipe) => std::pin::Pin::new(pipe).poll_read(cx, buf),
+            Self::File(file) => std::pin::Pin::new(file).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct ProcessStdout(WindowsPipeRead);
+
+#[cfg(windows)]
+impl AsyncRead for ProcessStdout {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+#[cfg(windows)]
+pub struct ProcessStderr(WindowsPipeRead);
+
+#[cfg(windows)]
+impl AsyncRead for ProcessStderr {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) enum ProcessStdin {
+    Tokio(ChildStdin),
+    File(tokio::fs::File),
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncWrite for ProcessStdin {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tokio(pipe) => std::pin::Pin::new(pipe).poll_write(cx, buf),
+            Self::File(file) => std::pin::Pin::new(file).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tokio(pipe) => std::pin::Pin::new(pipe).poll_flush(cx),
+            Self::File(file) => std::pin::Pin::new(file).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tokio(pipe) => std::pin::Pin::new(pipe).poll_shutdown(cx),
+            Self::File(file) => std::pin::Pin::new(file).poll_shutdown(cx),
+        }
+    }
+}
+
+#[cfg(windows)]
+enum WindowsProcess {
+    Tokio(Child),
+    Sandboxed(windows_sandbox::SandboxedProcess),
+}
+
 pub struct ProcessTree {
+    #[cfg(unix)]
     child: Child,
+    #[cfg(windows)]
+    child: WindowsProcess,
     #[cfg(unix)]
     pid: u32,
     reaped: bool,
@@ -2895,20 +3112,73 @@ impl ProcessTree {
         native::spawn(command)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn from_windows_sandboxed(
+        sandboxed: windows_sandbox::SandboxedProcess,
+        job: native::Job,
+    ) -> Self {
+        Self {
+            child: WindowsProcess::Sandboxed(sandboxed),
+            reaped: false,
+            terminating: false,
+            terminated: false,
+            job,
+            temporary: None,
+        }
+    }
+
     pub(crate) fn hold(&mut self, temporary: Option<TemporaryDirectory>) {
         self.temporary = temporary;
     }
-    pub fn stdout(&mut self) -> ChildStdout {
-        self.child.stdout.take().expect("stdout is taken once")
+    pub fn stdout(&mut self) -> ProcessStdout {
+        #[cfg(unix)]
+        {
+            self.child.stdout.take().expect("stdout is taken once")
+        }
+        #[cfg(windows)]
+        match &mut self.child {
+            WindowsProcess::Tokio(child) => ProcessStdout(WindowsPipeRead::Stdout(
+                child.stdout.take().expect("stdout is taken once"),
+            )),
+            WindowsProcess::Sandboxed(process) => {
+                ProcessStdout(WindowsPipeRead::File(process.take_stdout()))
+            }
+        }
     }
-    pub fn stderr(&mut self) -> ChildStderr {
-        self.child.stderr.take().expect("stderr is taken once")
+    pub fn stderr(&mut self) -> ProcessStderr {
+        #[cfg(unix)]
+        {
+            self.child.stderr.take().expect("stderr is taken once")
+        }
+        #[cfg(windows)]
+        match &mut self.child {
+            WindowsProcess::Tokio(child) => ProcessStderr(WindowsPipeRead::Stderr(
+                child.stderr.take().expect("stderr is taken once"),
+            )),
+            WindowsProcess::Sandboxed(process) => {
+                ProcessStderr(WindowsPipeRead::File(process.take_stderr()))
+            }
+        }
     }
-    pub(crate) fn stdin(&mut self) -> Option<ChildStdin> {
-        self.child.stdin.take()
+    pub(crate) fn stdin(&mut self) -> Option<ProcessStdin> {
+        #[cfg(unix)]
+        {
+            self.child.stdin.take()
+        }
+        #[cfg(windows)]
+        match &mut self.child {
+            WindowsProcess::Tokio(child) => child.stdin.take().map(ProcessStdin::Tokio),
+            WindowsProcess::Sandboxed(process) => process.take_stdin().map(ProcessStdin::File),
+        }
     }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(unix)]
         let status = self.child.wait().await?;
+        #[cfg(windows)]
+        let status = match &mut self.child {
+            WindowsProcess::Tokio(child) => child.wait().await?,
+            WindowsProcess::Sandboxed(process) => process.wait().await?,
+        };
         self.reaped = true;
         Ok(status)
     }
@@ -3545,8 +3815,13 @@ mod windows {
             },
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+                JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+                JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS,
+                JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+                JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+                JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
                 QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
             },
             Threading::{
@@ -3930,6 +4205,35 @@ mod windows {
                 Ok(())
             }
         }
+        pub fn raw_handle(&self) -> HANDLE {
+            self.0
+        }
+        pub fn restrict_ui(&self) -> io::Result<()> {
+            let info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+                UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES
+                    | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                    | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                    | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                    | JOB_OBJECT_UILIMIT_DESKTOP
+                    | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+            };
+            // SAFETY: `self.0` is a live job handle and `info` has the size passed for this class.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectBasicUIRestrictions,
+                    (&raw const info).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                )
+            };
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
         pub fn keep_processes(&self) {
             let _ = self.limit(0);
         }
@@ -4074,7 +4378,7 @@ mod windows {
             return Err(error);
         }
         Ok(ProcessTree {
-            child,
+            child: WindowsProcess::Tokio(child),
             reaped: false,
             terminating: false,
             terminated: false,
@@ -4085,8 +4389,7 @@ mod windows {
 
     pub async fn terminate(tree: &mut ProcessTree) -> io::Result<()> {
         tree.job.terminate(1)?;
-        tree.child.wait().await?;
-        tree.reaped = true;
+        tree.wait().await?;
         let deadline = tokio::time::Instant::now() + TERMINATE_CONFIRM;
         while tree.job.active_processes()? > 0 {
             if tokio::time::Instant::now() >= deadline {
@@ -4104,9 +4407,22 @@ pub struct PtySize {
     pub rows: u16,
 }
 
+#[cfg(windows)]
+enum WindowsPty {
+    Portable {
+        child: Box<dyn portable_pty::Child + Send>,
+        master: Box<dyn portable_pty::MasterPty + Send>,
+    },
+    Sandboxed(windows_sandbox::SandboxedConPty),
+}
+
 pub struct PtyProcessTree {
+    #[cfg(unix)]
     child: Box<dyn portable_pty::Child + Send>,
+    #[cfg(unix)]
     master: Box<dyn portable_pty::MasterPty + Send>,
+    #[cfg(windows)]
+    pty: WindowsPty,
     reader: Option<Box<dyn std::io::Read + Send>>,
     writer: Box<dyn std::io::Write + Send>,
     #[cfg(unix)]
@@ -4120,6 +4436,25 @@ pub struct PtyProcessTree {
 }
 
 impl PtyProcessTree {
+    #[cfg(windows)]
+    pub(crate) fn from_windows_sandboxed(
+        conpty: windows_sandbox::SandboxedConPty,
+        reader: Box<dyn std::io::Read + Send>,
+        writer: Box<dyn std::io::Write + Send>,
+        job: native::Job,
+    ) -> Self {
+        Self {
+            pty: WindowsPty::Sandboxed(conpty),
+            reader: Some(reader),
+            writer,
+            job,
+            terminating: false,
+            terminated: false,
+            reaped: false,
+            temporary: None,
+        }
+    }
+
     pub(crate) fn hold(&mut self, temporary: Option<TemporaryDirectory>) {
         self.temporary = temporary;
     }
@@ -4196,22 +4531,51 @@ impl PtyProcessTree {
         self.writer.write_all(bytes)
     }
     pub fn resize(&self, size: PtySize) -> io::Result<()> {
-        self.master
-            .resize(portable_pty::PtySize {
-                rows: size.rows,
-                cols: size.cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(io::Error::other)
+        #[cfg(unix)]
+        {
+            self.master
+                .resize(portable_pty::PtySize {
+                    rows: size.rows,
+                    cols: size.cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(io::Error::other)
+        }
+        #[cfg(windows)]
+        match &self.pty {
+            WindowsPty::Portable { master, .. } => master
+                .resize(portable_pty::PtySize {
+                    rows: size.rows,
+                    cols: size.cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(io::Error::other),
+            WindowsPty::Sandboxed(conpty) => conpty.resize(size),
+        }
     }
     pub fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
-        self.child.wait().inspect(|_| {
+        #[cfg(unix)]
+        let result = self.child.wait();
+        #[cfg(windows)]
+        let result = match &mut self.pty {
+            WindowsPty::Portable { child, .. } => child.wait(),
+            WindowsPty::Sandboxed(conpty) => conpty.wait(),
+        };
+        result.inspect(|_| {
             self.reaped = true;
         })
     }
     pub fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
-        self.child.try_wait().inspect(|status| {
+        #[cfg(unix)]
+        let result = self.child.try_wait();
+        #[cfg(windows)]
+        let result = match &mut self.pty {
+            WindowsPty::Portable { child, .. } => child.try_wait(),
+            WindowsPty::Sandboxed(conpty) => conpty.try_wait(),
+        };
+        result.inspect(|status| {
             if status.is_some() {
                 self.reaped = true;
             }
@@ -4475,6 +4839,25 @@ impl HostPlatform {
         }
     }
 
+    fn spawn_prepared_pty(
+        &self,
+        prepared: PreparedProcess,
+        size: PtySize,
+    ) -> io::Result<PtyProcessTree> {
+        let mut pty = {
+            #[cfg(windows)]
+            if let Some(launch) = prepared.sandbox {
+                windows_sandbox::spawn_pty(prepared.spec, launch, size)?
+            } else {
+                self.spawn_pty(prepared.spec, size)?
+            }
+            #[cfg(not(windows))]
+            self.spawn_pty(prepared.spec, size)?
+        };
+        pty.hold(prepared.temporary);
+        Ok(pty)
+    }
+
     fn spawn_pty(&self, spec: ProcessSpec, size: PtySize) -> io::Result<PtyProcessTree> {
         let pty_system = portable_pty::native_pty_system();
         let pty = pty_system
@@ -4502,8 +4885,15 @@ impl HostPlatform {
         #[cfg(windows)]
         job.assign(child.process_id().unwrap_or(0))?;
         Ok(PtyProcessTree {
+            #[cfg(unix)]
             child,
+            #[cfg(unix)]
             master: pty.master,
+            #[cfg(windows)]
+            pty: WindowsPty::Portable {
+                child,
+                master: pty.master,
+            },
             reader: Some(reader),
             writer,
             #[cfg(unix)]
@@ -5079,7 +5469,7 @@ pub(crate) mod shell {
             };
             let args: &[&str] = match runtime.edition {
                 ShellEdition::Pwsh | ShellEdition::WindowsPowershell => {
-                    &["-NoLogo", "-NoProfile", "-Command"]
+                    &["-NoLogo", "-NoProfile", "-NoExit"]
                 }
                 _ => &["-i"],
             };
@@ -5129,12 +5519,14 @@ pub(crate) mod shell {
                 cwd: cwd.into(),
                 env,
             };
-            let (spec, temporary) = match confine {
+            let prepared = match confine {
                 super::SpawnConfine::Settings => {
                     self.prepare_isolated_process(spec, roots, Some(directory), grants)
                         .await?
                 }
-                super::SpawnConfine::Unsandboxed | super::SpawnConfine::None => (spec, None),
+                super::SpawnConfine::Unsandboxed | super::SpawnConfine::None => {
+                    super::PreparedProcess::direct(spec)
+                }
             };
             let (shell, record, mut file) = {
                 let mut commands = self.commands.lock().unwrap();
@@ -5183,7 +5575,7 @@ pub(crate) mod shell {
                 commands.insert(id.to_owned(), record.clone());
                 (shell, record, file)
             };
-            let mut pty = match self.spawn_pty(spec, size) {
+            let mut pty = match self.spawn_prepared_pty(prepared, size) {
                 Ok(pty) => pty,
                 Err(error) => {
                     let _ = std::fs::remove_file(&shell.path);
@@ -5194,7 +5586,6 @@ pub(crate) mod shell {
                     });
                 }
             };
-            pty.hold(temporary);
             let mut reader = pty.take_reader();
             *shell.pty.lock().await = Some(pty);
             record.start();
@@ -6061,12 +6452,13 @@ mod tests {
             .build_process_spec("fixturetool", &workspace)
             .await
             .unwrap();
-        let (spec, temporary) = platform
+        let prepared = platform
             .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[])
             .await
             .unwrap();
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();
-        let granted: Vec<PathBuf> = spec
+        let granted: Vec<PathBuf> = prepared
+            .spec
             .args
             .iter()
             .filter_map(|arg| arg.to_str())
@@ -6077,8 +6469,9 @@ mod tests {
                 std::fs::canonicalize(&path).unwrap_or(path)
             })
             .collect();
-        let mut tree = platform.spawn_tree(spec).unwrap();
-        tree.hold(temporary);
+        let mut tree = platform
+            .spawn_prepared_tree(prepared, SpawnStdin::Null)
+            .unwrap();
         let mut stdout = tree.stdout();
         let mut stderr = tree.stderr();
         let mut out = Vec::new();

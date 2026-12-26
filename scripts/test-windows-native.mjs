@@ -18,6 +18,12 @@ export const flows = [
   {package: 'dim-agent-capabilities', target: 'capabilities_flow', tests: [
     'file_storage_flow::file_storage_flow',
     'host_platform_windows_flow::a_helper_without_a_backend_reports_no_confinement_and_keeps_every_limit',
+    'host_platform_windows_flow::agent_exec_filters_sentinel_and_keeps_windows_essentials',
+    'host_platform_windows_flow::write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty',
+    'host_platform_windows_flow::write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_junctions',
+    'host_platform_windows_flow::write_restricted_preserves_dacl_inheritance_and_protected_flag_across_stamp_and_revoke',
+    'host_platform_windows_flow::write_restricted_refuses_network_off_and_reports_truthful_prompt_boundary',
+    'host_platform_windows_flow::write_restricted_cancellation_terminates_descendant_tree_via_job_object',
     'workspace_files::atomic_mutations_preserve_native_security',
     'workspace_files::bounded_windows_path_spellings_resolve_in_every_file_tool',
     'workspace_files::bounded_windows_refuses_outside_and_escaping_junctions_uniformly',

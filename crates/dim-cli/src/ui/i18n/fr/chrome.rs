@@ -1287,6 +1287,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Écriture dans l'espace de travail et les chemins autorisés ; les autres risques demandent généralement confirmation."
         }
         "No sandbox" => "Sans bac à sable",
+        "Commands refused" => "Commandes refusées",
+        "Write-only sandbox" => "Bac à sable écriture seule",
+        "On (write-only)" => "Activé (écriture seule)",
+        "On (cannot turn off)" => "Activé (non désactivable)",
+        "Off (refuses commands)" => "Désactivé (refuse les commandes)",
+        "keep on" => "laisser activé",
+        "Now: new commands are refused because this server requires strict isolation that this write-only sandbox does not support." => {
+            "Actuellement : les nouvelles commandes sont refusées car ce serveur exige une isolation stricte non prise en charge par ce bac à sable en écriture seule."
+        }
+        "Now: commands write only the workspace and granted paths and can use the network, but credential reads are not blocked on this host." => {
+            "Actuellement : les commandes n'écrivent que dans l'espace de travail et les chemins autorisés et peuvent utiliser le réseau, mais la lecture des identifiants n'est pas bloquée sur cet hôte."
+        }
+        "Now: new commands are refused because this write-only sandbox cannot disable network access." => {
+            "Actuellement : les nouvelles commandes sont refusées car ce bac à sable en écriture seule ne peut pas désactiver l'accès réseau."
+        }
+        "Write-only confinement in Workspace write and Auto review (credential reads are not blocked). Applies to new commands." => {
+            "Confinement en écriture seule dans Écriture de l'espace de travail et Révision automatique (la lecture des identifiants n'est pas bloquée). S'applique aux nouvelles commandes."
+        }
+        "This write-only sandbox cannot disable network access; turning it off refuses commands. Turn it on to run commands." => {
+            "Ce bac à sable en écriture seule ne peut pas désactiver l'accès réseau ; le désactiver refuse les commandes. Activez-le pour exécuter des commandes."
+        }
+        "This write-only sandbox cannot disable network access; disabling it would refuse commands." => {
+            "Ce bac à sable en écriture seule ne peut pas désactiver l'accès réseau ; le désactiver refuserait les commandes."
+        }
         "Read only" => "Lecture seule",
         "Workspace write" => "Écriture espace de travail",
         "Auto review" => "Vérification automatique",

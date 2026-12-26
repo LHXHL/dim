@@ -1285,6 +1285,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Escrita no espaço de trabalho e caminhos autorizados; outros riscos costumam perguntar."
         }
         "No sandbox" => "Sem sandbox",
+        "Commands refused" => "Comandos recusados",
+        "Write-only sandbox" => "Sandbox só de escrita",
+        "On (write-only)" => "Ligado (só de escrita)",
+        "On (cannot turn off)" => "Ligado (não pode desligar)",
+        "Off (refuses commands)" => "Desligado (recusa comandos)",
+        "keep on" => "manter ligado",
+        "Now: new commands are refused because this server requires strict isolation that this write-only sandbox does not support." => {
+            "Agora: novos comandos são recusados porque este servidor exige isolamento estrito não suportado por este sandbox só de escrita."
+        }
+        "Now: commands write only the workspace and granted paths and can use the network, but credential reads are not blocked on this host." => {
+            "Agora: os comandos escrevem apenas no espaço de trabalho e caminhos autorizados e podem usar a rede, mas a leitura de credenciais não está bloqueada neste anfitrião."
+        }
+        "Now: new commands are refused because this write-only sandbox cannot disable network access." => {
+            "Agora: novos comandos são recusados porque este sandbox só de escrita não consegue desativar o acesso à rede."
+        }
+        "Write-only confinement in Workspace write and Auto review (credential reads are not blocked). Applies to new commands." => {
+            "Confinamento só de escrita em Escrita no espaço de trabalho e Revisão automática (a leitura de credenciais não está bloqueada). Aplica-se a novos comandos."
+        }
+        "This write-only sandbox cannot disable network access; turning it off refuses commands. Turn it on to run commands." => {
+            "Este sandbox só de escrita não consegue desativar o acesso à rede; desligá-lo recusa comandos. Ligue-o para executar comandos."
+        }
+        "This write-only sandbox cannot disable network access; disabling it would refuse commands." => {
+            "Este sandbox só de escrita não consegue desativar o acesso à rede; desativá-lo recusaria comandos."
+        }
         "Read only" => "Apenas leitura",
         "Workspace write" => "Escrita no espaço de trabalho",
         "Auto review" => "Revisão automática",

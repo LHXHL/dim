@@ -1,6 +1,6 @@
 use super::{
-    HostPlatform, LaunchBoundary, ProcessSpec, ProcessSpecError, SandboxGrant, SystemServices,
-    TemporaryDirectory,
+    HostPlatform, LaunchBoundary, PreparedProcess, ProcessSpec, ProcessSpecError, SandboxGrant,
+    SystemServices, TemporaryDirectory,
 };
 use dim_agent_types::grant::{GrantKind, GrantMode};
 use std::path::Path;
@@ -339,17 +339,17 @@ impl HostPlatform {
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
         grants: &[SandboxGrant],
-    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>), ProcessSpecError> {
+    ) -> Result<PreparedProcess, ProcessSpecError> {
         let invalid = |reason| ProcessSpecError {
             code: "isolation_config_invalid",
             reason,
         };
         let settings = self.execution_settings().await?;
         if !settings.sandbox {
-            return Ok((spec, None));
+            return Ok(PreparedProcess::direct(spec));
         }
         match self.launch_boundary(&settings) {
-            LaunchBoundary::Workspace => {}
+            LaunchBoundary::Workspace | LaunchBoundary::WriteOnlyWorkspace => {}
             LaunchBoundary::StrictWorkspace => {
                 return self
                     .prepare_strict_isolated_process(spec, workspaces, output_dir, &settings)
@@ -365,7 +365,7 @@ impl HostPlatform {
                 spec.env.retain(|(name, value)| {
                     super::is_agent_allowed_env(name, value, &settings.env)
                 });
-                return Ok((spec, None));
+                return Ok(PreparedProcess::direct(spec));
             }
         }
 
@@ -486,7 +486,7 @@ impl HostPlatform {
             settings.network,
             temporary.stubs.as_deref(),
         )?;
-        Ok((spec, Some(temporary)))
+        Ok(PreparedProcess::with_temporary(spec, Some(temporary)))
     }
 
     async fn prepare_strict_isolated_process(
@@ -495,7 +495,7 @@ impl HostPlatform {
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
         settings: &crate::execution_settings::Switches,
-    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>), ProcessSpecError> {
+    ) -> Result<PreparedProcess, ProcessSpecError> {
         let invalid = |reason| ProcessSpecError {
             code: "isolation_config_invalid",
             reason,
@@ -549,7 +549,7 @@ impl HostPlatform {
             settings.network,
             SystemServices::None,
         )?;
-        Ok((spec, Some(temporary)))
+        Ok(PreparedProcess::with_temporary(spec, Some(temporary)))
     }
 }
 

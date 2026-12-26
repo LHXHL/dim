@@ -3,9 +3,9 @@ use super::output::{
     head_bytes, pump, truncate_preview,
 };
 use super::{
-    HostPlatform, HostPlatformError, OutputRecord, ProcessSpec, ProcessSpecError, ProcessTree,
-    SandboxGrant, SpawnConfine, SpawnStdin, StderrSink, StdoutSink, TaskFailure, TaskKind,
-    TaskRecord, TaskStatus, Terminal, signal_name,
+    HostPlatform, HostPlatformError, OutputRecord, PreparedProcess, ProcessSpec, ProcessSpecError,
+    ProcessStdin, ProcessTree, SandboxGrant, SpawnConfine, SpawnStdin, StderrSink, StdoutSink,
+    TaskFailure, TaskKind, TaskRecord, TaskStatus, Terminal, signal_name,
 };
 use std::{
     collections::VecDeque,
@@ -16,7 +16,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::ChildStdin,
     sync::{Mutex, Notify},
     task::JoinHandle,
 };
@@ -201,12 +200,17 @@ impl HostPlatform {
                 });
             }
         }
-        let (spec, temporary) = match confine {
+        let prepared = match confine {
             SpawnConfine::Settings => {
-                self.prepare_isolated_process(spec, roots, None, grants)
-                    .await?
+                self.prepare_isolated_process(
+                    spec,
+                    roots,
+                    matches!(stdout, StdoutSink::Capture).then_some(output_dir),
+                    grants,
+                )
+                .await?
             }
-            SpawnConfine::Unsandboxed | SpawnConfine::None => (spec, None),
+            SpawnConfine::Unsandboxed | SpawnConfine::None => PreparedProcess::direct(spec),
         };
         tokio::select! {
             biased;
@@ -263,10 +267,7 @@ impl HostPlatform {
             }
             commands.insert(task_id.to_owned(), record.clone());
         }
-        let spawned = match stdin {
-            SpawnStdin::Null => self.spawn_tree(spec),
-            SpawnStdin::Pipe => self.spawn_tree_with_stdin(spec),
-        };
+        let spawned = self.spawn_prepared_tree(prepared, stdin);
         let mut tree = match spawned {
             Ok(tree) => tree,
             Err(error) => {
@@ -287,7 +288,6 @@ impl HostPlatform {
                 });
             }
         };
-        tree.hold(temporary);
         if matches!(stdin, SpawnStdin::Pipe) {
             *task.stdin.lock().await = tree.stdin();
         }
@@ -411,7 +411,7 @@ pub(crate) struct CommandTask {
     pub(crate) output: Arc<Output>,
     pub(crate) path: PathBuf,
     pub(crate) kill: CancellationToken,
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin: Mutex<Option<ProcessStdin>>,
     pipe: Option<Arc<PipeBuffer>>,
     stderr_tail: Option<Arc<StderrTailRing>>,
 }

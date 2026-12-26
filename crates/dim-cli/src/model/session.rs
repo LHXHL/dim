@@ -114,6 +114,7 @@ impl PromptSetting {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxBackend {
     pub unavailable: Option<String>,
+    pub write_only: Option<String>,
     pub strict_workspace: Option<bool>,
 }
 
@@ -124,22 +125,35 @@ impl<'de> serde::Deserialize<'de> for SandboxBackend {
         struct Reply {
             available: bool,
             #[serde(default)]
+            write_only: bool,
+            #[serde(default)]
             strict_workspace: Option<bool>,
             #[serde(default)]
             reason: Option<String>,
         }
         let reply = Reply::deserialize(deserializer)?;
-        let unavailable = if reply.available {
-            None
-        } else {
-            Some(
-                reply
-                    .reason
-                    .ok_or_else(|| serde::de::Error::missing_field("reason"))?,
-            )
+        let (unavailable, write_only) = match (reply.available, reply.write_only) {
+            (false, _) => (
+                Some(
+                    reply
+                        .reason
+                        .ok_or_else(|| serde::de::Error::missing_field("reason"))?,
+                ),
+                None,
+            ),
+            (true, true) => (
+                None,
+                Some(
+                    reply
+                        .reason
+                        .ok_or_else(|| serde::de::Error::missing_field("reason"))?,
+                ),
+            ),
+            (true, false) => (None, None),
         };
         Ok(Self {
             unavailable,
+            write_only,
             strict_workspace: reply.strict_workspace,
         })
     }

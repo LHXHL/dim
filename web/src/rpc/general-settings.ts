@@ -336,10 +336,76 @@ export function buildIsolationDocument(
   return document
 }
 
-export type SandboxBackend = { available: true } | { available: false; reason: string }
+export type SandboxBackend =
+  | { available: true; writeOnly: false }
+  | { available: true; writeOnly: true; reason: string }
+  | { available: false; reason: string }
 export function readSandboxBackend(value: unknown): SandboxBackend {
   const source = object(value)
-  return boolean(source.available) ? { available: true } : { available: false, reason: string(source.reason) }
+  if (!boolean(source.available)) {
+    return { available: false, reason: string(source.reason) }
+  }
+  const writeOnly = source.writeOnly === undefined ? false : boolean(source.writeOnly)
+  return writeOnly
+    ? { available: true, writeOnly: true, reason: string(source.reason) }
+    : { available: true, writeOnly: false }
+}
+export type IsolationBanner = { kind: "error" | "note"; message: string }
+export function writeOnlyIsolationBanner(
+  backend: SandboxBackend | undefined,
+  execution: Pick<ExecutionSettings, "sandbox" | "network"> | undefined,
+  text: (en: string, zh: string) => string,
+): IsolationBanner | undefined {
+  if (!backend?.available || !backend.writeOnly || execution === undefined) return undefined
+  if (!execution.sandbox) {
+    return {
+      kind: "note",
+      message: text(
+        `Process isolation is currently off; local commands run directly on the host without a sandbox. This host's backend is write-only and cannot block credential reads or disable network access. (${backend.reason})`,
+        `当前进程隔离已关闭，本地命令将在无沙盒环境下直接本机运行。此主机可用的沙盒后端仅限制写入，无法屏蔽凭据读取，也不支持关闭网络。（${backend.reason}）`,
+      ),
+    }
+  }
+  if (!execution.network) {
+    return {
+      kind: "error",
+      message: text(
+        `New commands are currently refused while saved network access is off on this write-only sandbox. Save with network access enabled or process isolation off to run commands. (${backend.reason})`,
+        `当前已保存的设置关闭了网络访问，此仅写沙盒会拒绝启动新命令。请保存为允许网络或关闭进程隔离后再运行命令。（${backend.reason}）`,
+      ),
+    }
+  }
+  return {
+    kind: "note",
+    message: text(
+      `Active boundary: write-only sandbox on this host (writes stay confined, credential reads are not blocked, and network-off is unsupported and refuses commands). (${backend.reason})`,
+      `当前生效边界：此主机使用仅写沙盒（写入受限于工作区与授权路径，无法屏蔽凭据读取，且不支持关闭网络，关闭网络将拒绝命令）。（${backend.reason}）`,
+    ),
+  }
+}
+export function isolationModeOptions(
+  backend: SandboxBackend | undefined,
+  execution: Pick<ExecutionSettings, "sandbox" | "network"> | undefined,
+  isolation: Pick<ExecutionSettings, "sandbox" | "network">,
+  text: (en: string, zh: string) => string,
+): Array<{ value: string; label: string }> {
+  const writeOnly = backend?.available === true && backend.writeOnly
+  if (!writeOnly) {
+    return [
+      { value: "off", label: text("Off · Host files and network", "关闭 · 使用主机文件和网络") },
+      { value: "isolated", label: text("Sandboxed · No network", "沙盒隔离 · 禁止网络") },
+      { value: "network", label: text("Sandboxed · Network allowed", "沙盒隔离 · 允许网络") },
+    ]
+  }
+  const showSavedNetworkOff = (execution !== undefined && execution.sandbox && !execution.network)
+    || (isolation.sandbox && !isolation.network)
+  return [
+    { value: "off", label: text("Off · Host files and network", "关闭 · 使用主机文件和网络") },
+    ...(showSavedNetworkOff
+      ? [{ value: "isolated", label: text("Write-only sandbox · Network off (refuses commands)", "仅写沙盒 · 关闭网络（拒绝命令）") }]
+      : []),
+    { value: "network", label: text("Write-only sandbox · Network allowed (reads not masked)", "仅写沙盒 · 允许网络（不屏蔽读取）") },
+  ]
 }
 
 export type ApprovalReviewSettings = { revision: string; model?: ModelId; decisionModel?: ModelId }

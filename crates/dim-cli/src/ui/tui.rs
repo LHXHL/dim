@@ -17574,6 +17574,7 @@ mod tests {
             let reports = |strict_workspace| {
                 Update::IsolationBackend(Ok(SandboxBackend {
                     unavailable: None,
+                    write_only: None,
                     strict_workspace,
                 }))
             };
@@ -17590,6 +17591,7 @@ mod tests {
             drawn.app.apply(mode(PermissionPreset::WorkspaceWrite));
             drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
                 unavailable: Some("bubblewrap not found".into()),
+                write_only: None,
                 strict_workspace: Some(false),
             })));
             assert!(render(&mut drawn).contains("bubblewrap not found"));
@@ -17625,6 +17627,7 @@ mod tests {
             drawn.app.apply(mode(PermissionPreset::FullAccess));
             drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
                 unavailable: None,
+                write_only: None,
                 strict_workspace: Some(true),
             })));
             let strict = render(&mut drawn);
@@ -17942,6 +17945,7 @@ mod tests {
         app.apply(Update::IsolationBackend(Ok(
             crate::model::session::SandboxBackend {
                 unavailable: Some("bubblewrap not found".into()),
+                write_only: None,
                 strict_workspace: Some(false),
             },
         )));
@@ -17951,6 +17955,30 @@ mod tests {
         app.apply(Update::IsolationBackend(Ok(
             crate::model::session::SandboxBackend {
                 unavailable: None,
+                write_only: Some("write isolation only".into()),
+                strict_workspace: Some(false),
+            },
+        )));
+        for (sandbox, network, expected) in [
+            (true, true, "⏵⏵ Workspace write · Write-only sandbox"),
+            (true, false, "⏵⏵ Workspace write · Commands refused"),
+            (false, false, "⏵⏵ Workspace write · Sandbox off"),
+        ] {
+            app.apply(Update::Isolation(Ok(
+                crate::model::session::ExecutionSnapshot {
+                    revision: "r0".into(),
+                    sandbox,
+                    network,
+                },
+            )));
+            let (_, _, footer) = composer_chrome(&mut app, 100);
+            assert_eq!(footer.trim(), expected);
+        }
+
+        app.apply(Update::IsolationBackend(Ok(
+            crate::model::session::SandboxBackend {
+                unavailable: None,
+                write_only: None,
                 strict_workspace: Some(false),
             },
         )));
@@ -17982,6 +18010,7 @@ mod tests {
         app.apply(Update::IsolationBackend(Ok(
             crate::model::session::SandboxBackend {
                 unavailable: None,
+                write_only: None,
                 strict_workspace: Some(false),
             },
         )));

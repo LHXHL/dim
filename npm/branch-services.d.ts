@@ -631,7 +631,10 @@ export type ShellStatus =
   | { state: "available" } & ExecShellRuntime
   | { state: "unavailable"; code: string; reason: string }
 
-export type SandboxBackend = { state: "available" } | { state: "unavailable"; reason: string }
+export type SandboxBackend =
+  | { state: "available" }
+  | { state: "write_only"; reason: string }
+  | { state: "unavailable"; reason: string }
 
 export type HostInfo = {
   os: Os
