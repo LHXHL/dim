@@ -650,7 +650,20 @@ pub(crate) fn has_skill_blocks(user: &UserInput) -> bool {
         .any(|(index, block)| skill_block_name(index, block).is_some())
 }
 
-pub(crate) fn strip_unselected_skill_blocks(user: &mut UserInput, selection: &[String]) {
+pub(crate) fn filter_promoted_skill_blocks(
+    scope: &SessionScope,
+    line: &str,
+    user: &mut UserInput,
+) -> std::result::Result<(), AgentError> {
+    if !has_skill_blocks(user) {
+        return Ok(());
+    }
+    let branch = line_owner::<SkillsBranch>(scope, line).map_err(AgentError::from)?;
+    let selection = match branch.selection() {
+        Ok(Some(selection)) => selection,
+        Err(SkillsFaceError::Closed) => return Err(AgentError::Reloading("skills".into())),
+        Ok(None) | Err(_) => return Ok(()),
+    };
     let mut index = 0;
     user.content.retain(|block| {
         let keep = skill_block_name(index, block).is_none_or(|name| {
@@ -661,6 +674,7 @@ pub(crate) fn strip_unselected_skill_blocks(user: &mut UserInput, selection: &[S
         index += 1;
         keep
     });
+    Ok(())
 }
 
 fn referenced(content: &[ContentBlock]) -> Vec<String> {
@@ -787,7 +801,7 @@ pub struct SkillsBranch {
     registry: Weak<ToolRegistry>,
 }
 impl SkillsBranch {
-    pub(crate) fn selection(&self) -> Result<Option<Arc<[String]>>, SkillsFaceError> {
+    fn selection(&self) -> Result<Option<Arc<[String]>>, SkillsFaceError> {
         let prompt = self.prompt.upgrade().ok_or(SkillsFaceError::Closed)?;
         if let Some(selection) = crate::prompt::pinned_skill_selection(&prompt) {
             return Ok(selection);

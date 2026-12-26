@@ -299,13 +299,9 @@ impl Prompt {
                 "skill prompt sources require branch scope".into(),
             ));
         };
-        if *timeline != self.branch_phase.identity().branch_id
-            && !self
-                .timeline
-                .ancestors()
-                .iter()
-                .any(|(branch, _)| branch == timeline)
-        {
+        let own = self.branch_phase.identity().branch_id;
+        let ancestry = self.timeline.ancestors();
+        if *timeline != own && !ancestry.iter().any(|(branch, _)| branch == timeline) {
             return Err(AgentError::InvalidInput(
                 "prompt scope is outside branch ancestry".into(),
             ));
@@ -1343,7 +1339,7 @@ impl Prompt {
             || (state.read_owed[index] > state.read_paid[index]
                 && pin.mode(source) == InstructionMode::Auto)
     }
-    pub(crate) fn session_skills(&self) -> Result<Option<Arc<crate::skills::SessionSkills>>> {
+    fn session_skills(&self) -> Result<Option<Arc<crate::skills::SessionSkills>>> {
         if self.ctx.get_at(&self.skills_config).is_none() {
             return Ok(None);
         }
@@ -2468,6 +2464,12 @@ pub(crate) fn pinned_skill_selection(prompt: &Prompt) -> Option<Option<Arc<[Stri
         .turn_pin
         .as_ref()
         .map(|(_, pin)| pin.skills.clone())
+}
+
+pub(crate) fn skill_instructions_text(prompt: &Prompt) -> Result<Option<String>> {
+    Ok(prompt
+        .session_skills()?
+        .map(|skills| skills.instructions.to_string()))
 }
 
 pub(crate) fn skill_selection_for_turn(prompt: &Prompt, turn_id: &str) -> Option<Arc<[String]>> {

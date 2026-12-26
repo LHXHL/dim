@@ -1398,10 +1398,8 @@ fn skills_instructions(session: &Session) -> Result<Option<String>> {
     {
         return Ok(Some(entry.body.clone()));
     }
-    let skills = root.service::<crate::prompt::Prompt>()?.session_skills()?;
-    Ok(skills
-        .map(|skills| skills.instructions.to_string())
-        .filter(|text| !text.trim().is_empty()))
+    let prompt = root.service::<crate::prompt::Prompt>()?;
+    Ok(crate::prompt::skill_instructions_text(&prompt)?.filter(|text| !text.trim().is_empty()))
 }
 
 pub fn instruction_seed(session: &Session) -> Result<InheritanceSeed> {

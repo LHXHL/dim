@@ -712,24 +712,12 @@ impl InputQueue {
         origin: SteerOrigin,
         user: &mut Option<UserInput>,
     ) -> Result<()> {
-        let Some(user) = user.as_mut().filter(|_| origin == SteerOrigin::Promoted) else {
+        let known =
+            origin == SteerOrigin::Promoted && self.ctx.get_at(&self.skills_config).is_some();
+        let Some(user) = user.as_mut().filter(|_| known) else {
             return Ok(());
         };
-        if !crate::skills::has_skill_blocks(user) || self.ctx.get_at(&self.skills_config).is_none()
-        {
-            return Ok(());
-        }
-        let branch =
-            line_owner::<crate::skills::SkillsBranch>(&self.scope, &self.timeline.branch_id())
-                .map_err(AgentError::from)?;
-        match branch.selection() {
-            Ok(Some(selection)) => crate::skills::strip_unselected_skill_blocks(user, &selection),
-            Err(crate::skills::SkillsFaceError::Closed) => {
-                return Err(AgentError::Reloading("skills".into()));
-            }
-            _ => {}
-        }
-        Ok(())
+        crate::skills::filter_promoted_skill_blocks(&self.scope, &self.timeline.branch_id(), user)
     }
 
     async fn withdraw_commit(&self, command: InputWithdrawData) -> Result<WithdrawalAnswer> {
