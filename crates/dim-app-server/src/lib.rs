@@ -69,14 +69,14 @@ mod web_entry;
 mod workspace_files;
 mod worktrees;
 
-#[cfg(feature = "testing")]
-pub use agents::SessionsTestBackend;
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
     SessionRequest, Sessions, SessionsError, SessionsErrorKind,
 };
+#[cfg(feature = "testing")]
+pub use agents::{SessionsTestBackend, sessions_from_test_backend};
 use collaboration::CollaborationPlugin;
 pub use collaboration::{CollaborationMembers, MemberCall, MemberError, MemberReply};
 pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
@@ -2172,7 +2172,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<worktrees::ManagedWorktrees>(catalog, None);
     catalog.register_shared("managedWorktrees");
     register::<AgentIndex>(catalog, None);
-    register::<Sessions>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
     register::<ConnectionHub>(catalog, None);
     register::<mcp::ElicitationResponders>(catalog, None);

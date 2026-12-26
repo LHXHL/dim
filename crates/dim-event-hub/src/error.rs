@@ -1,4 +1,6 @@
-use dim_app_server::{SessionsError, SessionsErrorKind, plugin_files::PluginFileError};
+use dim_agent_capabilities::{
+    SessionsError, SessionsErrorKind, file_storage::plugin_files::PluginFileError,
+};
 use serde::{Deserialize, Serialize};
 
 pub const TRANSPORT: &str = "transport";

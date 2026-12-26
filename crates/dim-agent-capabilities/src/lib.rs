@@ -35,9 +35,15 @@ mod port_faces;
 #[cfg(feature = "testing")]
 pub use port_faces::process_activity_with_shutdown;
 pub use port_faces::{
-    Empty, ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication, ShutdownError,
-    ShutdownReply, ShutdownRequest, closing_token, forced, is_ready, is_shutdown_requested, open,
-    request_shutdown, settle_shutdown, settled, shutdown_requested, take_fault, try_pause,
+    CallRequest, CreateWorktree, CreatedWorktreeReply, DefaultBranchReply, Empty, ExistsReply,
+    HistoryPage, HistoryRequest, LaunchModelRequest, LaunchOrigin, LaunchReply, LaunchRequest,
+    MetadataError, ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication,
+    SessionDeleted, SessionMetadata, SessionPermissions, SessionPermissionsService, SessionRef,
+    SessionRequest, Sessions, SessionsError, SessionsErrorKind, SessionsService, ShutdownError,
+    ShutdownReply, ShutdownRequest, Title, TitleReply, TitleRequest, TitleSource,
+    TitleUnavailableReason, closing_token, forced, is_ready, is_shutdown_requested,
+    make_session_permissions, make_sessions, open, optional_worktree, request_shutdown,
+    settle_shutdown, settled, shutdown_requested, take_fault, try_pause,
 };
 pub mod prompt;
 pub mod prompt_guide;
@@ -121,6 +127,9 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
         file_access::WorktreeAssociations,
     >());
     register::<ProcessActivity>(catalog, None);
+    register::<Sessions>(catalog, None);
+    register::<SessionPermissions>(catalog, None);
+    catalog.register_shared(name_of::<SessionPermissions>());
     register::<file_storage::plugin_files::PluginFiles>(catalog, None);
     register::<settings::Settings>(catalog, None);
     register::<methods::ManagementMethods>(catalog, None);
