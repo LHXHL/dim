@@ -109,6 +109,13 @@ pub fn app_error(error: &crate::Error) -> Option<&str> {
         .as_str()
 }
 
+pub fn is_verified_local_approval(env: Option<&str>, environments_supported: bool) -> bool {
+    match env {
+        Some(target) => target == "local",
+        None => !environments_supported,
+    }
+}
+
 fn invalid_params(error: &crate::Error) -> bool {
     error
         .downcast_ref::<RpcError>()

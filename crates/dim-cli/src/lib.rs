@@ -54,6 +54,7 @@ mod wire;
 mod worktree_command;
 
 use args::{Action, Options};
+pub(crate) use dim_client::is_verified_local_approval;
 use rutis::host::CtxHost;
 use std::io::{IsTerminal, Read};
 use std::sync::Arc;
@@ -689,13 +690,6 @@ pub(crate) fn session_create_params(options: &Options) -> serde_json::Value {
         params["permissionPolicy"] = policy;
     }
     params
-}
-
-pub(crate) fn is_verified_local_approval(env: Option<&str>, environments_supported: bool) -> bool {
-    match env {
-        Some(target) => target == "local",
-        None => !environments_supported,
-    }
 }
 
 pub(crate) fn session_create_from_options(

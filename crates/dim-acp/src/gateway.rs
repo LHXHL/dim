@@ -108,6 +108,10 @@ pub(crate) enum Work {
         method: &'static str,
         args: Option<Value>,
     },
+    AnswerResult {
+        key: String,
+        result: Result<Value, Error>,
+    },
     Usage {
         id: String,
         result: Result<Value, Error>,
@@ -170,6 +174,7 @@ pub(crate) struct SegmentHistory {
 
 pub(crate) struct Prepared {
     branch: String,
+    grantable: bool,
     history: Vec<SegmentHistory>,
     chain: Chain,
     child_low: Option<u64>,
@@ -412,6 +417,7 @@ struct Interaction {
     session: String,
     token: CancellationToken,
     member: Option<MemberInteraction>,
+    approval: Option<crate::interaction::Approval>,
 }
 struct MemberInteraction {
     branch: String,
@@ -426,6 +432,7 @@ struct Command {
 }
 struct Session {
     cwd: String,
+    grantable: bool,
     projection: Projection,
     prompt: Option<Prompt>,
     command: Option<Command>,
@@ -466,6 +473,7 @@ pub(crate) struct Gateway {
     creating: usize,
     sessions: HashMap<String, Slot>,
     interactions: HashMap<String, Interaction>,
+    refused: HashMap<String, (String, String)>,
     form: bool,
     login: Option<crate::auth::Login>,
     auth_methods: Vec<crate::auth::Method>,
@@ -588,6 +596,7 @@ impl Gateway {
             creating: 0,
             sessions: HashMap::new(),
             interactions: HashMap::new(),
+            refused: HashMap::new(),
             form: false,
             login,
             auth_methods: Vec::new(),
@@ -622,6 +631,80 @@ impl Gateway {
                 }
             }
         });
+    }
+
+    fn request_approval(&mut self, mut approval: crate::interaction::Approval) {
+        let Some(Slot::Ready(session)) = self.sessions.get(&approval.session_id) else {
+            return;
+        };
+        let (cwd, grantable) = (session.cwd.clone(), session.grantable);
+        let key = crate::interaction::approval_key(&approval);
+        if self.interactions.contains_key(&key) {
+            return;
+        }
+        if let Some((_, error)) = self.refused.get(&key) {
+            approval.retry = Some(error.clone());
+        }
+        let token = self.stop.child_token();
+        let member = (approval.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW)
+            .then(|| {
+                approval
+                    .call
+                    .input
+                    .get("approvalId")
+                    .and_then(Value::as_str)
+                    .map(|route| MemberInteraction {
+                        branch: approval.branch_id.clone(),
+                        route: route.into(),
+                        request: approval.request_id.clone(),
+                    })
+            })
+            .flatten();
+        self.interactions.insert(
+            key.clone(),
+            Interaction {
+                session: approval.session_id.clone(),
+                token: token.clone(),
+                member,
+                approval: Some(approval.clone()),
+            },
+        );
+        let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
+        self.spawn(async move {
+            Work::Answer {
+                key,
+                method: "approval.respond",
+                args: crate::interaction::approval(
+                    cx, outbox, token, approval, cwd, grantable, rpc,
+                )
+                .await,
+            }
+        });
+    }
+
+    fn ask_refused(&mut self, id: &str) {
+        if !matches!(self.sessions.get(id), Some(Slot::Ready(_))) {
+            return;
+        }
+        let approvals: Vec<_> = self
+            .interactions
+            .iter()
+            .filter_map(|(key, interaction)| {
+                (interaction.session == id
+                    && interaction
+                        .approval
+                        .as_ref()
+                        .is_some_and(|approval| approval.retry.is_none())
+                    && self.refused.contains_key(key))
+                .then(|| interaction.approval.clone())
+                .flatten()
+            })
+            .collect();
+        for approval in approvals {
+            self.interactions
+                .remove(&crate::interaction::approval_key(&approval));
+            self.request_approval(approval);
+        }
     }
 
     async fn replay_update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
@@ -2060,6 +2143,7 @@ impl Gateway {
                         let chain = (branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
                         let mut session = Session {
                             cwd: loading.cwd.clone(),
+                            grantable: prepared.grantable,
                             projection: Projection::new(
                                 branch.clone(),
                                 loading.cwd,
@@ -2218,6 +2302,7 @@ impl Gateway {
                         }
                         self.questions(&id);
                         self.usage(&id);
+                        self.ask_refused(&id);
                     }
                     Err(mut error) => {
                         let buffered = loading.buffered;
@@ -2259,6 +2344,7 @@ impl Gateway {
                         for (method, params) in buffered {
                             self.notice(method, params).await?;
                         }
+                        self.ask_refused(&id);
                     }
                 }
             }
@@ -2527,11 +2613,35 @@ impl Gateway {
                     && !interaction.token.is_cancelled()
                     && let Some(args) = args
                 {
-                    interaction.token.cancel();
                     let rpc = self.rpc.clone();
-                    self.tasks.spawn(async move {
-                        let _ = rpc.call(method, args).await;
-                    });
+                    if method == "approval.respond"
+                        && args.get("grantScope").and_then(Value::as_str) == Some("session")
+                    {
+                        self.spawn_generation(generation, async move {
+                            Work::AnswerResult {
+                                key,
+                                result: rpc.call(method, args).await,
+                            }
+                        });
+                    } else {
+                        interaction.token.cancel();
+                        self.tasks.spawn(async move {
+                            let _ = rpc.call(method, args).await;
+                        });
+                    }
+                }
+            }
+            Work::AnswerResult { key, result } => {
+                if let Err(error) = result
+                    && crate::interaction::retryable(&error)
+                    && let Some(interaction) = self
+                        .interactions
+                        .get(&key)
+                        .filter(|interaction| !interaction.token.is_cancelled())
+                {
+                    let session = interaction.session.clone();
+                    self.refused.insert(key, (session.clone(), error.message));
+                    self.ask_refused(&session);
                 }
             }
             Work::Command {
@@ -2643,6 +2753,7 @@ impl Gateway {
                         prompt_turn,
                     }) => {
                         let moved = session.projection.branch != prepared.branch;
+                        session.grantable = prepared.grantable;
                         let previous_through = session.projection.through;
                         let before = delivered(Some(&**session), &prepared, false);
                         let complete = before.is_none() && prepared.chain.reaches_root;
@@ -2981,55 +3092,7 @@ impl Gateway {
                 }
             }
             "approval.request" => {
-                let approval: crate::interaction::Approval = decode_native(params)?;
-                let cwd = match self.sessions.get(&approval.session_id) {
-                    Some(Slot::Ready(session)) => session.cwd.clone(),
-                    _ => return Ok(()),
-                };
-                let key = crate::interaction::key(
-                    "approval",
-                    &approval.session_id,
-                    &approval.branch_id,
-                    &approval.request_id,
-                    "",
-                );
-                if self.interactions.contains_key(&key) {
-                    return Ok(());
-                }
-                let token = self.stop.child_token();
-                let member = if approval.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW {
-                    approval
-                        .call
-                        .input
-                        .get("approvalId")
-                        .and_then(Value::as_str)
-                        .map(|route| MemberInteraction {
-                            branch: approval.branch_id.clone(),
-                            route: route.into(),
-                            request: approval.request_id.clone(),
-                        })
-                } else {
-                    None
-                };
-                self.interactions.insert(
-                    key.clone(),
-                    Interaction {
-                        session: approval.session_id.clone(),
-                        token: token.clone(),
-                        member,
-                    },
-                );
-                let cx = self.cx.clone();
-                let outbox = self.outbox.clone();
-                let rpc = self.rpc.clone();
-                self.spawn(async move {
-                    Work::Answer {
-                        key,
-                        method: "approval.respond",
-                        args: crate::interaction::approval(cx, outbox, token, approval, cwd, rpc)
-                            .await,
-                    }
-                });
+                self.request_approval(decode_native(params)?);
             }
             "approval.resolved" | "approval.cancelled" => {
                 #[derive(Deserialize)]
@@ -3050,6 +3113,7 @@ impl Gateway {
                 if let Some(interaction) = self.interactions.remove(&key) {
                     interaction.token.cancel();
                 }
+                self.refused.remove(&key);
             }
             "session.notice" => {
                 #[derive(Deserialize)]
@@ -3166,6 +3230,7 @@ impl Gateway {
                 true
             }
         });
+        self.refused.retain(|_, (session, _)| session != id);
     }
 
     fn lost(&mut self) -> Result<(), Error> {
@@ -3527,6 +3592,7 @@ impl Gateway {
                     session: id.to_owned(),
                     token: token.clone(),
                     member: None,
+                    approval: None,
                 },
             );
             let cx = self.cx.clone();
@@ -4014,6 +4080,11 @@ async fn read_history(
     } else {
         None
     };
+    let grantable = attached
+        .origin
+        .as_deref()
+        .is_some_and(|origin| origin != "internal")
+        && attached.parent_session_id.is_none();
     let conversation = attached
         .default_branch
         .as_ref()
@@ -4277,6 +4348,7 @@ async fn read_history(
         .map(|turn| turn.turn_id);
     Ok(Prepared {
         branch: conversation,
+        grantable,
         history: segments,
         chain,
         child_low,

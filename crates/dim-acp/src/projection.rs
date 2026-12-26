@@ -283,7 +283,7 @@ impl ToolFields {
     }
 }
 
-fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
+pub(crate) fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
     input
         .get(field)
         .and_then(Value::as_str)
@@ -531,6 +531,16 @@ pub(crate) fn approval_presentation(
     reason: &str,
     mcp: Option<&McpToolIdentity>,
 ) -> Presentation {
+    if name == "request_resource_access" {
+        let mode = argument(input, "mode").unwrap_or_default();
+        let kind = argument(input, "kind").unwrap_or_default();
+        let path = argument(input, "path").unwrap_or_default();
+        return Presentation {
+            title: format!("{mode} {kind} {path}: {reason}"),
+            kind: acp::ToolKind::Other,
+            locations: Vec::new(),
+        };
+    }
     let mut presentation = presentation(cwd, name, input, mcp);
     if matches!(name, "exec" | "execute")
         && argument(input, "title").is_none()

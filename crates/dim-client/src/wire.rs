@@ -451,6 +451,10 @@ pub struct Attached {
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub title_revision: u64,

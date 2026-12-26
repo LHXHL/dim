@@ -1,5 +1,6 @@
 use super::*;
 use agent_client_protocol_schema::v1 as acp;
+use dim_agent_capabilities::approval::DecideError;
 use std::{net::Shutdown, os::fd::OwnedFd};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4397,7 +4398,7 @@ fn model_tools(request: &Value) -> Option<(String, String, String)> {
     ))
 }
 
-async fn model_connection(mut stream: tokio::net::TcpStream) {
+async fn model_connection(mut stream: tokio::net::TcpStream, grant: Option<String>) {
     let Some((method, _, request)) = http_request(&mut stream).await else {
         return;
     };
@@ -4410,7 +4411,30 @@ async fn model_connection(mut stream: tokio::net::TcpStream) {
         .find(|message| message["role"] == "user")
         .map(Value::to_string)
         .unwrap_or_default();
-    let data = if title_request_input(&request).is_some() {
+    let data = if let Some(outside) = grant {
+        if title_request_input(&request).is_some() {
+            model_frame(
+                json!({"role":"assistant","content":"Grant title"}),
+                Value::Null,
+            ) + &model_frame(json!({}), json!("stop"))
+        } else if last["role"] == "tool" {
+            model_frame(
+                json!({"role":"assistant","content":"GRANT_DONE"}),
+                Value::Null,
+            ) + &model_frame(json!({}), json!("stop"))
+        } else if prompt.contains("ACP_GRANT_ACCESS") {
+            let arguments = json!({"path":outside,"kind":"dir","mode":"read","reason":"Read the fixture directory"}).to_string();
+            model_frame(
+                json!({"role":"assistant","tool_calls":[{"index":0,"id":"call-grant","type":"function","function":{"name":"request_resource_access","arguments":arguments}}]}),
+                Value::Null,
+            ) + &model_frame(json!({}), json!("tool_calls"))
+        } else {
+            model_frame(
+                json!({"role":"assistant","content":"GRANT_OTHER"}),
+                Value::Null,
+            ) + &model_frame(json!({}), json!("stop"))
+        }
+    } else if title_request_input(&request).is_some() {
         model_frame(
             json!({"role":"assistant","content":"Fixture title"}),
             Value::Null,
@@ -4441,10 +4465,10 @@ async fn model_connection(mut stream: tokio::net::TcpStream) {
     http_reply(&mut stream, "200 OK", "text/event-stream", &body, false).await;
 }
 
-async fn serve_model(listener: tokio::net::TcpListener) {
+async fn serve_model(listener: tokio::net::TcpListener, grant: Option<String>) {
     loop {
         let (stream, _) = listener.accept().await.unwrap();
-        tokio::spawn(model_connection(stream));
+        tokio::spawn(model_connection(stream, grant.clone()));
     }
 }
 
@@ -4467,7 +4491,7 @@ fn acp_stdio_approvals_name_mcp_sources_and_builtin_tools() {
     let model_address = model.local_addr().unwrap();
     let (listed, listed_rx) = mpsc::channel();
     runtime.spawn(serve_mcp(mcp, listed));
-    runtime.spawn(serve_model(model));
+    runtime.spawn(serve_model(model, None));
     let document =
         json!({"mcpServers":{"docs":{"type":"http","url":format!("http://{mcp_address}/docs")}}})
             .to_string();
@@ -5104,6 +5128,117 @@ fn acp_stdio_runs_against_the_production_daemon_and_a_local_model() {
         "{}",
         String::from_utf8_lossy(&shutdown.stderr)
     );
+}
+
+#[test]
+fn acp_stdio_session_grant_covers_later_calls_and_stays_in_its_session() {
+    let home = Home::new();
+    let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+    let outside = tempfile::tempdir().unwrap();
+    let requested = outside.path().to_str().unwrap().to_owned();
+    let resolved = fs::canonicalize(outside.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let model = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let address = model.local_addr().unwrap();
+    runtime.spawn(serve_model(model, Some(requested.clone())));
+    let config = home.0.join("model.json");
+    fs::write(
+        &config,
+        json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string(),
+    )
+    .unwrap();
+    let mut command = home.command();
+    command
+        .args(["--model-config", config.to_str().unwrap(), "acp"])
+        .env_remove("RUST_LOG");
+    let mut peer = Peer::spawn(&mut command);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    let created = peer.response(2);
+    assert!(created.get("error").is_none(), "{created}");
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    peer.send(
+        3,
+        "session/set_mode",
+        json!({"sessionId":id,"modeId":"workspace-write"}),
+    );
+    assert!(peer.response(3).get("error").is_none());
+
+    let permissions = run_approval_prompt(&mut peer, &id, 4, "ACP_GRANT_ACCESS", |peer, frame| {
+        peer.answer(
+            frame,
+            json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
+        );
+    });
+    assert_eq!(permissions.len(), 1, "{permissions:?}");
+    let approval = &permissions[0];
+    assert_eq!(
+        approval["params"]["toolCall"]["title"],
+        json!(format!(
+            "read dir {requested}: Grant read access to directory {}: Read the fixture directory",
+            resolved.display()
+        ))
+    );
+    assert!(
+        approval["params"]["toolCall"].get("locations").is_none(),
+        "a resource request must not carry a location that hides its title: {approval}"
+    );
+    assert_eq!(approval["params"]["options"], resource_options());
+    assert!(
+        completed_grant(&peer),
+        "the granted request must succeed: {:?}",
+        peer.updates
+    );
+
+    peer.updates.clear();
+    let permissions =
+        run_approval_prompt(&mut peer, &id, 5, "ACP_GRANT_ACCESS_AGAIN", |_, frame| {
+            panic!("the grant must not ask again: {frame}");
+        });
+    assert!(permissions.is_empty());
+    assert!(
+        completed_grant(&peer),
+        "the second request must reuse the grant without asking: {:?}",
+        peer.updates
+    );
+
+    peer.send(6, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    let other = peer.response(6);
+    assert!(other.get("error").is_none(), "{other}");
+    let other_id = other["result"]["sessionId"].as_str().unwrap().to_owned();
+    peer.updates.clear();
+    let permissions = run_approval_prompt(
+        &mut peer,
+        &other_id,
+        7,
+        "ACP_GRANT_ACCESS_OTHER",
+        |peer, frame| {
+            assert_eq!(frame["params"]["options"], resource_options());
+            peer.answer(
+                frame,
+                json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+            );
+        },
+    );
+    assert_eq!(permissions.len(), 1, "another Session must ask again");
+    assert!(
+        peer.updates.iter().any(|frame| {
+            frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && frame["params"]["update"]["status"] == "failed"
+                && frame["params"]["update"]["toolCallId"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("call-grant"))
+        }),
+        "a rejected request must fail: {:?}",
+        peer.updates
+    );
+    peer.close();
 }
 
 #[test]
@@ -7329,6 +7464,1305 @@ fn acp_stdio_permission_requests_name_the_tool_title_kind_and_location() {
     daemon.join().unwrap();
 }
 
+fn approval_prompt(home: &Home) -> Peer {
+    let mut peer = Peer::start(home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer
+}
+
+fn run_approval_prompt(
+    peer: &mut Peer,
+    session: &str,
+    id: i64,
+    text: &str,
+    mut answer: impl FnMut(&mut Peer, &Value),
+) -> Vec<Value> {
+    peer.send(
+        id,
+        "session/prompt",
+        json!({"sessionId":session,"prompt":[{"type":"text","text":text}]}),
+    );
+    let mut permissions = Vec::new();
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                answer(peer, &frame);
+                permissions.push(frame);
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], id, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    permissions
+}
+
+fn approval_frame(peer: &mut Peer, wait: Duration) -> Value {
+    let deadline = Instant::now() + wait;
+    loop {
+        let Some(frame) = peer.frame_before(deadline) else {
+            panic!("the retried approval did not arrive within {wait:?}");
+        };
+        match frame["method"].as_str() {
+            Some("session/request_permission") => return frame,
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            other => panic!("unexpected {other:?}: {frame}"),
+        }
+    }
+}
+
+fn response_with_permissions(peer: &mut Peer, id: i64) -> (Value, Vec<Value>) {
+    let mut permissions = Vec::new();
+    loop {
+        let frame = peer.frame();
+        if frame.get("id") == Some(&json!(id)) {
+            return (frame, permissions);
+        }
+        match frame["method"].as_str() {
+            Some("session/request_permission") => permissions.push(frame),
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => panic!("unexpected frame while loading: {frame}"),
+        }
+    }
+}
+
+fn finish_prompt(peer: &mut Peer, id: i64) {
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], id, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+}
+
+fn ordinary_round_trip(peer: &mut Peer, id: i64, prompt: i64) -> Option<Value> {
+    peer.send(id, "session/list", json!({}));
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                panic!("a finished approval asked again: {frame}");
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                if frame["id"] == prompt {
+                    return Some(frame);
+                }
+                assert_eq!(frame["id"], id, "{frame}");
+                assert!(frame.get("error").is_none(), "{frame}");
+                return None;
+            }
+        }
+    }
+}
+
+fn session_event(wire: &mut Wire, event: Value) {
+    wire.notice(
+        "session.event",
+        json!({"sessionId":"session","branchId":"main","event":event}),
+    );
+}
+
+fn start_approval_session(wire: &mut Wire, features: &[&str], attach: Value) {
+    wire.hello(features);
+    wire.created();
+    let request = wire.read("session.attach");
+    wire.reply(&request, attach);
+    let history = wire.read("session.history");
+    wire.reply(
+        &history,
+        json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+    );
+    let submit = wire.read("session.submit");
+    let input = event(
+        9,
+        "input",
+        "input",
+        "message",
+        json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}),
+    );
+    wire.reply(&submit, json!({"event":input}));
+    session_event(
+        wire,
+        event(10, "start", "turn", "start", json!({"turn_id":"turn"})),
+    );
+    session_event(
+        wire,
+        event(
+            11,
+            "consumed",
+            "input",
+            "consumed",
+            json!({"input_id":"input"}),
+        ),
+    );
+}
+
+fn finish_approval_session(wire: &mut Wire) {
+    session_event(
+        wire,
+        event(
+            12,
+            "end",
+            "turn",
+            "end",
+            json!({"turn_id":"turn","status":"completed","reason":"end_turn"}),
+        ),
+    );
+    detached_eof(wire);
+}
+
+fn approval_daemon(
+    home: &Home,
+    features: Vec<&'static str>,
+    flow: impl FnOnce(&mut Wire) + Send + 'static,
+) -> thread::JoinHandle<()> {
+    approval_daemon_with_attach(home, features, json!({"origin":"acp"}), flow)
+}
+
+fn approval_daemon_with_attach(
+    home: &Home,
+    features: Vec<&'static str>,
+    attach: Value,
+    flow: impl FnOnce(&mut Wire) + Send + 'static,
+) -> thread::JoinHandle<()> {
+    home.daemon(move |wire| {
+        start_approval_session(wire, &features, attach);
+        flow(wire);
+        finish_approval_session(wire);
+    })
+}
+
+fn approval_params(request: &str, call: Value, env: Option<&str>, reason: &str) -> Value {
+    let mut params = json!({"sessionId":"session","branchId":"main","requestId":request,"call":call,"reason":reason});
+    if let Some(env) = env {
+        params["env"] = json!(env);
+    }
+    params
+}
+
+fn ask_approval(wire: &mut Wire, request: &str, call: Value, env: Option<&str>, reason: &str) {
+    wire.notice(
+        "approval.request",
+        approval_params(request, call, env, reason),
+    );
+}
+
+fn expected_approval(request: &str, decision: &str, grant: bool) -> Value {
+    let mut expected =
+        json!({"sessionId":"session","branchId":"main","requestId":request,"decision":decision});
+    if grant {
+        expected["grantScope"] = json!("session");
+    }
+    expected
+}
+
+fn settle_approval(wire: &mut Wire, response: &Value, decision: &str) {
+    wire.reply(response, json!({}));
+    wire.notice(
+        "approval.resolved",
+        json!({"sessionId":"session","branchId":"main","requestId":response["params"]["requestId"],"decision":decision}),
+    );
+}
+
+fn resolve_approval(wire: &mut Wire, request: &str, decision: &str) {
+    wire.notice(
+        "approval.resolved",
+        json!({"sessionId":"session","branchId":"main","requestId":request,"decision":decision}),
+    );
+}
+
+fn reject_grant(wire: &mut Wire, response: &Value, code: i32, app: &str, message: &str) {
+    wire.send(json!({"jsonrpc":"2.0","id":response["id"],"error":{"code":code,"message":message,"data":{"appError":app}}}));
+}
+
+fn reject_shutdown(wire: &mut Wire, response: &Value) {
+    wire.send(
+        json!({"jsonrpc":"2.0","id":response["id"],"error":{"code":-32603,"message":"Server is shutting down"}}),
+    );
+}
+
+fn resource_options() -> Value {
+    json!([
+        {"optionId":"allow_session","name":"Allow for this session","kind":"allow_always"},
+        {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}
+    ])
+}
+
+fn completed_grant(peer: &Peer) -> bool {
+    peer.updates.iter().any(|frame| {
+        frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+            && frame["params"]["update"]["status"] == "completed"
+            && frame["params"]["update"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("call-grant"))
+            && frame.to_string().contains("Granted read access to dir")
+    })
+}
+
+#[test]
+fn acp_stdio_resource_access_offers_only_a_session_grant() {
+    let home = Home::new();
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().to_str().unwrap().to_owned();
+    let daemon_path = path.clone();
+    let daemon = approval_daemon(&home, METHODS.to_vec(), move |wire| {
+        let ask = |wire: &mut Wire, request: &str, mode: &str, reason: &str| {
+            ask_approval(
+                wire,
+                request,
+                json!({"name":"request_resource_access","input":{"path":daemon_path,"kind":"dir","mode":mode,"reason":"Read fixture logs"}}),
+                None,
+                reason,
+            )
+        };
+
+        ask(
+            wire,
+            "resource-allow",
+            "read",
+            &format!("Grant read access to directory {daemon_path}: Read fixture logs"),
+        );
+        let response = wire.read("approval.respond");
+        assert_eq!(
+            response["params"],
+            expected_approval("resource-allow", "allow", true)
+        );
+        settle_approval(wire, &response, "allow");
+
+        ask(
+            wire,
+            "resource-reject",
+            "read",
+            &format!("Grant read access to directory {daemon_path}: Reject this"),
+        );
+        let response = wire.read("approval.respond");
+        assert_eq!(
+            response["params"],
+            expected_approval("resource-reject", "deny", false)
+        );
+        settle_approval(wire, &response, "deny");
+
+        ask(
+            wire,
+            "resource-cancel",
+            "read",
+            &format!("Grant read access to directory {daemon_path}: Cancel this"),
+        );
+        ask(
+            wire,
+            "resource-unknown",
+            "read",
+            &format!("Grant read access to directory {daemon_path}: Unknown this"),
+        );
+        ask(
+            wire,
+            "resource-final",
+            "write",
+            "Please review this request",
+        );
+        let response = wire.read("approval.respond");
+        assert_eq!(
+            response["params"],
+            expected_approval("resource-final", "deny", false),
+            "a cancelled or unoffered reply must not answer its approval"
+        );
+        settle_approval(wire, &response, "deny");
+        for request in ["resource-cancel", "resource-unknown"] {
+            wire.notice(
+                "approval.cancelled",
+                json!({"sessionId":"session","branchId":"main","requestId":request}),
+            );
+        }
+        ask(wire, "resource-disconnect", "read", "Disconnect this");
+    });
+    let mut peer = approval_prompt(&home);
+    let mut titles = Vec::new();
+    let mut disconnect = None;
+    run_approval_prompt(&mut peer, "session", 3, "grant access", |peer, frame| {
+        assert_eq!(frame["params"]["toolCall"]["kind"], "other");
+        assert!(
+            frame["params"]["toolCall"].get("locations").is_none(),
+            "a resource request must not carry a location that hides its title: {frame}"
+        );
+        assert_eq!(frame["params"]["options"], resource_options());
+        let title = frame["params"]["toolCall"]["title"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (mode, reason) = if title.contains("Please review this request") {
+            ("write", "Please review this request")
+        } else {
+            ("read", title.rsplit(": ").next().unwrap())
+        };
+        assert!(
+            title.starts_with(&format!("{mode} dir {path}: ")),
+            "the title must keep the mode, kind and requested path when the reason changes: {title}"
+        );
+        match reason {
+            "Read fixture logs" => peer.answer(
+                frame,
+                json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
+            ),
+            "Reject this" => peer.answer(
+                frame,
+                json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+            ),
+            "Cancel this" => {
+                writeln!(peer.input, "{}", json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32800,"message":"cancelled"}})).unwrap();
+                peer.input.flush().unwrap();
+            }
+            "Unknown this" => peer.answer(
+                frame,
+                json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+            ),
+            "Please review this request" => peer.answer(
+                frame,
+                json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+            ),
+            "Disconnect this" => disconnect = Some(frame.clone()),
+            other => panic!("unexpected approval reason {other}"),
+        }
+        if reason != "Disconnect this" {
+            titles.push(title);
+        }
+    });
+    assert_eq!(titles.len(), 5, "{titles:?}");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+struct FileApprovalCase {
+    request: &'static str,
+    call: Value,
+    env: Option<&'static str>,
+    title: &'static str,
+    reason: &'static str,
+    options: usize,
+    choice: &'static str,
+}
+
+fn file_approval_cases(envs_supported: bool) -> Vec<FileApprovalCase> {
+    let (unknown_options, unknown_choice) = if envs_supported {
+        (2, "reject_once")
+    } else {
+        (3, "allow_session")
+    };
+    let mut cases = vec![
+        FileApprovalCase {
+            request: "read-once",
+            call: json!({"name":"read","input":{"path":"read-local.txt"}}),
+            env: Some("local"),
+            title: "Read read-local.txt",
+            reason: "Read read-local.txt",
+            options: 3,
+            choice: "allow_once",
+        },
+        FileApprovalCase {
+            request: "read-symlink",
+            call: json!({"name":"read","input":{"path":"docs/latest.txt"}}),
+            env: Some("local"),
+            title: "Read docs/latest.txt",
+            reason: "Grant read access to file /shared/archive/report.txt: docs/latest.txt is a symbolic link",
+            options: 3,
+            choice: "allow_once",
+        },
+        FileApprovalCase {
+            request: "write-session",
+            call: json!({"name":"write","input":{"path":"write-local.txt"}}),
+            env: Some("local"),
+            title: "Write write-local.txt",
+            reason: "Write write-local.txt",
+            options: 3,
+            choice: "allow_session",
+        },
+        FileApprovalCase {
+            request: "edit-reject",
+            call: json!({"name":"edit","input":{"path":"edit-local.txt"}}),
+            env: Some("local"),
+            title: "Edit edit-local.txt",
+            reason: "Edit edit-local.txt",
+            options: 3,
+            choice: "reject_once",
+        },
+        FileApprovalCase {
+            request: "read-remote",
+            call: json!({"name":"read","input":{"path":"read-remote.txt"}}),
+            env: Some("worker-a"),
+            title: "Read read-remote.txt",
+            reason: "Read file?",
+            options: 2,
+            choice: "allow_once",
+        },
+        FileApprovalCase {
+            request: "read-unknown",
+            call: json!({"name":"read","input":{"path":"read-unknown.txt"}}),
+            env: None,
+            title: "Read read-unknown.txt",
+            reason: "Read read-unknown.txt",
+            options: unknown_options,
+            choice: unknown_choice,
+        },
+        FileApprovalCase {
+            request: "exec-once",
+            call: json!({"name":"exec","input":{"command":"echo local"}}),
+            env: Some("local"),
+            title: "Run a local command",
+            reason: "Run a local command",
+            options: 2,
+            choice: "allow_once",
+        },
+        FileApprovalCase {
+            request: "glob-reject",
+            call: json!({"name":"glob","input":{"pattern":"*.rs","path":"src"}}),
+            env: Some("local"),
+            title: "Search *.rs in src",
+            reason: "Search files",
+            options: 2,
+            choice: "reject_once",
+        },
+    ];
+    for (request, input) in [
+        ("write-missing-path", json!({})),
+        ("write-numeric-path", json!({"path":42})),
+        ("write-empty-path", json!({"path":""})),
+    ] {
+        cases.push(FileApprovalCase {
+            request,
+            call: json!({"name":"write","input":input}),
+            env: Some("local"),
+            title: "write",
+            reason: "Write file?",
+            options: 2,
+            choice: "allow_once",
+        });
+    }
+    cases
+}
+
+fn file_options(options: usize) -> Value {
+    if options == 3 {
+        json!([
+            {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+            {"optionId":"allow_session","name":"Allow for this session","kind":"allow_always"},
+            {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}
+        ])
+    } else {
+        json!([
+            {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+            {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}
+        ])
+    }
+}
+
+#[test]
+fn acp_stdio_file_approvals_offer_a_session_grant_only_when_verified_local() {
+    for envs_supported in [true, false] {
+        let home = Home::new();
+        let mut features = METHODS.to_vec();
+        if envs_supported {
+            features.push("session.create.envs");
+        }
+        let daemon = approval_daemon(&home, features, move |wire| {
+            for case in file_approval_cases(envs_supported) {
+                ask_approval(wire, case.request, case.call, case.env, case.reason);
+                let (decision, grant) = match case.choice {
+                    "allow_session" => ("allow", true),
+                    "allow_once" => ("allow", false),
+                    _ => ("deny", false),
+                };
+                let response = wire.read("approval.respond");
+                assert_eq!(
+                    response["params"],
+                    expected_approval(case.request, decision, grant),
+                    "{}",
+                    case.request
+                );
+                settle_approval(wire, &response, decision);
+            }
+            for request in ["remote-unoffered", "remote-final"] {
+                ask_approval(
+                    wire,
+                    request,
+                    json!({"name":"read","input":{"path":format!("{request}.txt")}}),
+                    Some("worker-a"),
+                    "Read file?",
+                );
+            }
+            let response = wire.read("approval.respond");
+            assert_eq!(
+                response["params"],
+                expected_approval("remote-final", "deny", false),
+                "an unoffered session option must not answer its approval"
+            );
+            settle_approval(wire, &response, "deny");
+            wire.notice(
+                "approval.cancelled",
+                json!({"sessionId":"session","branchId":"main","requestId":"remote-unoffered"}),
+            );
+        });
+        let mut peer = approval_prompt(&home);
+        let cases = file_approval_cases(envs_supported);
+        let mut index = 0;
+        let permissions =
+            run_approval_prompt(&mut peer, "session", 3, "file approvals", |peer, frame| {
+                if index == cases.len() {
+                    assert_eq!(frame["params"]["options"], file_options(2), "{frame}");
+                    let title = frame["params"]["toolCall"]["title"].as_str().unwrap();
+                    let choice = if title.contains("unoffered") {
+                        "allow_session"
+                    } else {
+                        "reject_once"
+                    };
+                    peer.answer(
+                        frame,
+                        json!({"outcome":{"outcome":"selected","optionId":choice}}),
+                    );
+                    return;
+                }
+                let case = &cases[index];
+                index += 1;
+                assert_eq!(frame["params"]["toolCall"]["title"], case.title, "{frame}");
+                assert_eq!(
+                    frame["params"]["options"],
+                    file_options(case.options),
+                    "{frame}"
+                );
+                if case.options == 3 {
+                    assert_eq!(
+                        frame["params"]["toolCall"]["content"][0]["content"]["text"], case.reason,
+                        "{frame}"
+                    );
+                } else {
+                    assert!(
+                        frame["params"]["toolCall"].get("content").is_none(),
+                        "{frame}"
+                    );
+                }
+                peer.answer(
+                    frame,
+                    json!({"outcome":{"outcome":"selected","optionId":case.choice}}),
+                );
+            });
+        assert_eq!(index, cases.len(), "{permissions:?}");
+        assert_eq!(permissions.len(), cases.len() + 2, "{permissions:?}");
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_file_session_grants_require_a_known_nonmember_origin() {
+    for (attach, grantable, resource) in [
+        (
+            json!({"origin":"client","parentSessionId":"leader"}),
+            false,
+            false,
+        ),
+        (json!({"origin":"internal"}), false, true),
+        (json!({}), false, false),
+        (json!({"origin":"acp"}), true, false),
+    ] {
+        let home = Home::new();
+        let daemon = approval_daemon_with_attach(&home, METHODS.to_vec(), attach, move |wire| {
+            for request in ["member-unoffered", "member-final"] {
+                ask_approval(
+                    wire,
+                    request,
+                    json!({"name":"read","input":{"path":format!("{request}.txt")}}),
+                    Some("local"),
+                    "Read member.txt",
+                );
+            }
+            if resource {
+                ask_approval(
+                    wire,
+                    "member-resource",
+                    json!({"name":"request_resource_access","input":{"path":"member-dir","kind":"dir","mode":"read","reason":"Read member dir"}}),
+                    None,
+                    "Grant read access to directory member-dir: Read member dir",
+                );
+            }
+            let expected = if !grantable && !resource { 1 } else { 2 };
+            let responses: Vec<Value> = (0..expected)
+                .map(|_| wire.read("approval.respond"))
+                .collect();
+            for response in &responses {
+                let request = response["params"]["requestId"].as_str().unwrap();
+                let (decision, grant) = match request {
+                    "member-resource" => {
+                        assert!(resource);
+                        ("allow", true)
+                    }
+                    "member-unoffered" => {
+                        assert!(grantable);
+                        ("allow", true)
+                    }
+                    "member-final" => ("deny", false),
+                    other => panic!("unexpected approval {other}"),
+                };
+                assert_eq!(
+                    response["params"],
+                    expected_approval(request, decision, grant)
+                );
+                settle_approval(wire, response, decision);
+            }
+            wire.notice(
+                "approval.cancelled",
+                json!({"sessionId":"session","branchId":"main","requestId":"member-unoffered"}),
+            );
+        });
+        let mut peer = approval_prompt(&home);
+        let permissions = run_approval_prompt(
+            &mut peer,
+            "session",
+            3,
+            "member approvals",
+            |peer, frame| {
+                let title = frame["params"]["toolCall"]["title"].as_str().unwrap();
+                if title.starts_with("read dir ") {
+                    assert!(resource);
+                    assert_eq!(frame["params"]["options"], resource_options(), "{frame}");
+                    peer.answer(
+                        frame,
+                        json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
+                    );
+                    return;
+                }
+                assert_eq!(
+                    frame["params"]["options"],
+                    file_options(if grantable { 3 } else { 2 }),
+                    "{frame}"
+                );
+                let choice = if title.contains("unoffered") {
+                    "allow_session"
+                } else {
+                    "reject_once"
+                };
+                peer.answer(
+                    frame,
+                    json!({"outcome":{"outcome":"selected","optionId":choice}}),
+                );
+            },
+        );
+        assert_eq!(permissions.len(), if resource { 3 } else { 2 });
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_a_rejected_grant_reasks_once_without_the_session_option() {
+    struct RetryCase {
+        request: &'static str,
+        call: Value,
+        env: Option<&'static str>,
+        reason: &'static str,
+        first: Value,
+        second: Value,
+        choice: &'static str,
+        decision: &'static str,
+        code: i32,
+        app: &'static str,
+        error: String,
+    }
+    let path = DecideError::InvalidGrant {
+        reason: "Write grants cannot target Dim's product home directory".into(),
+    }
+    .to_string();
+    let storage = DecideError::GrantFailed {
+        reason: "Session grants storage is unavailable".into(),
+    }
+    .to_string();
+    for case in [
+        RetryCase {
+            request: "retry-file",
+            call: json!({"name":"read","input":{"path":"retry.txt"}}),
+            env: Some("local"),
+            reason: "Read retry.txt",
+            first: file_options(3),
+            second: file_options(2),
+            choice: "allow_once",
+            decision: "allow",
+            code: -32602,
+            app: "invalid_params",
+            error: path.clone(),
+        },
+        RetryCase {
+            request: "retry-resource",
+            call: json!({"name":"request_resource_access","input":{"path":"retry-dir","kind":"dir","mode":"read","reason":"Read retry dir"}}),
+            env: None,
+            reason: "Grant read access to directory retry-dir: Read retry dir",
+            first: resource_options(),
+            second: json!([{"optionId":"reject_once","name":"Reject once","kind":"reject_once"}]),
+            choice: "reject_once",
+            decision: "deny",
+            code: -32602,
+            app: "invalid_params",
+            error: path.clone(),
+        },
+        RetryCase {
+            request: "retry-storage",
+            call: json!({"name":"read","input":{"path":"retry-storage.txt"}}),
+            env: Some("local"),
+            reason: "Read retry-storage.txt",
+            first: file_options(3),
+            second: file_options(2),
+            choice: "allow_once",
+            decision: "allow",
+            code: -32000,
+            app: "session_grants_failed",
+            error: storage,
+        },
+    ] {
+        let RetryCase {
+            request,
+            call,
+            env,
+            reason,
+            first,
+            second,
+            choice,
+            decision,
+            code,
+            app,
+            error,
+        } = case;
+        let daemon_error = error.clone();
+        let home = Home::new();
+        let daemon = approval_daemon(&home, METHODS.to_vec(), move |wire| {
+            ask_approval(wire, request, call, env, reason);
+            let granted = wire.read("approval.respond");
+            assert_eq!(granted["params"], expected_approval(request, "allow", true));
+            reject_grant(wire, &granted, code, app, &daemon_error);
+            let retried = wire.read("approval.respond");
+            assert_eq!(
+                retried["params"],
+                expected_approval(request, decision, false)
+            );
+            settle_approval(wire, &retried, decision);
+        });
+        let mut peer = approval_prompt(&home);
+        peer.send(
+            3,
+            "session/prompt",
+            json!({"sessionId":"session","prompt":[{"type":"text","text":"retry"}]}),
+        );
+        let granted = approval_frame(&mut peer, PATIENCE);
+        assert_eq!(granted["params"]["options"], first, "{granted}");
+        let first_id = granted["params"]["toolCall"]["toolCallId"]
+            .as_str()
+            .expect("a non-empty toolCallId");
+        assert!(!first_id.is_empty());
+        peer.answer(
+            &granted,
+            json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
+        );
+        let retried = approval_frame(&mut peer, Duration::from_secs(5));
+        let retry_id = retried["params"]["toolCall"]["toolCallId"]
+            .as_str()
+            .expect("a non-empty toolCallId");
+        assert!(!retry_id.is_empty());
+        assert_ne!(retry_id, first_id, "{retried}");
+        assert_eq!(retried["params"]["options"], second, "{retried}");
+        assert_eq!(
+            retried["params"]["toolCall"]["content"][0]["content"]["text"], error,
+            "{retried}"
+        );
+        peer.answer(
+            &retried,
+            json!({"outcome":{"outcome":"selected","optionId":choice}}),
+        );
+        finish_prompt(&mut peer, 3);
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_finished_approvals_do_not_ask_again() {
+    #[derive(Clone, Copy)]
+    enum Ending {
+        Unknown,
+        Cancelled,
+        SettledThenFailure,
+        FailureThenSettled,
+        ShuttingDown,
+    }
+    let unknown = DecideError::Unknown.to_string();
+    let cancelled = DecideError::Cancelled.to_string();
+    let invalid = DecideError::InvalidGrant {
+        reason: "Write grants cannot target Dim's product home directory".into(),
+    }
+    .to_string();
+    let failed = DecideError::GrantFailed {
+        reason: "Session grants write failed".into(),
+    }
+    .to_string();
+    for (ending, round_trips) in [
+        (Ending::Unknown, 1),
+        (Ending::Cancelled, 1),
+        (Ending::SettledThenFailure, 2),
+        (Ending::FailureThenSettled, 1),
+        (Ending::ShuttingDown, 1),
+    ] {
+        let home = Home::new();
+        let unknown = unknown.clone();
+        let cancelled = cancelled.clone();
+        let invalid = invalid.clone();
+        let failed = failed.clone();
+        let (seen, answered) = std::sync::mpsc::sync_channel::<()>(0);
+        let daemon = approval_daemon(&home, METHODS.to_vec(), move |wire| {
+            ask_approval(
+                wire,
+                "ended",
+                json!({"name":"read","input":{"path":"ended.txt"}}),
+                Some("local"),
+                "Read ended.txt",
+            );
+            let response = wire.read("approval.respond");
+            assert_eq!(
+                response["params"],
+                expected_approval("ended", "allow", true)
+            );
+            seen.send(()).unwrap();
+            let round_trip = |wire: &mut Wire| {
+                let list = wire.read("session.list");
+                wire.reply(&list, json!([]));
+            };
+            match ending {
+                Ending::Unknown | Ending::Cancelled => {
+                    let reason = if matches!(ending, Ending::Cancelled) {
+                        &cancelled
+                    } else {
+                        &unknown
+                    };
+                    reject_grant(wire, &response, -32602, "invalid_params", reason);
+                    round_trip(wire);
+                    resolve_approval(wire, "ended", "allow");
+                }
+                Ending::SettledThenFailure => {
+                    resolve_approval(wire, "ended", "allow");
+                    round_trip(wire);
+                    reject_grant(wire, &response, -32602, "invalid_params", &invalid);
+                    round_trip(wire);
+                }
+                Ending::FailureThenSettled => {
+                    reject_grant(wire, &response, -32000, "session_grants_failed", &failed);
+                    round_trip(wire);
+                    resolve_approval(wire, "ended", "allow");
+                }
+                Ending::ShuttingDown => {
+                    reject_shutdown(wire, &response);
+                    round_trip(wire);
+                    resolve_approval(wire, "ended", "allow");
+                }
+            }
+        });
+        let mut peer = approval_prompt(&home);
+        peer.send(
+            3,
+            "session/prompt",
+            json!({"sessionId":"session","prompt":[{"type":"text","text":"ended"}]}),
+        );
+        let granted = approval_frame(&mut peer, PATIENCE);
+        assert_eq!(granted["params"]["options"], file_options(3), "{granted}");
+        let id = granted["params"]["toolCall"]["toolCallId"]
+            .as_str()
+            .expect("a non-empty toolCallId");
+        assert!(!id.is_empty());
+        peer.answer(
+            &granted,
+            json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
+        );
+        answered.recv_timeout(PATIENCE).unwrap();
+        let mut ended = None;
+        for round in 0..round_trips {
+            ended = ordinary_round_trip(&mut peer, 4 + round, 3);
+            if ended.is_some() {
+                break;
+            }
+        }
+        if let Some(frame) = ended {
+            assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+        } else {
+            finish_prompt(&mut peer, 3);
+        }
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_loading_refusal_reasks_after_history() {
+    for resend in [false, true] {
+        let home = Home::new();
+        let error = DecideError::InvalidGrant {
+            reason: "Write grants cannot target Dim's product home directory".into(),
+        }
+        .to_string();
+        let daemon_error = error.clone();
+        let (held_signal, held_seen) = std::sync::mpsc::sync_channel::<()>(0);
+        let (refused, refused_seen) = std::sync::mpsc::sync_channel::<()>(0);
+        let (done, done_seen) = std::sync::mpsc::sync_channel::<()>(0);
+        let daemon = home.daemon(move |wire| {
+            wire.hello(METHODS);
+            wire.created();
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, json!({"origin":"acp"}));
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+            );
+            let request = approval_params(
+                "loading",
+                json!({"name":"read","input":{"path":"loading.txt"}}),
+                Some("local"),
+                "Read loading.txt",
+            );
+            wire.notice("approval.request", request.clone());
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, json!({"origin":"acp"}));
+            let held = wire.read("session.history");
+            if resend {
+                wire.notice("approval.request", request);
+            }
+            held_signal.send(()).unwrap();
+            let response = wire.read("approval.respond");
+            assert_eq!(
+                response["params"],
+                expected_approval("loading", "allow", true)
+            );
+            reject_grant(wire, &response, -32602, "invalid_params", &daemon_error);
+            if resend {
+                resolve_approval(wire, "loading", "allow");
+            }
+            refused.send(()).unwrap();
+            let list = wire.read("session.list");
+            wire.reply(&list, json!([]));
+            wire.reply(
+                &held,
+                json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+            );
+            if !resend {
+                let retry = wire.read("approval.respond");
+                assert_eq!(
+                    retry["params"],
+                    expected_approval("loading", "allow", false)
+                );
+                settle_approval(wire, &retry, "allow");
+                done.send(()).unwrap();
+            }
+            detached_eof(wire);
+        });
+        let mut peer = approval_prompt(&home);
+        let first = approval_frame(&mut peer, PATIENCE);
+        assert_eq!(first["params"]["options"], file_options(3), "{first}");
+        let first_id = first["params"]["toolCall"]["toolCallId"]
+            .as_str()
+            .expect("a non-empty toolCallId")
+            .to_owned();
+        assert!(!first_id.is_empty());
+        peer.send(
+            4,
+            "session/load",
+            json!({"sessionId":"session","cwd":home.0,"mcpServers":[]}),
+        );
+        held_seen.recv_timeout(PATIENCE).unwrap();
+        peer.answer(
+            &first,
+            json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
+        );
+        refused_seen.recv_timeout(PATIENCE).unwrap();
+        ordinary_round_trip(&mut peer, 5, 3);
+        let (loaded, mut permissions) = response_with_permissions(&mut peer, 4);
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        if resend {
+            assert!(permissions.is_empty(), "{permissions:?}");
+        } else {
+            if permissions.is_empty() {
+                permissions.push(approval_frame(&mut peer, PATIENCE));
+            }
+            assert_eq!(permissions.len(), 1, "{permissions:?}");
+            let retry = &permissions[0];
+            assert_eq!(retry["params"]["options"], file_options(2), "{retry}");
+            assert_eq!(
+                retry["params"]["toolCall"]["content"][0]["content"]["text"], error,
+                "{retry}"
+            );
+            let retry_id = retry["params"]["toolCall"]["toolCallId"]
+                .as_str()
+                .expect("a non-empty toolCallId");
+            assert!(!retry_id.is_empty());
+            assert_ne!(retry_id, first_id, "{retry}");
+            peer.answer(
+                retry,
+                json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+            );
+            done_seen.recv_timeout(PATIENCE).unwrap();
+        }
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_a_settled_retry_is_withdrawn_without_an_answer() {
+    let home = Home::new();
+    let error = DecideError::InvalidGrant {
+        reason: "Write grants cannot target Dim's product home directory".into(),
+    }
+    .to_string();
+    let daemon_error = error.clone();
+    let (retry_seen, retry_ready) = std::sync::mpsc::sync_channel(0);
+    let (cancel_seen, cancel_ready) = std::sync::mpsc::sync_channel(0);
+    let daemon = approval_daemon(&home, METHODS.to_vec(), move |wire| {
+        ask_approval(
+            wire,
+            "settled-retry",
+            json!({"name":"read","input":{"path":"settled.txt"}}),
+            Some("local"),
+            "Read settled.txt",
+        );
+        let first = wire.read("approval.respond");
+        assert_eq!(
+            first["params"],
+            expected_approval("settled-retry", "allow", true)
+        );
+        reject_grant(wire, &first, -32602, "invalid_params", &daemon_error);
+        retry_ready.recv_timeout(PATIENCE).unwrap();
+        wire.notice(
+            "approval.resolved",
+            json!({"sessionId":"session","branchId":"main","requestId":"settled-retry"}),
+        );
+        cancel_ready.recv_timeout(PATIENCE).unwrap();
+        let list = wire.read("session.list");
+        wire.reply(&list, json!([]));
+    });
+    let mut peer = approval_prompt(&home);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"retry settled"}]}),
+    );
+    let first = approval_frame(&mut peer, PATIENCE);
+    assert_eq!(first["params"]["options"], file_options(3), "{first}");
+    let first_id = first["params"]["toolCall"]["toolCallId"]
+        .as_str()
+        .expect("a non-empty toolCallId")
+        .to_owned();
+    assert!(!first_id.is_empty());
+    peer.answer(
+        &first,
+        json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
+    );
+    let retry = approval_frame(&mut peer, Duration::from_secs(5));
+    let retry_id = retry["params"]["toolCall"]["toolCallId"]
+        .as_str()
+        .expect("a non-empty toolCallId");
+    assert!(!retry_id.is_empty());
+    assert_ne!(retry_id, first_id, "{retry}");
+    assert_eq!(retry["params"]["options"], file_options(2), "{retry}");
+    assert_eq!(
+        retry["params"]["toolCall"]["content"][0]["content"]["text"], error,
+        "{retry}"
+    );
+    let retry_request = retry["id"].clone();
+    retry_seen.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Some(frame) = peer.frame_before(deadline) else {
+            panic!("the retry was not withdrawn");
+        };
+        match frame["method"].as_str() {
+            Some("$/cancel_request") => {
+                assert_eq!(&frame["params"]["requestId"], &retry_request, "{frame}");
+                peer.answer(
+                    &retry,
+                    json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+                );
+                cancel_seen.send(()).unwrap();
+                break;
+            }
+            Some("session/update") => peer.updates.push(frame),
+            other => panic!("unexpected {other:?}: {frame}"),
+        }
+    }
+    if ordinary_round_trip(&mut peer, 4, 3).is_none() {
+        finish_prompt(&mut peer, 3);
+    }
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_a_native_reconnect_without_origin_changes_the_card() {
+    let error = DecideError::InvalidGrant {
+        reason: "Write grants cannot target Dim's product home directory".into(),
+    }
+    .to_string();
+    for (refused, origin, options, choice) in [
+        (false, true, 3, "allow_once"),
+        (false, false, 2, "reject_once"),
+        (true, true, 2, "allow_session"),
+    ] {
+        let home = Home::new();
+        let endpoint = home.0.join("rust/daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let (card, card_seen) = std::sync::mpsc::sync_channel::<()>(0);
+        let (done, done_seen) = std::sync::mpsc::sync_channel::<()>(0);
+        let daemon_error = error.clone();
+        let daemon = thread::spawn(move || {
+            let mut wire = accept_native(&listener);
+            wire.hello(METHODS);
+            wire.created();
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, json!({"origin":"acp"}));
+            wire.notice(
+                "approval.request",
+                approval_params(
+                    "reconnect",
+                    json!({"name":"read","input":{"path":"reconnect.txt"}}),
+                    Some("local"),
+                    "Read reconnect.txt",
+                ),
+            );
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+            );
+            let first = wire.read("approval.respond");
+            assert_eq!(
+                first["params"],
+                expected_approval("reconnect", "allow", true)
+            );
+            if refused {
+                reject_grant(&mut wire, &first, -32602, "invalid_params", &daemon_error);
+                card_seen.recv_timeout(PATIENCE).unwrap();
+            }
+            drop(wire);
+
+            let mut wire = accept_native(&listener);
+            recovery_hello(&mut wire, "server");
+            let attach = wire.read("session.attach");
+            wire.reply(
+                &attach,
+                if origin {
+                    json!({"origin":"acp"})
+                } else {
+                    json!({})
+                },
+            );
+            wire.notice(
+                "approval.request",
+                approval_params(
+                    "reconnect",
+                    json!({"name":"read","input":{"path":"reconnect.txt"}}),
+                    Some("local"),
+                    "Read reconnect.txt",
+                ),
+            );
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+            );
+            if refused {
+                let list = wire.read("session.list");
+                wire.reply(&list, json!([]));
+            } else {
+                let second = wire.read("approval.respond");
+                let expected = if options == 3 {
+                    expected_approval("reconnect", "allow", false)
+                } else {
+                    expected_approval("reconnect", "deny", false)
+                };
+                assert_eq!(second["params"], expected);
+                settle_approval(
+                    &mut wire,
+                    &second,
+                    if options == 3 { "allow" } else { "deny" },
+                );
+            }
+            done.send(()).unwrap();
+            detached_eof(&mut wire);
+        });
+        let mut peer = approval_prompt(&home);
+        let first = approval_frame(&mut peer, PATIENCE);
+        assert_eq!(first["params"]["options"], file_options(3), "{first}");
+        let first_id = first["params"]["toolCall"]["toolCallId"]
+            .as_str()
+            .expect("a non-empty toolCallId")
+            .to_owned();
+        peer.answer(
+            &first,
+            json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
+        );
+        let previous = if refused {
+            let retry = approval_frame(&mut peer, PATIENCE);
+            assert_eq!(retry["params"]["options"], file_options(2), "{retry}");
+            assert_eq!(
+                retry["params"]["toolCall"]["content"][0]["content"]["text"], error,
+                "{retry}"
+            );
+            let retry_id = retry["params"]["toolCall"]["toolCallId"]
+                .as_str()
+                .expect("a non-empty toolCallId")
+                .to_owned();
+            card.send(()).unwrap();
+            retry_id
+        } else {
+            first_id
+        };
+        let second = approval_frame(&mut peer, PATIENCE);
+        assert_eq!(
+            second["params"]["options"],
+            file_options(options),
+            "{second}"
+        );
+        if refused {
+            assert_eq!(
+                second["params"]["toolCall"]["content"][0]["content"]["text"], error,
+                "{second}"
+            );
+        }
+        let second_id = second["params"]["toolCall"]["toolCallId"]
+            .as_str()
+            .expect("a non-empty toolCallId")
+            .to_owned();
+        assert_ne!(second_id, previous, "{second}");
+        peer.answer(
+            &second,
+            json!({"outcome":{"outcome":"selected","optionId":choice}}),
+        );
+        if refused {
+            ordinary_round_trip(&mut peer, 5, 3);
+        }
+        done_seen.recv_timeout(PATIENCE).unwrap();
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
 #[test]
 fn acp_stdio_names_its_own_temporary_mcp_approval() {
     let home = Home::new();
@@ -7348,7 +8782,7 @@ fn acp_stdio_names_its_own_temporary_mcp_approval() {
     let model_address = model.local_addr().unwrap();
     let (listed, listed_rx) = mpsc::channel();
     runtime.spawn(serve_mcp(mcp, listed));
-    runtime.spawn(serve_model(model));
+    runtime.spawn(serve_model(model, None));
     let document =
         json!({"mcpServers":{"docs":{"type":"http","url":format!("http://{mcp_address}/docs")}}})
             .to_string();
@@ -7455,7 +8889,7 @@ fn acp_stdio_titles_keep_the_real_mcp_server_and_tool_names() {
     let model_address = model.local_addr().unwrap();
     let (listed, listed_rx) = mpsc::channel();
     runtime.spawn(serve_mcp(mcp, listed));
-    runtime.spawn(serve_model(model));
+    runtime.spawn(serve_model(model, None));
     let document =
         json!({"mcpServers":{"docs":{"type":"http","url":format!("http://{mcp_address}/docs")}}})
             .to_string();

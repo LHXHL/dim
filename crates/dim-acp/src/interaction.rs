@@ -1,4 +1,4 @@
-use crate::projection::{approval_presentation, presentation, tool_id};
+use crate::projection::{approval_presentation, argument, presentation, tool_id};
 use agent_client_protocol::{Client, ConnectionTo, schema::v1 as acp};
 use dim_agent_types::{
     ApprovalCallView, ApprovalToolMeta, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
@@ -10,7 +10,10 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Deserialize)]
+const REQUEST_RESOURCE_ACCESS: &str = "request_resource_access";
+const ALLOW_SESSION: &str = "allow_session";
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Approval {
     pub session_id: String,
@@ -22,6 +25,8 @@ pub(crate) struct Approval {
     pub env: Option<String>,
     #[serde(default)]
     pub tool: Option<ApprovalToolMeta>,
+    #[serde(skip)]
+    pub retry: Option<String>,
 }
 
 fn permission_meta(name: &str, tool: Option<&ApprovalToolMeta>) -> Map<String, Value> {
@@ -41,16 +46,63 @@ pub(crate) fn tool_call_id(call: &Call) -> acp::ToolCallId {
     acp::ToolCallId::new(tool_id(&call.branch_id, &call.request_id, &call.call_id))
 }
 
+pub(crate) fn approval_key(approval: &Approval) -> String {
+    key(
+        "approval",
+        &approval.session_id,
+        &approval.branch_id,
+        &approval.request_id,
+        "",
+    )
+}
+
+pub(crate) fn retryable(error: &agent_client_protocol::Error) -> bool {
+    // The server maps approval states that can no longer be answered onto fixed messages, so text is the only discriminator available here.
+    let Some(data) = error
+        .data
+        .as_ref()
+        .filter(|data| data["code"] == "native_error")
+    else {
+        return false;
+    };
+    let app = data["nativeAppError"].as_str();
+    if matches!(
+        app,
+        Some("session_closed" | "service_reloading" | "operation_interrupted" | "branch_ended")
+    ) || (app == Some("session_grants_failed")
+        && error.message != "Session grants storage is unavailable")
+    {
+        return false;
+    }
+    !matches!(
+        error.message.as_str(),
+        "Approval is absent or already resolved"
+            | "Approval was cancelled"
+            | "Approval branch does not exist"
+            | "Approval branch has ended"
+            | "Server is shutting down"
+    )
+}
+
 pub(crate) async fn approval(
     cx: ConnectionTo<Client>,
     outbox: crate::outbox::Outbox,
     stop: CancellationToken,
     approval: Approval,
     cwd: String,
+    grantable: bool,
     rpc: crate::rpc::Rpc,
 ) -> Option<Value> {
-    let args = |decision: &str| json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":decision});
+    let retry = approval.retry.clone();
+    let args = |decision: &str, grant_scope: Option<&str>| {
+        let mut params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":decision});
+        if let Some(grant_scope) = grant_scope {
+            params["grantScope"] = json!(grant_scope);
+        }
+        params
+    };
     let member = approval.call.name == MEMBER_APPROVAL_ALLOW;
+    let environments_supported = rpc.supports("session.create.envs");
     let detail_params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id});
     let mut detail = if member {
         Some(
@@ -91,7 +143,7 @@ pub(crate) async fn approval(
                     true,
                 )
             }
-            Some(Ok(MemberApprovalDetail::Ended)) => return Some(args("deny")),
+            Some(Ok(MemberApprovalDetail::Ended)) => return Some(args("deny", None)),
             Some(Err(error)) => (
                 format!("Cannot review the original member action: {error}. Reject this request."),
                 json!({"error":error.to_string()}),
@@ -116,6 +168,16 @@ pub(crate) async fn approval(
                 )
             }
         };
+        let resource_request = can_allow && approval.call.name == REQUEST_RESOURCE_ACCESS;
+        let file_session_grant = matches!(approval.call.name.as_str(), "read" | "write" | "edit")
+            && argument(&call_input, "path").is_some()
+            && dim_client::is_verified_local_approval(
+                approval.env.as_deref(),
+                environments_supported,
+            );
+        let session_grant =
+            can_allow && retry.is_none() && (resource_request || (file_session_grant && grantable));
+        let allow_once = can_allow && !resource_request;
         let mut fields = acp::ToolCallUpdateFields::new()
             .kind(kind)
             .status(acp::ToolCallStatus::Pending)
@@ -123,42 +185,62 @@ pub(crate) async fn approval(
         if !locations.is_empty() {
             fields = fields.locations(locations);
         }
-        if member {
+        let content = if member {
             let detail = serde_json::to_string_pretty(&input).ok()?;
-            let text = match approval.env.as_deref() {
+            Some(match approval.env.as_deref() {
                 Some(env) => format!("Target environment: {env}\n{detail}"),
                 None => detail,
-            };
+            })
+        } else if let Some(error) = &retry {
+            Some(error.clone())
+        } else if session_grant && file_session_grant && !approval.reason.trim().is_empty() {
+            Some(approval.reason.clone())
+        } else {
+            None
+        };
+        if let Some(text) = content {
             fields = fields.content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(
                 acp::TextContent::new(text),
             ))]);
         }
+        let call = if retry.is_some() {
+            format!("retry:{}", uuid::Uuid::new_v4())
+        } else if session_grant {
+            format!("session:{}", uuid::Uuid::new_v4())
+        } else {
+            String::new()
+        };
         let tool_call = acp::ToolCallUpdate::new(
             key(
                 "approval",
                 &approval.session_id,
                 &approval.branch_id,
                 &approval.request_id,
-                "",
+                &call,
             ),
             fields.raw_input(input),
         )
         .meta(permission_meta(&approval.call.name, approval.tool.as_ref()));
-        let mut options = vec![acp::PermissionOption::new(
+        let mut options = Vec::new();
+        if allow_once {
+            options.push(acp::PermissionOption::new(
+                "allow_once",
+                "Allow once",
+                acp::PermissionOptionKind::AllowOnce,
+            ));
+        }
+        if session_grant {
+            options.push(acp::PermissionOption::new(
+                ALLOW_SESSION,
+                "Allow for this session",
+                acp::PermissionOptionKind::AllowAlways,
+            ));
+        }
+        options.push(acp::PermissionOption::new(
             "reject_once",
             "Reject once",
             acp::PermissionOptionKind::RejectOnce,
-        )];
-        if can_allow {
-            options.insert(
-                0,
-                acp::PermissionOption::new(
-                    "allow_once",
-                    "Allow once",
-                    acp::PermissionOptionKind::AllowOnce,
-                ),
-            );
-        }
+        ));
         let params = serde_json::to_value(acp::RequestPermissionRequest::new(
             acp::SessionId::new(approval.session_id.as_str()),
             tool_call,
@@ -169,7 +251,7 @@ pub(crate) async fn approval(
             () = stop.cancelled() => return None,
             result = outbox.request(&cx,"session/request_permission",params) => match result {
                 Ok(result) => result,
-                Err(_) => return member.then(|| args("deny")),
+                Err(_) => return member.then(|| args("deny", None)),
             },
         };
         let decision = match result
@@ -177,19 +259,20 @@ pub(crate) async fn approval(
             .filter(|outcome| outcome["outcome"] == "selected")
             .and_then(|outcome| outcome["optionId"].as_str())
         {
-            Some("allow_once") if can_allow => "allow",
-            Some("reject_once") => "deny",
-            _ => return member.then(|| args("deny")),
+            Some("allow_once") if allow_once => ("allow", None),
+            Some(ALLOW_SESSION) if session_grant => ("allow", Some("session")),
+            Some("reject_once") => ("deny", None),
+            _ => return member.then(|| args("deny", None)),
         };
-        if !member || decision == "deny" {
-            return Some(args(decision));
+        if !member || decision.0 == "deny" {
+            return Some(args(decision.0, decision.1));
         }
         detail = Some(
             rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone())
                 .await,
         );
         if matches!(detail, Some(Ok(MemberApprovalDetail::Pending { .. }))) {
-            return Some(args("allow"));
+            return Some(args("allow", None));
         }
     }
 }
