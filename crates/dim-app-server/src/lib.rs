@@ -154,6 +154,8 @@ pub struct ServerConfig {
     pub go_plugin_dirs: Vec<PathBuf>,
     pub links_file: Option<PathBuf>,
     pub link_rows: Vec<links::LinkRow>,
+    pub bridge_file: Option<PathBuf>,
+    pub bridge: Option<links::bridge::BridgeConfig>,
     pub sharing_helper: Option<PathBuf>,
     #[cfg(feature = "testing")]
     pub publication_hold: Option<Arc<PublicationHold>>,
@@ -211,6 +213,8 @@ impl Default for ServerConfig {
             go_plugin_dirs: Vec::new(),
             links_file: None,
             link_rows: Vec::new(),
+            bridge_file: None,
+            bridge: None,
             sharing_helper: None,
             #[cfg(feature = "testing")]
             publication_hold: None,
@@ -444,6 +448,11 @@ impl RunningServer {
     }
     pub fn root(&self) -> &Ctx {
         &self.root
+    }
+    pub fn bridge_address(&self) -> Option<SocketAddr> {
+        self.root
+            .get::<links::bridge::BridgeMux>()
+            .and_then(|mux| mux.listen_address())
     }
     pub async fn export_session(
         &self,
@@ -901,6 +910,25 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let peer = rutis_bridge::PeerId::new(peer_name).map_err(|error| {
         ServerError::Configuration(format!("invalid peer id {peer_name:?}: {error}"))
     })?;
+    if config.bridge.is_some() && config.bridge_file.is_some() {
+        return Err(ServerError::Configuration(
+            "bridge and bridge_file are mutually exclusive".into(),
+        ));
+    }
+    let bridge_storage_path = config.bridge_file.clone();
+    let bridge_config = match (&config.bridge, &config.bridge_file) {
+        (Some(cfg), None) => Some(cfg.clone()),
+        (None, Some(path)) => Some(
+            links::bridge::read_bridge_config(path)
+                .map_err(|error| ServerError::Configuration(error.to_string()))?,
+        ),
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!(),
+    };
+    if let Some(cfg) = &bridge_config {
+        cfg.validate(Some(&peer))
+            .map_err(|error| ServerError::Configuration(error.to_string()))?;
+    }
     if config.file_roots.is_empty() {
         config
             .file_roots
@@ -1195,7 +1223,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         control: handle.clone(),
         armed: true,
     };
-    root.provide(rutis_bridge::LocalId(peer))
+    root.provide(rutis_bridge::LocalId(peer.clone()))
         .map_err(|error| ServerError::Runtime(error.into()))?;
     let sessions_service_view = root.plugin(rutis_bridge::Session::service());
     root.provide(methods::reserved_for_sessions())
@@ -1375,6 +1403,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let go_plugin_dirs = go_dirs.clone();
         let initial_rows = initial_link_rows.clone();
         let go_runtimes = Some(go_runtimes_handle.clone());
+        let local_peer = peer.clone();
+        let bridge_config = bridge_config.clone();
+        let bridge_storage_path = bridge_storage_path.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1385,6 +1416,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     go_plugin_dirs.clone(),
                     initial_rows.clone(),
                     go_runtimes.clone(),
+                    local_peer.clone(),
+                    bridge_config.clone(),
+                    bridge_storage_path.clone(),
                 )?))
             },
         )?);
