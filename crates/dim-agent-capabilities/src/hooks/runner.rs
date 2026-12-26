@@ -2267,14 +2267,19 @@ impl Branch {
         };
         let token = self.cancel.child_token();
         let _drop = token.clone().drop_guard();
-        let mut run =
-            Box::pin(
-                self.runtime
-                    .run_ordered(&matching, &payload, &token, None, |_, run| {
-                        let advice = advice_of(run);
-                        (matches!(advice, AdviceReply::Deny { .. }), advice)
-                    }),
-            );
+        let mut run = Box::pin(self.runtime.run_ordered(
+            &matching,
+            &payload,
+            &token,
+            None,
+            |handler, run| {
+                let advice = advice_of(run);
+                (
+                    matches!(advice, AdviceReply::Deny { .. }),
+                    (advice, handler.clone()),
+                )
+            },
+        ));
         let replies = tokio::select! {
             biased;
             _ = unload => None,
@@ -2288,8 +2293,9 @@ impl Branch {
                 run: AdvisorRun::HooksRan,
             });
         };
-        let (mut ask, mut allow) = (None, false);
-        for reply in replies {
+        let mut ask = None;
+        let mut allowed = Vec::new();
+        for (reply, handler) in replies {
             match reply {
                 AdviceReply::Deny { reason } => {
                     return Ok(AdvisorOutcome {
@@ -2300,16 +2306,32 @@ impl Branch {
                 AdviceReply::Ask { reason } => {
                     ask.get_or_insert(reason);
                 }
-                AdviceReply::Allow => allow = true,
+                AdviceReply::Allow => allowed.push(handler),
                 AdviceReply::None => {}
             }
         }
+        let reply = match ask {
+            Some(reason) => AdviceReply::Ask { reason },
+            None if !allowed.is_empty() => {
+                let kept = self.runtime.snapshot().await.is_some_and(|snapshot| {
+                    let current = handlers(
+                        &snapshot,
+                        HookEvent::PreToolUse,
+                        Some(&request.call.name),
+                        &alias,
+                    );
+                    allowed.iter().any(|answered| current.contains(answered))
+                });
+                if kept {
+                    AdviceReply::Allow
+                } else {
+                    AdviceReply::None
+                }
+            }
+            None => AdviceReply::None,
+        };
         Ok(AdvisorOutcome {
-            reply: match ask {
-                Some(reason) => AdviceReply::Ask { reason },
-                None if allow => AdviceReply::Allow,
-                None => AdviceReply::None,
-            },
+            reply,
             run: if matching.iter().any(|handler| !handler.asynchronous) {
                 AdvisorRun::HooksRan
             } else {

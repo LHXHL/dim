@@ -6364,3 +6364,169 @@ async fn an_async_only_pre_tool_use_hook_is_not_a_wait() {
     );
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_allow_after_its_hook_is_removed_is_ignored() {
+    struct Case {
+        label: &'static str,
+        hooks: usize,
+        kept: usize,
+        deny: bool,
+        approval: bool,
+    }
+    let cases = [
+        Case {
+            label: "removed-allow",
+            hooks: 1,
+            kept: 0,
+            deny: false,
+            approval: true,
+        },
+        Case {
+            label: "kept-allow",
+            hooks: 1,
+            kept: 1,
+            deny: false,
+            approval: false,
+        },
+        Case {
+            label: "one-of-two-kept",
+            hooks: 2,
+            kept: 1,
+            deny: false,
+            approval: false,
+        },
+        Case {
+            label: "removed-deny",
+            hooks: 1,
+            kept: 0,
+            deny: true,
+            approval: false,
+        },
+    ];
+    for case in cases {
+        let env = Env::new().await;
+        let ran = env.path(&format!("{}-ran", case.label));
+        let mut handlers = Vec::new();
+        let mut started = Vec::new();
+        let mut releases = Vec::new();
+        for index in 0..case.hooks {
+            let start = env.path(&format!("{}-started-{index}", case.label));
+            let release = env.path(&format!("{}-release-{index}", case.label));
+            let answer = if case.deny {
+                "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"still denied\"}}"
+            } else {
+                "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}"
+            };
+            handlers.push(serde_json::json!({
+                "type": "command",
+                "command": format!(
+                    "printf started > {}; while [ ! -f {} ]; do sleep 0.02; done; printf '%s' '{}'",
+                    start.display(),
+                    release.display(),
+                    answer,
+                ),
+            }));
+            started.push(start);
+            releases.push(release);
+        }
+        let all = handlers.iter().cloned().map(command).collect::<Vec<_>>();
+        let kept = handlers
+            .iter()
+            .take(case.kept)
+            .cloned()
+            .map(command)
+            .collect::<Vec<_>>();
+        env.sources
+            .set(document(serde_json::json!({ "PreToolUse": all })));
+        let session = env.session().await;
+        session
+            .submit(
+                format!(
+                    "tool:exec {{\"command\":\"printf ran >> {}\"}}",
+                    ran.display()
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        for start in &started {
+            wait_file(start, "the PreToolUse hook did not start").await;
+        }
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
+            .unwrap()
+            .update(
+                0,
+                PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        env.sources
+            .set(document(serde_json::json!({ "PreToolUse": kept })));
+        for release in &releases {
+            std::fs::write(release, "").unwrap();
+        }
+        let approval = tokio::select! {
+            _ = session.idle("main") => None,
+            approval = wait_event(&session, |kind| match kind {
+                EventKind::ApprovalRequest(data) => Some(data.approval_id.clone()),
+                _ => None,
+            }) => Some(approval),
+        };
+        match (case.approval, approval) {
+            (true, None) => panic!(
+                "{}: the call ran without approval; ran={}",
+                case.label,
+                ran.exists()
+            ),
+            (true, Some(approval)) => {
+                assert!(
+                    !ran.exists(),
+                    "{}: the call ran before approval",
+                    case.label
+                );
+                answer(&session, &approval, ApprovalDecision::Allow).await;
+                tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+                    .await
+                    .expect("the approved turn settled")
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&ran).unwrap(),
+                    "ran",
+                    "{}",
+                    case.label
+                );
+                assert_eq!(approval_request_count(&session).await, 1, "{}", case.label);
+            }
+            (false, Some(_)) => panic!("{}: the call asked for approval", case.label),
+            (false, None) => {
+                assert_eq!(approval_request_count(&session).await, 0, "{}", case.label);
+                if case.deny {
+                    assert!(!ran.exists(), "{}: the denied call ran", case.label);
+                    let result = last_result(&session).await;
+                    assert_eq!(result.is_error, Some(true), "{}", case.label);
+                    assert!(
+                        result_text(&result).contains("still denied"),
+                        "{}: {}",
+                        case.label,
+                        result_text(&result)
+                    );
+                } else {
+                    assert_eq!(
+                        std::fs::read_to_string(&ran).unwrap(),
+                        "ran",
+                        "{}",
+                        case.label
+                    );
+                }
+            }
+        }
+        env.close().await;
+    }
+}
