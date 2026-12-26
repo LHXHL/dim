@@ -18,14 +18,14 @@ Governed by [Decision 028](documentation-and-governance.md#028-code-is-the-prima
 | Document | Scope | Status |
 | --- | --- | --- |
 | [documentation-and-governance.md](documentation-and-governance.md) | Code-primary boundary, orthogonal `docs/`, living decision lifecycle (028) | Accepted |
-| [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads, additive event format markers (030 and 037 Proposed, 031 and 036 Accepted) | Accepted (030 and 037 Proposed) |
+| [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads, additive event format markers (030 and 038 Proposed, 031 and 036 Accepted) | Accepted (030 and 038 Proposed) |
 | [plugin-model-and-routing.md](plugin-model-and-routing.md) | Language-neutral plugin model, PluginManager vs runtime ownership, Session MCP/settings, by-ID cross-scope access | Accepted |
 | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) | Agent-only approval, single-preset permission, default-on write-isolated sandbox, file facts/session+workspace grants/outputs, direct-human grant widening, web-fetch address policy, tool consolidation (032 Proposed) | Accepted (032 Proposed) |
 | [observability.md](observability.md) | Timeline export + structured process logs, opt-in user-only model request log | Accepted |
 | [context-usage.md](context-usage.md) | Dedicated branch capability for incremental effective context usage | Accepted |
 | [daemon-hot-update.md](daemon-hot-update.md) | Drained daemon shutdown, Unix staged lock split, sequential handover, bounded interactive reconnect, instance-aware recovery (029) | Accepted |
 
-## Decision Ledger (001–037)
+## Decision Ledger (001–038)
 
 One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and Decision `028`. Under `#2670` / `#2673` (2026-12-08), maintainer `@eric8810` explicitly confirmed and promoted all remaining active decisions from formerly `Proposed` ADRs to **Accepted** (retaining prior supersessions).
 
@@ -67,7 +67,7 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | 034 | Per-Agent Skill selection and store format markers (`SQLite v70` / `PostgreSQL v10`) | New | **Proposed** | Pending maintainer (`#3089` / PR `#3113`) | [harness-and-events.md](harness-and-events.md) §8 |
 | 035 | In-place instruction source disabling and store format markers (`SQLite v71` / `PostgreSQL v11`) | New | **Proposed** | Pending maintainer (`#2986` / PR `#3124`) | [harness-and-events.md](harness-and-events.md) §9 |
 | 036 | In-place instruction source reopening and store format markers (`SQLite v73` / `PostgreSQL v13`) | New | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §10 |
-| 037 | In-place Session Skill selection updates and store format markers (`SQLite v74` / `PostgreSQL v14`) | New | **Proposed** | Pending maintainer (`#3223`) | [harness-and-events.md](harness-and-events.md) §11 |
+| 038 | In-place Session Skill selection updates and store format markers (`SQLite v74` / `PostgreSQL v14`) | New | **Proposed** | Pending maintainer (`#3223`) | [harness-and-events.md](harness-and-events.md) §12 |
 
 ## Revision and Supersession Log
 

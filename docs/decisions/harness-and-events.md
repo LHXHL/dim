@@ -116,7 +116,7 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
   - Requiring a new Session to reopen a source (forces users to abandon history and member branches for a reversible host configuration change).
   - Reopening only through a separate API (splits one host-configuration update into two timing and version paths with different stale-read rules).
 
-## 11. In-Place Session Skill Selection Updates and Store Format Markers (`SQLite v74` / `PostgreSQL v14`)
+## 12. In-Place Session Skill Selection Updates and Store Format Markers (`SQLite v74` / `PostgreSQL v14`)
 
 - **Status:** Proposed (`#3223`, awaiting maintainer acceptance).
 - **Question:** Existing Sessions can persist an in-place Skill selection replacement or clearing in host-configuration update events while their creation record still holds the initial selection. A build without this feature silently ignores the unknown update field, falls back to the creation record, re-offers Skills the host removed, and drops the stored selection if it writes a later host-configuration snapshot. How should store admission prevent an incompatible build from silently violating that capability boundary?
