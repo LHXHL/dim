@@ -1540,7 +1540,12 @@ fn settled_from_reply(env: Option<&str>, reply: &WaitReply) -> (Settled, Option<
             .is_none()
             .then(|| reply.output_path.clone())
             .flatten()
-            .filter(|path| !path.is_empty() && (remote || Path::new(path).exists())),
+            .filter(|path| {
+                !path.is_empty()
+                    && (remote
+                        || path.starts_with(crate::host::BLOB_REF_PREFIX)
+                        || Path::new(path).exists())
+            }),
         output_bytes: reply.output_bytes,
         truncated: reply.output_truncated,
         preview: reply.preview.clone(),
@@ -2118,7 +2123,11 @@ async fn run_process(
         }
         Ok(reply) => reply,
         Err(HostPlatformError::Cancelled) => {
-            return cancel_foreground(platform, local_env, &host_task_id).await;
+            let uses_blob_store = tools
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.0.uses_blob_store());
+            return cancel_foreground(platform, local_env, &host_task_id, uses_blob_store).await;
         }
         Err(error) => {
             stop_and_settle(platform, &host_task_id).await;
@@ -2128,7 +2137,16 @@ async fn run_process(
             ));
         }
     };
-    finish_foreground(platform, local_env, request, &host_task_id, reply).await
+    finish_foreground(
+        tools,
+        platform,
+        local_env,
+        request,
+        &host_task_id,
+        reply,
+        &cancel,
+    )
+    .await
 }
 
 fn foreground_result(
@@ -2216,18 +2234,59 @@ fn foreground_result(
 }
 
 async fn finish_foreground(
+    tools: &WorkspaceTools,
     platform: &HostPlatform,
     env: Option<&str>,
     request: &Call<'_>,
     host_task_id: &str,
-    reply: WaitReply,
+    mut reply: WaitReply,
+    cancel: &CancellationToken,
 ) -> Result<(ToolResult, Option<CommandExit>), HostError> {
+    let mut local_spill = None;
+    if let Some(owner) = tools
+        .owner
+        .as_ref()
+        .filter(|owner| owner.0.uses_blob_store())
+        && let Some(local_path) = reply.output_path.clone().filter(|path| !path.is_empty())
+    {
+        if reply.text.is_none() && Path::new(&local_path).exists() {
+            local_spill = Some(local_path.clone());
+            match owner
+                .0
+                .store_output(
+                    tools.session_id.clone(),
+                    format!("{host_task_id}.log"),
+                    PathBuf::from(&local_path),
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(Some(blob_ref)) => {
+                    reply.output_path = Some(blob_ref);
+                }
+                Ok(None) => {
+                    local_spill = None;
+                }
+                Err(error) => {
+                    reply.output_path = None;
+                    reply.failure = Some(TaskFailure::OutputWriteFailed {
+                        message: error.to_string(),
+                    });
+                }
+            }
+        } else if reply.text.is_none() {
+            reply.output_path = None;
+        }
+    }
     let result = foreground_result(env, request, &reply);
     let _ = platform
         .settle(TaskRequest {
             task_id: host_task_id.to_owned(),
         })
         .await;
+    if let Some(local_path) = local_spill {
+        let _ = tokio::fs::remove_file(local_path).await;
+    }
     Ok(result)
 }
 
@@ -2235,6 +2294,7 @@ async fn cancel_foreground(
     platform: &HostPlatform,
     env: Option<&str>,
     host_task_id: &str,
+    uses_blob_store: bool,
 ) -> Result<(ToolResult, Option<CommandExit>), HostError> {
     let killed = platform
         .kill(TaskRequest {
@@ -2251,12 +2311,18 @@ async fn cancel_foreground(
         )
         .await
         .ok();
+    let mut local_spill = None;
     let result = match (killed, reply) {
         (Err(error), _) => failed(
             format!("Command could not be terminated: {error}"),
             "exec_terminate_failed",
         ),
-        (_, Some(reply)) => {
+        (_, Some(mut reply)) => {
+            if uses_blob_store
+                && let Some(local_path) = reply.output_path.take().filter(|path| !path.is_empty())
+            {
+                local_spill = Some(local_path);
+            }
             let (settled, _) = settled_from_reply(env, &reply);
             ToolResult::error(settled_content(env, &settled, Some("Command cancelled.")))
         }
@@ -2267,6 +2333,9 @@ async fn cancel_foreground(
             task_id: host_task_id.to_owned(),
         })
         .await;
+    if let Some(local_path) = local_spill {
+        let _ = tokio::fs::remove_file(local_path).await;
+    }
     Ok((result, None))
 }
 
@@ -2330,8 +2399,9 @@ async fn hand_off(
         None,
     )
     .await;
-    let task_id = match started {
-        Ok(task_id) => task_id,
+    let _ = output_path;
+    let adopted = match started {
+        Ok(adopted) => adopted,
         Err(AdoptRefusal::Disconnected) => {
             return Ok((
                 start_failed(
@@ -2356,6 +2426,8 @@ async fn hand_off(
             ));
         }
     };
+    let task_id = adopted.task_id;
+    let recorded_output = adopted.output_path;
     let preview = match platform
         .tail(TaskRequest {
             task_id: host_task_id.to_owned(),
@@ -2372,7 +2444,7 @@ async fn hand_off(
     let mut structured = request.structured(json!({
         "type": "running",
         "status": "running",
-        "outputPath": retained,
+        "outputPath": recorded_output,
         "wallTimeMs": wall,
         "timeoutMs": request.timeout_ms,
         "notification": "completion-will-be-sent",
@@ -2398,7 +2470,7 @@ async fn hand_off(
                 env,
                 &reason,
                 &task_id,
-                output_path,
+                &recorded_output,
                 &preview,
             ))
         },
@@ -2841,7 +2913,7 @@ async fn hand_off_remote(
     )
     .await;
     let task_id = match started {
-        Ok(task_id) => task_id,
+        Ok(adopted) => adopted.task_id,
         Err(AdoptRefusal::Disconnected) => {
             return Ok((disconnected_result(target, on_demand), None));
         }

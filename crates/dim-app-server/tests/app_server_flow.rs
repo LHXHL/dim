@@ -4,6 +4,8 @@ mod mcp_host;
 #[cfg(unix)]
 mod attachments_flow;
 mod auto_review_flow;
+#[cfg(unix)]
+mod blob_store_flow;
 mod compaction_settings_flow;
 mod e2b_environment_flow;
 mod hooks_settings_flow;

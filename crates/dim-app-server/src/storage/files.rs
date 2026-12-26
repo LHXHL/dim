@@ -1,10 +1,18 @@
-use super::{SqliteStorage, postgres::PostgresStorage, sqlite::error};
-use dim_agent_capabilities::{
-    file_storage::{
-        Bytes, FileError, FileStorage, ImportRequest, PathRequest, Permissions, ReadRequest,
-        RootRef, WriteRequest,
+use super::{
+    SqliteStorage,
+    blob::{
+        BlobError, BlobKind, BlobPutSource, BlobStore, EXEC_OUTPUT_PREFIX, LocalFsBlobStore,
+        SESSION_FILES_PREFIX, valid_blob_key, valid_blob_segment,
     },
-    host::{SessionFileError, SessionFileErrorCode, SessionFilesService, StoredSessionFile},
+    postgres::PostgresStorage,
+    sqlite::error,
+};
+use dim_agent_capabilities::{
+    file_storage::{FileError, FileStorage, PAGE_LIMIT, RemoveTarget, RootRef},
+    host::{
+        BLOB_REF_PREFIX, OutputBlobRange, SessionFileError, SessionFileErrorCode,
+        SessionFilesService, StoredSessionFile,
+    },
     host_platform::{HostPlatform, HostPlatformError, RemoveOutputDirectoryRequest},
 };
 use dim_agent_runtime::Result as StoreResult;
@@ -14,7 +22,6 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     future::Future,
-    ops::ControlFlow,
     path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{
@@ -26,6 +33,7 @@ use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+const OUTPUT_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(any(test, feature = "testing"))]
 static READ_GAPS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
@@ -73,6 +81,11 @@ fn read_gap_fire(file_id: &str) {
     }
 }
 
+pub(super) struct RemovableOutputs {
+    pub(super) local_directories: Vec<PathBuf>,
+    pub(super) blob_keys: Vec<String>,
+}
+
 #[async_trait::async_trait]
 pub(super) trait FileRecords: Send + Sync {
     async fn reserve_file(
@@ -92,15 +105,21 @@ pub(super) trait FileRecords: Send + Sync {
     async fn owns_file(&self, session: String, id: String) -> StoreResult<bool>;
     async fn owns_output(&self, session: String, path: String) -> StoreResult<bool>;
     async fn owned_paths(&self, session: String) -> StoreResult<(Vec<String>, Vec<String>)>;
-    async fn removable_outputs(&self, session: String, own: PathBuf) -> StoreResult<Vec<PathBuf>>;
+    async fn removable_outputs(
+        &self,
+        session: String,
+        own: Option<PathBuf>,
+    ) -> StoreResult<RemovableOutputs>;
     async fn claim_unowned(&self, generation: String) -> StoreResult<Vec<String>>;
     async fn forget_unowned(&self, id: String) -> StoreResult<()>;
     async fn recorded_files(&self, names: Vec<OsString>) -> StoreResult<Vec<bool>>;
+    async fn recorded_outputs(&self, refs: Vec<String>) -> StoreResult<Vec<bool>>;
 }
 
 #[derive(Clone)]
 pub(super) struct Files {
     db: Arc<dyn FileRecords>,
+    blob: Arc<dyn BlobStore>,
     database_path: PathBuf,
     ctx: Ctx,
     root: usize,
@@ -134,14 +153,21 @@ fn node_unavailable() -> SessionFileError {
         "the Session's resource node storage is unavailable",
     )
 }
-fn file_missing() -> SessionFileError {
-    file_error(SessionFileErrorCode::Missing, "Session file is missing")
-}
 fn storage_failure(failure: FileError) -> SessionFileError {
     match failure {
         FileError::Closed { .. } => node_unavailable(),
         FileError::Cancelled { .. } => cancelled(),
         other => file_error(SessionFileErrorCode::Storage, other),
+    }
+}
+fn blob_error(failure: BlobError) -> SessionFileError {
+    match failure {
+        BlobError::Missing(message) => file_error(SessionFileErrorCode::Missing, message),
+        BlobError::Cancelled(message) => file_error(SessionFileErrorCode::Cancelled, message),
+        BlobError::Unavailable(message) => {
+            file_error(SessionFileErrorCode::NodeUnavailable, message)
+        }
+        BlobError::Storage(message) => file_error(SessionFileErrorCode::Storage, message),
     }
 }
 
@@ -153,6 +179,29 @@ pub(super) fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         && !name.eq_ignore_ascii_case("auth.json")
         && !name.eq_ignore_ascii_case("auth.json.lock")
+}
+
+pub(super) fn parse_output_blob_ref(raw: &str) -> Option<&str> {
+    let key = raw.strip_prefix(BLOB_REF_PREFIX)?;
+    if !key.starts_with(EXEC_OUTPUT_PREFIX) || !valid_blob_key(key) {
+        return None;
+    }
+    Some(key)
+}
+
+fn parse_session_file_blob_ref(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("blob:session-files/")?;
+    let (file_id, trailing) = match rest.split_once('/') {
+        Some((file_id, name)) => (file_id, Some(name)),
+        None => (rest, None),
+    };
+    uuid::Uuid::parse_str(file_id).ok()?;
+    if let Some(name) = trailing
+        && !valid_blob_segment(name)
+    {
+        return None;
+    }
+    Some(file_id.to_owned())
 }
 
 fn session_exists(connection: &Connection, session_id: &str) -> rusqlite::Result<bool> {
@@ -261,8 +310,19 @@ impl Files {
     }
 
     pub(super) fn new(db: Arc<SqliteStorage>, ctx: Ctx, root: usize, sweep: Arc<Notify>) -> Self {
+        let blob = Arc::new(LocalFsBlobStore::new(ctx.clone(), root, &db.path));
+        Self::with_blob_store(db, blob, ctx, root, sweep)
+    }
+
+    pub(super) fn with_blob_store(
+        db: Arc<SqliteStorage>,
+        blob: Arc<dyn BlobStore>,
+        ctx: Ctx,
+        root: usize,
+        sweep: Arc<Notify>,
+    ) -> Self {
         let path = db.path.clone();
-        Self::with_records(path, Arc::new(db), ctx, root, sweep)
+        Self::with_records(path, Arc::new(db), blob, ctx, root, sweep)
     }
 
     pub(super) fn with_postgres(
@@ -272,12 +332,25 @@ impl Files {
         root: usize,
         sweep: Arc<Notify>,
     ) -> Self {
-        Self::with_records(db.path.clone(), Arc::new(pg), ctx, root, sweep)
+        let blob = Arc::new(LocalFsBlobStore::new(ctx.clone(), root, &db.path));
+        Self::with_postgres_and_blob_store(db, pg, blob, ctx, root, sweep)
+    }
+
+    pub(super) fn with_postgres_and_blob_store(
+        db: Arc<SqliteStorage>,
+        pg: Arc<PostgresStorage>,
+        blob: Arc<dyn BlobStore>,
+        ctx: Ctx,
+        root: usize,
+        sweep: Arc<Notify>,
+    ) -> Self {
+        Self::with_records(db.path.clone(), Arc::new(pg), blob, ctx, root, sweep)
     }
 
     fn with_records(
         database_path: PathBuf,
         db: Arc<dyn FileRecords>,
+        blob: Arc<dyn BlobStore>,
         ctx: Ctx,
         root: usize,
         sweep: Arc<Notify>,
@@ -289,6 +362,7 @@ impl Files {
         directory.push(".session-files");
         Files {
             db,
+            blob,
             database_path,
             ctx,
             root,
@@ -299,6 +373,17 @@ impl Files {
             admission: Arc::new(Mutex::new(())),
             stopping: CancellationToken::new(),
             tasks: TaskTracker::new(),
+        }
+    }
+
+    fn session_file_key(file_id: &str) -> String {
+        format!("{SESSION_FILES_PREFIX}{file_id}")
+    }
+
+    fn session_file_put_key(&self, file_id: &str, name: &str) -> String {
+        match self.blob.kind() {
+            BlobKind::LocalFs => format!("{SESSION_FILES_PREFIX}{file_id}/{name}"),
+            BlobKind::Remote => Self::session_file_key(file_id),
         }
     }
 
@@ -326,7 +411,10 @@ impl Files {
         self.tasks.wait().await;
     }
 
-    pub(super) async fn remove_output(&self, session_id: &str) -> dim_agent_runtime::Result<()> {
+    pub(super) async fn remove_output(
+        &self,
+        session_id: &str,
+    ) -> dim_agent_runtime::Result<Vec<String>> {
         let session = session_id.to_owned();
         let own = self
             .database_path
@@ -337,13 +425,14 @@ impl Files {
                     .join(session_id)
             })
             .ok_or_else(|| error("the native store path has no directory"))?;
-        let candidates = self.db.removable_outputs(session, own).await?;
-        let storage = self
-            .ctx
-            .get::<FileStorage>()
-            .ok_or_else(|| error("the Session's resource node storage is unavailable"))?;
+        let removable = self.db.removable_outputs(session, Some(own)).await?;
+        let remote = self.blob.kind() == BlobKind::Remote;
         let host = self.ctx.get::<HostPlatform>();
-        for candidate in candidates {
+        let storage = self.ctx.get::<FileStorage>();
+        for candidate in removable.local_directories {
+            if remote && !candidate.exists() {
+                continue;
+            }
             if let Some(host) = host.as_ref() {
                 match host
                     .remove_output_directory(RemoveOutputDirectoryRequest {
@@ -356,6 +445,12 @@ impl Files {
                     Err(failure) => return Err(error(failure.to_string())),
                 }
             }
+            let Some(storage) = storage.as_ref() else {
+                if remote {
+                    continue;
+                }
+                return Err(error("the Session's resource node storage is unavailable"));
+            };
             let root_path = PathBuf::from(
                 storage
                     .root_path(RootRef { root: self.root })
@@ -378,9 +473,9 @@ impl Files {
                 )));
             }
             FileStorage::remove_with_cancel(
-                &storage,
+                storage,
                 &self.stopping,
-                dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                RemoveTarget::Path {
                     path: candidate.to_string_lossy().into_owned(),
                 },
             )
@@ -389,7 +484,39 @@ impl Files {
         }
         #[cfg(test)]
         tests::after_output_removal(session_id).await?;
-        Ok(())
+        Ok(removable.blob_keys)
+    }
+
+    pub(super) async fn delete_unowned_output_blobs(&self, blob_keys: Vec<String>) {
+        if blob_keys.is_empty() || !self.blob.is_available() {
+            return;
+        }
+        let refs: Vec<String> = blob_keys
+            .iter()
+            .map(|key| format!("{BLOB_REF_PREFIX}{key}"))
+            .collect();
+        let recorded = match self.db.recorded_outputs(refs).await {
+            Ok(recorded) => recorded,
+            Err(failure) => {
+                tracing::warn!(
+                    error = %failure,
+                    "Output blob post-delete check failed; deferring to sweep"
+                );
+                return;
+            }
+        };
+        for (key, still_owned) in blob_keys.into_iter().zip(recorded) {
+            if still_owned {
+                continue;
+            }
+            if let Err(failure) = self.blob.delete(&key, &self.stopping).await {
+                tracing::warn!(
+                    key,
+                    error = %failure,
+                    "Output blob delete failed after metadata commit; deferring to sweep"
+                );
+            }
+        }
     }
 
     pub(super) async fn register(
@@ -397,6 +524,22 @@ impl Files {
         session_id: String,
         path: PathBuf,
     ) -> Result<(), SessionFileError> {
+        if let Some(raw) = path.to_str()
+            && raw.starts_with(BLOB_REF_PREFIX)
+        {
+            if parse_output_blob_ref(raw).is_none() {
+                return Err(file_error(
+                    SessionFileErrorCode::Invalid,
+                    "invalid output blob reference",
+                ));
+            }
+            let registered = self
+                .db
+                .register_output(session_id, raw.to_owned())
+                .await
+                .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
+            return if registered { Ok(()) } else { Err(not_found()) };
+        }
         let resolved = resolve(&path).ok_or_else(|| {
             file_error(
                 SessionFileErrorCode::Invalid,
@@ -422,6 +565,25 @@ impl Files {
         session_id: String,
         path: PathBuf,
     ) -> Result<bool, SessionFileError> {
+        if let Some(raw) = path.to_str()
+            && raw.starts_with(BLOB_REF_PREFIX)
+        {
+            if let Some(file_id) = parse_session_file_blob_ref(raw) {
+                return self
+                    .db
+                    .owns_file(session_id, file_id)
+                    .await
+                    .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure));
+            }
+            if parse_output_blob_ref(raw).is_some() {
+                return self
+                    .db
+                    .owns_output(session_id, raw.to_owned())
+                    .await
+                    .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure));
+            }
+            return Ok(false);
+        }
         if path.components().any(|component| {
             !matches!(
                 component,
@@ -439,6 +601,9 @@ impl Files {
             if owned {
                 return Ok(true);
             }
+        }
+        if self.blob.kind() == BlobKind::Remote {
+            return Ok(false);
         }
 
         let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
@@ -480,28 +645,30 @@ impl Files {
             .owned_paths(session_id)
             .await
             .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
-        Ok(files
-            .into_iter()
-            .map(|file_id| directory.join(file_id))
+        let file_paths = files.into_iter().map(|file_id| match self.blob.kind() {
+            BlobKind::LocalFs => directory.join(file_id),
+            BlobKind::Remote => PathBuf::from(format!("blob:{SESSION_FILES_PREFIX}{file_id}")),
+        });
+        Ok(file_paths
             .chain(outputs.into_iter().map(PathBuf::from))
             .collect())
     }
 
-    async fn owned_file(
+    async fn check_owned_file(
         &self,
         session_id: String,
-        file_id: String,
+        file_id: &str,
         cancel: &CancellationToken,
-    ) -> Result<(String, u64), SessionFileError> {
+    ) -> Result<String, SessionFileError> {
         if self.stopping.is_cancelled() || cancel.is_cancelled() {
             return Err(cancelled());
         }
-        if uuid::Uuid::parse_str(&file_id).is_err() {
+        if uuid::Uuid::parse_str(file_id).is_err() {
             return Err(file_error(SessionFileErrorCode::Invalid, "Invalid file id"));
         }
         let owned = self
             .db
-            .owns_file(session_id, file_id.clone())
+            .owns_file(session_id, file_id.to_owned())
             .await
             .map_err(|error| file_error(SessionFileErrorCode::Storage, error))?;
         if !owned {
@@ -510,72 +677,208 @@ impl Files {
                 "Session file not found",
             ));
         }
-        let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
-        let directory = PathBuf::from(
-            storage
-                .root_path(RootRef { root: self.root })
-                .await
-                .map_err(storage_failure)?
-                .path,
-        )
-        .join(&self.directory)
-        .join(&file_id);
-        let directory_request = || PathRequest {
-            path: directory.to_string_lossy().into_owned(),
-        };
-        let entries = match storage.list(directory_request()).await {
-            Ok(listing) => listing.entries,
-            Err(failure) => {
-                if matches!(
-                    failure,
-                    dim_agent_capabilities::file_storage::FileError::Cancelled { .. }
-                        | dim_agent_capabilities::file_storage::FileError::Closed { .. }
-                ) {
-                    return Err(storage_failure(failure));
-                }
-                if matches!(
-                    storage.stat(directory_request()).await,
-                    Ok(stat) if stat.kind == dim_agent_capabilities::file_storage::StatKind::Missing
-                ) {
-                    return Err(file_error(SessionFileErrorCode::Missing, failure));
-                }
-                return Err(storage_failure(failure));
-            }
-        };
-        if entries.is_empty() {
-            return Err(file_missing());
-        }
-        let entry = entries
-            .into_iter()
-            .find(|entry| entry.kind == dim_agent_capabilities::file_storage::EntryKind::File)
-            .ok_or_else(|| file_error(SessionFileErrorCode::Storage, "Session file is missing"))?;
-        let path = directory.join(entry.name.as_os());
-        let stat = storage
-            .stat(PathRequest {
-                path: path.to_string_lossy().into_owned(),
-            })
-            .await
-            .map_err(storage_failure)?;
-        match stat.kind {
-            dim_agent_capabilities::file_storage::StatKind::File => {}
-            dim_agent_capabilities::file_storage::StatKind::Missing => return Err(file_missing()),
-            _ => {
-                return Err(file_error(
-                    SessionFileErrorCode::Storage,
-                    "Session file is missing",
-                ));
-            }
-        }
-        let _ = cancel;
-        Ok((path.to_string_lossy().into_owned(), stat.size))
+        Ok(Self::session_file_key(file_id))
     }
 
     fn session_files_directory(&self) -> PathBuf {
         self.database_path.with_file_name(&self.directory)
     }
+
+    async fn reserve_output_ref(
+        &self,
+        session_id: String,
+        name: String,
+    ) -> Result<Option<String>, SessionFileError> {
+        if self.blob.kind() == BlobKind::LocalFs {
+            return Ok(None);
+        }
+        if !valid_blob_segment(&session_id) || !valid_blob_segment(&name) {
+            return Err(file_error(
+                SessionFileErrorCode::Invalid,
+                "invalid output blob identity",
+            ));
+        }
+        let blob_ref = format!("{BLOB_REF_PREFIX}{EXEC_OUTPUT_PREFIX}{session_id}/{name}");
+        let registered = self
+            .db
+            .register_output(session_id, blob_ref.clone())
+            .await
+            .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
+        if registered {
+            Ok(Some(blob_ref))
+        } else {
+            Err(not_found())
+        }
+    }
+
+    async fn run_blob<T>(
+        &self,
+        cancel: &CancellationToken,
+        op: impl Future<Output = Result<T, BlobError>>,
+    ) -> Result<T, BlobError> {
+        tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => {
+                Err(BlobError::Cancelled("Session file operation cancelled".into()))
+            }
+            () = cancel.cancelled() => {
+                Err(BlobError::Cancelled("Session file operation cancelled".into()))
+            }
+            result = op => result,
+        }
+    }
+
+    async fn store_output_file(
+        &self,
+        session_id: String,
+        name: String,
+        source: PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>, SessionFileError> {
+        if self.blob.kind() == BlobKind::LocalFs {
+            return Ok(None);
+        }
+        if self.stopping.is_cancelled() || cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        if !valid_blob_segment(&session_id) || !valid_blob_segment(&name) {
+            return Err(file_error(
+                SessionFileErrorCode::Invalid,
+                "invalid output blob identity",
+            ));
+        }
+        let call = cancel.child_token();
+        let task = {
+            let _admission = self.admission.lock().unwrap();
+            if self.stopping.is_cancelled() {
+                return Err(cancelled());
+            }
+            let files = self.clone();
+            let call = call.clone();
+            self.tasks.spawn(async move {
+                if !files.swept.load(Ordering::Acquire) {
+                    files.sweep.notify_one();
+                }
+                let key = format!("{EXEC_OUTPUT_PREFIX}{session_id}/{name}");
+                let blob_ref = format!("{BLOB_REF_PREFIX}{key}");
+                let registered = files
+                    .db
+                    .register_output(session_id.clone(), blob_ref.clone())
+                    .await
+                    .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
+                if !registered {
+                    return Err(not_found());
+                }
+                files
+                    .run_blob(
+                        &call,
+                        files.blob.put(
+                            &key,
+                            BlobPutSource::File {
+                                path: source,
+                                max_bytes: OUTPUT_FILE_MAX_BYTES,
+                            },
+                            &call,
+                        ),
+                    )
+                    .await
+                    .map_err(blob_error)?;
+                let still_owned = files
+                    .db
+                    .owns_output(session_id, blob_ref.clone())
+                    .await
+                    .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
+                if !still_owned {
+                    let _ = files.blob.delete(&key, &files.stopping).await;
+                    files.sweep.notify_one();
+                    return Err(not_found());
+                }
+                Ok(Some(blob_ref))
+            })
+        };
+        let _dropped = call.drop_guard();
+        task.await
+            .unwrap_or_else(|join| Err(file_error(SessionFileErrorCode::Storage, join)))
+    }
+
+    async fn read_output_blob_range(
+        &self,
+        session_id: String,
+        output_ref: String,
+        offset: u64,
+        length: u64,
+        cancel: CancellationToken,
+    ) -> Result<OutputBlobRange, SessionFileError> {
+        if self.stopping.is_cancelled() || cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let key = parse_output_blob_ref(&output_ref)
+            .ok_or_else(|| {
+                file_error(
+                    SessionFileErrorCode::Invalid,
+                    "invalid output blob reference",
+                )
+            })?
+            .to_owned();
+        let owned = self
+            .db
+            .owns_output(session_id, output_ref)
+            .await
+            .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
+        if !owned {
+            return Err(file_error(
+                SessionFileErrorCode::NotFound,
+                "Session output not found",
+            ));
+        }
+        let range = self
+            .run_blob(
+                &cancel,
+                self.blob.get_range(&key, offset, Some(length), &cancel),
+            )
+            .await
+            .map_err(blob_error)?;
+        Ok(OutputBlobRange {
+            bytes: range.bytes,
+            total_bytes: range.total_bytes,
+        })
+    }
 }
 
 impl SessionFilesService for Files {
+    fn uses_blob_store(&self) -> bool {
+        self.blob.kind() == BlobKind::Remote
+    }
+
+    fn reserve_output(
+        &self,
+        session_id: String,
+        name: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, SessionFileError>> + Send + '_>> {
+        Box::pin(self.reserve_output_ref(session_id, name))
+    }
+
+    fn store_output(
+        &self,
+        session_id: String,
+        name: String,
+        source: PathBuf,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, SessionFileError>> + Send + '_>> {
+        Box::pin(self.store_output_file(session_id, name, source, cancel))
+    }
+
+    fn read_output_range(
+        &self,
+        session_id: String,
+        output_ref: String,
+        offset: u64,
+        length: u64,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<OutputBlobRange, SessionFileError>> + Send + '_>> {
+        Box::pin(self.read_output_blob_range(session_id, output_ref, offset, length, cancel))
+    }
+
     fn import(
         &self,
         session_id: String,
@@ -616,7 +919,15 @@ impl SessionFilesService for Files {
                 let call = call.clone();
                 self.tasks.spawn(async move {
                     files
-                        .put_import(session_id, name, ImportContent::Path(source.into()), call)
+                        .put_import(
+                            session_id,
+                            name,
+                            BlobPutSource::File {
+                                path: source.into(),
+                                max_bytes: MAX_BYTES as u64,
+                            },
+                            call,
+                        )
                         .await
                 })
             };
@@ -625,13 +936,21 @@ impl SessionFilesService for Files {
                 .unwrap_or_else(|join| Err(file_error(SessionFileErrorCode::Storage, join)))
         })
     }
+
     fn size(
         &self,
         session_id: String,
         file_id: String,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<u64, SessionFileError>> + Send + '_>> {
-        Box::pin(async move { Ok(self.owned_file(session_id, file_id, &cancel).await?.1) })
+        Box::pin(async move {
+            let key = self.check_owned_file(session_id, &file_id, &cancel).await?;
+            let meta = self
+                .run_blob(&cancel, self.blob.head(&key, &cancel))
+                .await
+                .map_err(blob_error)?;
+            Ok(meta.size)
+        })
     }
 
     fn read(
@@ -642,24 +961,25 @@ impl SessionFilesService for Files {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SessionFileError>> + Send + '_>> {
         Box::pin(async move {
-            let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
-            let (path, _) = self
-                .owned_file(session_id, file_id.clone(), &cancel)
-                .await?;
+            let key = self.check_owned_file(session_id, &file_id, &cancel).await?;
+            self.run_blob(&cancel, self.blob.head(&key, &cancel))
+                .await
+                .map_err(blob_error)?;
             #[cfg(any(test, feature = "testing"))]
             read_gap_fire(&file_id);
-            let reply = storage
-                .read(ReadRequest {
-                    path,
-                    offset: Some(offset),
-                    length: Some(dim_agent_capabilities::file_storage::PAGE_LIMIT),
-                })
+            let range = self
+                .run_blob(
+                    &cancel,
+                    self.blob.get_range(&key, offset, Some(PAGE_LIMIT), &cancel),
+                )
                 .await
-                .map_err(storage_failure)?;
-            let data = reply.data.ok_or_else(|| {
-                file_error(SessionFileErrorCode::Disappeared, "Session file not found")
-            })?;
-            data.decode().map_err(storage_failure)
+                .map_err(|failure| match failure {
+                    BlobError::Missing(_) => {
+                        file_error(SessionFileErrorCode::Disappeared, "Session file not found")
+                    }
+                    other => blob_error(other),
+                })?;
+            Ok(range.bytes)
         })
     }
 
@@ -694,7 +1014,7 @@ impl SessionFilesService for Files {
                 let call = call.clone();
                 self.tasks.spawn(async move {
                     files
-                        .put_import(session_id, name, ImportContent::Bytes(content), call)
+                        .put_import(session_id, name, BlobPutSource::Bytes(content), call)
                         .await
                 })
             };
@@ -728,17 +1048,12 @@ impl SessionFilesService for Files {
     }
 }
 
-enum ImportContent {
-    Bytes(Vec<u8>),
-    Path(PathBuf),
-}
-
 impl Files {
     async fn put_import(
         &self,
         session_id: String,
         name: String,
-        content: ImportContent,
+        source: BlobPutSource,
         cancel: CancellationToken,
     ) -> Result<StoredSessionFile, SessionFileError> {
         let stopped = || cancel.is_cancelled() || self.stopping.is_cancelled();
@@ -748,17 +1063,13 @@ impl Files {
         if !self.swept.load(Ordering::Acquire) {
             self.sweep.notify_one();
         }
-        let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
         let file_id = uuid::Uuid::new_v4().to_string();
-        let file_directory = Path::new(&self.directory).join(&file_id);
-        let root = match storage.root_path(RootRef { root: self.root }).await {
-            Ok(reply) => PathBuf::from(reply.path),
-            Err(FileError::Closed { .. }) => return Err(node_unavailable()),
-            Err(other) => return Err(storage_failure(other)),
-        };
-        let directory = root.join(&self.directory);
-        let file_path = root.join(&file_directory);
-        let file = file_path.join(&name).to_string_lossy().into_owned();
+        let put_key = self.session_file_put_key(&file_id, &name);
+        let local_path = self
+            .blob
+            .resolve_local_path(&put_key)
+            .await
+            .map_err(blob_error)?;
 
         let pending = self
             .db
@@ -769,68 +1080,14 @@ impl Files {
             return Err(not_found());
         }
 
-        let written = async {
-            storage
-                .create_directory(PathRequest {
-                    path: directory.to_string_lossy().into_owned(),
-                })
-                .await?;
-            storage
-                .create_directory(PathRequest {
-                    path: file_path.to_string_lossy().into_owned(),
-                })
-                .await?;
-            match content {
-                ImportContent::Bytes(content) => {
-                    let bytes = content.len() as u64;
-                    let content = std::sync::Arc::new(std::sync::Mutex::new(content));
-                    let offset = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-                    FileStorage::write_with_cancel(
-                        &storage,
-                        &cancel,
-                        WriteRequest {
-                            path: file.clone(),
-                            permissions: Permissions::PrivateReadOnly,
-                        },
-                        move || {
-                            let content = content.clone();
-                            let offset = offset.clone();
-                            Box::pin(async move {
-                                let content = content.lock().unwrap();
-                                let mut offset = offset.lock().unwrap();
-                                if *offset >= content.len() {
-                                    return Ok(None);
-                                }
-                                let end = (*offset + 64 * 1024).min(content.len());
-                                let chunk = Bytes::new(&content[*offset..end]);
-                                *offset = end;
-                                Ok(Some(chunk))
-                            })
-                        },
-                    )
-                    .await?;
-                    Ok(bytes)
-                }
-                ImportContent::Path(source) => Ok(FileStorage::import_with_cancel(
-                    &storage,
-                    &cancel,
-                    ImportRequest {
-                        path: file.clone(),
-                        source: source.to_string_lossy().into_owned(),
-                        max_bytes: MAX_BYTES as u64,
-                        permissions: Permissions::PrivateReadOnly,
-                    },
-                )
-                .await?
-                .size),
-            }
-        }
-        .await;
-        let bytes = match written {
+        let bytes = match self
+            .run_blob(&cancel, self.blob.put(&put_key, source, &cancel))
+            .await
+        {
             Ok(bytes) => bytes,
             Err(failure) => {
                 self.abandon(&file_id).await;
-                return Err(storage_failure(failure));
+                return Err(blob_error(failure));
             }
         };
         #[cfg(test)]
@@ -846,7 +1103,11 @@ impl Files {
             .await;
         match committed {
             Ok(Commit::Owned) => Ok(StoredSessionFile {
-                path: root.join(&file_directory).join(&name),
+                path: local_path.unwrap_or_else(|| {
+                    PathBuf::from(format!(
+                        "{BLOB_REF_PREFIX}{SESSION_FILES_PREFIX}{file_id}/{name}"
+                    ))
+                }),
                 file_id,
                 bytes,
             }),
@@ -875,10 +1136,10 @@ impl Files {
         }
     }
 
-    async fn sweep(&self) -> bool {
-        let Some(storage) = self.ctx.get::<FileStorage>() else {
+    pub(super) async fn sweep(&self) -> bool {
+        if !self.blob.is_available() {
             return false;
-        };
+        }
         let cancel = &self.stopping;
         let unowned = match self.db.claim_unowned(self.generation.clone()).await {
             Ok(unowned) => unowned,
@@ -888,12 +1149,14 @@ impl Files {
             }
         };
         for file_id in unowned {
-            if self
-                .remove(&storage, Path::new(&file_id), cancel)
-                .await
-                .is_break()
-            {
-                return false;
+            let key = Self::session_file_key(&file_id);
+            match self.blob.delete(&key, cancel).await {
+                Ok(()) => {}
+                Err(BlobError::Cancelled(_) | BlobError::Unavailable(_)) => return false,
+                Err(failure) => {
+                    tracing::warn!(file_id, error = %failure, "Session file kept for the next sweep");
+                    continue;
+                }
             }
             let deleted = self.db.forget_unowned(file_id.clone()).await;
             if let Err(failure) = deleted {
@@ -901,109 +1164,173 @@ impl Files {
             }
         }
 
-        let directory = match storage.root_path(RootRef { root: self.root }).await {
-            Ok(reply) => PathBuf::from(reply.path).join(&self.directory),
-            Err(_) => return false,
-        };
-        let entries = match storage
-            .list(PathRequest {
-                path: directory.to_string_lossy().into_owned(),
-            })
-            .await
-        {
-            Ok(listing) => listing.entries,
-            Err(FileError::MissingParent { .. }) => return true,
-            Err(FileError::Io { ref message, .. })
-                if message.contains("No such file or directory") =>
+        let mut cursor = None;
+        loop {
+            let page = match self
+                .blob
+                .list(SESSION_FILES_PREFIX, cursor.as_deref(), cancel)
+                .await
             {
-                return true;
+                Ok(page) => page,
+                Err(BlobError::Cancelled(_) | BlobError::Unavailable(_)) => return false,
+                Err(failure) => {
+                    tracing::warn!(error = %failure, "Session file sweep could not list stored objects");
+                    return false;
+                }
+            };
+            if !page.keys.is_empty() {
+                let entries: Vec<(String, OsString)> = page
+                    .keys
+                    .into_iter()
+                    .filter_map(|key| {
+                        let rest = key.strip_prefix(SESSION_FILES_PREFIX)?;
+                        let entry = rest.split('/').next()?;
+                        (!entry.is_empty()).then(|| (key.clone(), OsString::from(entry)))
+                    })
+                    .collect();
+                let names: Vec<OsString> = entries.iter().map(|(_, name)| name.clone()).collect();
+                let recorded = match self.db.recorded_files(names).await {
+                    Ok(recorded) => recorded,
+                    Err(failure) => {
+                        tracing::warn!(error = %failure, "Session file sweep could not read its rows");
+                        return false;
+                    }
+                };
+                for ((key, _), recorded) in entries.into_iter().zip(recorded) {
+                    if !recorded {
+                        match self.blob.delete(&key, cancel).await {
+                            Ok(()) => {}
+                            Err(BlobError::Cancelled(_) | BlobError::Unavailable(_)) => {
+                                return false;
+                            }
+                            Err(failure) => {
+                                tracing::warn!(key, error = %failure, "Session file kept for the next sweep");
+                            }
+                        }
+                    }
+                }
             }
-            Err(failure) => {
-                tracing::warn!(error = %failure, "Session file sweep could not list its directory");
-                return false;
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
             }
-        };
-        let names: Vec<OsString> = entries
-            .into_iter()
-            .map(|entry| entry.name.into_os())
-            .collect();
-        let recorded = self.db.recorded_files(names.clone()).await;
-        let recorded = match recorded {
-            Ok(recorded) => recorded,
-            Err(failure) => {
-                tracing::warn!(error = %failure, "Session file sweep could not read its rows");
-                return false;
-            }
-        };
-        for (name, recorded) in names.into_iter().zip(recorded) {
-            if !recorded
-                && self
-                    .remove(&storage, Path::new(&name), cancel)
+        }
+
+        if self.blob.kind() == BlobKind::Remote {
+            let mut output_cursor = None;
+            loop {
+                let page = match self
+                    .blob
+                    .list(EXEC_OUTPUT_PREFIX, output_cursor.as_deref(), cancel)
                     .await
-                    .is_break()
-            {
-                return false;
+                {
+                    Ok(page) => page,
+                    Err(BlobError::Cancelled(_) | BlobError::Unavailable(_)) => return false,
+                    Err(failure) => {
+                        tracing::warn!(error = %failure, "Output blob sweep could not list stored objects");
+                        return false;
+                    }
+                };
+                if !page.keys.is_empty() {
+                    let refs: Vec<String> = page
+                        .keys
+                        .iter()
+                        .map(|key| format!("{BLOB_REF_PREFIX}{key}"))
+                        .collect();
+                    let recorded = match self.db.recorded_outputs(refs).await {
+                        Ok(recorded) => recorded,
+                        Err(failure) => {
+                            tracing::warn!(error = %failure, "Output blob sweep could not read owner rows");
+                            return false;
+                        }
+                    };
+                    for (key, recorded) in page.keys.into_iter().zip(recorded) {
+                        if !recorded {
+                            match self.blob.delete(&key, cancel).await {
+                                Ok(()) => {}
+                                Err(BlobError::Cancelled(_) | BlobError::Unavailable(_)) => {
+                                    return false;
+                                }
+                                Err(failure) => {
+                                    tracing::warn!(key, error = %failure, "Output blob kept for the next sweep");
+                                }
+                            }
+                        }
+                    }
+                }
+                match page.next_cursor {
+                    Some(next) => output_cursor = Some(next),
+                    None => break,
+                }
             }
         }
         true
-    }
-
-    async fn remove(
-        &self,
-        storage: &Arc<FileStorage>,
-        name: &Path,
-        cancel: &CancellationToken,
-    ) -> ControlFlow<()> {
-        let base = match storage.root_path(RootRef { root: self.root }).await {
-            Ok(reply) => PathBuf::from(reply.path),
-            Err(_) => return ControlFlow::Break(()),
-        };
-        let removed = FileStorage::remove_with_cancel(
-            storage,
-            cancel,
-            dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                path: base
-                    .join(&self.directory)
-                    .join(name)
-                    .to_string_lossy()
-                    .into_owned(),
-            },
-        )
-        .await;
-        match removed {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(FileError::Closed { .. } | FileError::Cancelled { .. }) => ControlFlow::Break(()),
-            Err(failure) => {
-                tracing::warn!(entry = %name.display(), error = %failure, "Session file kept for the next sweep");
-                ControlFlow::Continue(())
-            }
-        }
     }
 }
 
 #[async_trait::async_trait]
 impl FileRecords for Arc<SqliteStorage> {
-    async fn removable_outputs(&self, session: String, own: PathBuf) -> StoreResult<Vec<PathBuf>> {
+    async fn removable_outputs(
+        &self,
+        session: String,
+        own: Option<PathBuf>,
+    ) -> StoreResult<RemovableOutputs> {
         self.run_read(move |connection| {
-            let mut candidates = BTreeSet::from([own]);
-            let mut query = connection.prepare("SELECT path FROM session_output_owners WHERE session_id = ?1").map_err(error)?;
-            for path in query.query_map([&session], |row| row.get::<_, String>(0)).map_err(error)? {
-                if let Some(directory) = Path::new(&path.map_err(error)?).parent() {
-                    candidates.insert(directory.to_path_buf());
+            let mut local_candidates = BTreeSet::new();
+            if let Some(own) = own {
+                local_candidates.insert(own);
+            }
+            let mut blob_candidates = BTreeSet::new();
+            let mut query = connection
+                .prepare("SELECT path FROM session_output_owners WHERE session_id = ?1")
+                .map_err(error)?;
+            for path in query
+                .query_map([&session], |row| row.get::<_, String>(0))
+                .map_err(error)?
+            {
+                let path = path.map_err(error)?;
+                if path.starts_with(BLOB_REF_PREFIX) {
+                    blob_candidates.insert(path);
+                } else if let Some(directory) = Path::new(&path).parent() {
+                    local_candidates.insert(directory.to_path_buf());
                 }
             }
-            let mut kept = Vec::new();
-            for candidate in candidates {
+            let mut local_directories = Vec::new();
+            for candidate in local_candidates {
                 let text = candidate.to_string_lossy();
                 let prefix = like_prefix(&candidate, std::path::MAIN_SEPARATOR);
-                let shared: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_output_owners WHERE session_id <> ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\'))",
-                    params![session, text, prefix], |row| row.get(0),
-                ).map_err(error)?;
-                if !shared { kept.push(candidate); }
+                let shared: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_output_owners WHERE session_id <> ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\'))",
+                        params![session, text, prefix],
+                        |row| row.get(0),
+                    )
+                    .map_err(error)?;
+                if !shared {
+                    local_directories.push(candidate);
+                }
             }
-            Ok(kept)
-        }).await
+            let mut blob_keys = Vec::new();
+            for candidate in blob_candidates {
+                let shared: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_output_owners WHERE session_id <> ?1 AND path = ?2)",
+                        params![session, candidate],
+                        |row| row.get(0),
+                    )
+                    .map_err(error)?;
+                if !shared
+                    && let Some(key) = parse_output_blob_ref(&candidate)
+                {
+                    blob_keys.push(key.to_owned());
+                }
+            }
+            Ok(RemovableOutputs {
+                local_directories,
+                blob_keys,
+            })
+        })
+        .await
     }
 
     async fn claim_unowned(&self, generation: String) -> StoreResult<Vec<String>> {
@@ -1047,6 +1374,18 @@ impl FileRecords for Arc<SqliteStorage> {
                     Some(name) => query.query_row([name], |row| row.get(0)).map_err(error),
                     None => Ok(false),
                 })
+                .collect()
+        })
+        .await
+    }
+
+    async fn recorded_outputs(&self, refs: Vec<String>) -> StoreResult<Vec<bool>> {
+        self.run_read(move |connection| {
+            let mut query = connection
+                .prepare("SELECT EXISTS(SELECT 1 FROM session_output_owners WHERE path = ?1)")
+                .map_err(error)?;
+            refs.iter()
+                .map(|item| query.query_row([item], |row| row.get(0)).map_err(error))
                 .collect()
         })
         .await
