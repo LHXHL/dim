@@ -15,7 +15,6 @@ mod connection;
 mod content_encoding_fixture;
 mod control;
 pub mod e2b_environment;
-pub mod endpoint;
 pub mod environment;
 mod exec_shell_settings;
 mod execution_settings;
@@ -70,14 +69,14 @@ mod web_entry;
 mod workspace_files;
 mod worktrees;
 
-#[cfg(feature = "testing")]
-pub use agents::SessionsTestBackend;
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
     SessionRequest, Sessions, SessionsError, SessionsErrorKind,
 };
+#[cfg(feature = "testing")]
+pub use agents::{SessionsTestBackend, sessions_from_test_backend};
 use collaboration::CollaborationPlugin;
 pub use collaboration::{CollaborationMembers, MemberCall, MemberError, MemberReply};
 pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
@@ -121,6 +120,7 @@ pub struct ServerConfig {
     pub database_path: Option<PathBuf>,
     pub offline_migration: storage::OfflineMigration,
     pub session_postgres_url_file: Option<PathBuf>,
+    pub blob_store: storage::BlobStoreConfig,
     pub output_root: Option<PathBuf>,
     pub target_home: Option<PathBuf>,
     pub product_home: Option<PathBuf>,
@@ -133,7 +133,7 @@ pub struct ServerConfig {
     pub session_execution: bool,
     pub tool_modes: Vec<dim_agent_types::ToolMode>,
     pub model_catalog: Option<Arc<dim_agent_aimux::AimuxModels>>,
-    pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
+    pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsBinding,
     pub provider_routes: provider::ProviderRouteCell,
     pub provider_adoption: provider::CatalogAdoption,
     pub user_agent: Option<String>,
@@ -177,6 +177,7 @@ impl Default for ServerConfig {
             database_path: None,
             offline_migration: storage::OfflineMigration::default(),
             session_postgres_url_file: None,
+            blob_store: storage::BlobStoreConfig::default(),
             output_root: None,
             target_home: None,
             product_home: None,
@@ -922,6 +923,19 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             "PostgreSQL Session storage requires a local database or target home".into(),
         ));
     }
+    let configured_blob_store: Option<Arc<dyn storage::BlobStore>> = match &config.blob_store {
+        storage::BlobStoreConfig::LocalFs => None,
+        storage::BlobStoreConfig::S3(s3_config) => {
+            if config.database_path.is_none() {
+                return Err(ServerError::Configuration(
+                    "S3 blob storage requires a local database or target home".into(),
+                ));
+            }
+            Some(Arc::new(
+                storage::S3BlobStore::from_config(s3_config).map_err(ServerError::Configuration)?,
+            ))
+        }
+    };
     let mut file_roots = Vec::new();
     for root in &config.file_roots {
         let root = std::fs::canonicalize(root)?;
@@ -1312,12 +1326,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(storage_methods::StorageMethodsPlugin::new(names)?))
         })?);
+        let blob_store = configured_blob_store.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
                 let mut plugin = storage::SessionStorePlugin::new(names, files_root)?;
                 plugin.postgres = postgres.clone();
+                plugin.blob_store = blob_store.clone();
                 Ok(Box::new(plugin))
             },
         )?);
@@ -2166,7 +2182,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     use dim_agent_runtime::{SESSION_GROUP, names::register};
-    register::<ProcessActivity>(catalog, None);
     register::<storage::SqliteStorage>(catalog, None);
     catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
@@ -2174,7 +2189,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<worktrees::ManagedWorktrees>(catalog, None);
     catalog.register_shared("managedWorktrees");
     register::<AgentIndex>(catalog, None);
-    register::<Sessions>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
     register::<ConnectionHub>(catalog, None);
     register::<mcp::ElicitationResponders>(catalog, None);
@@ -2185,7 +2199,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         ui_extensions::UiExtensions,
     >());
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
-    register::<settings::Settings>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
     register::<grok_oauth::GrokOAuthService>(catalog, None);
@@ -2196,10 +2209,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared("mcpService");
     register::<hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
-    register::<methods::ManagementMethods>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<
-        methods::ManagementMethods,
-    >());
     register::<environment::ExecutionEnvironments>(catalog, None);
     register::<external_agents::ExternalTurnRegistry>(catalog, None);
     register::<external_agents::ExternalTurnSink>(catalog, None);

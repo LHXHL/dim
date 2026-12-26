@@ -43,6 +43,10 @@ pub fn with_sandbox_backend(mut platform: HostPlatform, backend: SandboxBackend)
     platform
 }
 
+pub fn take_revoked_write_roots(platform: &HostPlatform) -> Vec<PathBuf> {
+    std::mem::take(&mut *platform.revoked_write_roots.lock().unwrap())
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn with_bwrap_probe_timing(
     platform: HostPlatform,

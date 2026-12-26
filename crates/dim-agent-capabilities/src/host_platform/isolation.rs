@@ -1,10 +1,13 @@
 #[cfg(not(target_os = "macos"))]
 use super::SandboxBackend;
+use super::sandbox_policy::{
+    ModelAMounts, ModelAPartitionInputs, SensitiveDenylist, compact_sensitive_denylist,
+    partition_model_a_mounts, resolve_sandbox_grants, toolchain_roots,
+};
 use super::{
     HostPlatform, LaunchBoundary, PreparedProcess, ProcessSpec, ProcessSpecError, SandboxGrant,
     SystemServices, TemporaryDirectory,
 };
-use dim_agent_types::grant::{GrantKind, GrantMode};
 use std::path::Path;
 #[cfg(not(target_os = "macos"))]
 use std::time::{Duration, Instant};
@@ -669,252 +672,6 @@ async fn existing_roots(paths: &[PathBuf]) -> (Vec<(PathBuf, PathBuf)>, Vec<(Pat
     (directories, regular)
 }
 
-#[derive(Default)]
-struct ResolvedGrants {
-    read_dirs: Vec<(PathBuf, PathBuf)>,
-    read_files: Vec<(PathBuf, PathBuf)>,
-    write_dirs: Vec<(PathBuf, PathBuf)>,
-    write_files: Vec<(PathBuf, PathBuf)>,
-}
-
-fn push_unique(list: &mut Vec<(PathBuf, PathBuf)>, entry: (PathBuf, PathBuf)) {
-    if !list.contains(&entry) {
-        list.push(entry);
-    }
-}
-
-async fn resolve_sandbox_grants(
-    platform: &HostPlatform,
-    grants: &[SandboxGrant],
-) -> ResolvedGrants {
-    let mut resolved = ResolvedGrants::default();
-    for grant in grants {
-        let path = PathBuf::from(&grant.path);
-        if !path.is_absolute() {
-            continue;
-        }
-        if grant.mode == GrantMode::Write
-            && super::is_platform_protected_product_home_grant_write(platform, &path)
-        {
-            continue;
-        }
-        let Ok(canonical) = crate::workspace_tools::files::canonical_prefix(path.clone()) else {
-            continue;
-        };
-        if grant.mode == GrantMode::Write
-            && super::is_platform_protected_product_home_grant_write(platform, &canonical)
-        {
-            continue;
-        }
-        let entry = (path, canonical.clone());
-        match tokio::fs::metadata(&canonical).await {
-            Ok(metadata) => match (grant.kind, grant.mode) {
-                (GrantKind::Dir, GrantMode::Read) if metadata.is_dir() => {
-                    push_unique(&mut resolved.read_dirs, entry);
-                }
-                (GrantKind::Dir, GrantMode::Write) if metadata.is_dir() => {
-                    push_unique(&mut resolved.write_dirs, entry);
-                }
-                (GrantKind::File, GrantMode::Read) if metadata.is_file() => {
-                    push_unique(&mut resolved.read_files, entry);
-                }
-                (GrantKind::File, GrantMode::Write) if metadata.is_file() => {
-                    push_unique(&mut resolved.write_files, entry);
-                }
-                _ => {}
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if tokio::fs::symlink_metadata(&canonical)
-                    .await
-                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-                {
-                    #[cfg(target_os = "macos")]
-                    match (grant.kind, grant.mode) {
-                        (GrantKind::Dir, GrantMode::Read) => {
-                            push_unique(&mut resolved.read_dirs, entry);
-                        }
-                        (GrantKind::Dir, GrantMode::Write) => {
-                            push_unique(&mut resolved.write_dirs, entry);
-                        }
-                        (GrantKind::File, GrantMode::Read) => {
-                            push_unique(&mut resolved.read_files, entry);
-                        }
-                        (GrantKind::File, GrantMode::Write) => {
-                            push_unique(&mut resolved.write_files, entry);
-                        }
-                    }
-                }
-            }
-            Err(_) => {}
-        }
-    }
-    resolved
-        .read_dirs
-        .sort_by_key(|(path, _)| path.components().count());
-    resolved
-        .write_dirs
-        .sort_by_key(|(path, _)| path.components().count());
-    resolved
-}
-
-struct SensitiveDenylist {
-    dirs: Vec<PathBuf>,
-    files: Vec<PathBuf>,
-}
-
-impl SensitiveDenylist {
-    fn contains_dir(&self, dest: &Path, src: &Path) -> bool {
-        self.dirs
-            .iter()
-            .any(|dir| dest.starts_with(dir) || src.starts_with(dir))
-    }
-
-    fn contains_file(&self, dest: &Path, src: &Path) -> bool {
-        self.contains_dir(dest, src) || self.files.iter().any(|file| dest == file || src == file)
-    }
-}
-
-#[derive(Default)]
-struct ModelAMounts {
-    outer_writable_dirs: Vec<(PathBuf, PathBuf)>,
-    outer_writable_files: Vec<(PathBuf, PathBuf)>,
-    inner_read_only_dirs: Vec<(PathBuf, PathBuf)>,
-    inner_read_only_files: Vec<(PathBuf, PathBuf)>,
-    inner_writable_dirs: Vec<(PathBuf, PathBuf)>,
-    inner_writable_files: Vec<(PathBuf, PathBuf)>,
-}
-
-async fn compact_sensitive_denylist(
-    platform: &HostPlatform,
-    env: &[(OsString, OsString)],
-    workspaces: &[(PathBuf, PathBuf)],
-) -> SensitiveDenylist {
-    let home = super::env_var(env, "HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| platform.home.clone());
-    let xdg_config = super::env_var(env, "XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".config"));
-
-    let mut homes = vec![home.clone()];
-    if let Some(process_home) = platform.process_home()
-        && process_home.is_absolute()
-        && !homes.iter().any(|existing| existing == process_home)
-    {
-        homes.push(process_home.to_path_buf());
-    }
-
-    let product_homes = super::protected_product_homes(platform);
-    let mut candidate_dirs: Vec<PathBuf> = product_homes.clone();
-    candidate_dirs.push(xdg_config.join("gh"));
-    candidate_dirs.push(xdg_config.join("gcloud"));
-    let mut candidate_files = Vec::new();
-    for home in &homes {
-        for rel in [".ssh", ".aws", ".gnupg", ".kube", ".azure", ".terraform.d"] {
-            candidate_dirs.push(home.join(rel));
-        }
-        candidate_dirs.push(home.join(".config").join("gh"));
-        candidate_dirs.push(home.join(".config").join("gcloud"));
-
-        #[cfg(target_os = "macos")]
-        {
-            let app_support = home.join("Library").join("Application Support");
-            candidate_dirs.push(home.join("Library").join("Keychains"));
-            candidate_dirs.push(home.join("Library").join("Safari"));
-            for rel in [
-                "Google/Chrome",
-                "Chromium",
-                "BraveSoftware",
-                "Arc",
-                "Firefox",
-            ] {
-                candidate_dirs.push(app_support.join(rel));
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            candidate_dirs.push(home.join(".local").join("share").join("keyrings"));
-            candidate_dirs.push(home.join(".mozilla").join("firefox"));
-            for rel in ["google-chrome", "chromium", "BraveSoftware"] {
-                candidate_dirs.push(home.join(".config").join(rel));
-            }
-        }
-
-        candidate_files.extend([
-            home.join(".netrc"),
-            home.join(".git-credentials"),
-            home.join(".npmrc"),
-            home.join(".cargo").join("credentials.toml"),
-            home.join(".cargo").join("credentials"),
-            home.join(".pypirc"),
-            home.join(".docker").join("config.json"),
-            home.join(".terraformrc"),
-        ]);
-    }
-    #[cfg(not(target_os = "macos"))]
-    for rel in ["google-chrome", "chromium", "BraveSoftware"] {
-        candidate_dirs.push(xdg_config.join(rel));
-    }
-    if let Some(docker_config) = super::env_var(env, "DOCKER_CONFIG")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        candidate_files.push(docker_config.join("config.json"));
-    }
-    candidate_files.extend(super::protected_files(platform));
-
-    let is_workspace_exact = |candidate: &Path| {
-        workspaces
-            .iter()
-            .any(|(dest, src)| dest == candidate || src == candidate)
-    };
-    let is_product_home = |candidate: &Path| product_homes.iter().any(|home| home == candidate);
-
-    let mut dirs = Vec::new();
-    for path in candidate_dirs {
-        if !path.is_absolute() {
-            continue;
-        }
-        let canonical = tokio::fs::canonicalize(&path)
-            .await
-            .ok()
-            .or_else(|| crate::workspace_tools::files::canonical_prefix(path.clone()).ok());
-        let targets = std::iter::once(path).chain(canonical);
-        for target in targets {
-            if !is_product_home(&target) && is_workspace_exact(&target) {
-                continue;
-            }
-            if !dirs.contains(&target) {
-                dirs.push(target);
-            }
-        }
-    }
-    dirs.sort_by_key(|path| path.components().count());
-
-    let mut files = Vec::new();
-    for path in candidate_files {
-        if !path.is_absolute() {
-            continue;
-        }
-        let canonical = tokio::fs::canonicalize(&path)
-            .await
-            .ok()
-            .or_else(|| crate::workspace_tools::files::canonical_prefix(path.clone()).ok());
-        for target in std::iter::once(path).chain(canonical) {
-            if !files.contains(&target) {
-                files.push(target);
-            }
-        }
-    }
-
-    SensitiveDenylist { dirs, files }
-}
-
 impl HostPlatform {
     pub(super) async fn prepare_isolated_process(
         &self,
@@ -995,8 +752,9 @@ impl HostPlatform {
             None => Vec::new(),
         };
         let product_homes = super::protected_product_homes(self);
-        let sensitive = compact_sensitive_denylist(self, &spec.env, &workspace_dirs).await;
-        let resolved_grants = resolve_sandbox_grants(self, grants).await;
+        let sensitive =
+            compact_sensitive_denylist(self, &spec.env, &workspace_dirs, &product_homes).await;
+        let resolved_grants = resolve_sandbox_grants(self, grants, cfg!(target_os = "macos")).await;
         let (toolchain_dirs, _) = existing_roots(&toolchain_roots(self)).await;
 
         let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
@@ -1013,80 +771,18 @@ impl HostPlatform {
         #[cfg(not(target_os = "macos"))]
         let destination = Path::new("/tmp").join(name);
 
-        let is_inside_product_home = |dest: &Path, src: &Path| {
-            product_homes
-                .iter()
-                .any(|home| dest.starts_with(home) || src.starts_with(home))
-        };
-        let is_strict_child_of_product_home = |dest: &Path, src: &Path| {
-            product_homes.iter().any(|home| {
-                (dest.starts_with(home) && dest != home) || (src.starts_with(home) && src != home)
-            })
-        };
-
-        let mut mounts = ModelAMounts::default();
-        for (dest, src) in workspace_dirs {
-            if is_inside_product_home(&dest, &src) {
-                if super::is_managed_worktree_path(self, &src)
-                    || super::is_managed_worktree_path(self, &dest)
-                {
-                    push_unique(&mut mounts.inner_writable_dirs, (dest, src));
-                }
-            } else if sensitive.contains_dir(&dest, &src) {
-                push_unique(&mut mounts.inner_writable_dirs, (dest, src));
-            } else {
-                push_unique(&mut mounts.outer_writable_dirs, (dest, src));
-            }
-        }
-        for (dest, src) in output_dirs {
-            if is_inside_product_home(&dest, &src) {
-                if is_strict_child_of_product_home(&dest, &src) {
-                    push_unique(&mut mounts.inner_writable_dirs, (dest, src));
-                }
-            } else if sensitive.contains_dir(&dest, &src) {
-                push_unique(&mut mounts.inner_writable_dirs, (dest, src));
-            } else {
-                push_unique(&mut mounts.outer_writable_dirs, (dest, src));
-            }
-        }
-        let temp_entry = (destination.clone(), temporary.path.clone());
-        if sensitive.contains_dir(&temp_entry.0, &temp_entry.1) {
-            push_unique(&mut mounts.inner_writable_dirs, temp_entry);
-        } else {
-            push_unique(&mut mounts.outer_writable_dirs, temp_entry);
-        }
-        for entry in toolchain_dirs {
-            push_unique(&mut mounts.inner_read_only_dirs, entry);
-        }
-        for entry in resolved_grants.read_dirs {
-            push_unique(&mut mounts.inner_read_only_dirs, entry);
-        }
-        for entry in resolved_grants.read_files {
-            push_unique(&mut mounts.inner_read_only_files, entry);
-        }
-        for (dest, src) in resolved_grants.write_dirs {
-            if sensitive.contains_dir(&dest, &src) {
-                push_unique(&mut mounts.inner_writable_dirs, (dest, src));
-            } else {
-                push_unique(&mut mounts.outer_writable_dirs, (dest, src));
-            }
-        }
-        for (dest, src) in resolved_grants.write_files {
-            if sensitive.contains_file(&dest, &src) {
-                push_unique(&mut mounts.inner_writable_files, (dest, src));
-            } else {
-                push_unique(&mut mounts.outer_writable_files, (dest, src));
-            }
-        }
-        mounts
-            .outer_writable_dirs
-            .sort_by_key(|(path, _)| path.components().count());
-        mounts
-            .inner_read_only_dirs
-            .sort_by_key(|(path, _)| path.components().count());
-        mounts
-            .inner_writable_dirs
-            .sort_by_key(|(path, _)| path.components().count());
+        let mounts = partition_model_a_mounts(
+            self,
+            &product_homes,
+            &sensitive,
+            ModelAPartitionInputs {
+                workspace_dirs,
+                output_dirs,
+                temp_entry: (destination.clone(), temporary.path.clone()),
+                toolchain_dirs,
+                resolved_grants,
+            },
+        );
 
         spec.env.retain(|(name, value)| {
             name != "TMPDIR" && super::is_agent_allowed_env(name, value, &settings.env)
@@ -1213,21 +909,6 @@ async fn git_configuration(
         }
     }
     files
-}
-
-fn toolchain_roots(platform: &HostPlatform) -> Vec<PathBuf> {
-    let runtimes = platform.home.join("runtimes");
-    let mut roots: Vec<PathBuf> = Vec::new();
-    for toolchain in platform.installed_toolchains() {
-        let root = toolchain.root;
-        if root == platform.home || root == runtimes || !root.is_dir() {
-            continue;
-        }
-        if !roots.iter().any(|known| known == &root) {
-            roots.push(root);
-        }
-    }
-    roots
 }
 
 pub(super) async fn baseline_read_paths(

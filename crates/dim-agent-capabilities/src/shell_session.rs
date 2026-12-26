@@ -1603,18 +1603,74 @@ impl ShellSession {
                                 task_id: command_id.clone(),
                             })
                             .await;
+                        if self.host.is_local() && self.uses_blob_store() {
+                            let _ = tokio::fs::remove_file(&output_path).await;
+                        }
                         return Ok(ran(result, command, None));
                     }
                 }
-                let text = self.command_result_text(&command_id, &reply).await;
+                let mut text = self.command_result_text(&command_id, &reply).await;
+                let mut is_error = reply.exit_code != Some(0);
+                let mut structured_content = None;
+                let oversized = reply.output_bytes > OUTPUT_LIMIT_BYTES || reply.output_truncated;
+                if self.host.is_local()
+                    && oversized
+                    && let Some(owner) = self
+                        .owner
+                        .as_ref()
+                        .filter(|owner| owner.0.uses_blob_store())
+                    && output_path.exists()
+                {
+                    match owner
+                        .0
+                        .store_output(
+                            self.session_id.clone(),
+                            format!("{command_id}.log"),
+                            output_path.clone(),
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok(Some(blob_ref)) => {
+                            text.push_str(&format!("\nFull output saved to: {blob_ref}"));
+                            let mut fields = structured(json!({
+                                "type": "finished",
+                                "status": if reply.exit_code == Some(0) {
+                                    "completed"
+                                } else {
+                                    "failed"
+                                },
+                                "taskId": command_id,
+                                "outputPath": blob_ref,
+                                "outputBytes": reply.output_bytes,
+                                "outputTruncated": true,
+                            }));
+                            if let Some(env_name) = self.env_label() {
+                                fields.insert("env".into(), env_name.into());
+                            }
+                            structured_content = Some(fields);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            text.push_str(&format!("\n[exec output offload failed: {error}]"));
+                            is_error = true;
+                            structured_content =
+                                Some(structured(json!({ "code": "exec_output_offload_failed" })));
+                        }
+                    }
+                }
                 let mut result = ToolResult::text(text);
-                result.is_error = (reply.exit_code != Some(0)).then_some(true);
+                result.is_error = is_error.then_some(true);
+                result.structured_content = structured_content;
                 let _ = self
                     .host
                     .settle(TaskRequest {
                         task_id: command_id.clone(),
                     })
                     .await;
+                if self.host.is_local() && self.uses_blob_store() {
+                    let _ = tokio::fs::remove_file(&output_path).await;
+                }
                 Ok(ran(result, command, reply.exit_code))
             }
             Ok(_) => {
@@ -1655,6 +1711,9 @@ impl ShellSession {
                         task_id: command_id.clone(),
                     })
                     .await;
+                if self.host.is_local() && self.uses_blob_store() {
+                    let _ = tokio::fs::remove_file(&output_path).await;
+                }
                 Ok(ran(result, command, None))
             }
         }
@@ -1751,6 +1810,12 @@ impl ShellSession {
                             task_id: command_id.to_owned(),
                         })
                         .await;
+                    if self.host.is_local() && self.uses_blob_store() {
+                        let _ = tokio::fs::remove_file(
+                            self.config.output_dir.join(format!("{command_id}.log")),
+                        )
+                        .await;
+                    }
                     return Ok(ToolResult::error(text));
                 }
                 Ok(_) => {}
@@ -1771,6 +1836,12 @@ impl ShellSession {
                         task_id: command_id.to_owned(),
                     })
                     .await;
+                if self.host.is_local() && self.uses_blob_store() {
+                    let _ = tokio::fs::remove_file(
+                        self.config.output_dir.join(format!("{command_id}.log")),
+                    )
+                    .await;
+                }
                 return Ok(ToolResult::error(
                     "[Command interrupted; the shell was terminated and reset]",
                 ));
@@ -1778,10 +1849,19 @@ impl ShellSession {
         }
     }
 
+    fn uses_blob_store(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.0.uses_blob_store())
+    }
+
     async fn register_output(&self, path: &Path) -> Result<(), String> {
         let Some(owner) = &self.owner else {
             return Ok(());
         };
+        if owner.0.uses_blob_store() {
+            return Ok(());
+        }
         if !path.starts_with(&self.config.output_dir) {
             return Err(format!(
                 "Shell output path {} is outside the branch's output directory",
@@ -1863,7 +1943,7 @@ impl ShellSession {
             .map(|page| page.text.clone())
             .unwrap_or_default();
         let omitted = page.as_ref().is_some_and(|page| page.truncated);
-        let started = match adopt_target(
+        let adopted = match adopt_target(
             &self.background,
             AdoptRequest {
                 turn_id: context.turn_id.clone(),
@@ -1882,15 +1962,17 @@ impl ShellSession {
         )
         .await
         {
-            Ok(started) => started,
+            Ok(adopted) => adopted,
             Err(refusal) => return self.adopt_refusal_result(refusal, on_demand),
         };
+        let started = adopted.task_id;
+        let recorded_output = adopted.output_path;
         {
             let mut inner = self.inner.lock().await;
             inner.occupying = Some(OccupyingTask {
                 task_id: started.clone(),
                 host_task_id: command_id.to_owned(),
-                output_path: output_path.to_path_buf(),
+                output_path: PathBuf::from(&recorded_output),
                 delivered: preview.len(),
             });
         }
@@ -1902,18 +1984,18 @@ impl ShellSession {
         let env = self.env_label();
         if let Some(env_name) = &env {
             text.push_str(&format!(
-                "Command is still running and occupies the shell.\nTask ID: {started}\nEnv: {env_name}\nOutput: {output_path_text}",
+                "Command is still running and occupies the shell.\nTask ID: {started}\nEnv: {env_name}\nOutput: {recorded_output}",
             ));
         } else {
             text.push_str(&format!(
-                "Command is still running and occupies the shell.\nTask ID: {started}\nOutput: {output_path_text}",
+                "Command is still running and occupies the shell.\nTask ID: {started}\nOutput: {recorded_output}",
             ));
         }
         let mut result = ToolResult::text(text);
         let mut fields = structured(json!({
             "type": "started",
             "taskId": started,
-            "outputPath": output_path_text,
+            "outputPath": recorded_output,
         }));
         if let Some(env_name) = env {
             fields.insert("env".into(), env_name.into());
@@ -1982,7 +2064,7 @@ impl ShellSession {
         )
         .await
         .map_err(|error| error.to_string())?;
-        let started = match adopt_target(
+        let adopted = match adopt_target(
             &self.background,
             AdoptRequest {
                 turn_id: context.turn_id.clone(),
@@ -2001,22 +2083,22 @@ impl ShellSession {
         )
         .await
         {
-            Ok(started) => started,
+            Ok(adopted) => adopted,
             Err(refusal) => {
                 return self
                     .adopt_refusal_result(refusal, on_demand)
                     .map(|result| ran(result, command, None));
             }
         };
+        let started = adopted.task_id;
+        let recorded_output = adopted.output_path;
         let env = self.env_label();
         let mut text = match &env {
             Some(env_name) => format!(
-                "Background command started.\nTask ID: {started}\nEnv: {env_name}\nOutput: {}",
-                output_path.display()
+                "Background command started.\nTask ID: {started}\nEnv: {env_name}\nOutput: {recorded_output}"
             ),
             None => format!(
-                "Background command started.\nTask ID: {started}\nOutput: {}",
-                output_path.display()
+                "Background command started.\nTask ID: {started}\nOutput: {recorded_output}"
             ),
         };
         if let Some((_, error_path)) = &pwsh_paths {
@@ -2026,7 +2108,7 @@ impl ShellSession {
         let mut fields = structured(json!({
             "type": "started",
             "taskId": started,
-            "outputPath": output_path.to_string_lossy(),
+            "outputPath": recorded_output,
         }));
         if let Some(env_name) = env {
             fields.insert("env".into(), env_name.into());

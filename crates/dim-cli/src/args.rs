@@ -425,6 +425,68 @@ pub struct McpImport {
 }
 
 #[derive(Clone, Debug)]
+pub enum MigrationOperation {
+    Inspect,
+    Run,
+    Retry(String),
+    List,
+    Show(String),
+    Cancel(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct MigrationCommand {
+    pub operation: MigrationOperation,
+    pub source: Option<PathBuf>,
+    pub source_stopped: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportCommand {
+    pub export: PathBuf,
+    pub cwd: PathBuf,
+}
+
+const MIGRATION_USAGE: &str = "Use migration [run|inspect] [--source OLD_HOME], migration retry TASK [--source OLD_HOME], or migration list|show TASK|cancel TASK; scripts must pass --source-stopped";
+const IMPORT_USAGE: &str = "Use import openwebui EXPORT WORKSPACE";
+
+fn parse_migration(args: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> Result<Action> {
+    let operation = match args.peek() {
+        Some(value) if value.starts_with('-') => None,
+        _ => args.next(),
+    };
+    let operation = match operation.as_deref() {
+        None | Some("run") => MigrationOperation::Run,
+        Some("inspect") => MigrationOperation::Inspect,
+        Some("retry") => MigrationOperation::Retry(args.next().ok_or(MIGRATION_USAGE)?),
+        Some("list") => MigrationOperation::List,
+        Some("show") => MigrationOperation::Show(args.next().ok_or(MIGRATION_USAGE)?),
+        Some("cancel") => MigrationOperation::Cancel(args.next().ok_or(MIGRATION_USAGE)?),
+        _ => return Err(MIGRATION_USAGE.into()),
+    };
+    if matches!(&operation, MigrationOperation::Retry(id) | MigrationOperation::Show(id) | MigrationOperation::Cancel(id) if id == "--help" || id == "-h")
+    {
+        return Ok(Action::Help);
+    }
+    Ok(Action::Migration(MigrationCommand {
+        operation,
+        source: None,
+        source_stopped: false,
+    }))
+}
+
+fn parse_import(args: &mut impl Iterator<Item = String>) -> Result<Action> {
+    match args.next().as_deref() {
+        Some("--help" | "-h") => return Ok(Action::Help),
+        Some("openwebui") => (),
+        _ => return Err(IMPORT_USAGE.into()),
+    }
+    let export = args.next().ok_or(IMPORT_USAGE)?.into();
+    let cwd = args.next().ok_or(IMPORT_USAGE)?.into();
+    Ok(Action::Import(ImportCommand { export, cwd }))
+}
+
+#[derive(Clone, Debug)]
 pub enum Action {
     Chat,
     Tui,
@@ -434,8 +496,8 @@ pub enum Action {
         no_wait: bool,
     },
     Share(Vec<String>),
-    Migration(crate::migration_command::Command),
-    Import(crate::import_command::Command),
+    Migration(MigrationCommand),
+    Import(ImportCommand),
     Acp {
         agent_id: Option<String>,
         auth_setup: Option<String>,
@@ -1223,13 +1285,13 @@ impl Options {
                     }
                 }
                 "migration" if matches!(options.action, Action::Chat) => {
-                    options.action = crate::migration_command::parse(&mut args)?;
+                    options.action = parse_migration(&mut args)?;
                     if matches!(options.action, Action::Help) {
                         return Ok(options);
                     }
                 }
                 "import" if matches!(options.action, Action::Chat) => {
-                    options.action = crate::import_command::parse(&mut args)?;
+                    options.action = parse_import(&mut args)?;
                     if matches!(options.action, Action::Help) {
                         return Ok(options);
                     }

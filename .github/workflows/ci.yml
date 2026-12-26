@@ -430,11 +430,10 @@ jobs:
           set -euo pipefail
           npm ci --prefix runtime --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
           export DIM_TEST_APP_SERVER="$PWD/target/debug/dim-app-server"
-          # The TUI cases a tmux scenario replaces are ignored in the test
-          # target and run only in the local tmux suite
-          # (docs/rules/build-and-verification.md); the remaining TUI cases still run
-          # under the ordinary selection, so this step names the production
-          # and line-mode flows it keeps.
+          # The ordinary workspace selection already runs every non-ignored
+          # terminal and line-mode flow. This step runs only the named ignored
+          # `cli_flow` cases below, which need the npm runtime and a real App
+          # Server binary (docs/rules/build-and-verification.md).
           cli_threads=2
           if [[ "$RUNNER_OS" == Linux ]]; then cli_threads=4; fi
           node scripts/run-rust-test.mjs target/test-artifacts.jsonl cli_flow \

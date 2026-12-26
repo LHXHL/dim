@@ -59,6 +59,8 @@ pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 mod sessions;
 #[cfg(feature = "testing")]
 pub use sessions::SessionsTestBackend;
+#[cfg(feature = "testing")]
+pub use sessions::sessions_from_test_backend;
 pub use sessions::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionRef, SessionRequest,
@@ -342,16 +344,7 @@ impl Event for UnloadedSessionDeleted {
     const NAME: &'static str = "agent/unloaded-session-deleted";
     type Value = ();
 }
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionDeleted {
-    pub agent_id: String,
-    pub session_id: String,
-}
-impl Event for SessionDeleted {
-    const NAME: &'static str = "agent/session-deleted";
-    type Value = ();
-}
+pub use dim_agent_capabilities::SessionDeleted;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentOpError {
@@ -789,6 +782,53 @@ impl AgentDirectory {
             .collect()
     }
 
+    pub(crate) fn active_session_workspace_roots(&self) -> Vec<PathBuf> {
+        let (hosts, pending_owners) = {
+            let inner = self.inner.lock().expect("agent index");
+            let hosts: Vec<Arc<AgentHost>> = inner
+                .agents
+                .values()
+                .map(|entry| entry.host.clone())
+                .chain(inner.closing.values().cloned())
+                .collect();
+            let owners: Vec<(String, String)> = inner
+                .owners
+                .iter()
+                .map(|(session_id, owner)| (session_id.clone(), owner.cwd.clone()))
+                .collect();
+            (hosts, owners)
+        };
+        let mut seen_sessions = HashSet::new();
+        let mut roots = Vec::new();
+        for host in hosts {
+            for session in host.agent.sessions() {
+                if session.is_closing() || session.is_unloading() {
+                    continue;
+                }
+                seen_sessions.insert(session.id().to_owned());
+                let cwd = match session
+                    .session_service::<dim_agent_capabilities::environment::SessionEnvironments>()
+                {
+                    Ok(envs) => envs
+                        .get()
+                        .envs
+                        .get(dim_agent_capabilities::environment::LOCAL_TARGET)
+                        .map(|entry| entry.cwd.clone()),
+                    Err(_) => local_project_cwd(session.config()),
+                };
+                if let Some(cwd) = cwd {
+                    roots.push(PathBuf::from(cwd));
+                }
+            }
+        }
+        for (session_id, cwd) in pending_owners {
+            if !seen_sessions.contains(&session_id) {
+                roots.push(PathBuf::from(cwd));
+            }
+        }
+        roots
+    }
+
     pub(crate) fn routed_session(&self, id: &str) -> Option<dim_agent_runtime::RoutedSession> {
         let inner = self.inner.lock().expect("agent index");
         inner
@@ -979,8 +1019,10 @@ impl Plugin for AgentDirectoryPlugin {
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
         }))?;
-        ctx.provide_as::<Sessions>(Arc::new(Sessions::new(ctx.clone())))?;
-        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions::new(ctx.clone())))?;
+        ctx.provide_as::<Sessions>(Arc::new(sessions::make_sessions_service(ctx.clone())))?;
+        ctx.provide_as::<SessionPermissions>(Arc::new(sessions::make_permissions_service(
+            ctx.clone(),
+        )))?;
         Ok(())
     }
 }

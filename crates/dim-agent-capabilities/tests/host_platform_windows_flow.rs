@@ -631,7 +631,7 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
         &platform,
         "wr-git-init",
         git_exe.clone(),
-        vec!["init".into()],
+        vec!["-c".into(), "safe.directory=*".into(), "init".into()],
         &workspace,
         &workspace,
         roots.clone(),
@@ -645,7 +645,12 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
         &platform,
         "wr-git-status",
         git_exe,
-        vec!["status".into(), "--short".into()],
+        vec![
+            "-c".into(),
+            "safe.directory=*".into(),
+            "status".into(),
+            "--short".into(),
+        ],
         &workspace,
         &workspace,
         roots.clone(),
@@ -1064,6 +1069,140 @@ async fn write_restricted_preserves_dacl_inheritance_and_protected_flag_across_s
         inherited_before.inherited_count
     );
     testing::restricted_token_default_dacl_preserves_existing_aces().unwrap();
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn write_restricted_revokes_via_host_platform_and_prunes_deleted_root() {
+    let base = std::env::temp_dir().join(format!("dim-win-wr-revoke-{}", uuid::Uuid::new_v4()));
+    let home = base.join("home");
+    let workspace = base.join("workspace");
+    let granted_dir = base.join("granted-dir");
+    let granted_file_parent = base.join("granted-file-parent");
+    let deleted_dir = base.join("deleted-dir");
+    let output_dir = base.join("output");
+    for dir in [
+        &home,
+        &workspace,
+        &granted_dir,
+        &granted_file_parent,
+        &deleted_dir,
+        &output_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let granted_file = granted_file_parent.join("target.txt");
+    std::fs::write(&granted_file, "before").unwrap();
+
+    let platform = write_restricted_platform(
+        &home,
+        Switches {
+            sandbox: true,
+            network: true,
+            strict: false,
+            env: Vec::new(),
+        },
+    );
+    let grants = vec![
+        SandboxGrant {
+            path: granted_dir.to_string_lossy().into_owned(),
+            kind: GrantKind::Dir,
+            mode: GrantMode::Write,
+        },
+        SandboxGrant {
+            path: granted_file.to_string_lossy().into_owned(),
+            kind: GrantKind::File,
+            mode: GrantMode::Write,
+        },
+        SandboxGrant {
+            path: deleted_dir.to_string_lossy().into_owned(),
+            kind: GrantKind::Dir,
+            mode: GrantMode::Write,
+        },
+    ];
+    let reply = run_spawn(
+        &platform,
+        "wr-revoke-host-platform",
+        comspec_exe(),
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            "echo stamped".into(),
+        ],
+        &workspace,
+        &workspace,
+        vec![workspace.to_string_lossy().into_owned()],
+        grants,
+        &output_dir,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.exit_code, Some(0), "{reply:?}");
+
+    let store_path = home.join("sandbox").join("windows-cap-sids.json");
+    let read_roots = || -> serde_json::Map<String, serde_json::Value> {
+        let raw = std::fs::read_to_string(&store_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        parsed["roots"].as_object().unwrap().clone()
+    };
+    let canonical_key = |path: &Path| -> String {
+        std::fs::canonicalize(path)
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_ascii_lowercase()
+    };
+
+    let dir_key = canonical_key(&granted_dir);
+    let file_key = canonical_key(&granted_file);
+    let deleted_key = canonical_key(&deleted_dir);
+    let initial_roots = read_roots();
+    let dir_sid = initial_roots[&dir_key].as_str().unwrap().to_owned();
+    let file_sid = initial_roots[&file_key].as_str().unwrap().to_owned();
+    assert!(initial_roots.contains_key(&deleted_key));
+    assert!(inspect_dacl(&granted_dir, Some(&dir_sid)).has_sid);
+    assert!(inspect_dacl(&granted_file, Some(&file_sid)).has_sid);
+
+    let junction = base.join("granted-junction");
+    let mklink = std::process::Command::new(comspec_exe())
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&granted_dir)
+        .output()
+        .unwrap();
+    assert!(
+        mklink.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&mklink.stderr)
+    );
+    let junction_err = revoke_sandbox_write_root(&platform, &junction).unwrap_err();
+    assert_eq!(
+        junction_err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{junction_err:?}"
+    );
+    assert!(inspect_dacl(&granted_dir, Some(&dir_sid)).has_sid);
+    assert!(read_roots().contains_key(&dir_key));
+    let _ = std::fs::remove_dir(&junction);
+
+    assert!(revoke_sandbox_write_root(&platform, &granted_dir).unwrap());
+    assert!(!inspect_dacl(&granted_dir, Some(&dir_sid)).has_sid);
+    assert!(!read_roots().contains_key(&dir_key));
+    assert!(!revoke_sandbox_write_root(&platform, &granted_dir).unwrap());
+
+    assert!(revoke_sandbox_write_root(&platform, &granted_file).unwrap());
+    assert!(!inspect_dacl(&granted_file, Some(&file_sid)).has_sid);
+    assert!(!read_roots().contains_key(&file_key));
+
+    std::fs::remove_dir_all(&deleted_dir).unwrap();
+    assert!(!revoke_sandbox_write_root(&platform, &deleted_dir).unwrap());
+    assert!(
+        !read_roots().contains_key(&deleted_key),
+        "deleted directory entry must be pruned from windows-cap-sids.json"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

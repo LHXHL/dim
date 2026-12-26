@@ -42,6 +42,10 @@ path = "tests/fork_delete_dedup_flow.rs"
 name = "external_agent_runtime"
 path = "tests/external_agent_runtime.rs"
 
+[[test]]
+name = "dim_oauth_flow"
+path = "tests/dim_oauth_flow.rs"
+
 [dependencies]
 dim-codemode.workspace = true
 dim-agent-runtime.workspace = true
@@ -124,6 +128,7 @@ dim-agent-capabilities = { workspace = true, features = ["testing"] }
 # The flow tests serve the product profile with Modality installed, as the
 # product's installer does.
 dim-modality.workspace = true
+dim-client.workspace = true
 axum = { workspace = true, features = ["json"] }
 # The Timeline export flow copies a live store with the backup API.
 rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }

@@ -1,9 +1,12 @@
 mod accounts;
 mod archives;
+pub mod cli;
 mod engine;
+pub mod import;
 mod inventory;
 mod ledger;
 mod native;
+pub mod openwebui;
 mod providers;
 mod scheduler;
 mod settings;
@@ -206,7 +209,7 @@ impl Migration {
 
     pub async fn import_transcripts(
         self: &Arc<Self>,
-        transcripts: Vec<dim_import::ImportedSession>,
+        transcripts: Vec<import::ImportedSession>,
     ) -> Result<Vec<(String, Outcome)>> {
         let _task = {
             let _guard = self.admission.lock().unwrap();

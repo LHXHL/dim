@@ -26,6 +26,7 @@ export const flows = [
     'host_platform_windows_flow::write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty',
     'host_platform_windows_flow::write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_junctions',
     'host_platform_windows_flow::write_restricted_preserves_dacl_inheritance_and_protected_flag_across_stamp_and_revoke',
+    'host_platform_windows_flow::write_restricted_revokes_via_host_platform_and_prunes_deleted_root',
     'host_platform_windows_flow::write_restricted_refuses_network_off_and_reports_truthful_prompt_boundary',
     'host_platform_windows_flow::write_restricted_cancellation_terminates_descendant_tree_via_job_object',
     'workspace_files::atomic_mutations_preserve_native_security',
@@ -45,6 +46,7 @@ export const flows = [
     'windows_output_isolation_flow::drive_absolute_overlap_refuses_create_and_fork',
     'windows_output_isolation_flow::legacy_single_component_ids_remain_operable',
     'windows_output_isolation_flow::verbatim_overlap_refuses_create_and_fork',
+    'windows_write_grant_revocation_flow::grant_removal_revokes_windows_cap_sid_aces_respecting_shared_and_active_references',
     'worktree_removal_flow::a_non_force_removal_refuses_an_unregistered_directory',
   ]},
 ];

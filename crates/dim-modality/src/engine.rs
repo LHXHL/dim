@@ -12,6 +12,9 @@ use crate::{
 use base64::read::DecoderReader;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_capabilities::file_storage::EntryKind;
+use dim_agent_capabilities::file_storage::plugin_files::{
+    ListRequest, NameRequest, PAGE_BYTES, PluginFiles, Read as PluginRead,
+};
 use dim_agent_capabilities::host::{
     CancelledFn, ModalityConnection, ModalityConnectionHost, ModalityTarget, call_until_cancelled,
 };
@@ -20,9 +23,8 @@ use dim_agent_capabilities::host_platform::{
 };
 use dim_agent_capabilities::methods::{Progress, RpcError};
 use dim_agent_capabilities::provider_service::ProviderService;
+use dim_agent_capabilities::settings::Settings;
 use dim_agent_types::ModelId;
-use dim_app_server::plugin_files::{NameRequest, PAGE_BYTES, PluginFiles, Read as PluginRead};
-use dim_app_server::settings::Settings;
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
 use rutis::host::{CtxHost, Key};
@@ -2076,7 +2078,7 @@ impl Shared {
             .await;
         let entries = match self
             .files
-            .list(dim_app_server::plugin_files::ListRequest {
+            .list(ListRequest {
                 prefix: task::TASKS_DIR.into(),
             })
             .await
@@ -2922,7 +2924,7 @@ impl Shared {
         let work_name = task::work_name(&record.task_id);
         let listed = match self
             .files
-            .list(dim_app_server::plugin_files::ListRequest {
+            .list(ListRequest {
                 prefix: work_name.clone(),
             })
             .await

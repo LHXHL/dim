@@ -485,6 +485,24 @@ impl PostgresStorage {
             .collect())
     }
 
+    pub(in crate::storage) async fn all_write_grant_paths(&self) -> Result<Vec<PathBuf>> {
+        let rows = self
+            .client()
+            .await?
+            .query(
+                "SELECT path FROM workspace_grants WHERE mode='write'
+                 UNION
+                 SELECT path FROM session_grants WHERE mode='write'",
+                &[],
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| PathBuf::from(r.get::<_, String>(0)))
+            .collect())
+    }
+
     pub(in crate::storage) async fn set_config_field(
         &self,
         id: &str,

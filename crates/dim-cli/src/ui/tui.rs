@@ -1493,6 +1493,8 @@ struct App {
     command_boundary: CommandBoundary,
     suggestion_flip: bool,
     compaction_setting: Option<CompactionSetting>,
+    #[cfg(test)]
+    banner_version: Option<&'static str>,
     compaction_adopted: Option<crate::wire::Configuration>,
     prompt_setting: Option<PromptSetting>,
     prompt_draft: Option<(PromptField, editor::Draft)>,
@@ -2031,6 +2033,8 @@ impl App {
             command_boundary: CommandBoundary::on(remote_name),
             suggestion_flip: false,
             compaction_setting: None,
+            #[cfg(test)]
+            banner_version: None,
             compaction_adopted: None,
             prompt_setting: None,
             prompt_draft: None,
@@ -7831,6 +7835,7 @@ impl App {
                 &self.palette,
                 &self.workspace,
                 self.branch.as_deref().unwrap_or(t("Not available")),
+                &self.banner_version(),
             );
             self.record(Block::Banner);
             frame.commits.push(text);
@@ -10821,6 +10826,14 @@ impl App {
         }
     }
 
+    fn banner_version(&self) -> String {
+        #[cfg(test)]
+        if let Some(version) = self.banner_version {
+            return version.to_owned();
+        }
+        dim_agent_capabilities::build::current()
+    }
+
     fn render_source(&self, source: &Block, cols: usize) -> String {
         let width = cols.saturating_sub(2 + MARGIN).max(1);
         match source {
@@ -10829,6 +10842,7 @@ impl App {
                 &self.palette,
                 &self.workspace,
                 self.branch.as_deref().unwrap_or(t("Not available")),
+                &self.banner_version(),
             ),
             Block::ToolGroup(group) if self.fullscreen => chunk(&render_group(
                 group,
@@ -11726,14 +11740,10 @@ fn fullscreen_home(cols: usize, p: &Palette) -> Vec<String> {
     )
 }
 
-fn banner(cols: usize, p: &Palette, cwd: &str, branch: &str) -> String {
-    let version = dim_agent_capabilities::build::current();
+fn banner(cols: usize, p: &Palette, cwd: &str, branch: &str, version: &str) -> String {
     let body_width = cols.saturating_sub(2 + MARGIN).max(4) - 4;
     let greeting = [
-        tf(
-            "Welcome to DIM {version}!",
-            &[("version", version.as_str())],
-        ),
+        tf("Welcome to DIM {version}!", &[("version", version)]),
         t("Type / for commands · Ctrl+P for the palette").to_owned(),
     ];
     let header = startup_header(&greeting, body_width);
@@ -18627,15 +18637,25 @@ mod tests {
 
     impl Drawn {
         fn new(size: (u16, u16), origin: Option<u16>, synchronized: bool) -> Self {
+            Self::with_banner_version(size, origin, synchronized, None)
+        }
+
+        fn with_banner_version(
+            size: (u16, u16),
+            origin: Option<u16>,
+            synchronized: bool,
+            banner_version: Option<&'static str>,
+        ) -> Self {
             let home = tempfile::tempdir().unwrap();
             let theme = test_theme();
-            let app = App::new(
+            let mut app = App::new(
                 Box::new(Idle),
                 MarkdownRenderer::new(&theme),
                 theme.palette.clone(),
                 home.path().to_path_buf(),
                 "/work".into(),
             );
+            app.banner_version = banner_version;
             let mut screen = Screen::new(size, synchronized);
             if let Some(row) = origin {
                 screen.set_origin(row);
@@ -22385,8 +22405,11 @@ mod tests {
         hash
     }
 
+    const DIFF_GOLDEN_VERSION: &str = "0.0.0-golden";
+
     fn stream_case_hashes(case: &StreamCase) -> Vec<u64> {
-        let mut drawn = Drawn::new((case.width, 24), Some(0), true);
+        let mut drawn =
+            Drawn::with_banner_version((case.width, 24), Some(0), true, Some(DIFF_GOLDEN_VERSION));
         let mut hashes = Vec::new();
         {
             let emit = |drawn: &mut Drawn, hashes: &mut Vec<u64>| {
@@ -22593,19 +22616,19 @@ mod tests {
         ),
         (
             1,
-            "cbf29ce484222325,b8597f0315811f83,cbf29ce484222325,25cd965c4ce14dba,cbf29ce484222325,aebf92dd4a83f0e5,cbf29ce484222325,fa1f70261d92826e,0aa2ff1762940458,2bab122d5e1279d1,cbf29ce484222325,6b0598603b78089d,cbf29ce484222325,54c5f0e5a233552c,fdb07b7ca90a93f7,cbf29ce484222325",
+            "cbf29ce484222325,3ef526f49ab93249,cbf29ce484222325,4fb6000c985cca6a,cbf29ce484222325,3bfd3d468ad1abdf,cbf29ce484222325,fa1f70261d92826e,0aa2ff1762940458,2bab122d5e1279d1,cbf29ce484222325,6b0598603b78089d,cbf29ce484222325,54c5f0e5a233552c,fdb07b7ca90a93f7,cbf29ce484222325",
         ),
         (
             2,
-            "cbf29ce484222325,aff1049f3ac26eca,874de4e4462df5ba,228ff9c01cabb745,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,1d985b55d2502d6a,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,3953d193dc785c46,cbf29ce484222325,dc6c3ca1c36aae41,6989a40bb9c26154,cbf29ce484222325",
+            "cbf29ce484222325,37ee046cdefe615c,e42bbd0b5a2cd8c8,228ff9c01cabb745,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,7b655010e076f476,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,c8ac8b78fd08efcb,cbf29ce484222325,dc6c3ca1c36aae41,6989a40bb9c26154,cbf29ce484222325",
         ),
         (
             3,
-            "cbf29ce484222325,e35114bafa92d21b,2d1d748146cc1be0,84af0d128988664a,dd96e695e59d603f,cbf29ce484222325",
+            "cbf29ce484222325,3b570aaa264d32df,42942aa05b31e8c7,23141b6468b5ae98,dd96e695e59d603f,cbf29ce484222325",
         ),
         (
             4,
-            "cbf29ce484222325,1bd76a98075f4e94,0eb2ea27ed376b51,d35ff6d73c4e3939,1b1b0cbd5bca2dcf,9b8663507b560f10,3392a0ee82f07a8a,b8b8fabb81d4eba7,346f358a6be59513,464e9c9aa130c765,61a97381aad339ac,feee62545638154e,cbf29ce484222325",
+            "cbf29ce484222325,2d02099eca1f7dec,9eefa51baa309d89,26655e4952912d45,67d2804b4d1313c9,483bbf0f5cd26032,94c4f683696e723e,8ce21535bbd257bd,fe691e3a25e14c1b,e29b736c5e3e980f,61a97381aad339ac,feee62545638154e,cbf29ce484222325",
         ),
         (
             5,
@@ -22613,39 +22636,39 @@ mod tests {
         ),
         (
             6,
-            "cbf29ce484222325,301bc7399206bf56,13b73f1f1278a2fc,cf2f4bd75b78ad58,86f8629fb92cd42c,e67bba459978c57e,7966d38a2708bc5e,138488b9c4f3e832,28409c07f6511987,c986aa05c92fbfd8,5f90568a4fabcbac,4e7c60eadc70a16b,4bbfdd6201bd73c8,9a406c5157cd6b21,cbf29ce484222325",
+            "cbf29ce484222325,fd39b83d13d27830,297add020e2246d4,8e379c49eec46a0c,7be6ca09e1286c2a,4375d3011899a800,c147f397c82184b0,0e181318229817f4,58413f220de49909,b72fb669fb34e892,a65ebf90159b58bc,29e15465ef31a2c5,7d34211787bd171f,391efbbfb9f05fa8,cbf29ce484222325",
         ),
         (
             7,
-            "cbf29ce484222325,2625ebdf64c7f81a,28d7ca5603fc5d9a,3717eb88297ce933,815274f07febecbb,8fe5b24fda2f1a67,6e09b2cebfec3902,76c09c77bdf21854,0c68d5711e1ac93f,cdfe5e6efc4f8ef5,de3f9df709b878f3,8c10bd7a9ada524c,509fb4e66e8417ec,1743b4865589665d,8bf22cdfaf45a86e,6a499eae3a969115,6e969cccd221998e,8238fcf36a085e1d,cbf29ce484222325",
+            "cbf29ce484222325,09f2d425a806aa68,9b9a44b491d57fb2,5ef8d8809406062f,e44f5b07bff56e77,d4256b43bc78aceb,7dc0309668952528,6b1dfac8f7e65a68,6167fd813592d0ef,4e312f6a6fb80f05,76940f57041d7699,33b11ee406f6ed23,56c9f4c4509b7506,6a44e940af63f963,7e86228e95774704,1df4bf8b552b11e7,1dd268b9e3452652,96f721f46636c1e5,cbf29ce484222325",
         ),
         (
             8,
-            "cbf29ce484222325,73691f0d41e86d28,cbf29ce484222325,7441b31de236310e,cbf29ce484222325,e510fa168adbe884,cbf29ce484222325",
+            "cbf29ce484222325,e30267f3fc27f028,cbf29ce484222325,8c1cdfd01a0c20d0,cbf29ce484222325,e510fa168adbe884,cbf29ce484222325",
         ),
         (
             9,
-            "cbf29ce484222325,208ddc85f0e63506,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,070e111f5ca67dcd,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,69578886b8f23681,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,be5fa90ae47f1c2a,cbf29ce484222325",
+            "cbf29ce484222325,94770b24101ac512,65801950503609e9,527bb8c4901518bb,172aeb453676f037,6fdfa2727ba0df90,9f2764caa09e5e95,43338b0a93bf037f,188d9978eaa17ad1,ee290926de160f21,db31d15c4eea73b0,d7f09d1b6596a2fb,fd7095e785e78df5,386ed0e0ef140a27,57bdfb8960c9ccaf,cbf29ce484222325",
         ),
         (
             10,
-            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,63c86a62d9323fbf,cbf29ce484222325,f86fe9292a797a3b,cbf29ce484222325,45988b98c95686ec,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,caa5809629d2ee8c,cbf29ce484222325,cbf29ce484222325",
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,34c8e255e3e904f3,cbf29ce484222325,a18ed80f427ccc16,cbf29ce484222325,c1d4b222f580816a,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,60fecc1e69db9399,cbf29ce484222325,cbf29ce484222325",
         ),
         (
             11,
-            "cbf29ce484222325,0e35dfdbd660f945,eefd602fabe3d3f0,eb070af2a72c0bbc,e5f159f2f22f5fd9,3b10b55ca48c1add,cbf29ce484222325",
+            "cbf29ce484222325,63472efb86c59f91,aaabd21bce06089f,25c3a9ee2f86e272,28c5dcc4db24754e,6a73d469e2822a2f,cbf29ce484222325",
         ),
         (
             12,
-            "cbf29ce484222325,032819e6cdc309fb,ce50b2d837a31996,a4372f212b343d1b,77fd9501fd17407b,90d3649592f1daef,0d6dc56a2e517969,cbf29ce484222325,999945b14c2b720b,cbf29ce484222325",
+            "cbf29ce484222325,da60767e2433802f,a4a7b07978ed9def,626f869deecd5b87,f2422c3d08143c91,90d3649592f1daef,0d6dc56a2e517969,cbf29ce484222325,d2b9209832f51387,cbf29ce484222325",
         ),
         (
             13,
-            "cbf29ce484222325,37473ddb28e453ac,633a4c547b94c70c,9fc2d3709c9ffe44,5bbab076e50b3857,8b92906ce071b1f0,f921188193c8b3fe,25e0816515d02dfb,ff0c03ea0f552df4,db2687da45a7753a,643baab57575604b,b1ced510f03cfcab,818d2d28ca9f2520,b85767eafeb58295,ae59d0e47864a4f0,d4c90d63be1de9c9,430f3112c665943d,cbf29ce484222325",
+            "cbf29ce484222325,ac3bead5245bf992,3df430ae68a28830,9293f6d85116adcc,4cc8147a0752c4a7,2831762b76f054f4,2ff92e7d9fda1308,6f3c2f6a3ee36a41,78c007e8d27e8510,d2f187b641ef8bf2,a9e35660dc560cdf,3cffe2e8a760372b,104b1b5323211f54,057c132b0f51ade9,3e2211eea2828bb0,3d2ea5e1e9f7080f,5473b8dd09cb5f5d,cbf29ce484222325",
         ),
         (
             14,
-            "cbf29ce484222325,5c996938102d08d1,cbf29ce484222325,5579909440853de8,913e3ead91b70198,7cb2d1b3d978250d,cbf29ce484222325,019e3ecdd56d7539,cbf29ce484222325",
+            "cbf29ce484222325,8306ea9c71d40c0d,cbf29ce484222325,75fbdeba6670e918,751773dfec170d16,c633b58bc335d12f,cbf29ce484222325,019e3ecdd56d7539,cbf29ce484222325",
         ),
         (
             15,
@@ -22657,11 +22680,11 @@ mod tests {
         ),
         (
             17,
-            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,782f2bfb537919ef,9698978557d76539,8f41c2135bcee28d,910a6fdbe74ee92a,b1ce6398809e6e53,8025d94b897e70a0,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,32ad70f9a2643c07,cbf29ce484222325,cbf29ce484222325",
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,1d68ef1523f0fc17,25b458c7fbb78d4d,6d1139c23271d195,c2414e452f6611f8,89080b6da9bce529,8025d94b897e70a0,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,32ad70f9a2643c07,cbf29ce484222325,cbf29ce484222325",
         ),
         (
             18,
-            "cbf29ce484222325,b172b817ba286925,34c15f5a3eecf8b2,cc73072c0d6308e6,56b0b60e5445afdd,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,9bf9c50e8ca5bbe6,cbf29ce484222325,228ff9c01cabb745,cbf29ce484222325",
+            "cbf29ce484222325,966786396292fd57,f44122c33d7b11a6,d77a95d2240cc120,56b0b60e5445afdd,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,9bf9c50e8ca5bbe6,cbf29ce484222325,228ff9c01cabb745,cbf29ce484222325",
         ),
         (
             19,
@@ -22669,7 +22692,7 @@ mod tests {
         ),
         (
             20,
-            "cbf29ce484222325,335aab826e8c7b2d,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,86ab4517d512a496,cbf29ce484222325",
+            "cbf29ce484222325,73f3a8d54f751cdf,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,4ac59c4c60de7250,cbf29ce484222325",
         ),
     ];
 
@@ -25581,7 +25604,13 @@ mod tests {
             session_id: None,
         };
         for cols in [120, 31, 30, 29, 24, 15] {
-            let welcome = banner(cols, &theme.palette, "/work", "main");
+            let welcome = banner(
+                cols,
+                &theme.palette,
+                "/work",
+                "main",
+                &dim_agent_capabilities::build::current(),
+            );
             let web = web_panel(cols, &theme.palette, &opened);
             for panel in [&welcome, &web] {
                 for row in panel.lines() {

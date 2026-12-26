@@ -103,7 +103,6 @@ pub(crate) fn capability_sids_for_roots(
     Ok(out)
 }
 
-#[cfg(any(test, feature = "testing"))]
 pub(crate) fn lookup_sid_for_root(product_home: &Path, root: &Path) -> io::Result<Option<String>> {
     let _guard = STORE_LOCK
         .lock()
@@ -112,7 +111,6 @@ pub(crate) fn lookup_sid_for_root(product_home: &Path, root: &Path) -> io::Resul
     Ok(store.roots.get(&normalize_path_key(root)).cloned())
 }
 
-#[cfg(any(test, feature = "testing"))]
 pub(crate) fn remove_sid_for_root(product_home: &Path, root: &Path) -> io::Result<Option<String>> {
     let _guard = STORE_LOCK
         .lock()

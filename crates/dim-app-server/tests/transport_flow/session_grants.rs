@@ -1745,3 +1745,392 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_write_grants_invokes_sandbox_cleanup_only_when_last_reference_is_removed() {
+    use dim_agent_capabilities::{
+        host_platform::{HostPlatform, testing::take_revoked_write_roots},
+        model_provider::ModelProviderPlugin,
+        workspace_tools::WorkspaceToolsConfig,
+    };
+    use dim_agent_runtime::SessionConfig;
+    use dim_agent_types::{PermissionPolicy, PermissionPreset};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let root = std::path::PathBuf::from("/var/tmp").join(format!(
+        "wg-revoke-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let root = root.canonicalize().unwrap();
+    let product_home = root.join("dimcode");
+    let native = product_home.join("rust");
+    let work_a = root.join("work-a");
+    let work_b = root.join("work-b");
+    let single_dir = root.join("single-dir");
+    let read_only_dir = root.join("read-only-dir");
+    let shared_ws_dir = root.join("shared-ws-dir");
+    let shared_cross_dir = root.join("shared-cross-dir");
+    let shared_sessions_dir = root.join("shared-sessions-dir");
+    let deleted_dir = root.join("deleted-dir");
+    let deleted_session_dir = root.join("deleted-session-dir");
+    for dir in [
+        &product_home,
+        &work_a,
+        &work_b,
+        &single_dir,
+        &read_only_dir,
+        &shared_ws_dir,
+        &shared_cross_dir,
+        &shared_sessions_dir,
+        &deleted_dir,
+        &deleted_session_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: native.join("outputs"),
+        },
+        dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::session_grants::install(&mut builder);
+    dim_agent_capabilities::file_access::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(product_home),
+            target_home: Some(native.clone()),
+            unix_path: Some(native.join("daemon.sock")),
+            websocket_address: Some(([127, 0, 0, 1], 0).into()),
+            session_defaults: SessionConfig {
+                tools: Some(vec!["read".into(), "write".into()]),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let platform = server.service::<HostPlatform>().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let caps = dim_agent_types::CatalogCapabilities::with_limits(32000, 2048);
+    let entry =
+        json!({"modelId":"alpha","displayName":"alpha","status":"active","capabilities":caps});
+    assert_ok(&client.rpc("provider.create",json!({"providerId":"018ec73f-0000-7000-8000-000000000001","displayName":"Fixture","connection":{"driverKind":"openai-compatible","baseUrl":"https://model.example/v1","auth":{"type":"bearer"},"credential":{"action":"set","value":"fixture-access"}},"models":[entry],"enabled":true})).await);
+    assert_ok(
+        &client
+            .rpc(
+                "provider.select",
+                json!({"providerId":"018ec73f-0000-7000-8000-000000000001","modelId":"alpha"}),
+            )
+            .await,
+    );
+
+    let created_a = client.rpc("session.create", json!({"cwd": work_a})).await;
+    assert_ok(&created_a);
+    let sid_a = created_a["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created_b = client.rpc("session.create", json!({"cwd": work_b})).await;
+    assert_ok(&created_b);
+    let sid_b = created_b["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert!(take_revoked_write_roots(&platform).is_empty());
+
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work_a, "path": single_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work_a, "path": single_dir}),
+            )
+            .await,
+    );
+    assert_eq!(
+        take_revoked_write_roots(&platform),
+        vec![single_dir.clone()]
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work_a, "path": single_dir}),
+            )
+            .await,
+    );
+    assert!(take_revoked_write_roots(&platform).is_empty());
+
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work_a, "path": read_only_dir, "kind": "dir", "mode": "read"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work_a, "path": read_only_dir}),
+            )
+            .await,
+    );
+    assert!(take_revoked_write_roots(&platform).is_empty());
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_a, "path": read_only_dir, "kind": "dir", "mode": "read"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.remove",
+                json!({"sessionId": sid_a, "path": read_only_dir}),
+            )
+            .await,
+    );
+    assert!(take_revoked_write_roots(&platform).is_empty());
+
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work_a, "path": shared_ws_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work_b, "path": shared_ws_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work_a, "path": shared_ws_dir}),
+            )
+            .await,
+    );
+    assert!(
+        take_revoked_write_roots(&platform).is_empty(),
+        "another workspace still holds a write grant for shared_ws_dir"
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work_b, "path": shared_ws_dir}),
+            )
+            .await,
+    );
+    assert_eq!(
+        take_revoked_write_roots(&platform),
+        vec![shared_ws_dir.clone()]
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work_a, "path": shared_cross_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_b, "path": shared_cross_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work_a, "path": shared_cross_dir}),
+            )
+            .await,
+    );
+    assert!(
+        take_revoked_write_roots(&platform).is_empty(),
+        "session sid_b still holds a write grant for shared_cross_dir"
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.remove",
+                json!({"sessionId": sid_b, "path": shared_cross_dir}),
+            )
+            .await,
+    );
+    assert_eq!(
+        take_revoked_write_roots(&platform),
+        vec![shared_cross_dir.clone()]
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_a, "path": shared_sessions_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_b, "path": shared_sessions_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.remove",
+                json!({"sessionId": sid_a, "path": shared_sessions_dir}),
+            )
+            .await,
+    );
+    assert!(
+        take_revoked_write_roots(&platform).is_empty(),
+        "session sid_b still holds a write grant for shared_sessions_dir"
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.remove",
+                json!({"sessionId": sid_b, "path": shared_sessions_dir}),
+            )
+            .await,
+    );
+    assert_eq!(
+        take_revoked_write_roots(&platform),
+        vec![shared_sessions_dir.clone()]
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work_a, "path": work_b, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work_a, "path": work_b}),
+            )
+            .await,
+    );
+    assert!(
+        take_revoked_write_roots(&platform).is_empty(),
+        "active session sid_b still uses work_b as its workspace root"
+    );
+    server.close_session(&sid_b).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work_a, "path": work_b, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work_a, "path": work_b}),
+            )
+            .await,
+    );
+    assert_eq!(take_revoked_write_roots(&platform), vec![work_b.clone()]);
+
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work_a, "path": deleted_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    std::fs::remove_dir_all(&deleted_dir).unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work_a, "path": deleted_dir}),
+            )
+            .await,
+    );
+    assert_eq!(
+        take_revoked_write_roots(&platform),
+        vec![deleted_dir.clone()]
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_a, "path": deleted_session_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    std::fs::remove_dir_all(&deleted_session_dir).unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.remove",
+                json!({"sessionId": sid_a, "path": deleted_session_dir}),
+            )
+            .await,
+    );
+    assert_eq!(
+        take_revoked_write_roots(&platform),
+        vec![deleted_session_dir.clone()]
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

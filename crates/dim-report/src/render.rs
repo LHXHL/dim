@@ -4,7 +4,7 @@ use dim_agent_capabilities::{
     build,
     methods::{RpcError, reply},
 };
-use dim_app_server::protocol::PROTOCOL_VERSION;
+use dim_agent_types::PROTOCOL_VERSION;
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::{Value, json};

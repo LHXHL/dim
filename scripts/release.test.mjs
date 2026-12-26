@@ -1213,7 +1213,7 @@ test('stages the Web workspace as one native archive and npm package with its pr
   const manifest=JSON.parse(readFileSync(path.join(output,'release-manifest.json')));
   assert.equal(manifest.platform,'web');
   assert.equal(manifest.version,version);
-  const protocol=Number(readFileSync(path.join(root,'crates/dim-app-server/src/protocol.rs'),'utf8').match(/PROTOCOL_VERSION: u32 = (\d+)/)[1]);
+  const protocol=Number(readFileSync(path.join(root,'crates/dim-agent-types/src/lib.rs'),'utf8').match(/PROTOCOL_VERSION: u32 = (\d+)/)[1]);
   assert.equal(manifest.protocolVersion,protocol);
   assert.deepEqual(Object.keys(manifest.files).sort(),['LICENSE','NOTICE','web/THIRD-PARTY-NOTICES.txt','web/assets/app-1.js','web/dimcode-web.json','web/index.html']);
   assert.deepEqual(manifest.npmPackages.map(({name,file})=>[name,file]),[['dimcode-web',`dimcode-web-${version}.tgz`]]);
@@ -1238,27 +1238,218 @@ test('stages the Web workspace as one native archive and npm package with its pr
 });
 
 describe('native package staging',()=>{
-  test('the release workflow passes an endpoint only for Linux builds that include it', {skip:process.platform==='win32'}, (t)=>{
+  test('the release workflow passes an endpoint only for Linux builds whose source includes and built it', {skip:process.platform==='win32'}, (t)=>{
     const workflow=readFileSync(path.join(root,'.github/workflows/release.yml'),'utf8');
-    const step=/^      - name: Stage and pack release payload\n(?:^ {8}.*\n)*?^        run: \|\n((?:^ {10}.*\n)+)/m.exec(workflow);
-    assert.ok(step,'the release workflow runs the packaging step');
+    const buildStep=/^      - name: Build native payload for target architecture\n((?:^ {8}.*\n)*?)^        run: \|\n((?:^ {10}.*\n)+)/m.exec(workflow);
+    assert.ok(buildStep,'the release workflow runs the native build step');
+    assert.match(buildStep[1],/^ {8}id: build-native$/m,'the build step exposes an id for step outputs');
+    const packStep=/^      - name: Stage and pack release payload\n((?:^ {8}.*\n)*?)^        run: \|\n((?:^ {10}.*\n)+)/m.exec(workflow);
+    assert.ok(packStep,'the release workflow runs the packaging step');
+    assert.match(packStep[1],/^ {10}DIM_ENDPOINT_BIN: \$\{\{ steps\.build-native\.outputs\.endpoint_bin \}\}$/m,
+      'the packaging step receives the endpoint path from the build step output');
+
+    const buildScript=buildStep[2].replace(/^ {10}/gm,'');
+    const packScript=packStep[2].replace(/^ {10}/gm,'');
     const record='node() { if [[ "$1" == scripts/pack-release.mjs ]]; then shift; printf "%s\\0" "$@"; fi; }\n';
-    const native=fixture(t);
-    const endpoint=path.join(native,'dim-endpoint');
-    const checkPack=(runner,platform,...extra)=>{
-      const result=spawnSync('/bin/bash',['--noprofile','--norc','-c',record+step[1]],{
-        cwd:root,encoding:'utf8',
-        env:{RUNNER_OS:runner,DIM_BUILD_PLATFORM:platform,DIM_NATIVE_DIR:native,DIM_BIN_DIR:native,RELEASE_VERSION:version,SOURCE_SHA:commit},
+
+    const temporary=fixture(t);
+    const checkoutWithEndpoint=path.join(temporary,'checkout-with-endpoint');
+    const checkoutWithoutEndpoint=path.join(temporary,'checkout-without-endpoint');
+    mkdirSync(path.join(checkoutWithEndpoint,'crates/dim-endpoint'),{recursive:true});
+    writeFileSync(path.join(checkoutWithEndpoint,'crates/dim-endpoint/Cargo.toml'),'[package]\nname = "dim-endpoint"\n');
+    mkdirSync(checkoutWithoutEndpoint,{recursive:true});
+
+    const warmNative=path.join(temporary,'warm-native');
+    mkdirSync(warmNative,{recursive:true});
+    const staleEndpoint=path.join(warmNative,'dim-endpoint');
+    writeFileSync(staleEndpoint,'stale endpoint binary');
+
+    const runPack=({cwd,runner,platform,nativeDir,endpointBin=''})=>spawnSync('/bin/bash',['--noprofile','--norc','-c',record+packScript],{
+      cwd,encoding:'utf8',
+      env:{
+        RUNNER_OS:runner,
+        DIM_BUILD_PLATFORM:platform,
+        DIM_NATIVE_DIR:nativeDir,
+        DIM_BIN_DIR:nativeDir,
+        DIM_ENDPOINT_BIN:endpointBin,
+        RELEASE_VERSION:version,
+        SOURCE_SHA:commit,
+      },
+    });
+
+    for(const platform of ['linux-x64','linux-arm64']) {
+      const older=runPack({cwd:checkoutWithoutEndpoint,runner:'Linux',platform,nativeDir:warmNative,endpointBin:''});
+      assert.equal(older.status,0,older.stderr);
+      assert.deepEqual(older.stdout.split('\0'),['staging/'+platform,'release/'+platform,'']);
+
+      const built=runPack({cwd:checkoutWithEndpoint,runner:'Linux',platform,nativeDir:warmNative,endpointBin:staleEndpoint});
+      assert.equal(built.status,0,built.stderr);
+      assert.deepEqual(built.stdout.split('\0'),['staging/'+platform,'release/'+platform,'--endpoint',staleEndpoint,'']);
+
+      const unbuilt=runPack({cwd:checkoutWithEndpoint,runner:'Linux',platform,nativeDir:warmNative,endpointBin:''});
+      assert.notEqual(unbuilt.status,0,'eligible Linux checkout must fail when build output is empty');
+      assert.match(unbuilt.stderr,/Missing built dim-endpoint binary/);
+
+      const missing=runPack({cwd:checkoutWithEndpoint,runner:'Linux',platform,nativeDir:warmNative,endpointBin:path.join(temporary,'missing-endpoint')});
+      assert.notEqual(missing.status,0,'eligible Linux checkout must fail when endpoint binary is missing');
+      assert.match(missing.stderr,/Missing built dim-endpoint binary/);
+    }
+
+    for(const platform of ['darwin-x64','darwin-arm64']) {
+      const mac=runPack({cwd:checkoutWithEndpoint,runner:'macOS',platform,nativeDir:warmNative,endpointBin:''});
+      assert.equal(mac.status,0,mac.stderr);
+      assert.deepEqual(mac.stdout.split('\0'),['staging/'+platform,'release/'+platform,'']);
+    }
+
+    const runnerRoot=path.join(temporary,'runner');
+    const workspace=path.join(runnerRoot,'work');
+    const stubBin=path.join(temporary,'stub-bin');
+    const stubSysroot=path.join(temporary,'stub-sysroot');
+    const cargoHome=path.join(temporary,'cargo-home');
+    mkdirSync(workspace,{recursive:true});
+    mkdirSync(stubBin,{recursive:true});
+    mkdirSync(stubSysroot,{recursive:true});
+    mkdirSync(cargoHome,{recursive:true});
+
+    writeFileSync(path.join(stubBin,'rustup'),'#!/bin/bash\nexit 0\n',{mode:0o755});
+    writeFileSync(path.join(stubBin,'rustc'),`#!/bin/bash\nprintf '%s\\n' "${stubSysroot}"\n`,{mode:0o755});
+    writeFileSync(path.join(stubBin,'sha256sum'),[
+      '#!/usr/bin/env node',
+      "import { createHash } from 'node:crypto';",
+      "import { readFileSync } from 'node:fs';",
+      'const file = process.argv[2];',
+      "const hash = createHash('sha256').update(readFileSync(file)).digest('hex');",
+      'process.stdout.write(`${hash}  ${file}\\n`);',
+      '',
+    ].join('\n'),{mode:0o755});
+    writeFileSync(path.join(stubBin,'cargo'),[
+      '#!/bin/bash',
+      'set -euo pipefail',
+      'target=""',
+      'pkgs=()',
+      'while [[ $# -gt 0 ]]; do',
+      '  case "$1" in',
+      '    --target) target="$2"; shift 2 ;;',
+      '    -p) pkgs+=("$2"); shift 2 ;;',
+      '    *) shift ;;',
+      '  esac',
+      'done',
+      'out="$CARGO_TARGET_DIR/$target/release"',
+      'mkdir -p "$out"',
+      'for pkg in "${pkgs[@]}"; do',
+      '  printf "#!/bin/bash\\necho %s 0.1.0\\n" "$pkg" > "$out/$pkg"',
+      '  chmod +x "$out/$pkg"',
+      'done',
+      '',
+    ].join('\n'),{mode:0o755});
+    writeFileSync(path.join(stubBin,'docker'),[
+      '#!/usr/bin/env node',
+      "import { spawnSync } from 'node:child_process';",
+      'const args = process.argv.slice(2);',
+      'const env = { ...process.env };',
+      'let targetHostDir;',
+      'let innerScript;',
+      'for (let i = 0; i < args.length; i += 1) {',
+      "  if (args[i] === '--mount') {",
+      '    const spec = args[++i];',
+      "    const match = /^type=bind,src=(.+),dst=\\/target$/.exec(spec);",
+      '    if (match) targetHostDir = match[1];',
+      "  } else if (args[i] === '--env') {",
+      '    const entry = args[++i];',
+      "    const eq = entry.indexOf('=');",
+      '    if (eq !== -1) env[entry.slice(0, eq)] = entry.slice(eq + 1);',
+      "  } else if (args[i] === '-ec') {",
+      '    innerScript = args[++i];',
+      '  }',
+      '}',
+      'if (targetHostDir) {',
+      "  if (env.CARGO_TARGET_DIR === '/target') env.CARGO_TARGET_DIR = targetHostDir;",
+      "  for (const key of ['BIN_DIR', 'NATIVE_DIR']) {",
+      "    if (env[key]?.startsWith('/target/')) env[key] = targetHostDir + env[key].slice('/target'.length);",
+      '  }',
+      '}',
+      "const res = spawnSync('/bin/bash', ['--noprofile', '--norc', '-ec', innerScript], { stdio: 'inherit', env });",
+      'process.exit(res.status ?? 1);',
+      '',
+    ].join('\n'),{mode:0o755});
+
+    const parseKeyValues=(file)=>Object.fromEntries(
+      readFileSync(file,'utf8').trim().split('\n').filter(Boolean).map((line)=>{
+        const eq=line.indexOf('=');
+        return [line.slice(0,eq),line.slice(eq+1)];
+      }),
+    );
+
+    const runBuildAndPack=(label,{includeEndpoint,requestedTag})=>{
+      rmSync(workspace,{recursive:true,force:true});
+      mkdirSync(workspace,{recursive:true});
+      writeFileSync(path.join(workspace,'rust-toolchain.toml'),'[toolchain]\nchannel = "1.88.0"\n');
+      if(includeEndpoint) {
+        mkdirSync(path.join(workspace,'crates/dim-endpoint'),{recursive:true});
+        writeFileSync(path.join(workspace,'crates/dim-endpoint/Cargo.toml'),'[package]\nname = "dim-endpoint"\n');
+      }
+      const envFile=path.join(temporary,`github-env-${label}`);
+      const outputFile=path.join(temporary,`github-output-${label}`);
+      writeFileSync(envFile,'');
+      writeFileSync(outputFile,'');
+
+      const buildResult=spawnSync('/bin/bash',['--noprofile','--norc','-c',buildScript],{
+        cwd:workspace,encoding:'utf8',
+        env:{
+          ...process.env,
+          PATH:`${stubBin}:${process.env.PATH}`,
+          RUNNER_OS:'Linux',
+          GITHUB_WORKSPACE:workspace,
+          GITHUB_ENV:envFile,
+          GITHUB_OUTPUT:outputFile,
+          CARGO_HOME:cargoHome,
+          BUILD_ENVIRONMENT:'release',
+          RELEASE_CHANNEL:'alpha',
+          DIM_BUILD_PLATFORM:'linux-x64',
+          DIM_BUILD_TARGET:'x86_64-unknown-linux-gnu',
+          CARGO_INCREMENTAL:'0',
+          CARGO_BUILD_JOBS:'4',
+          CARGO_PROFILE_RELEASE_LTO:'off',
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS:'16',
+          LINUX_IMAGE:'stub-image',
+          REQUESTED_TAG:requestedTag,
+          DIM_BUILD_ID:'test-build-id',
+          DIM_OAUTH_CLIENT_ID_CN:'test-cn',
+          DIM_OAUTH_CLIENT_ID_GLOBAL:'test-global',
+          DIM_REMOTE_ACCESS_PROFILES:'',
+        },
       });
-      assert.equal(result.status,0,result.stderr);
-      assert.deepEqual(result.stdout.split('\0'),['staging/'+platform,'release/'+platform,...extra,'']);
+      assert.equal(buildResult.status,0,buildResult.stderr);
+      const exportedEnv=parseKeyValues(envFile);
+      const outputs=parseKeyValues(outputFile);
+
+      const packResult=runPack({
+        cwd:workspace,
+        runner:'Linux',
+        platform:'linux-x64',
+        nativeDir:exportedEnv.DIM_NATIVE_DIR,
+        endpointBin:outputs.endpoint_bin??'',
+      });
+      assert.equal(packResult.status,0,packResult.stderr);
+      return {exportedEnv,outputs,packArgs:packResult.stdout.split('\0')};
     };
 
-    checkPack('macOS','darwin-x64');
-    checkPack('Linux','linux-x64');
-    writeFileSync(endpoint,'');
-    checkPack('macOS','darwin-arm64');
-    checkPack('Linux','linux-arm64','--endpoint',endpoint);
+    const cachedDep=path.join(runnerRoot,'.dim-release-release-target/x86_64-unknown-linux-gnu/release/deps/libcached.rlib');
+    const alpha41=runBuildAndPack('alpha41',{includeEndpoint:true,requestedTag:'v0.1.0-alpha.41'});
+    const builtEndpoint=`${alpha41.exportedEnv.DIM_NATIVE_DIR}/dim-endpoint`;
+    assert.equal(alpha41.outputs.endpoint_bin,builtEndpoint);
+    assert.equal(path.resolve(builtEndpoint),path.join(runnerRoot,'.dim-release-release-target/x86_64-unknown-linux-gnu/release/dim-endpoint'));
+    assert.equal(existsSync(builtEndpoint),true);
+    assert.deepEqual(alpha41.packArgs,['staging/linux-x64','release/linux-x64','--endpoint',builtEndpoint,'']);
+
+    mkdirSync(path.dirname(cachedDep),{recursive:true});
+    writeFileSync(cachedDep,'compiled dependency artifact');
+
+    const alpha36=runBuildAndPack('alpha36',{includeEndpoint:false,requestedTag:'v0.1.0-alpha.36'});
+    assert.equal(existsSync(cachedDep),true,'compiled dependency cache must survive rebuilding an older tag');
+    assert.equal(existsSync(builtEndpoint),true,'the warm target cache still contains the prior dim-endpoint binary');
+    assert.equal(alpha36.outputs.endpoint_bin,'');
+    assert.deepEqual(alpha36.packArgs,['staging/linux-x64','release/linux-x64','']);
   });
 
   /** An extended attribute is what makes macOS tar add the AppleDouble entry the account package must exclude. */
@@ -1633,4 +1824,32 @@ test('draft release step recovers older alpha checkouts without release-notes.mj
   });
   assert.notEqual(betaMissingNotes.result.status, 0);
   assert.match(betaMissingNotes.result.stderr, /Beta draft release notes must include the install and migration preamble/);
+});
+
+test('release and npm-publish workflows avoid cross-region transfers and keep build caches wired', () => {
+  const releaseWorkflow = readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
+  const npmWorkflow = readFileSync(path.join(root, '.github/workflows/npm-publish.yml'), 'utf8');
+
+  const jobRunners = (workflow) => {
+    const routes = new Map();
+    for (const [, job, body] of workflow.matchAll(/^  ([\w-]+):\n((?:    .*\n)+)/gm)) {
+      routes.set(job, /^    runs-on: (.+)$/m.exec(body)?.[1]);
+    }
+    return routes;
+  };
+
+  const releaseRoutes = jobRunners(releaseWorkflow);
+  assert.equal(releaseRoutes.get('preflight'), 'ubuntu-latest');
+  assert.equal(releaseRoutes.get('assemble'), 'ubuntu-latest');
+  assert.equal(releaseRoutes.get('draft'), 'ubuntu-latest');
+  assert.match(releaseWorkflow, /CARGO_BUILD_JOBS: '4'/);
+  assert.match(releaseWorkflow, /Swatinem\/rust-cache@[a-f0-9]{40}/);
+  assert.match(releaseWorkflow, /--mount "type=bind,src=\$cargo_home,dst=\/cargo"/);
+  assert.match(releaseWorkflow, /scripts\/ci-windows-target\.ps1/);
+  assert.match(releaseWorkflow, /runner\.environment == 'self-hosted'[\s\S]*?cache: false/);
+
+  const npmRoutes = jobRunners(npmWorkflow);
+  assert.equal(npmRoutes.get('verify'), 'ubuntu-latest');
+  assert.equal(npmRoutes.get('publish'), 'ubuntu-latest');
+  assert.equal(npmRoutes.get('acceptance'), '[self-hosted, Linux, X64]');
 });

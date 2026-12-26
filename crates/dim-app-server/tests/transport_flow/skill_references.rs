@@ -3,7 +3,7 @@ use dim_agent_capabilities::adapters::EchoModel;
 use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
-    skill_settings::{SkillSettings, SkillSettingsHost},
+    skill_settings::SkillSettings,
     skills::{self, MemorySkillSettings, SkillsCatalog, SkillsManagement},
 };
 use dim_agent_runtime::PartRegistry;
@@ -38,7 +38,7 @@ impl DynPlugin for CatalogHost {
             let catalog = skills::SkillsCatalogPlugin::mount(
                 ctx,
                 self.platform.clone(),
-                Arc::new(SkillSettingsHost(self.settings.clone())),
+                self.settings.clone(),
                 None,
             )
             .await?;

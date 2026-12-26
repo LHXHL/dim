@@ -36,7 +36,7 @@ assert.equal(path.basename(nativeArchive), `dimcode-${platform}-${version}.tar.g
 assert.equal(path.basename(webArchive), `dimcode-web-${version}.tar.gz`, 'Web archive name mismatch');
 
 const repo = path.resolve(import.meta.dirname, '..');
-const protocol = readFileSync(path.join(repo, 'crates/dim-app-server/src/protocol.rs'), 'utf8')
+const protocol = readFileSync(path.join(repo, 'crates/dim-agent-types/src/lib.rs'), 'utf8')
   .match(/pub const PROTOCOL_VERSION: u32 = (\d+);/);
 assert(protocol, 'Cannot read the App Server protocol version');
 const protocolVersion = Number(protocol[1]);

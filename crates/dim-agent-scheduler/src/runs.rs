@@ -1,6 +1,8 @@
 use crate::document::{canonical_instant, format_instant};
+use dim_agent_capabilities::file_storage::plugin_files::{
+    PluginFileError, PluginFiles, WithLock, WithLockChange,
+};
 use dim_agent_types::PermissionPolicy;
-use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;

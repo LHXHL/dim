@@ -16,8 +16,7 @@ use dim_agent_capabilities::{
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
     permission::{PermissionRules, ReadCommandRules},
-    skill_settings::SkillSettingsHost,
-    skills::{MemorySkillSettings, SkillsCatalogPlugin},
+    skills::SkillsCatalogPlugin,
     tool_registry::{ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet},
     workspace_tools::WorkspaceToolsConfig,
 };
@@ -975,9 +974,6 @@ impl Env {
         }
         let agent = MinimalHost::start_with(&builder, |root, _| {
             root.provide_as::<HostPlatform>(Arc::new(platform))?;
-            root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
-                MemorySkillSettings::default(),
-            ))))?;
             Ok(())
         })
         .await

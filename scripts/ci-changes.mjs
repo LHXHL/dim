@@ -27,9 +27,9 @@ const windowsNative=[
   /^crates\/dim-agent-capabilities\/src\/(?:permission|session_grants)\.rs$/,
   /^crates\/dim-agent-capabilities\/src\/workspace_tools\/(?:mod|resource_request)\.rs$/,
   /^crates\/dim-agent-capabilities\/tests\/(?:capabilities_flow|file_storage_flow|host_platform_windows_flow|workspace_files)\.rs$/,
-  /^crates\/dim-app-server\/src\/(?:lib|transport|pipe_client|cli|worktrees)\.rs$/,
+  /^crates\/dim-app-server\/src\/(?:lib|transport|pipe_client|cli|worktrees|permission_rules|session_grants)\.rs$/,
   /^crates\/dim-app-server\/src\/storage\/(?:migrate|timeline)\.rs$/,
-  /^crates\/dim-app-server\/tests\/(?:app_server_flow|named_pipe_flow|storage_flow|worktree_removal_flow|windows_output_isolation_flow)\.rs$/,
+  /^crates\/dim-app-server\/tests\/(?:app_server_flow|named_pipe_flow|storage_flow|worktree_removal_flow|windows_output_isolation_flow|windows_write_grant_revocation_flow)\.rs$/,
   /^scripts\/test-windows-native\.mjs$/,
 ];
 
@@ -63,6 +63,7 @@ const rules=[
   [/^crates\/dim-cli\/src\/(?:lib\.rs|plugins\.rs|session_host(?:\.rs|\/)|ui\/)/,['rust','windows','debug']],
   [/^crates\/dim-cli\//,['rust','windows']],
   [/^crates\/dim-client\//,['rust','windows','node']],
+  [/^crates\/dim-agent-types\/src\/lib\.rs$/,['rust','windows','node','web','scripts']],
   [/^crates\/dim-agent-types\//,['rust','windows','node']],
   // Debug-build acceptances (#2218) leave ordinary workspace tests. The owning
   // test files and the production paths they protect select the dedicated step.

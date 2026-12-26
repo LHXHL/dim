@@ -1508,6 +1508,32 @@ pub(crate) async fn session_protocol_version(
         .await
 }
 
+pub(crate) async fn all_write_grant_paths(store: &SessionStore) -> Result<Vec<PathBuf>> {
+    let sqlite = match &store.backend {
+        SessionBackend::Postgres(t) => return t.db.all_write_grant_paths().await,
+        SessionBackend::Sqlite(t) => &t.db,
+    };
+    sqlite
+        .run_read(move |connection| {
+            let mut query = connection
+                .prepare(
+                    "SELECT path FROM workspace_grants WHERE mode='write' \
+                     UNION \
+                     SELECT path FROM session_grants WHERE mode='write'",
+                )
+                .map_err(error)?;
+            let rows = query
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(error)?;
+            let mut paths = Vec::new();
+            for row in rows {
+                paths.push(PathBuf::from(row.map_err(error)?));
+            }
+            Ok(paths)
+        })
+        .await
+}
+
 pub(crate) async fn session_archived_at(store: &SessionStore, id: &str) -> Result<Option<u64>> {
     let id = id.to_owned();
     let sqlite = match &store.backend {
@@ -1687,15 +1713,48 @@ impl SessionStore {
         Self::assemble(SessionBackend::Sqlite(timeline), files, ctx)
     }
 
+    pub(super) fn with_blob_store(
+        db: Arc<SqliteStorage>,
+        blob: Arc<dyn super::BlobStore>,
+        ctx: Ctx,
+        files_root: usize,
+    ) -> Self {
+        let timeline = SqliteTimelineStore::new(db.clone());
+        let files = files::Files::with_blob_store(
+            db,
+            blob,
+            ctx.clone(),
+            files_root,
+            timeline.sweep_files.clone(),
+        );
+        Self::assemble(SessionBackend::Sqlite(timeline), files, ctx)
+    }
+
     fn with_postgres(
         local: Arc<SqliteStorage>,
         pg: Arc<PostgresStorage>,
+        blob: Option<Arc<dyn super::BlobStore>>,
         ctx: Ctx,
         root: usize,
     ) -> Self {
         let timeline = PostgresTimelineStore::new(pg.clone());
-        let files =
-            files::Files::with_postgres(local, pg, ctx.clone(), root, timeline.sweep_files.clone());
+        let files = match blob {
+            Some(blob) => files::Files::with_postgres_and_blob_store(
+                local,
+                pg,
+                blob,
+                ctx.clone(),
+                root,
+                timeline.sweep_files.clone(),
+            ),
+            None => files::Files::with_postgres(
+                local,
+                pg,
+                ctx.clone(),
+                root,
+                timeline.sweep_files.clone(),
+            ),
+        };
         Self::assemble(SessionBackend::Postgres(timeline), files, ctx)
     }
 
@@ -2270,13 +2329,16 @@ impl SessionStore {
         dim_agent_runtime::check_session_id(id)?;
         let ownership = self.ownership.lock().await;
         let stored = self.has_records(id).await?;
-        if stored {
-            self.files.remove_output(id).await?;
-        }
+        let blob_keys = if stored {
+            self.files.remove_output(id).await?
+        } else {
+            Vec::new()
+        };
         let sqlite = match &self.backend {
             SessionBackend::Postgres(timeline) => {
                 timeline.release_session(id).await?;
                 let removed = timeline.db.delete_owned_session(id).await?;
+                self.files.delete_unowned_output_blobs(blob_keys).await;
                 timeline.sweep_files.notify_one();
                 return Ok(removed);
             }
@@ -2297,6 +2359,7 @@ impl SessionStore {
             })
             .await?;
         sqlite.rollback_session(id).await?;
+        self.files.delete_unowned_output_blobs(blob_keys).await;
         sqlite.sweep_files.notify_one();
         Ok(stored)
     }
@@ -3069,6 +3132,7 @@ fn config_cwd(config: &str) -> Option<PathBuf> {
 
 pub struct SessionStorePlugin {
     pub(crate) postgres: Option<Arc<PostgresStorage>>,
+    pub(crate) blob_store: Option<Arc<dyn super::BlobStore>>,
     files_root: usize,
     db: Key<SqliteStorage>,
 }
@@ -3076,9 +3140,15 @@ impl SessionStorePlugin {
     pub fn new(names: &Names<'_>, files_root: usize) -> rutis::Result<Self> {
         Ok(Self {
             postgres: None,
+            blob_store: None,
             files_root,
             db: names.key()?,
         })
+    }
+
+    pub fn with_blob_store(mut self, blob_store: Arc<dyn super::BlobStore>) -> Self {
+        self.blob_store = Some(blob_store);
+        self
     }
 }
 impl DynPlugin for SessionStorePlugin {
@@ -3094,9 +3164,23 @@ impl DynPlugin for SessionStorePlugin {
             let store = Arc::new(match &self.postgres {
                 Some(pg) => {
                     pg.set_output_root(db.output_root.clone())?;
-                    SessionStore::with_postgres(db, pg.clone(), ctx.clone(), self.files_root)
+                    SessionStore::with_postgres(
+                        db,
+                        pg.clone(),
+                        self.blob_store.clone(),
+                        ctx.clone(),
+                        self.files_root,
+                    )
                 }
-                None => SessionStore::new(db, ctx.clone(), self.files_root),
+                None => match &self.blob_store {
+                    Some(blob) => SessionStore::with_blob_store(
+                        db,
+                        blob.clone(),
+                        ctx.clone(),
+                        self.files_root,
+                    ),
+                    None => SessionStore::new(db, ctx.clone(), self.files_root),
+                },
             });
             let files = store.files.clone();
             let (backend, owned_files, titles) =

@@ -24,7 +24,7 @@ concurrency:
 jobs:
   preflight:
     if: github.repository == 'arcships/dim' && (github.event_name == 'push' || github.ref == 'refs/heads/main' || (github.ref_type == 'branch' && inputs.tag != ''))
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
@@ -38,29 +38,6 @@ jobs:
       stamp: ${{ steps.release.outputs.stamp == 'true' || (github.event_name == 'workflow_dispatch' && inputs.tag == '' && inputs.channel == 'beta') }}
       reused: ${{ steps.main.outputs.reused }}
     steps:
-      - &provision-gh
-        name: Provision GitHub CLI
-        # A rebuilt tag may predate this script.
-        shell: bash
-        run: |
-          source=$(mktemp -d "$RUNNER_TEMP/ci-source.XXXXXXXX")
-          git init -q "$source"
-          git -C "$source" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_SHA"
-          git -C "$source" checkout -q FETCH_HEAD -- scripts/ci-linux-gh.sh
-          bash "$source/scripts/ci-linux-gh.sh"
-      - &clear-git-lock
-        name: Clear stale git config lock
-        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
-        shell: bash
-        run: |
-          git_dir="$GITHUB_WORKSPACE/.git"
-          lock="$git_dir/config.lock"
-          if [ ! -e "$lock" ]; then exit 0; fi
-          if [ -L "$git_dir" ]; then
-            echo "::error::Refusing to remove a lock from a linked checkout: $git_dir" >&2
-            exit 1
-          fi
-          rm -f "$lock"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
@@ -166,6 +143,11 @@ jobs:
           assert.equal(runtimeLock.version, version);
           assert.equal(runtimeLock.packages[''].version, version);
           NODE
+      - uses: actions-rust-lang/setup-rust-toolchain@c8ff772090ab9d00f7f7bd7b388f3c3032282e3b
+        if: steps.main.outputs.version != '' || steps.release.outputs.version != ''
+        with:
+          cache: false
+          build-warnings: ""
       - name: Generate Rust distribution notices once for all targets
         if: steps.main.outputs.version != '' || steps.release.outputs.version != ''
         env:
@@ -237,11 +219,22 @@ jobs:
       DIM_BUILD_PLATFORM: ${{ matrix.platform }}
       DIM_BUILD_TARGET: ${{ matrix.target }}
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '4'
       CARGO_PROFILE_RELEASE_LTO: ${{ needs.preflight.outputs.channel == 'alpha' && 'off' || 'thin' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.preflight.outputs.channel == 'alpha' && '16' || '1' }}
     steps:
-      - *clear-git-lock
+      - name: Clear stale git config lock
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          git_dir="$GITHUB_WORKSPACE/.git"
+          lock="$git_dir/config.lock"
+          if [ ! -e "$lock" ]; then exit 0; fi
+          if [ -L "$git_dir" ]; then
+            echo "::error::Refusing to remove a lock from a linked checkout: $git_dir" >&2
+            exit 1
+          fi
+          rm -f "$lock"
       - name: Clear stale git config lock
         if: runner.environment == 'self-hosted' && runner.os == 'Windows'
         shell: powershell
@@ -264,10 +257,18 @@ jobs:
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           package-manager-cache: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        if: hashFiles('runtime/native-sharing/go.mod') != ''
+        if: hashFiles('runtime/native-sharing/go.mod') != '' && runner.environment != 'self-hosted'
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache-dependency-path: runtime/native-sharing/go.sum
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: hashFiles('runtime/native-sharing/go.mod') != '' && runner.environment == 'self-hosted'
+        with:
+          go-version-file: runtime/native-sharing/go.mod
+          cache: false
+      - name: Populate and verify the local Go module cache
+        if: hashFiles('runtime/native-sharing/go.mod') != '' && runner.environment == 'self-hosted' && hashFiles('scripts/ci-sharing-modules.mjs') != ''
+        run: node scripts/ci-sharing-modules.mjs
       - name: Locate Git Bash on self-hosted Windows
         if: matrix.platform == 'windows-x64'
         shell: powershell
@@ -319,13 +320,28 @@ jobs:
           CMAKE_SHA256: 'd163cd3ab4959b0a53fa8988f2ddbd2e6c501658201e6a154386bad9dbe4f836'
           NASM_VERSION: '2.16.03'
           NASM_SHA256: '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
+          CARGO_TARGET_DIR: ${{ github.workspace }}/../.dim-release-${{ needs.preflight.outputs.preview == 'true' && 'preview' || 'release' }}-target
+          CACHE_STAMP: ${{ hashFiles('rust-toolchain.toml') }}-${{ needs.preflight.outputs.channel }}-${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS }}
         run: |
           $source = Join-Path $env:RUNNER_TEMP "ci-source-$([guid]::NewGuid())"
           git init -q $source
           git -C $source fetch -q --depth 1 "https://github.com/$env:GITHUB_REPOSITORY" $env:GITHUB_WORKFLOW_SHA
-          git -C $source checkout -q FETCH_HEAD -- scripts/ci-windows-native-tools.ps1
+          git -C $source checkout -q FETCH_HEAD -- scripts/ci-windows-native-tools.ps1 scripts/ci-windows-target.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$source\scripts\ci-windows-native-tools.ps1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$source\scripts\ci-windows-target.ps1"
+      - uses: actions-rust-lang/setup-rust-toolchain@c8ff772090ab9d00f7f7bd7b388f3c3032282e3b
+        if: runner.environment != 'self-hosted'
+        with:
+          cache: false
+          build-warnings: ""
+      - name: Cache Cargo dependencies on hosted ARM64 runners
+        if: runner.environment != 'self-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: release-${{ matrix.platform }}-${{ needs.preflight.outputs.channel }}
+          cache-on-failure: true
       - name: Stamp the build checkout with the allocated release version
         if: needs.preflight.outputs.stamp == 'true'
         env:
@@ -339,8 +355,10 @@ jobs:
           : "${stamp:?Failed to generate a build ID}"
           printf 'DIM_BUILD_ID=%s\n' "$stamp" >> "$GITHUB_ENV"
       - name: Build native payload for target architecture
+        id: build-native
         env:
           BUILD_ENVIRONMENT: ${{ needs.preflight.outputs.preview == 'true' && 'preview' || 'release' }}
+          RELEASE_CHANNEL: ${{ needs.preflight.outputs.channel }}
           LINUX_IMAGE: ${{ matrix.linux_image }}
           REQUESTED_TAG: ${{ inputs.tag }}
           DIM_OAUTH_CLIENT_ID_CN: ${{ needs.preflight.outputs.preview == 'true' && 'preview-cn' || secrets.DIM_OAUTH_CLIENT_ID_CN }}
@@ -352,49 +370,89 @@ jobs:
           : "${DIM_OAUTH_CLIENT_ID_CN:?Missing CN OAuth client ID}" "${DIM_OAUTH_CLIENT_ID_GLOBAL:?Missing global OAuth client ID}"
           unset RUSTC_WRAPPER
           rustup target add "$DIM_BUILD_TARGET"
-          export CARGO_TARGET_DIR=target
+          export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
           if [[ "$RUNNER_OS" == macOS ]]; then
             export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/../.dim-alpha-$BUILD_ENVIRONMENT-target"
           fi
+          docker_target_args=()
+          container_target_dir="$CARGO_TARGET_DIR"
+          if [[ "$DIM_BUILD_PLATFORM" == linux-x64 ]]; then
+            host_target_dir="$GITHUB_WORKSPACE/../.dim-release-$BUILD_ENVIRONMENT-target"
+            toolchain_hash=$(sha256sum rust-toolchain.toml | awk '{print $1}')
+            cache_stamp="${toolchain_hash}-${RELEASE_CHANNEL}-${CARGO_PROFILE_RELEASE_LTO}-${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}"
+            if [[ -d "$host_target_dir" ]]; then
+              current_stamp=$(cat "$host_target_dir/.cache-stamp" 2>/dev/null || true)
+              size_kib=$(du -sk "$host_target_dir" | awk '{print $1}')
+              if [[ "$current_stamp" != "$cache_stamp" || "$size_kib" -gt 16777216 ]]; then
+                rm -rf "$host_target_dir"
+              fi
+            fi
+            mkdir -p "$host_target_dir"
+            printf '%s' "$cache_stamp" > "$host_target_dir/.cache-stamp"
+            export CARGO_TARGET_DIR="$host_target_dir"
+            container_target_dir="/target"
+            docker_target_args=(--mount "type=bind,src=$host_target_dir,dst=/target" --env "CARGO_TARGET_DIR=/target")
+          fi
           native_dir="$CARGO_TARGET_DIR/$DIM_BUILD_TARGET/release"
+          container_native_dir="$container_target_dir/$DIM_BUILD_TARGET/release"
           bin_dir="$native_dir"
+          container_bin_dir="$container_native_dir"
           if [[ "$DIM_BUILD_PLATFORM" == linux-x64 ]]; then
             if [[ -n "$REQUESTED_TAG" && ! -f scripts/code-layout/build.py ]]; then
               echo "Rebuilding a tag that predates Linux x64 function ordering"
             else
               bin_dir="target/release-layout"
+              container_bin_dir="target/release-layout"
             fi
           fi
+          endpoint_bin=""
           if [[ "$RUNNER_OS" == Linux ]]; then
+            has_endpoint=0
+            if [[ -f crates/dim-endpoint/Cargo.toml ]]; then
+              has_endpoint=1
+            fi
+            cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+            mkdir -p "$cargo_home"
             docker run --rm --user "$(id -u):$(id -g)" --workdir /src --entrypoint /bin/bash \
               --mount "type=bind,src=$PWD,dst=/src" \
+              --mount "type=bind,src=$cargo_home,dst=/cargo" \
               --mount "type=bind,src=$(rustc --print sysroot),dst=/opt/rust,readonly" \
-              --env HOME=/tmp --env CARGO_INCREMENTAL --env CARGO_BUILD_JOBS --env CARGO_PROFILE_RELEASE_LTO --env CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
-              --env DIM_RELEASE_BUILD=1 --env DIM_BUILD_TARGET --env DIM_BUILD_ID --env BIN_DIR="$bin_dir" --env NATIVE_DIR="$native_dir" \
+              ${docker_target_args[@]+"${docker_target_args[@]}"} \
+              --env HOME=/tmp --env CARGO_HOME=/cargo --env CARGO_INCREMENTAL --env CARGO_BUILD_JOBS --env CARGO_PROFILE_RELEASE_LTO --env CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+              --env DIM_RELEASE_BUILD=1 --env DIM_BUILD_TARGET --env DIM_BUILD_ID --env BIN_DIR="$container_bin_dir" --env NATIVE_DIR="$container_native_dir" --env HAS_ENDPOINT="$has_endpoint" \
               --env DIM_OAUTH_CLIENT_ID_CN --env DIM_OAUTH_CLIENT_ID_GLOBAL --env DIM_REMOTE_ACCESS_PROFILES "$LINUX_IMAGE" -ec '
                 export PATH="/opt/rust/bin:$PATH"
                 if [[ "$BIN_DIR" == target/release-layout ]]; then
                   /opt/python/cp311-cp311/bin/python scripts/code-layout/build.py --target "$DIM_BUILD_TARGET" --output "$BIN_DIR" --jobs "$CARGO_BUILD_JOBS"
+                  extra_pkgs=()
+                  if [[ -f runtime/native-sharing/go.mod ]]; then extra_pkgs+=(-p dim-terminal-transport); fi
+                  if [[ "$HAS_ENDPOINT" == 1 ]]; then extra_pkgs+=(-p dim-endpoint); fi
+                  if [[ ${#extra_pkgs[@]} -gt 0 ]]; then
+                    cargo build --release --locked --target "$DIM_BUILD_TARGET" "${extra_pkgs[@]}"
+                  fi
                 else
-                  cargo build --release --locked --target "$DIM_BUILD_TARGET" -p dimcode
+                  pkg_args=(-p dimcode)
+                  if [[ -f runtime/native-sharing/go.mod ]]; then pkg_args+=(-p dim-terminal-transport); fi
+                  if [[ "$HAS_ENDPOINT" == 1 ]]; then pkg_args+=(-p dim-endpoint); fi
+                  cargo build --release --locked --target "$DIM_BUILD_TARGET" "${pkg_args[@]}"
                 fi
-                if [[ -f runtime/native-sharing/go.mod ]]; then
-                  cargo build --release --locked --target "$DIM_BUILD_TARGET" -p dim-terminal-transport
-                fi
-                if [[ -f crates/dim-endpoint/Cargo.toml ]]; then
-                  cargo build --release --locked --target "$DIM_BUILD_TARGET" -p dim-endpoint
+                if [[ "$HAS_ENDPOINT" == 1 ]]; then
                   "$NATIVE_DIR/dim-endpoint" --version
                 fi
                 "$BIN_DIR/dimcode" --version
               '
-          else
-            DIM_RELEASE_BUILD=1 cargo build --release --locked --target "$DIM_BUILD_TARGET" -p dimcode
-            if [[ -f runtime/native-sharing/go.mod ]]; then
-              cargo build --release --locked --target "$DIM_BUILD_TARGET" -p dim-terminal-transport
+            if [[ "$has_endpoint" == 1 ]]; then
+              endpoint_bin="$native_dir/dim-endpoint"
+              [[ -f "$endpoint_bin" ]] || { echo "Missing built dim-endpoint binary: $endpoint_bin" >&2; exit 1; }
             fi
+          else
+            pkg_args=(-p dimcode)
+            if [[ -f runtime/native-sharing/go.mod ]]; then pkg_args+=(-p dim-terminal-transport); fi
+            DIM_RELEASE_BUILD=1 cargo build --release --locked --target "$DIM_BUILD_TARGET" "${pkg_args[@]}"
           fi
           echo "DIM_BIN_DIR=$bin_dir" >> "$GITHUB_ENV"
           echo "DIM_NATIVE_DIR=$native_dir" >> "$GITHUB_ENV"
+          echo "endpoint_bin=$endpoint_bin" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rust-notices
@@ -404,6 +462,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
           SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
+          DIM_ENDPOINT_BIN: ${{ steps.build-native.outputs.endpoint_bin }}
         shell: bash
         run: |
           set -euo pipefail
@@ -414,10 +473,14 @@ jobs:
             node scripts/build-sharing.mjs "$DIM_NATIVE_DIR"
             sharing=(--sharing "$DIM_NATIVE_DIR")
           fi
-          node scripts/stage-release.mjs "$DIM_BIN_DIR" "staging/$DIM_BUILD_PLATFORM" "$RELEASE_VERSION" "$SOURCE_SHA" --account --plugins "staging/plugins-$DIM_BUILD_PLATFORM" --rust-notices staging/rust-notices.txt "${sharing[@]}"
+          node scripts/stage-release.mjs "$DIM_BIN_DIR" "staging/$DIM_BUILD_PLATFORM" "$RELEASE_VERSION" "$SOURCE_SHA" --account --plugins "staging/plugins-$DIM_BUILD_PLATFORM" --rust-notices staging/rust-notices.txt ${sharing[@]+"${sharing[@]}"}
           pack_args=("staging/$DIM_BUILD_PLATFORM" "release/$DIM_BUILD_PLATFORM")
-          if [[ "$RUNNER_OS" == Linux && -f "$DIM_NATIVE_DIR/dim-endpoint" ]]; then
-            pack_args+=(--endpoint "$DIM_NATIVE_DIR/dim-endpoint")
+          if [[ "$RUNNER_OS" == Linux && -f crates/dim-endpoint/Cargo.toml ]]; then
+            if [[ -z "${DIM_ENDPOINT_BIN:-}" || ! -f "$DIM_ENDPOINT_BIN" ]]; then
+              echo "Missing built dim-endpoint binary: ${DIM_ENDPOINT_BIN:-<unset>}" >&2
+              exit 1
+            fi
+            pack_args+=(--endpoint "$DIM_ENDPOINT_BIN")
           fi
           node scripts/pack-release.mjs "${pack_args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -451,10 +514,9 @@ jobs:
           [[ $(package/bin/dimcode --version) == "dimcode $VERSION" ]]
   assemble:
     needs: [preflight, build, accept-intel]
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.sha }}
@@ -504,13 +566,11 @@ jobs:
   draft:
     needs: [preflight, assemble]
     if: needs.preflight.outputs.preview == 'false'
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
     steps:
-      - *provision-gh
-      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.sha }}

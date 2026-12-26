@@ -142,32 +142,7 @@ pub struct RejectedRequest {
     pub generation: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TitleRequest {
-    pub provider_id: String,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TitleReply {
-    Generated { title: String },
-    Unavailable { reason: TitleUnavailableReason },
-    Failed,
-    Cancelled,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TitleUnavailableReason {
-    UnsupportedProvider,
-    AccountUnavailable,
-    Disabled,
-    NotEntitled,
-    QuotaExhausted,
-    ServiceReloading,
-}
+pub use dim_agent_capabilities::{TitleReply, TitleRequest, TitleUnavailableReason};
 
 pub trait AccountOperations: Send + Sync + 'static {
     fn availability(&self, cancel: CancellationToken) -> AccountFuture<'_, AvailabilityReply>;

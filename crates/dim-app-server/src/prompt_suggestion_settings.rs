@@ -1,43 +1,10 @@
-use crate::settings::{
-    ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceDeclaration, SourceId,
-};
-use dim_agent_capabilities::host::{HostError, HostFuture, cancelled_on};
-use dim_agent_capabilities::prompt_suggestion::{
-    PromptSuggestionConfig, PromptSuggestionSettings, PromptSuggestionSettingsRead, SOURCE,
-};
+use crate::settings::{Settings, SourceDeclaration};
+use dim_agent_capabilities::prompt_suggestion::{PromptSuggestionSettings, SOURCE};
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
-
-struct PromptSuggestionSettingsOwner {
-    settings: Arc<Settings>,
-    source: SourceId,
-}
-
-impl PromptSuggestionSettingsRead for PromptSuggestionSettingsOwner {
-    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, PromptSuggestionConfig> {
-        Box::pin(async move {
-            let document = self
-                .settings
-                .read(
-                    ReadSettings {
-                        source: self.source.clone(),
-                        scope: SettingsScope::User,
-                    },
-                    cancelled_on(&cancel),
-                )
-                .await
-                .map_err(|error| match error {
-                    SettingsFaceError::Cancelled => HostError::Cancelled(error.to_string()),
-                    error => HostError::failed(error.to_string()),
-                })?;
-            serde_json::from_value(document).map_err(|error| HostError::failed(error.to_string()))
-        })
-    }
-}
 
 pub struct PromptSuggestionSettingsPlugin {
     settings: Key<Settings>,
@@ -89,10 +56,9 @@ impl DynPlugin for PromptSuggestionSettingsPlugin {
                     user_only: Vec::new(),
                 },
             )?;
-            let owner = Arc::new(PromptSuggestionSettingsOwner { settings, source });
-            ctx.provide_as::<PromptSuggestionSettings>(Arc::new(PromptSuggestionSettings::new(
-                owner,
-            )))?;
+            ctx.provide_as::<PromptSuggestionSettings>(Arc::new(
+                PromptSuggestionSettings::from_settings(settings, source),
+            ))?;
             Ok(Effect::Done)
         })
     }

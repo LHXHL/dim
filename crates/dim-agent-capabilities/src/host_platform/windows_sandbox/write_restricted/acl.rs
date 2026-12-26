@@ -9,14 +9,12 @@ use std::{
     path::{Path, PathBuf},
     ptr,
 };
-#[cfg(any(test, feature = "testing"))]
-use windows_sys::Win32::Security::Authorization::REVOKE_ACCESS;
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         Authorization::{
-            EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
+            EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT,
             SE_KERNEL_OBJECT, SET_ACCESS, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID,
             TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
         },
@@ -282,7 +280,6 @@ pub(crate) fn ensure_allow_write_ace(path: &Path, sid: PSID, is_dir: bool) -> io
     Ok(true)
 }
 
-#[cfg(any(test, feature = "testing"))]
 pub(crate) fn revoke_allow_ace(path: &Path, sid: PSID) -> io::Result<bool> {
     let write_handle = open_no_reparse(path, READ_CONTROL | WRITE_DAC)?;
     let raw_handle = write_handle.as_raw_handle() as HANDLE;

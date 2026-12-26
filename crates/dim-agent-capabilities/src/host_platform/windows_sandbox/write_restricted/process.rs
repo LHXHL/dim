@@ -1,3 +1,6 @@
+use super::super::command_line::{
+    encode_wide_env_block, to_wide_nul, windows_create_process_command_line,
+};
 use super::super::strip_verbatim_prefix;
 use super::desktop::LaunchDesktop;
 use crate::host_platform::{ProcessSpec, PtySize, SpawnStdin, native};
@@ -5,7 +8,6 @@ use std::{
     ffi::{OsStr, OsString, c_void},
     io,
     os::windows::{
-        ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
     },
@@ -166,88 +168,6 @@ impl Drop for ProcThreadAttributeList {
     }
 }
 
-fn to_wide(value: &OsStr) -> Vec<u16> {
-    value.encode_wide().chain(std::iter::once(0)).collect()
-}
-
-fn quote_windows_arg(arg: &str) -> String {
-    let needs_quotes = arg.is_empty()
-        || arg
-            .chars()
-            .any(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '"'));
-    if !needs_quotes {
-        return arg.to_owned();
-    }
-    let mut quoted = String::with_capacity(arg.len() + 2);
-    quoted.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        match ch {
-            '\\' => backslashes += 1,
-            '"' => {
-                for _ in 0..backslashes * 2 + 1 {
-                    quoted.push('\\');
-                }
-                quoted.push('"');
-                backslashes = 0;
-            }
-            _ => {
-                for _ in 0..backslashes {
-                    quoted.push('\\');
-                }
-                backslashes = 0;
-                quoted.push(ch);
-            }
-        }
-    }
-    for _ in 0..backslashes * 2 {
-        quoted.push('\\');
-    }
-    quoted.push('"');
-    quoted
-}
-
-fn cmd_script_command_line(executable: &str, args: &[OsString]) -> Option<String> {
-    let basename = executable.rsplit(['/', '\\']).next()?;
-    if !(basename.eq_ignore_ascii_case("cmd.exe") || basename.eq_ignore_ascii_case("cmd")) {
-        return None;
-    }
-    if args.len() < 2 || executable.contains(['"', '\0']) {
-        return None;
-    }
-    let (flags, script) = args.split_at(args.len() - 1);
-    let last_flag = flags.last()?.to_str()?;
-    if !last_flag.eq_ignore_ascii_case("/c") {
-        return None;
-    }
-    let script = script[0].to_str()?;
-    if script.contains('\0') {
-        return None;
-    }
-    let mut flag_parts = Vec::with_capacity(flags.len() + 1);
-    let mut has_s = false;
-    for flag in flags {
-        let text = flag.to_str()?;
-        if text.eq_ignore_ascii_case("/s") {
-            has_s = true;
-        }
-        if !text.starts_with('/') || text.contains([' ', '\t', '"', '\0']) {
-            return None;
-        }
-        flag_parts.push(text);
-    }
-    let mut line = format!("\"{executable}\"");
-    if !has_s {
-        line.push_str(" /s");
-    }
-    for flag in flag_parts {
-        line.push(' ');
-        line.push_str(flag);
-    }
-    line.push_str(&format!(" \"{script}\""));
-    Some(line)
-}
-
 fn resolve_executable(executable: &Path, env: &[(OsString, OsString)]) -> Option<PathBuf> {
     if executable.is_absolute() || executable.components().count() > 1 {
         return Some(strip_verbatim_prefix(executable));
@@ -297,54 +217,24 @@ fn build_command_line(
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "executable path is not UTF-8")
         })?;
-    let cmdline = match cmd_script_command_line(display_exe, args) {
-        Some(line) => line,
-        None => {
-            let mut parts = Vec::with_capacity(args.len() + 1);
-            parts.push(quote_windows_arg(display_exe));
-            for arg in args {
-                let text = arg.to_str().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "command argument is not UTF-8")
-                })?;
-                parts.push(quote_windows_arg(text));
-            }
-            parts.join(" ")
-        }
-    };
+    let mut str_args = Vec::with_capacity(args.len());
+    for arg in args {
+        let text = arg.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "command argument is not UTF-8")
+        })?;
+        str_args.push(text);
+    }
+    let cmdline = windows_create_process_command_line(display_exe, &str_args)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let app_name = resolved
         .filter(|path| {
             path.extension()
                 .and_then(OsStr::to_str)
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
         })
-        .map(|path| to_wide(path.as_os_str()));
-    let cmdline_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+        .map(|path| to_wide_nul(path.as_os_str()));
+    let cmdline_wide = to_wide_nul(OsStr::new(&cmdline));
     Ok((app_name, cmdline_wide))
-}
-
-fn build_env_block(env: &[(OsString, OsString)]) -> Vec<u16> {
-    let mut deduped: Vec<(String, &OsStr, &OsStr)> = Vec::with_capacity(env.len());
-    for (key, value) in env {
-        let upper = key.to_string_lossy().to_ascii_uppercase();
-        if let Some(existing) = deduped.iter_mut().find(|(k, _, _)| *k == upper) {
-            *existing = (upper, key.as_os_str(), value.as_os_str());
-        } else {
-            deduped.push((upper, key.as_os_str(), value.as_os_str()));
-        }
-    }
-    deduped.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut block = Vec::new();
-    for (_, key, value) in deduped {
-        block.extend(key.encode_wide());
-        block.push(u16::from(b'='));
-        block.extend(value.encode_wide());
-        block.push(0);
-    }
-    if block.is_empty() {
-        block.push(0);
-    }
-    block.push(0);
-    block
 }
 
 fn create_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
@@ -621,8 +511,8 @@ pub(crate) fn spawn_pipe(
     attrs.set_mitigation_policy(SAFE_MITIGATION_POLICY)?;
 
     let (app_name, mut cmdline) = build_command_line(&spec.executable, &spec.args, &spec.env)?;
-    let env_block = build_env_block(&spec.env);
-    let cwd_wide = to_wide(strip_verbatim_prefix(&spec.cwd).as_os_str());
+    let env_block = encode_wide_env_block(&spec.env);
+    let cwd_wide = to_wide_nul(strip_verbatim_prefix(&spec.cwd).as_os_str());
 
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -733,8 +623,8 @@ pub(crate) fn spawn_conpty(
     attrs.set_mitigation_policy(SAFE_MITIGATION_POLICY)?;
 
     let (app_name, mut cmdline) = build_command_line(&spec.executable, &spec.args, &spec.env)?;
-    let env_block = build_env_block(&spec.env);
-    let cwd_wide = to_wide(strip_verbatim_prefix(&spec.cwd).as_os_str());
+    let env_block = encode_wide_env_block(&spec.env);
+    let cwd_wide = to_wide_nul(strip_verbatim_prefix(&spec.cwd).as_os_str());
 
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;

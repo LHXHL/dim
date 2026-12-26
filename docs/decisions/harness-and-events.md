@@ -116,6 +116,19 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
   - Requiring a new Session to reopen a source (forces users to abandon history and member branches for a reversible host configuration change).
   - Reopening only through a separate API (splits one host-configuration update into two timing and version paths with different stale-read rules).
 
+## 11. Pluggable Payload Blob Storage and Additive Output References
+
+- **Status:** Proposed (`#3265`, awaiting maintainer acceptance).
+- **Question:** Running the App Server with PostgreSQL on ephemeral or containerized hosts loses host-local Session attachment files and spilled command output logs across host replacements while Session metadata and Timeline history survive. How should payload storage abstract across local disk and S3-compatible object storage without breaking existing single-machine stores or changing database schemas?
+- **Decision:**
+  - **Pluggable payload storage boundary:** Delegate Session attachment persistence, byte-range reads, size inspection, deletion, and unowned-object sweeps behind an internal payload storage contract with a local filesystem default preserving today's directory layout and file permissions, plus an opt-in S3-compatible object storage backend configured explicitly via server options (bucket, region, endpoint URL, key prefix, path-style toggle, and environment or mode-`0600` credential file).
+  - **Metadata source of truth and crash safety:** Relational file and output ownership tables remain the authoritative metadata records. Partial uploads continue to rely on writer reservation, commit, abandonment, and orphan sweeps; session deletion commits metadata removal before issuing best-effort object deletes so failed cleanups never delete logs still owned by a surviving Session; absent objects surface as missing payloads so missing-image fallback continues to work unchanged. When external object storage is enabled, object payloads are bucket-managed outside SQLite-local backup archives.
+  - **Additive `blob:` output references without schema or marker bumps:** Local-disk deployments continue storing canonical absolute local paths in output ownership records and execution events with zero persisted changes. When external object storage is explicitly enabled, spilled command output ownership records and execution output references store `blob:exec-output/<session>/<name>` keys (and attachment path labels use `blob:session-files/<id>/<name>`), clearly distinguished from absolute filesystem paths so forked Sessions share output objects per object key, unowned objects are removed on Session deletion and orphan sweep, and SQLite (`v73`) and PostgreSQL (`v13`) table layouts and format markers remain backward-compatible.
+- **Rejected alternatives:**
+  - Requiring shared host-mounted network filesystems alongside PostgreSQL (keeps the App Server tied to stateful volumes and host-specific paths).
+  - Storing multi-megabyte attachment and command output payloads directly as database large objects (bloats transactional WAL, backups, and connection pools).
+  - Replacing local output paths with `blob:` references on default local-disk installs (breaks direct local file access and existing single-machine expectations).
+
 ## 12. In-Place Session Skill Selection Updates and Store Format Markers (`SQLite v74` / `PostgreSQL v14`)
 
 - **Status:** Proposed (`#3223`, awaiting maintainer acceptance).

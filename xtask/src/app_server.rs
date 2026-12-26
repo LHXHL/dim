@@ -14,7 +14,7 @@ use dim_agent_types::{ModelSelection, ROOT_BRANCH_ID};
 use dim_app_server::{
     RunningServer, ServerConfig, serve, session_typescript::SessionTypeScriptConfig,
 };
-use rutis::host::{InstanceId, PluginId, diagnostics::RuntimeDiagnostics};
+use rutis::host::{FiberState, InstanceId, PluginId, diagnostics::RuntimeDiagnostics};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -273,9 +273,103 @@ struct LiveAssembly {
     branch: RuntimeDiagnostics,
 }
 
+const DIAGNOSTICS_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DIAGNOSTICS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn snapshot_states(diagnostics: &RuntimeDiagnostics) -> BTreeMap<PluginId, FiberState> {
+    diagnostics
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.id, plugin.state))
+        .collect()
+}
+
+fn describe_inactive(label: &str, diagnostics: &RuntimeDiagnostics) -> String {
+    let inactive: Vec<String> = diagnostics
+        .plugins
+        .iter()
+        .filter(|plugin| plugin.state != FiberState::Active)
+        .map(|plugin| match &plugin.error {
+            Some(error) => {
+                format!(
+                    "{}#{} ({:?}: {error})",
+                    plugin.name, plugin.id.0, plugin.state
+                )
+            }
+            None => format!("{}#{} ({:?})", plugin.name, plugin.id.0, plugin.state),
+        })
+        .collect();
+    format!("{label} has inactive plugins: {}", inactive.join(", "))
+}
+
+async fn wait_for_settled<F>(label: &str, mut capture: F) -> Result<Vec<RuntimeDiagnostics>>
+where
+    F: FnMut() -> Result<Vec<(&'static str, RuntimeDiagnostics)>>,
+{
+    let deadline = tokio::time::Instant::now() + DIAGNOSTICS_SETTLE_TIMEOUT;
+    let mut previous: Option<Vec<BTreeMap<PluginId, FiberState>>> = None;
+    loop {
+        let snapshots = capture()?;
+        if let Some((scope, diagnostics)) = snapshots.iter().find(|(_, diagnostics)| {
+            diagnostics
+                .plugins
+                .iter()
+                .any(|plugin| plugin.state == FiberState::Failed)
+        }) {
+            return Err(describe_inactive(&format!("{label} ({scope})"), diagnostics).into());
+        }
+        let all_active = snapshots.iter().all(|(_, diagnostics)| {
+            diagnostics
+                .plugins
+                .iter()
+                .all(|plugin| plugin.state == FiberState::Active)
+        });
+        if all_active {
+            let current: Vec<BTreeMap<PluginId, FiberState>> = snapshots
+                .iter()
+                .map(|(_, diagnostics)| snapshot_states(diagnostics))
+                .collect();
+            if previous.as_ref() == Some(&current) {
+                return Ok(snapshots
+                    .into_iter()
+                    .map(|(_, diagnostics)| diagnostics)
+                    .collect());
+            }
+            previous = Some(current);
+        } else {
+            previous = None;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let details: Vec<String> = snapshots
+                .iter()
+                .filter(|(_, diagnostics)| {
+                    diagnostics
+                        .plugins
+                        .iter()
+                        .any(|plugin| plugin.state != FiberState::Active)
+                })
+                .map(|(scope, diagnostics)| {
+                    describe_inactive(&format!("{label} ({scope})"), diagnostics)
+                })
+                .collect();
+            let reason = if details.is_empty() {
+                format!("{label} diagnostics did not stabilize before timeout")
+            } else {
+                details.join("; ")
+            };
+            return Err(reason.into());
+        }
+        tokio::time::sleep(DIAGNOSTICS_POLL_INTERVAL).await;
+    }
+}
+
 async fn capture_live(dir: &Path) -> Result<LiveAssembly> {
     let server = serve_product(dir, |_| {}).await?;
     let assembly = async {
+        wait_for_settled("before create_session", || {
+            Ok(vec![("server", server.diagnostics())])
+        })
+        .await?;
         let agent = server
             .agent()
             .ok_or("the product profile has no default Agent")?;
@@ -289,10 +383,18 @@ async fn capture_live(dir: &Path) -> Result<LiveAssembly> {
                 Default::default(),
             )
             .await?;
-        let full = server.diagnostics();
+        let mut settled = wait_for_settled("after create_session", || {
+            Ok(vec![
+                ("server", server.diagnostics()),
+                ("session", session.diagnostics()?),
+                ("branch", session.branch_diagnostics(ROOT_BRANCH_ID)?),
+            ])
+        })
+        .await?;
+        let branch_diagnostics = settled.pop().expect("branch diagnostics");
+        let session_diagnostics = settled.pop().expect("session diagnostics");
+        let full = settled.pop().expect("server diagnostics");
         let process = process_layer(full.clone());
-        let session_diagnostics = session.diagnostics()?;
-        let branch_diagnostics = session.branch_diagnostics(ROOT_BRANCH_ID)?;
         session.close().await?;
         Ok::<_, Box<dyn std::error::Error>>(LiveAssembly {
             full,
@@ -342,11 +444,16 @@ fn build_three_layer_graph(
 
     let mut plugin_meta: BTreeMap<PluginId, (Option<PluginId>, String)> = BTreeMap::new();
     let mut provided_services: BTreeMap<PluginId, BTreeSet<String>> = BTreeMap::new();
+    let mut resolved_services: BTreeMap<PluginId, BTreeSet<String>> = BTreeMap::new();
     for snapshot in [full, &process, &session, &branch] {
         for plugin in &snapshot.plugins {
             plugin_meta
                 .entry(plugin.id)
                 .or_insert_with(|| (plugin.parent, plugin.name.clone()));
+            let entry = resolved_services.entry(plugin.id).or_default();
+            for dep in &plugin.resolved_dependencies {
+                entry.insert(crate::describe_key(&dep.key, &scopes));
+            }
         }
         for binding in &snapshot.bindings {
             provided_services
@@ -372,21 +479,42 @@ fn build_three_layer_graph(
             }
         }
         chain.reverse();
-        let services: Vec<String> = provided_services
+        let provided: Vec<String> = provided_services
             .get(&id)
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default();
-        (chain, services)
+        let resolved: Vec<String> = resolved_services
+            .get(&id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        (chain, provided, resolved)
+    };
+
+    let order_bucket = |label: &str, ids: BTreeSet<PluginId>| -> Result<Vec<PluginId>> {
+        let mut keyed: Vec<_> = ids.into_iter().map(|id| (structural_key(id), id)).collect();
+        keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for pair in keyed.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(format!(
+                    "ambiguous structural key in {label} layer between plugin {} and plugin {}: {:?}",
+                    pair[0].1.0, pair[1].1.0, pair[0].0
+                )
+                .into());
+            }
+        }
+        Ok(keyed.into_iter().map(|(_, id)| id).collect())
     };
 
     let mut id_map: BTreeMap<PluginId, PluginId> = BTreeMap::new();
     let mut next_id: u64 = 1;
-    for snapshot in [&process, &session, &branch] {
-        let mut layer_ids: Vec<PluginId> =
+    for (layer, snapshot) in [
+        ("process", &process),
+        ("session", &session),
+        ("branch", &branch),
+    ] {
+        let layer_ids: BTreeSet<PluginId> =
             snapshot.plugins.iter().map(|plugin| plugin.id).collect();
-        layer_ids.sort_by_key(|&id| (structural_key(id), id));
-        layer_ids.dedup();
-        for id in layer_ids {
+        for id in order_bucket(layer, layer_ids)? {
             id_map.entry(id).or_insert_with(|| {
                 let assigned = PluginId(next_id);
                 next_id += 1;
@@ -414,12 +542,11 @@ fn build_three_layer_graph(
             referenced.insert(binding.provider);
         }
     }
-    let mut external_ids: Vec<PluginId> = referenced
+    let external_ids: BTreeSet<PluginId> = referenced
         .into_iter()
         .filter(|id| !id_map.contains_key(id))
         .collect();
-    external_ids.sort_by_key(|&id| (structural_key(id), id));
-    for id in external_ids {
+    for id in order_bucket("external", external_ids)? {
         id_map.insert(id, PluginId(next_id));
         next_id += 1;
     }

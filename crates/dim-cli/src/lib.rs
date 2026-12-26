@@ -14,7 +14,6 @@ mod export;
 mod goal;
 mod goal_command;
 mod images;
-mod import_command;
 mod input;
 mod leaf;
 mod locale;
@@ -27,7 +26,6 @@ mod management_command;
 mod mcp;
 mod mcp_command;
 mod member_approval;
-mod migration_command;
 mod modality;
 mod model;
 mod permission;
@@ -61,29 +59,108 @@ use std::sync::Arc;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 
+pub use args::MigrationOperation;
+
+pub struct Prepared(Options);
+
+pub struct MigrationInvocation {
+    pub home: std::path::PathBuf,
+    pub home_explicit: bool,
+    pub json: bool,
+    pub channel: &'static str,
+    pub themes: Vec<String>,
+    pub operation: MigrationOperation,
+    pub source: Option<std::path::PathBuf>,
+    pub source_stopped: bool,
+    options: Options,
+}
+
+impl MigrationInvocation {
+    pub async fn stop_local_daemon(&self, root: &rutis::Ctx, home: &std::path::Path) -> Result<()> {
+        let mut options = self.options.clone();
+        options.home = home.to_path_buf();
+        let locale = crate::ui::i18n::interface_locale(&options.home);
+        let (link, connection) = daemon_link(root, &options, false, locale, &[]).await?;
+        if let Some(client) = connection.take() {
+            client::shutdown(client).await?;
+        }
+        link.dispose().await?;
+        Ok(())
+    }
+}
+
+pub struct ImportInvocation {
+    pub home: std::path::PathBuf,
+    pub themes: Vec<String>,
+    pub export: std::path::PathBuf,
+    pub cwd: std::path::PathBuf,
+}
+
+pub enum CliEntry {
+    Done,
+    Migration(MigrationInvocation),
+    Import(ImportInvocation),
+    Run(Prepared),
+}
+
 pub fn hold_installation() -> std::result::Result<(), String> {
     update::hold_installation()
 }
 
+pub fn hold_client_installation() -> std::result::Result<(), String> {
+    update::hold_client_installation().map_err(|error| error.to_string())
+}
+
+pub fn themes() -> Vec<String> {
+    std::iter::once("system")
+        .chain(ui::theme::themes::THEMES.iter().map(|theme| theme.id))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn sanitize(text: &str) -> String {
+    sanitize::safe(text)
+}
+
+pub fn sanitize_line(text: &str) -> String {
+    sanitize::safe_line(text)
+}
+
 pub fn run_cli() -> i32 {
-    let result = prepare().and_then(|options| {
-        let Some(options) = options else { return Ok(0) };
-        let acp = matches!(
-            options.action,
-            Action::Acp {
-                auth_setup: None,
-                ..
-            }
-        );
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        let result = runtime.block_on(run(options));
-        if acp {
-            runtime.shutdown_background();
+    match prepare() {
+        Ok(CliEntry::Done) => 0,
+        Ok(CliEntry::Run(prepared)) => run_prepared(prepared),
+        Ok(CliEntry::Migration(_) | CliEntry::Import(_)) => {
+            eprintln!("Error: migration and import require the dimcode executable");
+            1
         }
-        result
-    });
+        Err(error) => {
+            eprintln!("Error: {}", sanitize::safe(&error.to_string()));
+            1
+        }
+    }
+}
+
+pub fn run_prepared(prepared: Prepared) -> i32 {
+    let options = prepared.0;
+    let acp = matches!(
+        options.action,
+        Action::Acp {
+            auth_setup: None,
+            ..
+        }
+    );
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(Into::into)
+        .and_then(|runtime| {
+            let result = runtime.block_on(run(options));
+            if acp {
+                runtime.shutdown_background();
+            }
+            result
+        });
     match result {
         Ok(code) => code,
         Err(error) => {
@@ -849,15 +926,15 @@ pub(crate) fn limits_undeclared(
         && unavailable_reason.is_none_or(|reason| reason == "limits_undeclared")
 }
 
-fn prepare() -> Result<Option<Options>> {
+pub fn prepare() -> Result<CliEntry> {
     let mut options = Options::parse(std::env::args().skip(1))?;
     if matches!(options.action, Action::Help) {
         print!("{}", args::HELP);
-        return Ok(None);
+        return Ok(CliEntry::Done);
     }
     if matches!(options.action, Action::Version) {
         println!("dimcode {}", dim_agent_capabilities::build::current());
-        return Ok(None);
+        return Ok(CliEntry::Done);
     }
     if let Some((name, index)) = options.named_target.take() {
         let mut native: Vec<_> = std::env::args().skip(1).collect();
@@ -918,7 +995,7 @@ fn prepare() -> Result<Option<Options>> {
             "scrollback"
         };
         println!("Default terminal mode: {mode}");
-        return Ok(None);
+        return Ok(CliEntry::Done);
     }
     if matches!(options.action, Action::Chat | Action::Exec)
         && options.prompt.is_none()
@@ -939,7 +1016,26 @@ fn prepare() -> Result<Option<Options>> {
         }
     }
     options.resolve_workspace()?;
-    Ok(Some(options))
+    match options.action.clone() {
+        Action::Migration(command) => Ok(CliEntry::Migration(MigrationInvocation {
+            home: options.home.clone(),
+            home_explicit: options.home_explicit,
+            json: options.json,
+            channel: update::channel(env!("CARGO_PKG_VERSION")),
+            themes: themes(),
+            operation: command.operation,
+            source: command.source,
+            source_stopped: command.source_stopped,
+            options,
+        })),
+        Action::Import(command) => Ok(CliEntry::Import(ImportInvocation {
+            home: options.home,
+            themes: themes(),
+            export: command.export,
+            cwd: command.cwd,
+        })),
+        _ => Ok(CliEntry::Run(Prepared(options))),
+    }
 }
 
 async fn run_acp(
@@ -1061,12 +1157,6 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             }
         }
         return sharing::run(&options.home, arguments);
-    }
-    if let Action::Migration(command) = &options.action {
-        return migration_command::run(root, &options, command, locale).await;
-    }
-    if let Action::Import(command) = &options.action {
-        return import_command::run(root, &options, command).await;
     }
     if let Action::Acp {
         auth_setup: Some(method),

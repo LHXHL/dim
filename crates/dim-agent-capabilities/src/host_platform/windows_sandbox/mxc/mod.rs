@@ -1,5 +1,8 @@
 pub(crate) mod policy;
 
+use super::command_line::{
+    encode_wide_env_block, to_wide_nul, windows_create_process_command_line,
+};
 use super::{WindowsBackend, WindowsSandboxPlan, pipe_reader_stream, pipe_writer_stream};
 use crate::host_platform::{
     ProcessSpec, ProcessStderr, ProcessStdin, ProcessStdout, ProcessTree, PtyProcessTree, PtySize,
@@ -20,7 +23,6 @@ use mxc_sdk::v1::{
 use policy::{
     DirectoryMatch, MxcLaunchPayload, PlanInputs, VolumeEntry, VolumeOps, decode_helper_env,
     encode_helper_env, ensure_required_child_env, normalize_windows_policy_path, translate_policy,
-    windows_create_process_command_line,
 };
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -453,7 +455,7 @@ fn build_command_line(spec: &ProcessSpec) -> io::Result<String> {
         let text = arg.to_str().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "MXC requires UTF-8 arguments")
         })?;
-        args.push(text.to_owned());
+        args.push(text);
     }
     windows_create_process_command_line(program, &args)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
@@ -902,27 +904,6 @@ fn create_anonymous_pipe() -> io::Result<(OwnedWinHandle, OwnedWinHandle)> {
     Ok((OwnedWinHandle(read), OwnedWinHandle(write)))
 }
 
-fn to_wide_nul(text: &OsStr) -> Vec<u16> {
-    text.encode_wide().chain(std::iter::once(0)).collect()
-}
-
-fn encode_wide_env_block(entries: &[(OsString, OsString)]) -> Vec<u16> {
-    let mut sorted: Vec<&(OsString, OsString)> = entries.iter().collect();
-    sorted.sort_by_key(|(key, _)| key.to_string_lossy().to_ascii_uppercase());
-    let mut block = Vec::new();
-    for (key, value) in sorted {
-        block.extend(key.encode_wide());
-        block.push(b'=' as u16);
-        block.extend(value.encode_wide());
-        block.push(0);
-    }
-    if block.is_empty() {
-        block.push(0);
-    }
-    block.push(0);
-    block
-}
-
 pub(crate) struct NativeConPty {
     process: OwnedWinHandle,
     hpc: OwnedPseudoConsole,
@@ -1099,9 +1080,8 @@ pub(crate) fn spawn_pty(
     };
     let helper_path = normalize_windows_policy_path(&helper)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let command_line =
-        windows_create_process_command_line(&helper_path, &[WINDOWS_MXC_HELPER_ARG.to_owned()])
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let command_line = windows_create_process_command_line(&helper_path, &[WINDOWS_MXC_HELPER_ARG])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
     let mut env_entries: Vec<(OsString, OsString)> = Vec::new();
     for key in [

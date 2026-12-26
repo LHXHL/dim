@@ -1,15 +1,20 @@
 use dim_agent_capabilities::compaction_settings::{
-    CompactionContextModel, CompactionSettingsCell, CompactionSettingsError,
-    CompactionSettingsHost, inject_window, overlay_window,
+    COMPACTION_SOURCE, CompactionContextModel, CompactionSettingsBinding, inject_window,
+    overlay_window,
 };
+use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::host::ResolveContextModel as _;
+use dim_agent_capabilities::settings::{Settings, SettingsEngine, SourceDeclaration, SourceId};
 use dim_agent_types::ModelRequest;
-use dim_agent_types::compaction_settings::CompactionSettings;
-use std::sync::Arc;
+use rutis::Ctx;
+use rutis::host::CtxHost;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-fn snapshot_json() -> serde_json::Value {
-    serde_json::json!({
+fn snapshot_json() -> Value {
+    json!({
         "target": {"providerId": "p", "modelId": "m"},
         "capabilities": {"modalities": ["text"], "toolCalling": true, "streaming": true,
             "structuredOutput": false, "vision": false, "audio": false, "reasoning": false,
@@ -17,21 +22,66 @@ fn snapshot_json() -> serde_json::Value {
     })
 }
 
-fn host_with(document: CompactionSettings) -> CompactionSettingsHost {
-    CompactionSettingsHost(Arc::new(move |_| {
-        let document = document.clone();
-        Box::pin(async move { Ok(document) })
-    }))
-}
-
-fn failing_host() -> CompactionSettingsHost {
-    CompactionSettingsHost(Arc::new(|_| {
-        Box::pin(async { Err(CompactionSettingsError::Storage) })
-    }))
+async fn settings_with(
+    document: Option<Value>,
+) -> (std::path::PathBuf, Ctx, Arc<Settings>, SourceId) {
+    let dir = std::env::temp_dir().join(format!(
+        "dim-compaction-settings-cap-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let home = dir.canonicalize().unwrap();
+    if let Some(doc) = document {
+        std::fs::write(
+            home.join("compaction.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+    let root = Ctx::root().unwrap();
+    let view = root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+    dim_agent_runtime::wait_active(
+        &root,
+        &[view],
+        std::time::Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let files = root
+        .get::<dim_agent_capabilities::file_storage::FileStorage>()
+        .unwrap();
+    let engine = SettingsEngine::new(
+        files,
+        home,
+        Arc::new(Mutex::new(BTreeMap::new())),
+        None,
+        root.clone(),
+    );
+    let settings = Arc::new(dim_agent_capabilities::settings::make_settings(engine));
+    let source = settings
+        .register(
+            &root,
+            SourceDeclaration {
+                source: COMPACTION_SOURCE.into(),
+                user_file: "compaction.json".into(),
+                project_file: None,
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "default": {"default": "auto"},
+                        "models": {"type": "object", "default": {}}
+                    }
+                }),
+                user_only: Vec::new(),
+            },
+        )
+        .unwrap();
+    (dir, root, settings, source)
 }
 
 fn bare_request(provider: &str, model: &str) -> ModelRequest {
-    let json = serde_json::json!({
+    let json = json!({
         "providerId": provider,
         "modelId": model,
         "messages": []
@@ -45,12 +95,15 @@ fn inject_window_into(request: &mut ModelRequest, window: u64) {
 
 #[tokio::test]
 async fn selection_drives_the_overlay_in_order() {
-    let document: CompactionSettings =
-        serde_json::from_str(r#"{"default":"40%","models":{"p/m":"400k","m":50000}}"#).unwrap();
-    let host = host_with(document);
+    let (dir, root, settings, source) = settings_with(Some(json!({
+        "default": "40%",
+        "models": {"p/m": "400k", "m": 50000}
+    })))
+    .await;
     assert_eq!(
         overlay_window(
-            &host,
+            &settings,
+            &source,
             &bare_request("p", "m"),
             128_000,
             CancellationToken::new()
@@ -61,7 +114,8 @@ async fn selection_drives_the_overlay_in_order() {
     );
     assert_eq!(
         overlay_window(
-            &host,
+            &settings,
+            &source,
             &bare_request("other", "m"),
             128_000,
             CancellationToken::new()
@@ -71,7 +125,8 @@ async fn selection_drives_the_overlay_in_order() {
     );
     assert_eq!(
         overlay_window(
-            &host,
+            &settings,
+            &source,
             &bare_request("other", "missing"),
             128_000,
             CancellationToken::new()
@@ -79,16 +134,25 @@ async fn selection_drives_the_overlay_in_order() {
         .await,
         Some((51_200, None))
     );
+    dim_agent_capabilities::settings::shutdown_settings(&settings).await;
+    root.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn an_explicit_startup_window_exempts_the_request() {
-    let document: CompactionSettings = serde_json::from_str(r#"{"default":"40%"}"#).unwrap();
-    let host = host_with(document);
+    let (dir, root, settings, source) = settings_with(Some(json!({"default": "40%"}))).await;
     let mut request = bare_request("p", "m");
     inject_window_into(&mut request, 64_000);
     assert_eq!(
-        overlay_window(&host, &request, 128_000, CancellationToken::new()).await,
+        overlay_window(
+            &settings,
+            &source,
+            &request,
+            128_000,
+            CancellationToken::new()
+        )
+        .await,
         None,
         "an adopted startup token window is not overridden"
     );
@@ -111,7 +175,14 @@ async fn an_explicit_startup_window_exempts_the_request() {
         .unwrap()
         .auto_compact_window_explicit = true;
     assert_eq!(
-        overlay_window(&host, &auto_request, 128_000, CancellationToken::new()).await,
+        overlay_window(
+            &settings,
+            &source,
+            &auto_request,
+            128_000,
+            CancellationToken::new()
+        )
+        .await,
         None,
         "an explicit startup auto is not overridden"
     );
@@ -122,19 +193,29 @@ async fn an_explicit_startup_window_exempts_the_request() {
         .startup
         .get_or_insert_with(Default::default);
     assert!(
-        overlay_window(&host, &request, 128_000, CancellationToken::new())
-            .await
-            .is_some(),
+        overlay_window(
+            &settings,
+            &source,
+            &request,
+            128_000,
+            CancellationToken::new()
+        )
+        .await
+        .is_some(),
         "a startup that carries no window does not exempt the request"
     );
+    dim_agent_capabilities::settings::shutdown_settings(&settings).await;
+    root.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn small_values_raise_to_the_floor_and_read_failures_pass_through() {
-    let document: CompactionSettings = serde_json::from_str(r#"{"default":4000}"#).unwrap();
+    let (dir, root, settings, source) = settings_with(Some(json!({"default": 4000}))).await;
     assert_eq!(
         overlay_window(
-            &host_with(document),
+            &settings,
+            &source,
             &bare_request("p", "m"),
             1_000_000,
             CancellationToken::new()
@@ -143,9 +224,11 @@ async fn small_values_raise_to_the_floor_and_read_failures_pass_through() {
         Some((32_000, Some(4_000))),
         "the floor lifts the small window and reports the raise"
     );
+    dim_agent_capabilities::settings::shutdown_settings(&settings).await;
     assert_eq!(
         overlay_window(
-            &failing_host(),
+            &settings,
+            &source,
             &bare_request("p", "m"),
             128_000,
             CancellationToken::new()
@@ -154,11 +237,14 @@ async fn small_values_raise_to_the_floor_and_read_failures_pass_through() {
         None,
         "a storage failure prepares without the overlay"
     );
+    root.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn the_decorator_injects_the_shaped_window() {
-    let request = serde_json::json!({
+    let (dir, root, settings, source) = settings_with(Some(json!({"default": 64000}))).await;
+    let request = json!({
         "providerId": "p",
         "modelId": "m",
         "messages": [],
@@ -166,18 +252,17 @@ async fn the_decorator_injects_the_shaped_window() {
         "config": { "maxTokens": 8192.0 }
     });
     let request: ModelRequest = serde_json::from_value(request).unwrap();
-    let cell = CompactionSettingsCell::default();
-    let document: CompactionSettings = serde_json::from_str(r#"{"default":64000}"#).unwrap();
-    cell.set(host_with(document));
+    let binding = CompactionSettingsBinding::default();
+    binding.set(settings.clone(), source);
     let decorated = CompactionContextModel::new(
         Arc::new(dim_agent_capabilities::context_model::ProductContextModel),
-        cell,
+        binding,
     );
     let model = decorated
         .resolve(Arc::new(request), CancellationToken::new())
         .await
         .unwrap();
-    let facts_request = serde_json::json!({
+    let facts_request = json!({
         "providerId": "p",
         "modelId": "m",
         "messages": [],
@@ -203,9 +288,9 @@ async fn the_decorator_injects_the_shaped_window() {
     );
     let undecorated = CompactionContextModel::new(
         Arc::new(dim_agent_capabilities::context_model::ProductContextModel),
-        CompactionSettingsCell::default(),
+        CompactionSettingsBinding::default(),
     );
-    let request: ModelRequest = serde_json::from_value(serde_json::json!({
+    let request: ModelRequest = serde_json::from_value(json!({
         "providerId": "p",
         "modelId": "m",
         "messages": [],
@@ -218,4 +303,7 @@ async fn the_decorator_injects_the_shaped_window() {
         .await
         .unwrap();
     assert_eq!(model.compaction_budget(), plain.compaction_budget());
+    dim_agent_capabilities::settings::shutdown_settings(&settings).await;
+    root.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }

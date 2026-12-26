@@ -7,14 +7,14 @@ use crate::{
     state::InstanceState,
     store::{Store, Subscription},
 };
-use dim_app_server::{SessionRequest, Sessions};
+use dim_agent_capabilities::{SessionRequest, Sessions};
 use rutis::Ctx;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Shared {
     pub(crate) ctx: Ctx,
-    pub(crate) activity: Arc<dim_app_server::ProcessActivity>,
+    pub(crate) activity: Arc<dim_agent_capabilities::ProcessActivity>,
     pub(crate) sessions: Arc<Sessions>,
     pub(crate) state: Arc<InstanceState>,
     pub(crate) store: Arc<Store>,
@@ -94,7 +94,7 @@ impl Shared {
         if self.stop.is_cancelled() {
             return Err(EventHubError::service_reloading("EventHub is closing"));
         }
-        dim_app_server::ProcessActivity::keep_typed(&self.activity, &self.ctx, || {
+        dim_agent_capabilities::ProcessActivity::keep_typed(&self.activity, &self.ctx, || {
             crate::subscribe::subscribe(self, request)
         })
         .await
@@ -108,7 +108,7 @@ impl Shared {
         if self.stop.is_cancelled() {
             return Err(EventHubError::service_reloading("EventHub is closing"));
         }
-        dim_app_server::ProcessActivity::keep_typed(&self.activity, &self.ctx, || {
+        dim_agent_capabilities::ProcessActivity::keep_typed(&self.activity, &self.ctx, || {
             crate::subscribe::unsubscribe(self, &request.session_id, &request.subscription_id)
         })
         .await
@@ -116,15 +116,17 @@ impl Shared {
     }
 }
 
-pub(crate) fn admission_error(error: dim_app_server::ProcessActivityError) -> EventHubError {
+pub(crate) fn admission_error(
+    error: dim_agent_capabilities::ProcessActivityError,
+) -> EventHubError {
     match error {
-        dim_app_server::ProcessActivityError::Paused { message } => {
+        dim_agent_capabilities::ProcessActivityError::Paused { message } => {
             EventHubError::service_reloading(message)
         }
-        dim_app_server::ProcessActivityError::Cancelled { message } => {
+        dim_agent_capabilities::ProcessActivityError::Cancelled { message } => {
             EventHubError::cancelled(message)
         }
-        dim_app_server::ProcessActivityError::WorkFailed { message, .. } => {
+        dim_agent_capabilities::ProcessActivityError::WorkFailed { message, .. } => {
             EventHubError::failed(message)
         }
     }

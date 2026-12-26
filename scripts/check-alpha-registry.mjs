@@ -197,15 +197,17 @@ async function provenance(name, version, sourceCommit, deadline) {
  * not `READY` ends the read and names itself, so a wait that runs out reports
  * which package the registry never served instead of only the version.
  */
-async function complete(version, sourceCommit, deadline = Infinity) {
+async function complete(version, sourceCommit, deadline = Infinity, verified = new Set()) {
   assert(channelVersion.test(version), `Expected ${versionShape}: ${version}`);
   if (channel === 'beta') assert(compare(version, MIN_BETA_VERSION) >= 0, `Expected beta >= ${MIN_BETA_VERSION}: ${version}`);
   assert(/^[a-f0-9]{40}$/.test(sourceCommit), 'Invalid source commit');
   for (const name of names) {
+    if (verified.has(name)) continue;
     if (performance.now() >= deadline) return { outcome: UNKNOWN, name };
     const outcome = await provenance(name, version, sourceCommit, deadline);
     if (outcome !== READY) return { outcome, name };
     if (performance.now() >= deadline) return { outcome: UNKNOWN, name };
+    verified.add(name);
     console.log(`Verified provenance: ${name}@${version} from ${sourceCommit}`);
   }
   return { outcome: READY, name: undefined };
@@ -216,9 +218,10 @@ async function settle(version, sourceCommit, retry) {
   const budgetMilliseconds = promoting ? promoteSettleMilliseconds : settleMilliseconds;
   const deadline = performance.now() + budgetMilliseconds;
   let poll = promoting ? Math.min(pollMilliseconds, 60_000) : pollMilliseconds;
+  const verified = new Set();
   let result;
   do {
-    result = await complete(version, sourceCommit, promoting ? deadline : undefined);
+    result = await complete(version, sourceCommit, promoting ? deadline : undefined, verified);
     if (!retry.includes(result.outcome)) return result;
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;

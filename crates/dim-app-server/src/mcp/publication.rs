@@ -523,8 +523,9 @@ impl Projection {
         let enablement = if projects.is_empty() {
             Ok(McpProjectEnablement::default())
         } else {
-            crate::settings::read_typed::<McpProjectEnablement>(
+            crate::mcp::config::read_doc::<McpProjectEnablement>(
                 settings,
+                McpProjectEnablement::NAMESPACE,
                 SettingsScope::User,
                 cancel,
             )
@@ -536,9 +537,14 @@ impl Projection {
         let secrets = if projects.is_empty() {
             Ok(McpSecrets::default())
         } else {
-            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
-                .await
-                .map(|snapshot| snapshot.document)
+            crate::mcp::config::read_doc::<McpSecrets>(
+                settings,
+                McpSecrets::NAMESPACE,
+                SettingsScope::User,
+                cancel,
+            )
+            .await
+            .map(|snapshot| snapshot.document)
         };
         let secrets_unreadable = secrets.is_err();
         let secrets = secrets.unwrap_or_default();
@@ -558,11 +564,17 @@ impl Projection {
                 continue;
             }
             let read = match source.scope() {
-                Some(scope) => crate::settings::read_typed::<McpSettings>(settings, scope, cancel)
-                    .await
-                    .map(|snapshot| (snapshot.revision, snapshot.document.into_parts().0)),
-                None => crate::settings::read_typed::<McpPluginServers>(
+                Some(scope) => crate::mcp::config::read_doc::<McpSettings>(
                     settings,
+                    McpSettings::NAMESPACE,
+                    scope,
+                    cancel,
+                )
+                .await
+                .map(|snapshot| (snapshot.revision, snapshot.document.into_parts().0)),
+                None => crate::mcp::config::read_doc::<McpPluginServers>(
+                    settings,
+                    McpPluginServers::NAMESPACE,
                     SettingsScope::User,
                     cancel,
                 )

@@ -4,18 +4,17 @@ pub(crate) mod desktop;
 pub(crate) mod process;
 pub(crate) mod token;
 
-#[cfg(any(test, feature = "testing"))]
-use super::strip_verbatim_prefix;
-use super::{WindowsBackend, WindowsSandboxPlan, normalize_path_key};
+use super::{WindowsBackend, WindowsSandboxPlan, normalize_path_key, strip_verbatim_prefix};
 use crate::host_platform::{
     ProcessSpec, ProcessTree, PtyProcessTree, PtySize, SpawnStdin,
     WRITE_ONLY_NETWORK_OFF_UNSUPPORTED, WRITE_ONLY_STRICT_UNSUPPORTED, native,
 };
 use std::{
     io,
-    os::windows::io::OwnedHandle,
+    os::windows::{fs::MetadataExt, io::OwnedHandle},
     path::{Path, PathBuf},
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const WRITE_RESTRICTED_PROBE_FAILED: &str =
     "The legacy Windows write-only sandbox could not initialize a restricted token on this host";
@@ -125,21 +124,46 @@ pub(crate) fn spawn_pty(
     ))
 }
 
-#[cfg(any(test, feature = "testing"))]
+fn prune_missing_root_sid(product_home: &Path, root: &Path) -> io::Result<bool> {
+    let key_path = crate::workspace_tools::files::canonical_prefix(root.to_path_buf())
+        .unwrap_or_else(|_| root.to_path_buf());
+    let _ = cap::remove_sid_for_root(product_home, &strip_verbatim_prefix(&key_path))?;
+    Ok(false)
+}
+
 pub(crate) fn revoke_write_root_ace(product_home: &Path, root: &Path) -> io::Result<bool> {
-    let meta = std::fs::symlink_metadata(root)?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing to modify ACL on reparse point",
-        ));
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to modify ACL on reparse point",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return prune_missing_root_sid(product_home, root);
+        }
+        Err(error) => return Err(error),
     }
-    let canonical = strip_verbatim_prefix(&std::fs::canonicalize(root)?);
+    let canonical = match std::fs::canonicalize(root) {
+        Ok(path) => strip_verbatim_prefix(&path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return prune_missing_root_sid(product_home, root);
+        }
+        Err(error) => return Err(error),
+    };
     let Some(sid_str) = cap::lookup_sid_for_root(product_home, &canonical)? else {
         return Ok(false);
     };
     let sid = token::LocalSid::from_string(&sid_str)?;
-    let revoked = acl::revoke_allow_ace(&canonical, sid.as_ptr())?;
+    let revoked = match acl::revoke_allow_ace(&canonical, sid.as_ptr()) {
+        Ok(revoked) => revoked,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
     let _ = cap::remove_sid_for_root(product_home, &canonical)?;
     Ok(revoked)
 }

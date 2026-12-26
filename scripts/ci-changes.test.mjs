@@ -117,7 +117,10 @@ test('Windows-native flows follow their storage, host and named pipe paths',()=>
     'crates/dim-app-server/src/pipe_client.rs',
     'crates/dim-app-server/src/cli.rs',
     'crates/dim-app-server/src/worktrees.rs',
+    'crates/dim-app-server/src/permission_rules.rs',
+    'crates/dim-app-server/src/session_grants.rs',
     'crates/dim-app-server/tests/app_server_flow.rs',
+    'crates/dim-app-server/tests/windows_write_grant_revocation_flow.rs',
     'crates/dim-app-server/tests/named_pipe_flow.rs',
     'crates/dim-app-server/tests/storage_flow.rs',
     'crates/dim-app-server/tests/worktree_removal_flow.rs',
@@ -174,6 +177,7 @@ test('debug-only CLI tests follow their owning modules',()=>{
 test('bridge, evaluation and wall-clock flows follow their owning paths',()=>{
   assert.deepEqual(classify(['crates/dim-cli/src/ui/tui.rs']),only('rust','windows','debug'));
   assert.deepEqual(classify(['crates/dimcode/tests/cli_flow/models.rs']),only('rust'));
+  assert.deepEqual(classify(['crates/dim-agent-types/src/lib.rs']),only('rust','windows','node','web','scripts'));
   assert.deepEqual(classify(['crates/dim-agent-types/src/tool.rs']),only('rust','windows','node'));
   assert.deepEqual(classify(['xtask/check/src/literal_main.rs']),only('static','xtask'));
   assert.deepEqual(classify(['xtask/src/scenario_eval.rs']),only('rust','node','eval'));
