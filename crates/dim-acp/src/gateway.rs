@@ -4,7 +4,10 @@ use crate::{
     projection::Projection,
     rpc::{self, Native, Rpc},
 };
-use agent_client_protocol::{Client, ConnectionTo, Error, UntypedMessage, schema::v1 as acp};
+use agent_client_protocol::{
+    Client, Error, UntypedMessage,
+    v1::{ConnectionTo, schema as acp},
+};
 use dim_agent_types::{
     ModelPreferenceUpdate, PermissionPreset, PreferenceUpdate, ROOT_BRANCH_ID,
     SessionConfigExpectation, ToolCallView, TurnOutcome, UserInput,
@@ -1245,8 +1248,9 @@ impl Gateway {
                     return reply.respond_with_error(Error::invalid_params());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply
-                        .respond_with_error(Error::resource_not_found(Some(args.session_id)));
+                    return reply.respond_with_error(
+                        acp::Error::resource_not_found(Some(args.session_id)).into(),
+                    );
                 };
                 if session.prompt.is_some()
                     || session.configuring
@@ -1437,7 +1441,8 @@ impl Gateway {
                 };
                 let id = request.session_id.to_string();
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
                 };
                 if session.prompt.is_some()
                     || session.command.is_some()
@@ -1565,7 +1570,7 @@ impl Gateway {
                             .await
                             .and_then(|result| {
                                 if result["deleted"] == false {
-                                    Err(Error::resource_not_found(Some(id.clone())))
+                                    Err(acp::Error::resource_not_found(Some(id.clone())).into())
                                 } else {
                                     Ok(result)
                                 }
@@ -1580,8 +1585,9 @@ impl Gateway {
                     return Ok(());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply
-                        .respond_with_error(Error::resource_not_found(Some(args.session_id)));
+                    return reply.respond_with_error(
+                        acp::Error::resource_not_found(Some(args.session_id)).into(),
+                    );
                 };
                 if session.removing || session.configuring {
                     return reply.respond_with_error(busy());
@@ -1640,7 +1646,8 @@ impl Gateway {
                     return Ok(());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
                 };
                 if session.configuring
                     || session.removing
@@ -1968,7 +1975,8 @@ impl Gateway {
                     return reply.respond_with_error(Error::request_cancelled());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
                 };
                 match result {
                     Ok(HistoryOutcome::Page(page)) => {
@@ -2232,7 +2240,7 @@ impl Gateway {
                         }
                         if let Some(previous) = loading.previous {
                             self.sessions.insert(id.clone(), Slot::Ready(previous));
-                        } else if error.code != agent_client_protocol::ErrorCode::ResourceNotFound
+                        } else if error.code != agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
                             && !error.data.as_ref().is_some_and(|data| {
                                 matches!(
                                     data["nativeAppError"].as_str(),
@@ -2442,7 +2450,8 @@ impl Gateway {
                     }));
                 };
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
                 };
                 session.configuring = false;
                 match result {
@@ -2554,7 +2563,7 @@ impl Gateway {
                 let text = match result {
                     Ok(text) => text,
                     Err(error)
-                        if error.code == agent_client_protocol::ErrorCode::RequestCancelled =>
+                        if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED =>
                     {
                         cancelled = true;
                         None
@@ -2930,11 +2939,9 @@ impl Gateway {
                 }
                 Some(Slot::Loading(loading)) => {
                     for waiter in loading.waiters {
-                        waiter
-                            .reply
-                            .respond_with_error(Error::resource_not_found(Some(
-                                closed.session_id.clone(),
-                            )))?;
+                        waiter.reply.respond_with_error(
+                            acp::Error::resource_not_found(Some(closed.session_id.clone())).into(),
+                        )?;
                     }
                 }
                 None => {}
@@ -4000,7 +4007,7 @@ async fn read_history(
                 .as_ref()
                 .is_some_and(|data| data["nativeAppError"] == "session_closed")
             {
-                Error::resource_not_found(Some(id.to_owned()))
+                acp::Error::resource_not_found(Some(id.to_owned())).into()
             } else {
                 error
             }

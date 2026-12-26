@@ -1,8 +1,7 @@
 use crate::rpc::Rpc;
-use agent_client_protocol::{Error, schema::v1 as acp};
+use agent_client_protocol::{Error, schema::IndexMap, v1::schema as acp};
 use dim_agent_types::ModelProtocol;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 pub(crate) const LIST: &str = "provider.routes.list";
 pub(crate) const SET: &str = "provider.routes.set";
@@ -70,7 +69,7 @@ pub(crate) async fn set(
     struct Connection {
         api_format: ModelProtocol,
         base_url: String,
-        headers: HashMap<String, String>,
+        headers: IndexMap<String, String>,
     }
     let params = serde_json::to_value(Set {
         provider_id: request.provider_id.to_string(),
