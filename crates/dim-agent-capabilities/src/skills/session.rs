@@ -677,6 +677,20 @@ pub(crate) fn filter_promoted_skill_blocks(
     Ok(())
 }
 
+pub(crate) fn append_submitted_blocks(user: &mut UserInput, added: &[ContentBlock]) {
+    for block in added {
+        let duplicate = skill_block_name(1, block).is_some_and(|name| {
+            user.content
+                .iter()
+                .enumerate()
+                .any(|(index, existing)| skill_block_name(index, existing) == Some(name))
+        });
+        if !duplicate {
+            user.content.push(block.clone());
+        }
+    }
+}
+
 fn referenced(content: &[ContentBlock]) -> Vec<String> {
     let mut names = Vec::new();
     for (index, block) in content.iter().enumerate() {

@@ -683,7 +683,11 @@ impl InputQueue {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+            let queued = (origin == SteerOrigin::Promoted)
+                .then(|| steer.user.clone())
+                .flatten();
             self.filter_promoted_skills(origin, &mut steer.user)?;
+            let shown = steer.user.as_ref().map_or(0, |user| user.content.len());
             warnings = self
                 .run_submit_checks(
                     SubmitEntry::Steer,
@@ -693,7 +697,16 @@ impl InputQueue {
                     origin == SteerOrigin::Client,
                 )
                 .await?;
-            self.filter_promoted_skills(origin, &mut steer.user)?;
+            if let Some(mut queued) = queued {
+                if let Some(checked) = steer.user.as_ref() {
+                    crate::skills::append_submitted_blocks(
+                        &mut queued,
+                        &checked.content[shown.min(checked.content.len())..],
+                    );
+                }
+                steer.user = Some(queued);
+                self.filter_promoted_skills(origin, &mut steer.user)?;
+            }
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
         let warnings = if replacement.is_some() {
