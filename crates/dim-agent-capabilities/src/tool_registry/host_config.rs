@@ -1013,17 +1013,11 @@ pub(crate) fn at_turn_start<T>(
             own_generations[0].wrapping_add(inherited.generations[0]),
             own_generations[1].wrapping_add(inherited.generations[1]),
         ],
-        skills: snapshot
-            .as_ref()
-            .map_or_else(
-                || registry.config.skills.clone(),
-                |snapshot| {
-                    snapshot
-                        .effective_skills(&registry.config)
-                        .map(<[String]>::to_vec)
-                },
-            )
-            .map(Arc::from),
+        skills: match snapshot.as_ref() {
+            Some(snapshot) => snapshot.effective_skills(&registry.config),
+            None => registry.config.skills.as_deref(),
+        }
+        .map(Arc::from),
     };
     let revoke = InstructionSource::ALL.iter().any(|source| {
         let index = source.index();
@@ -1404,12 +1398,10 @@ fn skills_instructions(session: &Session) -> Result<Option<String>> {
     {
         return Ok(Some(entry.body.clone()));
     }
-    match root.service::<crate::skills::SkillsBranch>() {
-        Ok(branch) => Ok(Some(crate::skills::instructions_text(&branch).to_owned())
-            .filter(|text| !text.trim().is_empty())),
-        Err(error @ (AgentError::Reloading(_) | AgentError::Closed(_))) => Err(error),
-        Err(_) => Ok(None),
-    }
+    let skills = root.service::<crate::prompt::Prompt>()?.session_skills()?;
+    Ok(skills
+        .map(|skills| skills.instructions.to_string())
+        .filter(|text| !text.trim().is_empty()))
 }
 
 pub fn instruction_seed(session: &Session) -> Result<InheritanceSeed> {

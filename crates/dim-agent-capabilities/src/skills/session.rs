@@ -107,7 +107,7 @@ fn project(view: View, selection: Option<&[String]>) -> View {
 
 pub(crate) struct SessionSkills {
     current: Mutex<View>,
-    instructions: Arc<str>,
+    pub(crate) instructions: Arc<str>,
     factory_instructions: Option<Arc<str>>,
     registry: Weak<ToolRegistry>,
     changed: watch::Sender<()>,
@@ -663,12 +663,6 @@ pub(crate) fn strip_unselected_skill_blocks(user: &mut UserInput, selection: &[S
     });
 }
 
-pub(crate) fn branch_selection(
-    branch: &SkillsBranch,
-) -> Result<Option<Arc<[String]>>, SkillsFaceError> {
-    branch.selection()
-}
-
 fn referenced(content: &[ContentBlock]) -> Vec<String> {
     let mut names = Vec::new();
     for (index, block) in content.iter().enumerate() {
@@ -793,7 +787,7 @@ pub struct SkillsBranch {
     registry: Weak<ToolRegistry>,
 }
 impl SkillsBranch {
-    fn selection(&self) -> Result<Option<Arc<[String]>>, SkillsFaceError> {
+    pub(crate) fn selection(&self) -> Result<Option<Arc<[String]>>, SkillsFaceError> {
         let prompt = self.prompt.upgrade().ok_or(SkillsFaceError::Closed)?;
         if let Some(selection) = crate::prompt::pinned_skill_selection(&prompt) {
             return Ok(selection);
@@ -813,10 +807,6 @@ impl SkillsBranch {
         let selection = self.selection()?;
         Ok(self.skills.list(selection.as_deref())?)
     }
-}
-
-pub(crate) fn instructions_text(branch: &SkillsBranch) -> &str {
-    &branch.skills.instructions
 }
 
 async fn clear_stale_instructions(

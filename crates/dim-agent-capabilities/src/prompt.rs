@@ -284,6 +284,41 @@ enum InstructionStampCheck {
 }
 
 impl Prompt {
+    fn canonical_skill_target(
+        &self,
+        target: &mut PromptSourceTarget,
+        entry: Option<&mut PromptEntry>,
+    ) -> Result<()> {
+        if self.ctx.get_at(&self.skills_config).is_none()
+            || !matches!(target.source.as_str(), LIST | INSTRUCTIONS_SOURCE)
+        {
+            return Ok(());
+        }
+        let PromptScope::Branch { timeline } = &target.scope else {
+            return Err(AgentError::InvalidInput(
+                "skill prompt sources require branch scope".into(),
+            ));
+        };
+        if *timeline != self.branch_phase.identity().branch_id
+            && !self
+                .timeline
+                .ancestors()
+                .iter()
+                .any(|(branch, _)| branch == timeline)
+        {
+            return Err(AgentError::InvalidInput(
+                "prompt scope is outside branch ancestry".into(),
+            ));
+        }
+        target.scope = PromptScope::Branch {
+            timeline: ROOT_BRANCH_ID.into(),
+        };
+        if let Some(entry) = entry {
+            entry.scope = target.scope.clone();
+        }
+        Ok(())
+    }
+
     fn validate_update(update: &ConfigureUpdate) -> Result<()> {
         let mut seen = BTreeSet::new();
         for target in &update.sources {
@@ -984,20 +1019,6 @@ impl Prompt {
             host.mount.effective_skills(&host.config).map(Arc::from)
                 != self.state.lock().unwrap().skills
         });
-        let pinned_list = if force_list {
-            host.as_ref()
-                .zip(self.session_skills()?)
-                .map(|(host, skills)| {
-                    skills.list_entry(
-                        host.mount.effective_skills(&host.config),
-                        PromptScope::Branch {
-                            timeline: ROOT_BRANCH_ID.into(),
-                        },
-                    )
-                })
-        } else {
-            None
-        };
         let tools_changed = tools.is_some();
         let split_root = match (&host, tools_changed) {
             (Some(host), true) if host.split_creation => {
@@ -1060,7 +1081,7 @@ impl Prompt {
             let root_scope = PromptScope::Branch {
                 timeline: ROOT_BRANCH_ID.into(),
             };
-            let (changes, model, accepted_stamps) = {
+            let (changes, model, accepted_stamps, forced_list) = {
                 let current = self.projection.lock().unwrap();
                 let mut changes = match &host {
                     Some(host) if tools_changed => {
@@ -1069,24 +1090,23 @@ impl Prompt {
                     }
                     _ => Vec::new(),
                 };
+                let mut forced_list = None;
                 if let Some(host) = &host
                     && host.apply
                 {
-                    let list = if force_list {
-                        pinned_list.clone()
-                    } else {
-                        match self.session_skills() {
-                            Ok(Some(skills)) => Some(skills.list_entry(
-                                host.mount.effective_skills(&host.config),
-                                root_scope.clone(),
-                            )),
-                            Ok(None) => None,
-                            Err(error @ AgentError::Reloading(_)) if selection_changed => {
-                                return Err(error);
-                            }
-                            Err(AgentError::Reloading(_)) => None,
-                            Err(error) => return Err(error),
+                    let list = match self.session_skills() {
+                        Ok(Some(skills)) => Some(skills.list_entry(
+                            host.mount.effective_skills(&host.config),
+                            root_scope.clone(),
+                        )),
+                        Ok(None) => None,
+                        Err(error @ AgentError::Reloading(_))
+                            if selection_changed || force_list =>
+                        {
+                            return Err(error);
                         }
+                        Err(AgentError::Reloading(_)) => None,
+                        Err(error) => return Err(error),
                     };
                     if let Some(entry) = &list {
                         if force_list {
@@ -1111,6 +1131,7 @@ impl Prompt {
                         }
                     }
                     list_written = list.is_some();
+                    forced_list = force_list.then_some(list.clone()).flatten();
                 }
                 let model = host.as_ref().filter(|_| tools_changed).and_then(|host| {
                     current
@@ -1136,7 +1157,7 @@ impl Prompt {
                     }
                     changes.push(change);
                 }
-                (changes, model, stamps)
+                (changes, model, stamps, forced_list)
             };
             #[cfg(feature = "testing")]
             if !retried {
@@ -1147,7 +1168,6 @@ impl Prompt {
                 .await;
             }
             let mut retry_stale = false;
-            let forced_list = pinned_list.clone();
             let forced_scope = root_scope.clone();
             let published = self
                 .adopt(
@@ -1323,7 +1343,7 @@ impl Prompt {
             || (state.read_owed[index] > state.read_paid[index]
                 && pin.mode(source) == InstructionMode::Auto)
     }
-    fn session_skills(&self) -> Result<Option<Arc<crate::skills::SessionSkills>>> {
+    pub(crate) fn session_skills(&self) -> Result<Option<Arc<crate::skills::SessionSkills>>> {
         if self.ctx.get_at(&self.skills_config).is_none() {
             return Ok(None);
         }
@@ -1542,15 +1562,22 @@ impl Prompt {
 
     async fn configure_inner(
         self: Arc<Self>,
-        request: PromptConfigure,
+        mut request: PromptConfigure,
     ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
         self.ensure_open()?;
         let mut targets = Vec::with_capacity(request.sources.len() + request.reload.len());
-        for source in &request.sources {
-            if let Some(entry) = &source.entry {
-                validate_entry(&source.target, entry).map_err(PromptConfigureError::from)?;
+        for source in &mut request.sources {
+            let PromptSourceAdoption { target, entry, .. } = source;
+            if let Some(entry) = entry.as_ref() {
+                validate_entry(target, entry).map_err(PromptConfigureError::from)?;
             }
-            targets.push(source.target.clone());
+            self.canonical_skill_target(target, entry.as_mut())
+                .map_err(PromptConfigureError::from)?;
+            targets.push(target.clone());
+        }
+        for target in &mut request.reload {
+            self.canonical_skill_target(target, None)
+                .map_err(PromptConfigureError::from)?;
         }
         targets.extend(request.reload);
         let update = ConfigureUpdate {
@@ -2103,7 +2130,8 @@ impl From<AgentError> for PromptConfigureError {
 
 #[rutis::service]
 impl Prompt {
-    pub fn adopted_version(&self, target: PromptSourceTarget) -> Option<u64> {
+    pub fn adopted_version(&self, mut target: PromptSourceTarget) -> Option<u64> {
+        self.canonical_skill_target(&mut target, None).ok()?;
         self.state
             .lock()
             .unwrap()
