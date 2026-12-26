@@ -8,6 +8,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+const REPLAY_RESERVE: usize = 4 * 1024 * 1024;
+
 #[derive(Default)]
 struct Pending {
     bytes: usize,
@@ -70,6 +72,18 @@ impl Outbox {
                 () = self.failed.cancelled()=>return Err(overflow()),
             }
         }
+    }
+    pub(crate) async fn wait_for_room(&self, method: &str, params: &Value) -> Result<(), Error> {
+        let size = serde_json::to_vec(params)
+            .map_err(|_| Error::internal_error())?
+            .len()
+            + method.len()
+            + 64;
+        let pending = self.pending.lock().unwrap().bytes;
+        if pending == 0 || pending + size <= super::FRAME_LIMIT - REPLAY_RESERVE {
+            return Ok(());
+        }
+        self.drained().await
     }
     pub(crate) fn error(&self) -> Error {
         overflow()

@@ -1,4 +1,5 @@
-use crate::wire::{Event, EventContent, HistoryWindow};
+use crate::wire::{BranchDirectory, DisplayPage, Event, EventContent, HistoryWindow};
+use dim_agent_types::CollaborationDelivery;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -7,6 +8,102 @@ pub const INITIAL_ENTRIES: u32 = 16;
 pub const INITIAL_ENTRIES_LIMIT: usize = 128;
 pub const EARLIER_ENTRIES: u32 = 32;
 pub const EARLIER_ENTRIES_LIMIT: usize = 256;
+pub const LOAD_ROW_IDENTITY_LIMIT: usize = 100;
+
+pub struct AncestorSegmentSpec {
+    pub branch_id: String,
+    pub cut: u64,
+}
+
+pub fn ancestor_segments(
+    directory: &BranchDirectory,
+    branch_id: &str,
+) -> (Vec<AncestorSegmentSpec>, bool) {
+    let mut segments = Vec::new();
+    let mut visited = HashSet::from([branch_id.to_owned()]);
+    let mut current = branch_id.to_owned();
+    let mut reaches_root = false;
+    while let Some(entry) = directory
+        .branches
+        .iter()
+        .find(|entry| entry.branch_id == current)
+    {
+        let (Some(parent), Some(cut)) = (entry.parent_branch_id.clone(), entry.branch_point) else {
+            reaches_root = entry.parent_branch_id.is_none();
+            break;
+        };
+        if !visited.insert(parent.clone()) {
+            break;
+        }
+        if !directory
+            .branches
+            .iter()
+            .any(|entry| entry.branch_id == parent)
+        {
+            break;
+        }
+        if cut > 0 {
+            segments.push(AncestorSegmentSpec {
+                branch_id: parent.clone(),
+                cut,
+            });
+        }
+        current = parent;
+    }
+    (segments, reaches_root)
+}
+
+fn terminal_events(events: &[Event]) -> (HashSet<String>, HashSet<u64>) {
+    let mut completed = HashSet::new();
+    let mut compacted = HashSet::new();
+    for event in events {
+        match &event.content {
+            EventContent::ExecEnded(data) => {
+                completed.insert(data.task_id.clone());
+            }
+            EventContent::CollaborationResult(data) => {
+                completed.insert(data.request_event_id.clone());
+            }
+            EventContent::CollaborationDelivered(data)
+                if matches!(data.delivery, CollaborationDelivery::Error { .. }) =>
+            {
+                completed.insert(data.op_event_id.clone());
+            }
+            EventContent::Compaction(data) => {
+                compacted.insert(data.start.unwrap_or(event.sequence));
+            }
+            EventContent::CompactionSummary(data) => {
+                compacted.insert(data.start.unwrap_or(event.sequence));
+            }
+            _ => {}
+        }
+    }
+    (completed, compacted)
+}
+
+pub fn settle_inherited_events(events: Vec<Event>) -> Vec<Event> {
+    let (completed, compacted) = terminal_events(&events);
+    events
+        .into_iter()
+        .filter(|event| match &event.content {
+            EventContent::ExecStarted(data) => completed.contains(&data.task_id),
+            EventContent::CollaborationRequest(_) => completed.contains(&event.id),
+            EventContent::CollaborationDelivered(data) => completed.contains(&data.op_event_id),
+            EventContent::CompactionStart(_) => compacted.contains(&event.sequence),
+            _ => true,
+        })
+        .collect()
+}
+
+pub fn count_row_identities(events: &[Event]) -> usize {
+    let mut rows = HashSet::new();
+    for event in events {
+        rows_of(event, |row| {
+            rows.insert(row);
+        });
+    }
+    rows.len()
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -234,7 +331,6 @@ const INITIAL_PAGE_EVENTS: usize = 64;
 const EARLIER_PAGE_EVENTS: usize = 256;
 const INITIAL_TRANSCRIPT_PAGE_EVENTS: usize = 32;
 const MAX_PAGES_PER_LOAD: usize = 4;
-const LOAD_ROW_IDENTITY_LIMIT: usize = 100;
 const TAKE_ROW_IDENTITY_BUDGET: usize = 300;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -253,6 +349,32 @@ impl Window {
             initial: false,
             ..Self::default()
         }
+    }
+
+    pub fn page(before: Option<u64>, through: Option<u64>) -> Self {
+        Self {
+            before,
+            through,
+            initial: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn through(cut: u64) -> Self {
+        Self {
+            through: Some(cut),
+            initial: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn push_display(&mut self, page: DisplayPage, mode: DisplayMode) -> crate::Result<bool> {
+        let done = page.done();
+        let stop = self.push(page.into())?;
+        if mode.is_transcript() && done {
+            self.before = None;
+        }
+        Ok(stop || self.before.is_none())
     }
 
     pub fn params(&self, session: &str, branch: &str) -> Value {

@@ -173,6 +173,10 @@ impl Default for Subagents {
     }
 }
 impl Subagents {
+    pub(crate) fn enter_branch(&mut self) {
+        self.through = 0;
+    }
+
     pub(crate) fn pending(
         &mut self,
         session: &str,

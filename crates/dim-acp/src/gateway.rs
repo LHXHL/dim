@@ -7,9 +7,12 @@ use crate::{
 use agent_client_protocol::{Client, ConnectionTo, Error, UntypedMessage, schema::v1 as acp};
 use dim_agent_types::{
     ModelPreferenceUpdate, PermissionPreset, PreferenceUpdate, ROOT_BRANCH_ID,
-    SessionConfigExpectation, ToolCallView, TurnOutcome,
+    SessionConfigExpectation, ToolCallView, TurnOutcome, UserInput,
 };
-use dim_client::window::{DisplayMode, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES_LIMIT, Window};
+use dim_client::window::{
+    DisplayMode, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES_LIMIT, LOAD_ROW_IDENTITY_LIMIT, Window,
+    ancestor_segments, count_row_identities, settle_inherited_events,
+};
 use dim_client::wire::{
     Attached, DisplayNotice, DisplayPage, Event, EventContent, EventNotice, HistoryWindow,
     PendingDelegations, PendingInputs, PendingQuestions, PendingTasks, Progress, TurnRead,
@@ -68,7 +71,7 @@ pub(crate) enum Work {
         reply: Responder,
         before: Option<u64>,
         through: Option<u64>,
-        result: Result<HistoryWindow, Error>,
+        result: Result<HistoryOutcome, Error>,
     },
     Prepared {
         id: String,
@@ -159,9 +162,17 @@ pub(crate) struct RecoveredSession {
     prompt_turn: Option<TurnRead>,
 }
 
+pub(crate) struct SegmentHistory {
+    branch: String,
+    events: Vec<Event>,
+    inputs: HashMap<String, UserInput>,
+}
+
 pub(crate) struct Prepared {
     branch: String,
-    history: Vec<Event>,
+    history: Vec<SegmentHistory>,
+    chain: Chain,
+    child_low: Option<u64>,
     before: Option<u64>,
     through: u64,
     config: Config,
@@ -176,6 +187,139 @@ pub(crate) struct Prepared {
     model_through: u64,
 }
 
+impl Prepared {
+    fn cursor_through(&self) -> u64 {
+        self.chain.offset(self.chain.current()) + self.through
+    }
+}
+
+fn delivered(previous: Option<&Session>, prepared: &Prepared, replay: bool) -> Option<u64> {
+    if replay || prepared.branch == ROOT_BRANCH_ID {
+        return prepared.before;
+    }
+    let current = prepared.chain.current();
+    if let Some(previous) = previous.filter(|previous| {
+        previous.projection.branch == prepared.branch
+            && previous.chain.as_ref() == Some(&prepared.chain)
+    }) && prepared
+        .child_low
+        .is_none_or(|low| low <= previous.projection.through + 1)
+    {
+        return previous.before;
+    }
+    prepared.chain.encode(current, prepared.child_low)
+}
+
+pub(crate) struct HistoryRead {
+    updates: Vec<acp::SessionUpdate>,
+    through: u64,
+    before: Option<u64>,
+    complete: bool,
+}
+
+pub(crate) enum HistoryOutcome {
+    Page(HistoryWindow),
+    Inherited {
+        conversation: String,
+        chain: Chain,
+        page: HistoryRead,
+    },
+}
+
+struct PageContext<'a> {
+    rpc: &'a Rpc,
+    session: &'a str,
+    mode: DisplayMode,
+    display: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Ancestor {
+    branch: String,
+    cut: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Chain {
+    branch: String,
+    ancestors: Vec<Ancestor>,
+    reaches_root: bool,
+}
+
+impl Chain {
+    fn new(directory: Option<&dim_client::wire::BranchDirectory>, branch: &str) -> Self {
+        let mut chain = Self {
+            branch: branch.to_owned(),
+            ancestors: Vec::new(),
+            reaches_root: branch == ROOT_BRANCH_ID,
+        };
+        let Some(directory) = directory.filter(|_| branch != ROOT_BRANCH_ID) else {
+            return chain;
+        };
+        let (segments, reaches_root) = ancestor_segments(directory, branch);
+        let mut total = 0u64;
+        for spec in segments.into_iter().rev() {
+            let Some(next) = total
+                .checked_add(spec.cut)
+                .filter(|next| *next <= dim_agent_types::JS_MAX_SAFE_INTEGER)
+            else {
+                return Self {
+                    branch: branch.to_owned(),
+                    ancestors: Vec::new(),
+                    reaches_root: false,
+                };
+            };
+            total = next;
+            chain.ancestors.push(Ancestor {
+                branch: spec.branch_id,
+                cut: spec.cut,
+            });
+        }
+        chain.reaches_root = reaches_root;
+        chain
+    }
+
+    fn current(&self) -> usize {
+        self.ancestors.len()
+    }
+
+    fn branch(&self, index: usize) -> &str {
+        self.ancestors
+            .get(index)
+            .map_or(self.branch.as_str(), |ancestor| ancestor.branch.as_str())
+    }
+
+    fn cut(&self, index: usize) -> Option<u64> {
+        self.ancestors.get(index).map(|ancestor| ancestor.cut)
+    }
+
+    fn offset(&self, len: usize) -> u64 {
+        self.ancestors[..len]
+            .iter()
+            .map(|ancestor| ancestor.cut)
+            .sum()
+    }
+
+    fn locate(&self, top: u64) -> Option<(usize, u64)> {
+        let mut offset = 0;
+        for (index, ancestor) in self.ancestors.iter().enumerate() {
+            if top <= offset + ancestor.cut {
+                return Some((index, top - offset));
+            }
+            offset += ancestor.cut;
+        }
+        (top > offset).then_some((self.current(), top - offset))
+    }
+
+    fn encode(&self, index: usize, before: Option<u64>) -> Option<u64> {
+        let offset = self.offset(index);
+        match before {
+            Some(before) => offset.checked_add(before),
+            None if offset > 0 => offset.checked_add(1),
+            None => None,
+        }
+    }
+}
 struct Waiter {
     reply: Responder,
     kind: Preparation,
@@ -298,6 +442,8 @@ struct Session {
     removing: bool,
     pending_remove: Option<(&'static str, Responder)>,
     recovery: Option<Vec<(String, Value)>>,
+    chain: Option<Chain>,
+    before: Option<u64>,
 }
 enum Slot {
     Loading(Loading),
@@ -340,14 +486,14 @@ fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|_| Error::invalid_params())
 }
 
-fn history(through: u64, before: Option<u64>, replace: bool) -> acp::Meta {
+fn history(through: u64, before: Option<u64>, complete: bool, replace: bool) -> acp::Meta {
     let mut history = serde_json::Map::new();
     history.insert("through".into(), json!(through));
     history.insert(
         "before".into(),
         before.map_or(Value::Null, |before| json!(before)),
     );
-    history.insert("complete".into(), json!(before.is_none()));
+    history.insert("complete".into(), json!(before.is_none() && complete));
     if replace {
         history.insert("replace".into(), json!(true));
     }
@@ -478,7 +624,32 @@ impl Gateway {
         });
     }
 
+    async fn replay_update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
+        let update = self.attach_update(id, update).await?;
+        let params = crate::projection::notification(id, update);
+        self.outbox.wait_for_room("session/update", &params).await?;
+        self.outbox.notify(&self.cx, "session/update", params)
+    }
+
+    async fn replay_notify(&self, method: &str, params: Value) -> Result<(), Error> {
+        self.outbox.wait_for_room(method, &params).await?;
+        self.outbox.notify(&self.cx, method, params)
+    }
+
     async fn update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
+        let update = self.attach_update(id, update).await?;
+        self.outbox.notify(
+            &self.cx,
+            "session/update",
+            crate::projection::notification(id, update),
+        )
+    }
+
+    async fn attach_update(
+        &self,
+        id: &str,
+        update: acp::SessionUpdate,
+    ) -> Result<acp::SessionUpdate, Error> {
         let update = match update {
             acp::SessionUpdate::UserMessageChunk(mut chunk) => {
                 self.attach(id, &mut chunk.content).await?;
@@ -504,11 +675,7 @@ impl Gateway {
             }
             update => update,
         };
-        self.outbox.notify(
-            &self.cx,
-            "session/update",
-            crate::projection::notification(id, update),
-        )
+        Ok(update)
     }
 
     async fn attach_all(
@@ -633,6 +800,8 @@ impl Gateway {
                     expected_cwd,
                     expected_config.as_ref(),
                     route_admission,
+                    None,
+                    false,
                 )
                 .await?;
                 mcp.ensure(&id).await?;
@@ -1075,7 +1244,7 @@ impl Gateway {
                 if !(1..=256).contains(&limit) || args.before.is_some() && args.through.is_none() {
                     return reply.respond_with_error(Error::invalid_params());
                 }
-                let Some(Slot::Ready(session)) = self.sessions.get(&args.session_id) else {
+                let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
                     return reply
                         .respond_with_error(Error::resource_not_found(Some(args.session_id)));
                 };
@@ -1088,31 +1257,76 @@ impl Gateway {
                 }
                 let conversation = session.projection.branch.clone();
                 let rpc = self.rpc.clone();
-                self.spawn(async move {
-                    let query = mode.page_params(
-                        &args.session_id,
-                        &conversation,
-                        args.before,
-                        args.through,
-                        limit as usize,
-                    );
-                    let result = if rpc.supports("session.history.display")
-                        && rpc.supports("session.history.detail")
-                    {
-                        rpc.typed::<DisplayPage>("session.history.display", query)
-                            .await
-                            .map(Into::into)
-                    } else {
-                        rpc.typed("session.history", query).await
-                    };
-                    Work::History {
-                        id: args.session_id,
-                        reply,
-                        before: args.before,
-                        through: args.through,
-                        result,
+                if conversation == ROOT_BRANCH_ID {
+                    self.spawn(async move {
+                        let query = mode.page_params(
+                            &args.session_id,
+                            &conversation,
+                            args.before,
+                            args.through,
+                            limit as usize,
+                        );
+                        let result = if rpc.supports("session.history.display")
+                            && rpc.supports("session.history.detail")
+                        {
+                            rpc.typed::<DisplayPage>("session.history.display", query)
+                                .await
+                                .map(Into::into)
+                        } else {
+                            rpc.typed("session.history", query).await
+                        };
+                        Work::History {
+                            id: args.session_id,
+                            reply,
+                            before: args.before,
+                            through: args.through,
+                            result: result.map(HistoryOutcome::Page),
+                        }
+                    });
+                } else {
+                    if args.before.is_some_and(|before| before <= 1) {
+                        return reply.respond_with_error(invalid_cursor());
                     }
-                });
+                    let Some(chain) = session.chain.clone() else {
+                        return reply.respond_with_error(busy());
+                    };
+                    let cwd = session.cwd.clone();
+                    let compaction_updates = self.compaction_updates;
+                    let display = rpc.supports("session.history.display")
+                        && rpc.supports("session.history.detail");
+                    let cancellation = reply.cancellation();
+                    self.spawn(async move {
+                        let context = PageContext {
+                            rpc: &rpc,
+                            session: &args.session_id,
+                            mode,
+                            display,
+                        };
+                        let result = tokio::select! {
+                            _ = cancellation.cancelled() => Err(Error::request_cancelled()),
+                            page = read_chain_page(
+                                &context,
+                                &chain,
+                                cwd,
+                                compaction_updates,
+                                args.before,
+                                args.through,
+                                limit as usize,
+                            ) => page.map(|page| HistoryOutcome::Inherited {
+                                conversation,
+                                chain,
+                                page,
+                            }),
+                        };
+                        Work::History {
+                            id: args.session_id,
+                            reply,
+                            before: args.before,
+                            through: args.through,
+                            result,
+                        }
+                    });
+                }
             }
             "session/fork" if self.rpc.supports("session.fork") => {
                 let expected_config = (controls.configuration
@@ -1753,26 +1967,58 @@ impl Gateway {
                 if reply.cancellation().is_cancelled() {
                     return reply.respond_with_error(Error::request_cancelled());
                 }
-                let Some(Slot::Ready(session)) = self.sessions.get(&id) else {
+                let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
                     return reply.respond_with_error(Error::resource_not_found(Some(id)));
                 };
-                let branch = session.projection.branch.clone();
-                let cwd = session.cwd.clone();
                 match result {
-                    Ok(page) => {
+                    Ok(HistoryOutcome::Page(page)) => {
+                        if session.projection.branch != ROOT_BRANCH_ID {
+                            return reply.respond_with_error(invalid_cursor());
+                        }
+                        let branch = session.projection.branch.clone();
+                        let cwd = session.cwd.clone();
                         let next = page
                             .next(before, through)
                             .map_err(|_| Error::internal_error())?;
                         let mut projection = Projection::new(branch, cwd, self.compaction_updates);
                         for event in page.events {
                             for update in projection.event(&decode_native(event)?) {
-                                self.update(&id, update).await?;
+                                self.replay_update(&id, update).await?;
                             }
                         }
                         reply.respond(HistoryPage {
                             through: page.through,
                             before: next,
                             complete: next.is_none(),
+                        })?;
+                    }
+                    Ok(HistoryOutcome::Inherited {
+                        conversation,
+                        chain,
+                        page,
+                    }) => {
+                        if session.projection.branch != conversation
+                            || session.chain.as_ref() != Some(&chain)
+                        {
+                            return reply.respond_with_error(invalid_cursor());
+                        }
+                        let top = before
+                            .map(|before| before.saturating_sub(1))
+                            .unwrap_or(page.through);
+                        let low = page.before.unwrap_or(1);
+                        if let Some(current) = session.before
+                            && top + 1 >= current
+                            && low < current
+                        {
+                            session.before = page.before;
+                        }
+                        for update in page.updates {
+                            self.replay_update(&id, update).await?;
+                        }
+                        reply.respond(HistoryPage {
+                            through: page.through,
+                            before: page.before,
+                            complete: page.complete,
                         })?;
                     }
                     Err(error) => reply.respond_with_error(error)?,
@@ -1807,7 +2053,11 @@ impl Gateway {
                             matches!(waiter.kind, Preparation::Load)
                                 && !waiter.reply.cancellation().is_cancelled()
                         });
-                        let branch = prepared.branch;
+                        let branch = prepared.branch.clone();
+                        let before = delivered(loading.previous.as_deref(), &prepared, replay);
+                        let complete = before.is_none() && prepared.chain.reaches_root;
+                        let chain_through = prepared.cursor_through();
+                        let chain = (branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
                         let mut session = Session {
                             cwd: loading.cwd.clone(),
                             projection: Projection::new(
@@ -1829,36 +2079,53 @@ impl Gateway {
                             removing: false,
                             pending_remove: None,
                             recovery: None,
+                            chain,
+                            before,
                             subagents: loading
                                 .previous
                                 .as_mut()
                                 .map(|previous| std::mem::take(&mut previous.subagents))
                                 .unwrap_or_default(),
                         };
-                        for (index, event) in prepared.history.into_iter().enumerate() {
-                            if index % 32 == 0 {
-                                tokio::task::yield_now().await;
-                            }
-                            fold_questions(&mut session.questions, &branch, &event);
-                            let updates = session.projection.event(&event);
-                            let snapshots = session.subagents.event(&id, &branch, &event);
-                            if self.subagent_events {
-                                for snapshot in snapshots {
-                                    self.outbox.notify(
-                                        &self.cx,
-                                        "_lody/subagents/event",
-                                        snapshot,
-                                    )?;
+                        let segments = prepared.history;
+                        let inherited = segments.len() > 1;
+                        let mut entered = session.projection.branch.clone();
+                        for segment in segments {
+                            if segment.branch != entered {
+                                session.projection.enter_branch(segment.branch.clone());
+                                if inherited {
+                                    session.subagents.enter_branch();
                                 }
+                                entered = segment.branch.clone();
                             }
-                            if replay
-                                && loading
-                                    .waiters
-                                    .iter()
-                                    .any(|waiter| !waiter.reply.cancellation().is_cancelled())
-                            {
-                                for update in updates {
-                                    self.update(&id, update).await?;
+                            for (id, user) in segment.inputs {
+                                session.projection.inputs.insert(id, user);
+                            }
+                            for (index, event) in segment.events.into_iter().enumerate() {
+                                if index % 32 == 0 {
+                                    tokio::task::yield_now().await;
+                                }
+                                if segment.branch == branch {
+                                    fold_questions(&mut session.questions, &branch, &event);
+                                }
+                                let updates = session.projection.event(&event);
+                                let snapshots =
+                                    session.subagents.event(&id, &segment.branch, &event);
+                                if self.subagent_events {
+                                    for snapshot in snapshots {
+                                        self.replay_notify("_lody/subagents/event", snapshot)
+                                            .await?;
+                                    }
+                                }
+                                if replay
+                                    && loading
+                                        .waiters
+                                        .iter()
+                                        .any(|waiter| !waiter.reply.cancellation().is_cancelled())
+                                {
+                                    for update in updates {
+                                        self.replay_update(&id, update).await?;
+                                    }
                                 }
                             }
                         }
@@ -1872,14 +2139,14 @@ impl Gateway {
                         for task in prepared.tasks {
                             let update = session.projection.pending_exec(&task);
                             if replay {
-                                self.update(&id, update).await?;
+                                self.replay_update(&id, update).await?;
                             }
                         }
                         for request in prepared.delegations {
                             let snapshot = session.subagents.pending(&id, &branch, &request);
                             if self.subagent_events {
-                                self.outbox
-                                    .notify(&self.cx, "_lody/subagents/event", snapshot)?;
+                                self.replay_notify("_lody/subagents/event", snapshot)
+                                    .await?;
                             }
                         }
                         session.questions.clear_branch(&branch);
@@ -1923,9 +2190,8 @@ impl Gateway {
                                     .respond_with_error(Error::request_cancelled())?;
                                 continue;
                             }
-                            let meta = prepared
-                                .before
-                                .map(|before| history(prepared.through, Some(before), false));
+                            let meta = (before.is_some() || !complete)
+                                .then(|| history(chain_through, before, complete, false));
                             match waiter.kind {
                                 Preparation::New => waiter.reply.respond(
                                     acp::NewSessionResponse::new(id.clone())
@@ -2377,8 +2643,15 @@ impl Gateway {
                         prompt_turn,
                     }) => {
                         let moved = session.projection.branch != prepared.branch;
-                        let previous_through = if moved { 0 } else { session.projection.through };
-                        let branch = prepared.branch;
+                        let previous_through = session.projection.through;
+                        let before = delivered(Some(&**session), &prepared, false);
+                        let complete = before.is_none() && prepared.chain.reaches_root;
+                        let chain_through = prepared.cursor_through();
+                        session.chain =
+                            (prepared.branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
+                        session.before = before;
+                        let previous_through = if moved { 0 } else { previous_through };
+                        let branch = prepared.branch.clone();
                         session.projection = Projection::new(
                             branch.clone(),
                             session.cwd.clone(),
@@ -2448,8 +2721,21 @@ impl Gateway {
                             prompt.terminal =
                                 Some(Err(submission_unknown(&id, &prompt.submission)));
                         }
+                        let child = prepared
+                            .history
+                            .into_iter()
+                            .next_back()
+                            .expect("a history window");
+                        session.projection.enter_branch(branch.clone());
+                        for (input, user) in &child.inputs {
+                            session
+                                .projection
+                                .inputs
+                                .insert(input.clone(), user.clone());
+                        }
+                        session.projection.through = previous_through;
                         let mut snapshots = Vec::new();
-                        for event in &prepared.history {
+                        for event in &child.events {
                             snapshots.extend(session.subagents.event(&id, &branch, event));
                         }
                         for request in prepared.delegations {
@@ -2461,7 +2747,7 @@ impl Gateway {
                                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                             }
                         }
-                        for event in prepared.history {
+                        for event in child.events {
                             if event.sequence <= previous_through {
                                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                                     session.projection.event(&event);
@@ -2530,7 +2816,7 @@ impl Gateway {
                                 &id,
                                 acp::SessionUpdate::ConfigOptionUpdate(
                                     acp::ConfigOptionUpdate::new(session.config.options())
-                                        .meta(history(prepared.through, prepared.before, true)),
+                                        .meta(history(chain_through, before, complete, true)),
                                 ),
                             )
                             .await?;
@@ -3003,7 +3289,8 @@ impl Gateway {
                             }
                         }
                     }
-                    let prepared = read_history(&rpc, &id, Some(cwd), None, None).await?;
+                    let prepared =
+                        read_history(&rpc, &id, Some(cwd), None, None, Some(deadline), true).await?;
                     let input_id = input
                         .as_ref()
                         .map(|event| event.id.clone())
@@ -3380,12 +3667,302 @@ fn encode_native(value: impl Serialize) -> Result<Value, Error> {
     serde_json::to_value(value).map_err(|_| Error::internal_error())
 }
 
+const MAX_ANCESTOR_PAGES: usize = 8;
+const ANCESTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+fn degradable(error: &Error) -> bool {
+    !error
+        .data
+        .as_ref()
+        .is_some_and(|data| data["code"] == "daemon_unavailable")
+}
+
+fn cursor_error(error: dim_client::Error) -> Error {
+    Error::internal_error()
+        .data(json!({"code":"invalid_history_cursor","detail":error.to_string()}))
+}
+
+fn invalid_cursor() -> Error {
+    Error::new(-32602, "Invalid history cursor").data(json!({"code":"invalid_history_cursor"}))
+}
+
+async fn history_page(
+    context: &PageContext<'_>,
+    branch: &str,
+    window: &mut Window,
+    done_ends_page: bool,
+    limit: Option<usize>,
+) -> Result<bool, Error> {
+    let args = match limit {
+        Some(limit) => context.mode.page_params(
+            context.session,
+            branch,
+            window.before,
+            window.through,
+            limit,
+        ),
+        None => window.params_with_display(context.session, branch, context.mode),
+    };
+    if context.display {
+        let page: DisplayPage = context.rpc.typed("session.history.display", args).await?;
+        if done_ends_page {
+            window.push_display(page, context.mode)
+        } else {
+            window.push(page.into())
+        }
+    } else {
+        let page: HistoryWindow = context.rpc.typed("session.history", args).await?;
+        window.push(page)
+    }
+    .map_err(cursor_error)
+}
+
+fn missing_inputs(events: &[Event]) -> HashSet<String> {
+    let present: HashSet<&str> = events
+        .iter()
+        .filter_map(|event| match &event.content {
+            EventContent::Input(_) => Some(event.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    events
+        .iter()
+        .filter_map(|event| match &event.content {
+            EventContent::InputConsumed(data) if !present.contains(data.input_id.as_str()) => {
+                Some(data.input_id.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+const BACKFILL_TURN_LIMIT: usize = 4096;
+
+async fn resolve_inputs(
+    context: &PageContext<'_>,
+    chain: &Chain,
+    segment: usize,
+    before: u64,
+    through: u64,
+    missing: &mut HashSet<String>,
+    found: &mut HashMap<String, UserInput>,
+) -> Result<(), Error> {
+    let limit = if context.mode.is_transcript() {
+        EARLIER_ENTRIES_LIMIT
+    } else {
+        BACKFILL_TURN_LIMIT
+    };
+    let mut index = segment;
+    let mut window = if before > 1 {
+        Window::page(Some(before), Some(through))
+    } else if index == 0 {
+        missing.clear();
+        return Ok(());
+    } else {
+        index -= 1;
+        Window::through(chain.cut(index).expect("ancestor cut"))
+    };
+    loop {
+        history_page(context, chain.branch(index), &mut window, true, Some(limit)).await?;
+        for event in window.take() {
+            if let EventContent::Input(data) = &event.content
+                && missing.remove(&event.id)
+                && let Some(user) = &data.user
+            {
+                found.insert(event.id.clone(), user.clone());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if let Some(low) = window.before {
+            let through = window.through;
+            window = Window::page(Some(low), through);
+            continue;
+        }
+        if index == 0 {
+            missing.clear();
+            return Ok(());
+        }
+        index -= 1;
+        window = Window::through(chain.cut(index).expect("ancestor cut"));
+    }
+}
+
+struct ChainPage {
+    branch: String,
+    events: Vec<Event>,
+    inputs: HashMap<String, UserInput>,
+    before: Option<u64>,
+    through: u64,
+}
+
+async fn read_page(
+    context: &PageContext<'_>,
+    chain: &Chain,
+    before: Option<u64>,
+    through: Option<u64>,
+    limit: usize,
+    settle: bool,
+) -> Result<ChainPage, Error> {
+    let current = chain.current();
+    let (index, local_top) = match before {
+        Some(before) => {
+            let top = before
+                .checked_sub(1)
+                .filter(|top| *top > 0)
+                .ok_or_else(invalid_cursor)?;
+            chain.locate(top).ok_or_else(invalid_cursor)?
+        }
+        None => (current, 0),
+    };
+    let offset = chain.offset(index);
+    let cut = chain.cut(index);
+    if before.is_some()
+        && through.is_some_and(|through| before.unwrap() > through.saturating_add(1))
+    {
+        return Err(invalid_cursor());
+    }
+    let mut window = match cut {
+        Some(cut) if local_top == cut => Window::through(cut),
+        Some(cut) => Window::earlier(local_top + 1, cut),
+        None => {
+            let local = match through {
+                Some(through) => Some(
+                    through
+                        .checked_sub(offset)
+                        .filter(|local| *local > 0)
+                        .ok_or_else(invalid_cursor)?,
+                ),
+                None => None,
+            };
+            match local {
+                Some(local) if local_top == local => Window::through(local),
+                _ => Window::page(before.map(|_| local_top + 1), local),
+            }
+        }
+    };
+    let branch = chain.branch(index);
+    history_page(context, branch, &mut window, true, Some(limit)).await?;
+    let reply_through =
+        through.unwrap_or_else(|| offset + window.through.expect("a read carries its cutoff"));
+    let next = window.before;
+    let low = next.unwrap_or(1);
+    let through = window.through.expect("a read carries its cutoff");
+    let mut events = window.take();
+    if settle && cut.is_some() {
+        events = settle_inherited_events(events);
+    }
+    let mut missing = missing_inputs(&events);
+    let mut inputs = HashMap::new();
+    if !missing.is_empty() {
+        resolve_inputs(
+            context,
+            chain,
+            index,
+            low,
+            through,
+            &mut missing,
+            &mut inputs,
+        )
+        .await?;
+    }
+    Ok(ChainPage {
+        branch: branch.to_owned(),
+        events,
+        inputs,
+        before: chain.encode(index, next),
+        through: reply_through,
+    })
+}
+
+async fn read_pages(
+    context: &PageContext<'_>,
+    chain: &Chain,
+    cursor: &mut Option<u64>,
+    through: Option<u64>,
+    rows: &mut usize,
+    pages: &mut usize,
+    segments: &mut Vec<SegmentHistory>,
+) -> Result<(), Error> {
+    while let Some(before) = *cursor {
+        if *rows >= LOAD_ROW_IDENTITY_LIMIT || *pages == MAX_ANCESTOR_PAGES {
+            return Ok(());
+        }
+        let limit = match chain.locate(before - 1) {
+            Some((index, local)) if chain.cut(index).is_some_and(|cut| cut == local) => {
+                INITIAL_ENTRIES_LIMIT
+            }
+            _ => EARLIER_ENTRIES_LIMIT,
+        };
+        let page = read_page(context, chain, Some(before), through, limit, false).await?;
+        *pages += 1;
+        *rows += count_row_identities(&page.events);
+        if let Some(last) = segments.last_mut()
+            && last.branch == page.branch
+        {
+            let mut events = page.events;
+            events.extend(std::mem::take(&mut last.events));
+            last.events = events;
+            last.inputs.extend(page.inputs);
+        } else {
+            segments.push(SegmentHistory {
+                branch: page.branch,
+                events: page.events,
+                inputs: page.inputs,
+            });
+        }
+        *cursor = page.before;
+    }
+    Ok(())
+}
+
+async fn read_chain_page(
+    context: &PageContext<'_>,
+    chain: &Chain,
+    cwd: String,
+    compaction_updates: bool,
+    before: Option<u64>,
+    through: Option<u64>,
+    limit: usize,
+) -> Result<HistoryRead, Error> {
+    let mut pages = 0;
+    let mut pending = before;
+    let mut snapshot = None;
+    loop {
+        let page = read_page(context, chain, pending, through.or(snapshot), limit, true).await?;
+        snapshot.get_or_insert(page.through);
+        pages += 1;
+        let encoded = page.before;
+        let complete = encoded.is_none() && chain.reaches_root;
+        let mut projection = Projection::new(page.branch, cwd.clone(), compaction_updates);
+        for (id, user) in page.inputs {
+            projection.inputs.insert(id, user);
+        }
+        let mut updates = Vec::new();
+        for event in &page.events {
+            updates.extend(projection.event(event));
+        }
+        if updates.is_empty() && encoded.is_some() && pages < MAX_ANCESTOR_PAGES {
+            pending = encoded;
+            continue;
+        }
+        return Ok(HistoryRead {
+            updates,
+            through: snapshot.unwrap(),
+            before: encoded,
+            complete,
+        });
+    }
+}
+
 async fn read_history(
     rpc: &Rpc,
     id: &str,
     expected_cwd: Option<String>,
     expected_config: Option<&SessionConfigExpectation>,
     route_admission: Option<OwnedRwLockReadGuard<()>>,
+    ancestor_deadline: Option<tokio::time::Instant>,
+    recover: bool,
 ) -> Result<Prepared, Error> {
     if expected_cwd.is_some() && !rpc.supports("session.attach.expectedCwd") {
         return Err(
@@ -3454,27 +4031,22 @@ async fn read_history(
         None
     };
 
+    let display = rpc.supports("session.history.display") && rpc.supports("session.history.detail");
+    let mode = DisplayMode::negotiate(|feature| rpc.supports(feature));
+    let context = PageContext {
+        rpc,
+        session: id,
+        mode,
+        display,
+    };
     let (history, through, before) = {
         if !rpc.supports("session.history.latestTurn") {
             return Err(Error::internal_error().data(json!({"code":"bounded_history_unavailable"})));
         }
-        let mode = DisplayMode::negotiate(|feature| rpc.supports(feature));
         let mut window = Window::default();
+        let done = conversation != ROOT_BRANCH_ID;
         loop {
-            let args = window.params_with_display(id, &conversation, mode);
-            let page: HistoryWindow = if rpc.supports("session.history.display")
-                && rpc.supports("session.history.detail")
-            {
-                rpc.typed::<DisplayPage>("session.history.display", args)
-                    .await?
-                    .into()
-            } else {
-                rpc.typed("session.history", args).await?
-            };
-            if window.push(page).map_err(|error| {
-                Error::internal_error()
-                    .data(json!({"code":"invalid_history_cursor","detail":error.to_string()}))
-            })? {
+            if history_page(&context, &conversation, &mut window, done, None).await? {
                 break;
             }
         }
@@ -3484,6 +4056,115 @@ async fn read_history(
             window.before,
         )
     };
+    let chain = Chain::new(directory.as_ref(), &conversation);
+    let current = chain.current();
+    let limit = ancestor_deadline.map_or(ANCESTOR_TIMEOUT, |deadline| {
+        ANCESTOR_TIMEOUT.min(
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(std::time::Duration::from_secs(2)),
+        )
+    });
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut history = history;
+    let mut child_low = before;
+    let mut child_inputs = HashMap::new();
+    if conversation != ROOT_BRANCH_ID {
+        let mut missing = missing_inputs(&history);
+        if !missing.is_empty() {
+            let outcome = tokio::time::timeout_at(
+                deadline,
+                resolve_inputs(
+                    &context,
+                    &chain,
+                    current,
+                    child_low.unwrap_or(1),
+                    through,
+                    &mut missing,
+                    &mut child_inputs,
+                ),
+            )
+            .await;
+            if let Ok(Err(error)) = outcome
+                && !degradable(&error)
+            {
+                return Err(error);
+            }
+            if !missing.is_empty() {
+                let mut order = HashMap::new();
+                for event in &history {
+                    if let EventContent::InputConsumed(data) = &event.content {
+                        order.insert(data.input_id.as_str(), event.sequence);
+                    }
+                }
+                if let Some(sequence) = missing
+                    .iter()
+                    .filter_map(|id| order.get(id.as_str()).copied())
+                    .max()
+                {
+                    let retained: HashSet<&str> = history
+                        .iter()
+                        .filter(|event| event.sequence > sequence)
+                        .filter_map(|event| match &event.content {
+                            EventContent::InputConsumed(data) => Some(data.input_id.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    for event in &history {
+                        if event.sequence <= sequence
+                            && retained.contains(event.id.as_str())
+                            && let EventContent::Input(data) = &event.content
+                            && let Some(user) = &data.user
+                        {
+                            child_inputs.insert(event.id.clone(), user.clone());
+                        }
+                    }
+                    history.retain(|event| event.sequence > sequence);
+                    child_low = Some(sequence + 1);
+                }
+            }
+        }
+    }
+    let mut segments = Vec::new();
+    let mut before_cursor = chain.encode(current, child_low);
+    if conversation != ROOT_BRANCH_ID && !recover && before.is_none() && child_low.is_none() {
+        let mut cursor = chain.encode(current, None);
+        let mut rows = count_row_identities(&history);
+        let mut pages = 0;
+        let outcome = tokio::time::timeout_at(
+            deadline,
+            read_pages(
+                &context,
+                &chain,
+                &mut cursor,
+                chain.encode(current, Some(through)),
+                &mut rows,
+                &mut pages,
+                &mut segments,
+            ),
+        )
+        .await;
+        if let Ok(Err(error)) = outcome
+            && !degradable(&error)
+        {
+            return Err(error);
+        }
+        before_cursor = cursor;
+    }
+    for segment in &mut segments {
+        if segment.branch != conversation {
+            segment.events = settle_inherited_events(std::mem::take(&mut segment.events));
+        }
+    }
+    segments.insert(
+        0,
+        SegmentHistory {
+            branch: conversation.clone(),
+            events: history,
+            inputs: child_inputs,
+        },
+    );
+    segments.reverse();
     let mut config = Config::read(rpc, id, &conversation, model).await?;
     let mut model_through = if seeded {
         dim_client::wire::resume_cursor(
@@ -3595,9 +4276,11 @@ async fn read_history(
         .filter(|turn| !turn.ended)
         .map(|turn| turn.turn_id);
     Ok(Prepared {
-        branch: conversation.to_owned(),
-        history,
-        before,
+        branch: conversation,
+        history: segments,
+        chain,
+        child_low,
+        before: before_cursor,
         through,
         config,
         title: attached.title,

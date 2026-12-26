@@ -1,7 +1,7 @@
 use agent_client_protocol::schema::v1 as acp;
 use dim_agent_types::{
     CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource,
-    McpToolIdentity, ToolContent, ToolContentBlock, ToolResult, UserInput, markup,
+    McpToolIdentity, ROOT_BRANCH_ID, ToolContent, ToolContentBlock, ToolResult, UserInput, markup,
     temporary_mcp_server,
 };
 use dim_client::wire::{Event, EventContent, Progress};
@@ -65,7 +65,7 @@ pub(crate) struct Projection {
     compaction_updates: bool,
     pub(crate) turn: Option<String>,
     pub(crate) silent_inputs: HashSet<String>,
-    inputs: HashMap<String, UserInput>,
+    pub(crate) inputs: HashMap<String, UserInput>,
     texts: HashMap<String, TextCursor>,
     thoughts: HashMap<String, TextCursor>,
     calls: HashMap<String, Call>,
@@ -77,8 +77,12 @@ pub(crate) fn tool_id(branch: &str, request: &str, call: &str) -> String {
     json!([branch, request, call]).to_string()
 }
 
-fn compaction_id(start: u64) -> String {
-    json!(["compaction", start]).to_string()
+fn compaction_id(branch: &str, start: u64) -> String {
+    if branch == ROOT_BRANCH_ID {
+        json!(["compaction", start]).to_string()
+    } else {
+        json!(["compaction", branch, start]).to_string()
+    }
 }
 
 pub(crate) fn notice_id(kind: &str, operation: &str) -> String {
@@ -596,6 +600,12 @@ impl Projection {
         }
     }
 
+    pub(crate) fn enter_branch(&mut self, branch: impl Into<String>) {
+        self.branch = branch.into();
+        self.turn = None;
+        self.compactions.clear();
+    }
+
     pub(crate) fn active_output(&mut self, output: &dim_agent_types::ActiveOutput) {
         for (cursors, count) in [
             (&mut self.texts, output.text_characters),
@@ -691,7 +701,8 @@ impl Projection {
         messages: &mut Messages,
     ) {
         let meta = messages.meta(None);
-        let mut update = acp::CompactionUpdate::new(compaction_id(start), status).meta(meta);
+        let mut update =
+            acp::CompactionUpdate::new(compaction_id(&self.branch, start), status).meta(meta);
         if let Some(error) = error {
             update = update.error(error);
         }
@@ -919,7 +930,7 @@ impl Projection {
                     );
                 } else {
                     self.tool(
-                        compaction_id(event.sequence),
+                        compaction_id(&self.branch, event.sequence),
                         ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         acp::ToolCallStatus::InProgress,
@@ -942,7 +953,7 @@ impl Projection {
                     self.compaction(start, acp::CompactionStatus::Completed, None, &mut messages);
                 } else {
                     self.tool(
-                        compaction_id(start),
+                        compaction_id(&self.branch, start),
                         ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         acp::ToolCallStatus::Completed,
@@ -1015,7 +1026,7 @@ impl Projection {
                     self.compaction(start, terminal, error, &mut messages);
                 } else {
                     self.tool(
-                        compaction_id(start),
+                        compaction_id(&self.branch, start),
                         ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         status,
