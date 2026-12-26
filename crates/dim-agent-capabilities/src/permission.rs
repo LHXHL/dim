@@ -395,6 +395,10 @@ impl Permission {
                         reason: CANCELLED.into(),
                     });
                 }
+                if !is_current(&self.advisors, &advisor) {
+                    waited = true;
+                    continue;
+                }
                 let request = AdviceRequest {
                     source: request.source.clone(),
                     call: request.call.clone(),
@@ -417,7 +421,7 @@ impl Permission {
                         reason: CANCELLED.into(),
                     });
                 }
-                match advised {
+                match advised.filter(|_| is_current(&self.advisors, &advisor)) {
                     None => waited = true,
                     Some(Err(_)) => waited |= pending,
                     Some(Ok(outcome)) => {
@@ -1596,16 +1600,22 @@ pub(crate) fn advise_hooks(
         .map(|_| ())
 }
 
+fn is_current(
+    advisors: &Registrations<AdvisorFn>,
+    registration: &Arc<Registration<AdvisorFn>>,
+) -> bool {
+    advisors
+        .get(&registration.name)
+        .is_some_and(|current| Arc::ptr_eq(&current, registration))
+}
+
 async fn withdrawn(
     advisors: &Registrations<AdvisorFn>,
     registration: &Arc<Registration<AdvisorFn>>,
 ) {
     let mut changes = advisors.changes();
     loop {
-        if !advisors
-            .get(&registration.name)
-            .is_some_and(|current| Arc::ptr_eq(&current, registration))
-        {
+        if !is_current(advisors, registration) {
             return;
         }
         if changes.changed().await.is_err() {
