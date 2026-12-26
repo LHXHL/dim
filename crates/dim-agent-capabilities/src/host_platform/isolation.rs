@@ -749,6 +749,15 @@ fn prepare_model_a(
     let mut builder = SeatbeltProfile {
         profile: String::from(
             "(version 1)(deny default)(allow process*)(allow sysctl-read)\
+             (allow signal (target same-sandbox))\
+             (allow ipc-posix-sem)(allow ipc-posix-shm)\
+             (allow pseudo-tty)\
+             (allow sysctl-write \
+             (sysctl-name \"kern.grade_cputype\") \
+             (sysctl-name \"kern.tcsm_enable\") \
+             (sysctl-name \"kern.wq_limit_cooperative_threads\"))\
+             (allow mach-lookup \
+             (global-name \"com.apple.system.opendirectoryd.libinfo\"))\
              (allow file-read*)\
              (allow file-write* (literal \"/dev/null\"))\
              (allow file-write-data \
@@ -759,6 +768,10 @@ fn prepare_model_a(
              (literal \"/dev/dtracehelper\") \
              (subpath \"/dev/fd\"))\
              (allow file-ioctl (literal \"/dev/dtracehelper\"))\
+             (allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\
+             (allow file-read* file-write* file-ioctl \
+             (require-all (regex #\"^/dev/ttys[0-9]+$\") \
+             (extension \"com.apple.sandbox.pty\")))\
              (allow file-write* file-link (subpath \"/private/tmp\"))",
         ),
         args: Vec::new(),
@@ -834,11 +847,35 @@ fn prepare_model_a(
     {
         builder.allow("ROOT_INNER", index, entry, write, filter);
     }
+    let mut deny_ancestors = std::collections::BTreeSet::new();
+    for path in sensitive.dirs.iter().chain(&sensitive.files) {
+        let mut current = path.parent();
+        while let Some(ancestor) = current {
+            if ancestor == Path::new("/") {
+                break;
+            }
+            deny_ancestors.insert(ancestor);
+            current = ancestor.parent();
+        }
+    }
+    for (index, ancestor) in deny_ancestors.into_iter().enumerate() {
+        let name = format!("DENY_ANCESTOR_{index}");
+        let mut parameter = OsString::from(format!("{name}="));
+        parameter.push(ancestor);
+        builder.args.extend(["-D".into(), parameter]);
+        builder.profile.push_str(&format!(
+            "(deny file-write-unlink (literal (param \"{name}\")))"
+        ));
+    }
+    builder
+        .profile
+        .push_str("(deny system-fcntl (fcntl-command 80 110))");
     if network {
         builder.profile.push_str(
             "(allow network* (local ip) (remote ip))\
              (allow file-read-metadata (literal \"/var\"))\
              (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\
+             (allow user-preference-read)\
              (allow mach-lookup)\
              (deny mach-lookup \
              (global-name \"com.apple.SecurityServer\") \

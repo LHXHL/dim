@@ -5251,7 +5251,7 @@ async fn networked_macos_sandbox_reaches_system_services_except_sensitive_ones()
 
     assert!(resolved_user(&networked), "{networked}");
     assert!(networked.contains(verified), "{networked}");
-    assert!(!resolved_user(&offline), "{offline}");
+    assert!(resolved_user(&offline), "{offline}");
     assert!(!offline.contains(verified), "{offline}");
     for output in [&networked, &offline] {
         assert!(output.contains("keychain-denied"), "{output}");
@@ -6292,4 +6292,820 @@ print('sock-boundary-ok')\n",
 
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&tmp_secret_root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+struct ChildGuard(std::process::Child);
+
+#[cfg(target_os = "macos")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct ForeignPty {
+    _master: std::os::fd::OwnedFd,
+    _slave: std::os::fd::OwnedFd,
+    slave_path: String,
+}
+
+#[cfg(target_os = "macos")]
+impl ForeignPty {
+    fn open() -> Self {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        // SAFETY: openpty writes two fresh descriptors into valid out-pointers.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+        // SAFETY: openpty returned fresh owned master and slave descriptors.
+        let master = unsafe { std::os::fd::OwnedFd::from_raw_fd(master) };
+        // SAFETY: openpty returned fresh owned master and slave descriptors.
+        let slave = unsafe { std::os::fd::OwnedFd::from_raw_fd(slave) };
+        let mut name = [0u8; 128];
+        // SAFETY: ttyname_r writes a NUL-terminated path into `name` within its length.
+        let rc = unsafe {
+            libc::ttyname_r(
+                slave.as_raw_fd(),
+                name.as_mut_ptr().cast::<libc::c_char>(),
+                name.len(),
+            )
+        };
+        assert_eq!(rc, 0, "ttyname_r failed: {rc}");
+        let end = name.iter().position(|&b| b == 0).unwrap();
+        let slave_path = String::from_utf8(name[..end].to_vec()).unwrap();
+        Self {
+            _master: master,
+            _slave: slave,
+            slave_path,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_model_a_runtime_baseline_and_offline_lookup() {
+    use dim_agent_capabilities::host_platform::{
+        ExecShellRuntime, HostFacts, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        SpawnConfine, SpawnRequest, SpawnStdin, StderrSink, StdoutSink, WaitRequest,
+    };
+
+    let root = std::env::temp_dir().join(unique("dim-macos-baseline"));
+    let fake_home = root.join("home");
+    let dimcode_home = fake_home.join(".dimcode");
+    let work = root.join("work");
+    for dir in [&fake_home, &dimcode_home, &work] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let fake_home = fake_home.canonicalize().unwrap();
+    let dimcode_home = dimcode_home.canonicalize().unwrap();
+    let work = work.canonicalize().unwrap();
+
+    let build_platform = |network: bool| {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: ShellEdition::Sh,
+            source: ShellSource::Login,
+            output_encoding: OutputEncoding::Utf8,
+        }))
+        .unwrap();
+        facts.home = fake_home.clone();
+        facts
+            .env
+            .retain(|(name, _)| name != "HOME" && name != "DIMCODE_HOME");
+        facts
+            .env
+            .push(("HOME".into(), fake_home.as_os_str().to_os_string()));
+        facts.env.push((
+            "DIMCODE_HOME".into(),
+            dimcode_home.as_os_str().to_os_string(),
+        ));
+        facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
+            sandbox: true,
+            network,
+            strict: false,
+            env: Vec::new(),
+        })));
+        testing::platform_with(facts)
+    };
+
+    let online = build_platform(true);
+    let offline = build_platform(false);
+
+    let run_on = |target: &HostPlatform, task_id: &str, command: String| {
+        let task_id = task_id.to_owned();
+        let target = target.clone();
+        let work = work.clone();
+        async move {
+            target
+                .spawn(
+                    SpawnRequest {
+                        task_id: task_id.clone(),
+                        command,
+                        cwd: path_string(&work),
+                        workspace: path_string(&work),
+                        roots: vec![path_string(&work)],
+                        grants: Vec::new(),
+                        output_dir: path_string(&work),
+                        timeout_ms: Some(20_000),
+                        confine: SpawnConfine::Settings,
+                        program: None,
+                        args: Vec::new(),
+                        stdin: SpawnStdin::Null,
+                        stdout: StdoutSink::Capture,
+                        stderr: StderrSink::Merge,
+                        env: Default::default(),
+                        remove_env_prefixes: Vec::new(),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let reply = target
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: Some(20_000),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let _ = target.settle(TaskRequest { task_id }).await;
+            reply
+        }
+    };
+
+    let mut outside_child = ChildGuard(
+        std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+    );
+    let outside_pid = outside_child.0.id();
+    let signal_py = format!(
+        r#"
+import errno, os, signal
+try:
+    os.kill({outside_pid}, signal.SIGTERM)
+    raise AssertionError("outside signal allowed")
+except OSError as exc:
+    assert exc.errno == errno.EPERM, exc
+print("signal-ok")
+"#
+    );
+    let signal_script_path = work.join("signal_probe.py");
+    std::fs::write(&signal_script_path, signal_py).unwrap();
+    let signal_script = format!(
+        "sleep 30 &\n\
+         child=$!\n\
+         kill -TERM \"$child\"\n\
+         wait \"$child\" 2>/dev/null; rc=$?\n\
+         test \"$rc\" -ne 0\n\
+         python3 {}",
+        quote(&signal_script_path)
+    );
+    let signal_reply = run_on(&offline, "macos-signal", signal_script).await;
+    assert_eq!(signal_reply.exit_code, Some(0), "{signal_reply:?}");
+    assert!(
+        signal_reply
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("signal-ok"),
+        "{signal_reply:?}"
+    );
+    assert!(
+        outside_child.0.try_wait().unwrap().is_none(),
+        "outside process must survive sandboxed signal attempt"
+    );
+    drop(outside_child);
+
+    let ipc_py = r#"
+import ctypes, multiprocessing as mp, os, uuid
+from multiprocessing import shared_memory
+q = mp.Queue()
+q.put("queue-ok")
+assert q.get(timeout=5) == "queue-ok"
+q.close()
+q.join_thread()
+shm = shared_memory.SharedMemory(create=True, size=64)
+try:
+    shm.buf[:6] = b"shm-ok"
+    other = shared_memory.SharedMemory(name=shm.name)
+    try:
+        assert bytes(other.buf[:6]) == b"shm-ok"
+    finally:
+        other.close()
+finally:
+    shm.close()
+    shm.unlink()
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
+libc.shm_open.restype = ctypes.c_int
+libc.shm_unlink.argtypes = [ctypes.c_char_p]
+libc.shm_unlink.restype = ctypes.c_int
+name = f"/dim_t_{uuid.uuid4().hex[:12]}".encode()
+fd = libc.shm_open(name, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o600)
+assert fd >= 0, f"shm_open errno={ctypes.get_errno()}"
+try:
+    os.ftruncate(fd, 64)
+finally:
+    os.close(fd)
+    assert libc.shm_unlink(name) == 0
+print("ipc-ok")
+"#;
+    let ipc_script_path = work.join("ipc_probe.py");
+    std::fs::write(&ipc_script_path, ipc_py).unwrap();
+    for (label, target) in [("online", &online), ("offline", &offline)] {
+        let reply = run_on(
+            target,
+            &format!("macos-ipc-{label}"),
+            format!("python3 {}", quote(&ipc_script_path)),
+        )
+        .await;
+        assert_eq!(reply.exit_code, Some(0), "{label}: {reply:?}");
+        assert!(
+            reply.text.as_deref().unwrap_or_default().contains("ipc-ok"),
+            "{label}: {reply:?}"
+        );
+    }
+
+    let foreign_pty = ForeignPty::open();
+    let pty_py = format!(
+        r#"
+import errno, fcntl, os, pty, select
+m, s = pty.openpty()
+try:
+    os.write(m, b"ping\n")
+    assert os.read(s, 64) == b"ping\n"
+finally:
+    os.close(m)
+    os.close(s)
+pid, master = pty.fork()
+if pid == 0:
+    fd = os.open("/dev/tty", os.O_RDWR)
+    os.write(fd, b"child-tty-ok\n")
+    os.close(fd)
+    os._exit(0)
+buf = b""
+try:
+    while b"child-tty-ok" not in buf:
+        ready, _, _ = select.select([master], [], [], 5.0)
+        if not ready:
+            break
+        chunk = os.read(master, 1024)
+        if not chunk:
+            break
+        buf += chunk
+finally:
+    _, status = os.waitpid(pid, 0)
+    os.close(master)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+assert b"child-tty-ok" in buf, buf
+foreign = {foreign:?}
+try:
+    fd = os.open(foreign, os.O_WRONLY | os.O_NOCTTY)
+    os.close(fd)
+    raise AssertionError("foreign tty O_WRONLY succeeded")
+except OSError as exc:
+    assert exc.errno == errno.EPERM, exc
+fd_ro = os.open(foreign, os.O_RDONLY | os.O_NOCTTY)
+try:
+    try:
+        fcntl.ioctl(fd_ro, 0x80017472, b"x")
+        raise AssertionError("foreign tty TIOCSTI succeeded")
+    except OSError as exc:
+        assert exc.errno == errno.EPERM, exc
+finally:
+    os.close(fd_ro)
+print("pty-ok")
+"#,
+        foreign = foreign_pty.slave_path
+    );
+    let pty_script_path = work.join("pty_probe.py");
+    std::fs::write(&pty_script_path, pty_py).unwrap();
+    let pty_reply = run_on(
+        &offline,
+        "macos-pty",
+        format!("python3 {}", quote(&pty_script_path)),
+    )
+    .await;
+    drop(foreign_pty);
+    assert_eq!(pty_reply.exit_code, Some(0), "{pty_reply:?}");
+    assert!(
+        pty_reply
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("pty-ok"),
+        "{pty_reply:?}"
+    );
+
+    let unsandboxed_procname = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import ctypes; libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True); \
+             buf = ctypes.create_string_buffer(b'probe'); \
+             assert libc.sysctlbyname(b'kern.procname', None, None, buf, len(b'probe') + 1) == 0",
+        ])
+        .status()
+        .unwrap();
+    assert!(unsandboxed_procname.success());
+
+    let host_cpu_type: u32 = if cfg!(target_arch = "aarch64") {
+        0x0100_000c
+    } else {
+        0x0100_0007
+    };
+    let sysctl_py = format!(
+        r#"
+import ctypes, errno
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+arr = (ctypes.c_int * 2)({host_cpu_type}, 0)
+out = ctypes.c_int(0)
+outlen = ctypes.c_size_t(ctypes.sizeof(out))
+ret = libc.sysctlbyname(
+    b"kern.grade_cputype",
+    ctypes.byref(out),
+    ctypes.byref(outlen),
+    ctypes.byref(arr),
+    ctypes.sizeof(arr),
+)
+assert ret == 0, f"kern.grade_cputype errno={{ctypes.get_errno()}}"
+val = ctypes.c_int(0)
+ret = libc.sysctlbyname(b"kern.tcsm_enable", None, None, ctypes.byref(val), ctypes.sizeof(val))
+assert ret == 0, f"kern.tcsm_enable errno={{ctypes.get_errno()}}"
+wq = ctypes.c_int(1)
+ret = libc.sysctlbyname(
+    b"kern.wq_limit_cooperative_threads",
+    None,
+    None,
+    ctypes.byref(wq),
+    ctypes.sizeof(wq),
+)
+assert ret == 0 or ctypes.get_errno() != errno.EPERM, f"wq errno={{ctypes.get_errno()}}"
+buf = ctypes.create_string_buffer(b"probe")
+ret = libc.sysctlbyname(b"kern.procname", None, None, buf, len(b"probe") + 1)
+assert ret == -1 and ctypes.get_errno() == errno.EPERM, f"procname={{ret}},{{ctypes.get_errno()}}"
+print("sysctl-ok")
+"#
+    );
+    let sysctl_script_path = work.join("sysctl_probe.py");
+    std::fs::write(&sysctl_script_path, sysctl_py).unwrap();
+    let sysctl_reply = run_on(
+        &offline,
+        "macos-sysctl",
+        format!("python3 {}", quote(&sysctl_script_path)),
+    )
+    .await;
+    assert_eq!(sysctl_reply.exit_code, Some(0), "{sysctl_reply:?}");
+    assert!(
+        sysctl_reply
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("sysctl-ok"),
+        "{sysctl_reply:?}"
+    );
+
+    let defaults_reply = run_on(
+        &online,
+        "macos-defaults-online",
+        "defaults read NSGlobalDomain AppleLocale".into(),
+    )
+    .await;
+    assert_eq!(defaults_reply.exit_code, Some(0), "{defaults_reply:?}");
+    assert!(
+        !defaults_reply
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .is_empty(),
+        "{defaults_reply:?}"
+    );
+
+    let offline_py = r#"
+import os, pwd, socket
+entry = pwd.getpwuid(os.getuid())
+assert entry.pw_name and entry.pw_name != str(os.getuid()), entry
+try:
+    socket.getaddrinfo("example.com", 443)
+    raise AssertionError("external DNS resolved offline")
+except socket.gaierror:
+    pass
+print(f"pwd={entry.pw_name}")
+"#;
+    let offline_script_path = work.join("offline_probe.py");
+    std::fs::write(&offline_script_path, offline_py).unwrap();
+    let offline_cmd = format!(
+        "set -e; \
+         py_out=$(python3 {}); \
+         printf '%s\\n' \"$py_out\"; \
+         node_user=$(node -e \"console.log(require('os').userInfo().username)\"); \
+         printf 'node=%s\\n' \"$node_user\"; \
+         test \"$py_out\" = \"pwd=$node_user\"; \
+         mk=$(mktemp); \
+         test \"${{mk%/*}}\" = \"$TMPDIR\"; \
+         rm -f \"$mk\"; \
+         echo offline-ok",
+        quote(&offline_script_path)
+    );
+    let offline_reply = run_on(&offline, "macos-offline-lookup", offline_cmd).await;
+    assert_eq!(offline_reply.exit_code, Some(0), "{offline_reply:?}");
+    assert!(
+        offline_reply
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("offline-ok"),
+        "{offline_reply:?}"
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn assert_strict_macos_denials() {
+    let shm_name = std::ffi::CString::new(format!("/dim_s_{}", &unique("shm")[..10])).unwrap();
+    // SAFETY: shm_open reads only the NUL-terminated name.
+    let fd = unsafe {
+        libc::shm_open(
+            shm_name.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_EXCL,
+            0o600,
+        )
+    };
+    assert_eq!(fd, -1, "strict sandbox must deny shm_open");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    );
+
+    let sem_name = std::ffi::CString::new(format!("/dim_m_{}", &unique("sem")[..10])).unwrap();
+    // SAFETY: sem_open reads only the NUL-terminated name and integer creation parameters.
+    let sem = unsafe {
+        libc::sem_open(
+            sem_name.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL,
+            0o600 as libc::c_uint,
+            1 as libc::c_uint,
+        )
+    };
+    assert_eq!(sem, libc::SEM_FAILED, "strict sandbox must deny sem_open");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    );
+
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    // SAFETY: openpty writes into valid out-pointers when allowed.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, -1, "strict sandbox must deny openpty");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    );
+
+    let sysctl_name = std::ffi::CString::new("kern.tcsm_enable").unwrap();
+    let mut value: libc::c_int = 0;
+    // SAFETY: sysctlbyname reads the NUL-terminated name and `value` within its byte size.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            sysctl_name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            (&mut value as *mut libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>(),
+        )
+    };
+    assert_eq!(rc, -1, "strict sandbox must deny sysctl-write");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    );
+
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: pid belongs to our live child process.
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    let err = std::io::Error::last_os_error().raw_os_error();
+    drop(child.stdin.take());
+    let _ = child.wait();
+    assert_eq!(rc, -1, "strict sandbox must deny child signal");
+    assert_eq!(err, Some(libc::EPERM));
+
+    // SAFETY: getuid has no preconditions and getpwuid queries the current uid.
+    let pw = unsafe { libc::getpwuid(libc::getuid()) };
+    assert!(
+        pw.is_null(),
+        "strict sandbox must keep opendirectoryd.libinfo denied"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_model_a_hardening_and_strict_isolation_invariants() {
+    use dim_agent_capabilities::host_platform::{
+        ExecShellRuntime, HostFacts, OutputEncoding, SandboxGrant, ShellEdition, ShellSource,
+        ShellStatus, SpawnConfine, SpawnRequest, SpawnStdin, StderrSink, StdoutSink, WaitRequest,
+    };
+
+    const STRICT_PROBE_ENV: &str = "DIM_TEST_MACOS_STRICT_PROBE";
+    if std::env::var_os(STRICT_PROBE_ENV).is_some() {
+        assert_strict_macos_denials();
+        return;
+    }
+
+    let root = std::env::temp_dir().join(unique("dim-macos-hardening"));
+    let fake_home = root.join("home");
+    let ssh_dir = fake_home.join(".ssh");
+    let work = root.join("work");
+    let tmp_grandparent = PathBuf::from("/private/tmp").join(unique("dim-anc-gp"));
+    let tmp_parent = tmp_grandparent.join("parent");
+    let dimcode_home = tmp_parent.join(".dimcode");
+    let tmp_sibdir = tmp_parent.join("sibdir");
+    for dir in [&ssh_dir, &work, &dimcode_home, &tmp_sibdir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let fake_home = fake_home.canonicalize().unwrap();
+    let work = work.canonicalize().unwrap();
+    let tmp_grandparent = tmp_grandparent.canonicalize().unwrap();
+    let tmp_parent = tmp_parent.canonicalize().unwrap();
+    let dimcode_home = dimcode_home.canonicalize().unwrap();
+    let tmp_sibdir = tmp_sibdir.canonicalize().unwrap();
+
+    let dim_db = dimcode_home.join("session.db");
+    let ssh_key = fake_home.join(".ssh/id_rsa");
+    let tmp_sibling = tmp_parent.join("sibling.txt");
+    let tmp_sibdir_file = tmp_sibdir.join("item.txt");
+    let home_sibling = fake_home.join("home-sibling.txt");
+    let ro_a = root.join("ro_a.txt");
+    let ro_b = root.join("ro_b.txt");
+    std::fs::write(&dim_db, "dim-anc-secret").unwrap();
+    std::fs::write(&ssh_key, "ssh-anc-secret").unwrap();
+    std::fs::write(&tmp_sibling, "tmp-sibling").unwrap();
+    std::fs::write(&tmp_sibdir_file, "nested").unwrap();
+    std::fs::write(&home_sibling, "home-sibling").unwrap();
+    std::fs::write(&ro_a, vec![b'a'; 8192]).unwrap();
+    std::fs::write(&ro_b, vec![b'b'; 8192]).unwrap();
+
+    let current_exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let current_exe_dir = current_exe.parent().unwrap().to_path_buf();
+
+    let build_facts = |network: bool| {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: ShellEdition::Sh,
+            source: ShellSource::Login,
+            output_encoding: OutputEncoding::Utf8,
+        }))
+        .unwrap();
+        facts.home = fake_home.clone();
+        facts
+            .env
+            .retain(|(name, _)| name != "HOME" && name != "DIMCODE_HOME");
+        facts
+            .env
+            .push(("HOME".into(), fake_home.as_os_str().to_os_string()));
+        facts.env.push((
+            "DIMCODE_HOME".into(),
+            dimcode_home.as_os_str().to_os_string(),
+        ));
+        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+            bin: current_exe_dir.clone(),
+            root: current_exe_dir.clone(),
+        }]));
+        facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
+            sandbox: true,
+            network,
+            strict: false,
+            env: vec![STRICT_PROBE_ENV.into()],
+        })));
+        facts
+    };
+
+    let model_a = testing::platform_with(build_facts(false));
+    let strict_platform = testing::with_strict_boundary(testing::platform_with(build_facts(false)));
+
+    let run_on = |target: &HostPlatform,
+                  task_id: &str,
+                  command: String,
+                  roots: Vec<String>,
+                  grants: Vec<SandboxGrant>,
+                  program: Option<String>,
+                  args: Vec<String>,
+                  extra_env: std::collections::BTreeMap<String, Option<String>>| {
+        let task_id = task_id.to_owned();
+        let target = target.clone();
+        let work = work.clone();
+        async move {
+            target
+                .spawn(
+                    SpawnRequest {
+                        task_id: task_id.clone(),
+                        command,
+                        cwd: path_string(&work),
+                        workspace: path_string(&work),
+                        roots,
+                        grants,
+                        output_dir: path_string(&work),
+                        timeout_ms: Some(20_000),
+                        confine: SpawnConfine::Settings,
+                        program,
+                        args,
+                        stdin: SpawnStdin::Null,
+                        stdout: StdoutSink::Capture,
+                        stderr: StderrSink::Merge,
+                        env: extra_env,
+                        remove_env_prefixes: Vec::new(),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let reply = target
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: Some(20_000),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let _ = target.settle(TaskRequest { task_id }).await;
+            reply
+        }
+    };
+
+    let hardening_py = format!(
+        r#"
+import ctypes, errno, os
+for path, dst in [
+    ({parent:?}, {parent_dst:?}),
+    ({grandparent:?}, {grandparent_dst:?}),
+    ({fake_home:?}, {fake_home_dst:?}),
+]:
+    try:
+        os.rename(path, dst)
+        raise AssertionError(f"ancestor rename succeeded: {{path}}")
+    except OSError as exc:
+        assert exc.errno == errno.EPERM, (path, exc)
+for secret in [{dim_db:?}, {ssh_key:?}]:
+    try:
+        with open(secret, "rb") as handle:
+            handle.read()
+        raise AssertionError(f"secret readable: {{secret}}")
+    except OSError as exc:
+        assert exc.errno == errno.EPERM, (secret, exc)
+os.rename({tmp_sibling:?}, {tmp_sibling_dst:?})
+os.unlink({tmp_sibling_dst:?})
+os.rename({tmp_sibdir:?}, {tmp_sibdir_dst:?})
+os.unlink({tmp_sibdir_file_dst:?})
+os.rmdir({tmp_sibdir_dst:?})
+os.rename({home_sibling:?}, {home_sibling_dst:?})
+os.unlink({home_sibling_dst:?})
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+fd1 = os.open({ro_a:?}, os.O_RDONLY)
+fd2 = os.open({ro_b:?}, os.O_RDONLY)
+try:
+    r80 = libc.fcntl(fd1, 80, 0)
+    assert r80 == -1 and ctypes.get_errno() == errno.EPERM, (r80, ctypes.get_errno())
+    r110 = libc.fcntl(fd1, 110, fd2)
+    assert r110 == -1 and ctypes.get_errno() == errno.EPERM, (r110, ctypes.get_errno())
+finally:
+    os.close(fd1)
+    os.close(fd2)
+print("hardening-ok")
+"#,
+        parent = path_string(&tmp_parent),
+        parent_dst = path_string(tmp_grandparent.join("parent-moved")),
+        grandparent = path_string(&tmp_grandparent),
+        grandparent_dst =
+            path_string(PathBuf::from("/private/tmp").join(unique("dim-anc-gp-moved"))),
+        fake_home = path_string(&fake_home),
+        fake_home_dst = path_string(root.join("home-moved")),
+        dim_db = path_string(&dim_db),
+        ssh_key = path_string(&ssh_key),
+        tmp_sibling = path_string(&tmp_sibling),
+        tmp_sibling_dst = path_string(tmp_parent.join("sibling-renamed.txt")),
+        tmp_sibdir = path_string(&tmp_sibdir),
+        tmp_sibdir_dst = path_string(tmp_parent.join("sibdir-renamed")),
+        tmp_sibdir_file_dst = path_string(tmp_parent.join("sibdir-renamed/item.txt")),
+        home_sibling = path_string(&home_sibling),
+        home_sibling_dst = path_string(fake_home.join("home-sibling-renamed.txt")),
+        ro_a = path_string(&ro_a),
+        ro_b = path_string(&ro_b),
+    );
+    let hardening_script = work.join("hardening_probe.py");
+    std::fs::write(&hardening_script, hardening_py).unwrap();
+    let hardening_reply = run_on(
+        &model_a,
+        "macos-hardening",
+        format!("python3 {}", quote(&hardening_script)),
+        vec![path_string(&work), path_string(&root)],
+        Vec::new(),
+        None,
+        Vec::new(),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(hardening_reply.exit_code, Some(0), "{hardening_reply:?}");
+    assert!(
+        hardening_reply
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("hardening-ok"),
+        "{hardening_reply:?}"
+    );
+    assert!(dim_db.is_file());
+    assert!(ssh_key.is_file());
+
+    let probe_args = vec![
+        "--exact".to_owned(),
+        "host_platform_flow::macos_model_a_hardening_and_strict_isolation_invariants".to_owned(),
+        "--nocapture".to_owned(),
+    ];
+    let strict_reply = run_on(
+        &strict_platform,
+        "macos-strict-invariants",
+        String::new(),
+        vec![path_string(&work)],
+        Vec::new(),
+        Some(path_string(&current_exe)),
+        probe_args.clone(),
+        std::collections::BTreeMap::from([(STRICT_PROBE_ENV.to_owned(), Some("1".to_owned()))]),
+    )
+    .await;
+    assert_eq!(strict_reply.exit_code, Some(0), "{strict_reply:?}");
+    assert!(
+        strict_reply
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("1 passed;"),
+        "{strict_reply:?}"
+    );
+
+    let confined_output = confined_for_test(
+        &model_a,
+        ConfinedSpec {
+            executable: current_exe,
+            args: probe_args.into_iter().map(OsString::from).collect(),
+            env: vec![(STRICT_PROBE_ENV.into(), "1".into())],
+        },
+        Confinement {
+            read: vec![],
+            write: vec![work.clone()],
+            timeout: Duration::from_secs(20),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(confined_output.confined);
+    assert!(
+        confined_output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&confined_output.stdout),
+        String::from_utf8_lossy(&confined_output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&confined_output.stdout).contains("1 passed;"),
+        "{:?}",
+        String::from_utf8_lossy(&confined_output.stdout)
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&tmp_grandparent).unwrap();
 }
