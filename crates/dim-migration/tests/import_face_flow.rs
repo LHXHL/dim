@@ -1,8 +1,10 @@
 use dim_agent_types::{
     ContextCompactionResult, EventKind, MessageContent, MessagePart, ToolContent,
 };
-use dim_import::face::SessionImport;
-use dim_import::{ImportedSession, Record, Role, SessionPlan, TRANSCRIPT_VERSION, facts, facts_at};
+use dim_migration::import::face::SessionImport;
+use dim_migration::import::{
+    ImportedSession, Record, Role, SessionPlan, TRANSCRIPT_VERSION, facts, facts_at,
+};
 use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Value as BridgeValue, decode_value, host_key, settle};
 

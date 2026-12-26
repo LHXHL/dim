@@ -2,14 +2,14 @@ use dim_agent_types::{
     ContextCompactionResult, EventKind, ImageSourceType, MessageContent, Role, ToolContent,
     ToolContentBlock,
 };
-use dim_import::{ImportError, RefusalKind, facts, preview};
-use dim_import_openwebui::{MessageError, ParseError, SOURCE, parse_export};
+use dim_migration::import::{ImportError, RefusalKind, facts, preview};
+use dim_migration::openwebui::{MessageError, ParseError, SOURCE, parse_export};
 use serde_json::{Value, json};
 
-const ORDERED: &str = include_str!("fixtures/ordered.json");
-const MEDIA: &str = include_str!("fixtures/media.json");
-const RESOLVED: &str = include_str!("fixtures/provider-function.json");
-const BATCH: &str = include_str!("fixtures/provider-batch.json");
+const ORDERED: &str = include_str!("fixtures/openwebui/ordered.json");
+const MEDIA: &str = include_str!("fixtures/openwebui/media.json");
+const RESOLVED: &str = include_str!("fixtures/openwebui/provider-function.json");
+const BATCH: &str = include_str!("fixtures/openwebui/provider-batch.json");
 const WORKSPACE: &str = "/caller-supplied/workspace";
 
 #[test]

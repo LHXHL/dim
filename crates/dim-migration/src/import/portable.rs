@@ -1,4 +1,4 @@
-use crate::{Fact, unix_millis};
+use super::{Fact, unix_millis};
 pub use dim_agent_types::portable::{
     MAX_PORTABLE_ARCHIVE_BYTES, MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION,
     PortableArchiveError, PortableExportMetadata, PortableSessionArchive, build_portable_archive,

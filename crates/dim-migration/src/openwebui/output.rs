@@ -1,4 +1,4 @@
-use crate::MessageError;
+use super::MessageError;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
     ImageSource, ImageSourceType, JsonObject, MessagePart, ToolContent, ToolContentBlock,

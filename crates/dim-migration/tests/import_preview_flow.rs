@@ -1,5 +1,5 @@
 use dim_agent_types::{MessagePart, ToolContent};
-use dim_import::{
+use dim_migration::import::{
     ImportError, ImportedSession, Record, Refusal, RefusalKind, Role, TRANSCRIPT_VERSION, preview,
 };
 

@@ -1,5 +1,7 @@
 use dim_agent_types::{EventKind, InputMode, MessagePart, ToolContent};
-use dim_import::{ImportedSession, Record, Refusal, RefusalKind, Role, TRANSCRIPT_VERSION, facts};
+use dim_migration::import::{
+    ImportedSession, Record, Refusal, RefusalKind, Role, TRANSCRIPT_VERSION, facts,
+};
 
 fn text(value: &str) -> MessagePart {
     MessagePart::Text {
@@ -280,10 +282,15 @@ fn an_oversized_source_fact_names_its_record_before_publication() {
         record: 0,
         kind: RefusalKind::OversizedRecord,
     }];
-    assert_eq!(dim_import::preview(&transcript).unwrap().refusals, refusals);
+    assert_eq!(
+        dim_migration::import::preview(&transcript)
+            .unwrap()
+            .refusals,
+        refusals
+    );
     assert_eq!(
         facts(&transcript),
-        Err(dim_import::ImportError::Refused { refusals })
+        Err(dim_migration::import::ImportError::Refused { refusals })
     );
 }
 
@@ -299,7 +306,7 @@ fn a_tool_call_without_its_result_is_unfinished() {
 
     assert_eq!(
         facts(&transcript),
-        Err(dim_import::ImportError::Refused {
+        Err(dim_migration::import::ImportError::Refused {
             refusals: vec![Refusal {
                 record: 2,
                 kind: RefusalKind::UnfinishedToolCall
@@ -323,7 +330,7 @@ fn a_transcript_with_a_refused_record_produces_no_facts() {
     };
     assert_eq!(
         error,
-        dim_import::ImportError::Refused {
+        dim_migration::import::ImportError::Refused {
             refusals: vec![Refusal {
                 record: 2,
                 kind: RefusalKind::UnpairedToolResult
@@ -410,17 +417,17 @@ fn a_second_call_before_its_result_is_refused_by_preview_and_facts_alike() {
         ),
     ];
 
-    let plan = dim_import::preview(&transcript).unwrap();
+    let plan = dim_migration::import::preview(&transcript).unwrap();
     assert_eq!(
         plan.refusals,
-        vec![dim_import::Refusal {
+        vec![dim_migration::import::Refusal {
             record: 1,
-            kind: dim_import::RefusalKind::DuplicateCallId,
+            kind: dim_migration::import::RefusalKind::DuplicateCallId,
         }]
     );
     assert_eq!(
         facts(&transcript),
-        Err(dim_import::ImportError::Refused {
+        Err(dim_migration::import::ImportError::Refused {
             refusals: plan.refusals
         })
     );

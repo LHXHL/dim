@@ -34,8 +34,6 @@
       "dimcode"
     ],
     "legacyFragmentOrSplit": [
-      "dim-import",
-      "dim-import-openwebui",
       "dim-oauth"
     ]
   },

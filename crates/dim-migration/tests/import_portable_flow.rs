@@ -1,5 +1,5 @@
 use dim_agent_types::*;
-use dim_import::{
+use dim_migration::import::{
     MAX_PORTABLE_ARCHIVE_BYTES, MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION,
     PortableArchiveError, PortableExportMetadata, PortableSessionArchive, build_portable_archive,
     build_portable_archive_from_chain, portable_import_facts_at, sanitize_portable_events,

@@ -12,8 +12,6 @@ dim-agent-types.workspace = true
 dim-agent-capabilities.workspace = true
 dim-agent-runtime.workspace = true
 dim-app-server.workspace = true
-dim-import.workspace = true
-dim-import-openwebui.workspace = true
 rutis.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -37,6 +35,7 @@ dim-agent-scheduler = { path = "../dim-agent-scheduler" }
 tempfile = "3"
 dim-app-server = { workspace = true, features = ["testing"] }
 dim-client.workspace = true
+rutis-bridge.workspace = true
 
 [lints]
 workspace = true

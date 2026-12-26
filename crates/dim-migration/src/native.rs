@@ -509,7 +509,7 @@ impl Native {
         self.write_session(&transcript, Some(data), &data.id, digest, files, now)
     }
 
-    pub fn import(&self, transcript: &dim_import::ImportedSession) -> Result<Outcome> {
+    pub fn import(&self, transcript: &crate::import::ImportedSession) -> Result<Outcome> {
         let identity = (&transcript.source, &transcript.source_id);
         let digest = fingerprint(transcript)?;
         if let Some((outcome, _)) = self.session_receipt(&identity, &digest)? {
@@ -528,7 +528,7 @@ impl Native {
 
     fn write_session(
         &self,
-        transcript: &dim_import::ImportedSession,
+        transcript: &crate::import::ImportedSession,
         legacy: Option<&SessionData>,
         identity: &impl serde::Serialize,
         digest: &str,
@@ -679,7 +679,7 @@ impl Native {
     }
 }
 
-fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::ImportedSession> {
+fn legacy_transcript(data: &SessionData, now: u64) -> Result<crate::import::ImportedSession> {
     let mut records = Vec::with_capacity(data.records.len());
     for record in &data.records {
         let at = match record.created_at.as_deref() {
@@ -695,11 +695,11 @@ fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::Importe
                 end_time: None,
             }],
         };
-        records.push(dim_import::Record {
+        records.push(crate::import::Record {
             role: match record.message.role {
-                Role::User => dim_import::Role::User,
-                Role::Assistant => dim_import::Role::Assistant,
-                Role::ToolResult => dim_import::Role::Tool,
+                Role::User => crate::import::Role::User,
+                Role::Assistant => crate::import::Role::Assistant,
+                Role::ToolResult => crate::import::Role::Tool,
             },
             at,
             source_id: record.id.clone(),
@@ -708,14 +708,14 @@ fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::Importe
             content: Some(record.message.content.clone()),
         });
     }
-    Ok(dim_import::ImportedSession {
-        version: dim_import::TRANSCRIPT_VERSION,
+    Ok(crate::import::ImportedSession {
+        version: crate::import::TRANSCRIPT_VERSION,
         source: "migration".into(),
         source_id: data.id.clone(),
         cwd: data.cwd.clone(),
         title: data.title.clone(),
         model: None,
-        provenance: Some(dim_import::Provenance {
+        provenance: Some(crate::import::Provenance {
             event: "migration/imported".into(),
             data: serde_json::json!({
                 "version": 1,
@@ -733,9 +733,9 @@ fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::Importe
     })
 }
 
-fn facts_for(transcript: &dim_import::ImportedSession, now: u64) -> Result<Vec<StoredEvent>> {
-    let facts = dim_import::facts_at(transcript, now).map_err(|error| {
-        use dim_import::{ImportError, RefusalKind};
+fn facts_for(transcript: &crate::import::ImportedSession, now: u64) -> Result<Vec<StoredEvent>> {
+    let facts = crate::import::facts_at(transcript, now).map_err(|error| {
+        use crate::import::{ImportError, RefusalKind};
         let oversized = || {
             Error::Object(
                 "Converted history record exceeds the native 8 MiB migration limit; \

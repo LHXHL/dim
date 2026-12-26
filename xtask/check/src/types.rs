@@ -1031,7 +1031,7 @@ fn replaced(services: String) -> Result<String> {
     Ok(text)
 }
 
-const NON_SDK_SERVICE_CRATES: &[&str] = &["dim-import", "dim-terminal-transport"];
+const NON_SDK_SERVICE_CRATES: &[&str] = &["dim-migration", "dim-terminal-transport"];
 
 fn plugin_sdk_file(root: &Path) -> PathBuf {
     root.join("npm/plugin.d.ts")
@@ -1505,7 +1505,7 @@ export interface Sessions {
         let root = std::env::temp_dir().join(format!("dim-service-crates-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for (krate, ty) in [
-            ("dim-import", "SessionImport"),
+            ("dim-migration", "SessionImport"),
             ("dim-terminal-transport", "TerminalTransport"),
             ("new-face", "NewFace"),
         ] {

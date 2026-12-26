@@ -4,7 +4,7 @@ use dim_agent_capabilities::defaults;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::session_typescript::{PythonConfig, SessionTypeScriptConfig};
 use dim_app_server::{ServerConfig, serve};
-use dim_import::SessionImport;
+use dim_migration::import::SessionImport;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,7 @@ async fn typescript_and_python_rows_preview_an_import_by_name() {
     defaults::mock_hosts(&mut builder);
     builder
         .catalog_mut()
-        .register_shared(dim_import::face::NAME);
+        .register_shared(dim_migration::import::face::NAME);
     builder.plugin(|_| Ok(Box::new(SessionImport)));
     let server = serve(builder, ServerConfig {
         unix_path: Some(home.path().join("server.sock")),

@@ -3,8 +3,8 @@ mod output;
 
 pub use error::{MessageError, ParseError};
 
+use crate::import::{ImportedSession, Record, Role, TRANSCRIPT_VERSION};
 use dim_agent_types::MessagePart;
-use dim_import::{ImportedSession, Record, Role, TRANSCRIPT_VERSION};
 use output::{Output, text_part};
 use serde::Deserialize;
 use serde_json::Value;

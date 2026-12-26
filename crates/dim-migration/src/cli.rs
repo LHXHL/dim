@@ -58,7 +58,7 @@ pub async fn run_import(
         .to_str()
         .ok_or("The workspace path must be valid UTF-8")?;
     let export = std::fs::read_to_string(&command.export)?;
-    let transcripts = dim_import_openwebui::parse_export(&export, cwd)
+    let transcripts = crate::openwebui::parse_export(&export, cwd)
         .map_err(|error| sanitize_line(&error.to_string()))?;
     let outcomes = run_in_root(async |root| {
         with_migration(root, &command.home, command.themes, async |service| {
