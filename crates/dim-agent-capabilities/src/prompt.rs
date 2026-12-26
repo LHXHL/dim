@@ -110,12 +110,14 @@ fn push_revoke_all(
         }
     }
 }
+
 fn change_source(change: &PromptChange) -> &str {
     match change {
         PromptChange::Set { entry } => &entry.source,
         PromptChange::Revoke { source, .. } => source,
     }
 }
+
 fn list_state_block(block: &InputBlock) -> bool {
     matches!(
         block,
@@ -123,6 +125,7 @@ fn list_state_block(block: &InputBlock) -> bool {
             if text.starts_with("<dim-state source=\"dim/skills/list\"")
     )
 }
+
 fn forced_list_block(entry: Option<&PromptEntry>, scope: &PromptScope) -> InputBlock {
     if let Some(entry) = entry {
         return context_input(entry, false, Some(entry), false);
@@ -134,6 +137,7 @@ fn forced_list_block(entry: Option<&PromptEntry>, scope: &PromptScope) -> InputB
         format!("state:{source}:{scope}"),
     )
 }
+
 fn map_load_error(
     target: &PromptSourceTarget,
     cancel: &CancellationToken,
@@ -151,6 +155,7 @@ fn map_load_error(
         }),
     }
 }
+
 fn prompt_configure_error(error: PromptConfigureError) -> AgentError {
     match error {
         PromptConfigureError::InvalidInput { message }
@@ -161,6 +166,7 @@ fn prompt_configure_error(error: PromptConfigureError) -> AgentError {
         PromptConfigureError::Commit { message } => AgentError::fault("Prompt", message),
     }
 }
+
 fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()> {
     if entry.source != target.source || entry.scope != target.scope {
         return Err(AgentError::InvalidInput(format!(
@@ -177,6 +183,7 @@ fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()
     }
     Ok(())
 }
+
 fn context_rules(before: &PromptSnapshot, changes: &[PromptChange]) -> Vec<PublishedInput> {
     context_changes(before, changes, false)
         .into_iter()
@@ -973,12 +980,10 @@ impl Prompt {
         let force_list = delivery.is_some()
             && host.as_ref().is_some_and(|host| host.apply)
             && self.state.lock().unwrap().skills_list_input.is_some();
-        let list_needed = force_list
-            || host.as_ref().is_some_and(|host| {
-                host.apply
-                    && host.mount.effective_skills(&host.config).map(Arc::from)
-                        != self.state.lock().unwrap().skills
-            });
+        let selection_changed = host.as_ref().is_some_and(|host| {
+            host.mount.effective_skills(&host.config).map(Arc::from)
+                != self.state.lock().unwrap().skills
+        });
         let pinned_list = if force_list {
             host.as_ref()
                 .zip(self.session_skills()?)
@@ -1050,6 +1055,7 @@ impl Prompt {
         }
         #[cfg(feature = "testing")]
         let mut retried = false;
+        let mut list_written = false;
         loop {
             let root_scope = PromptScope::Branch {
                 timeline: ROOT_BRANCH_ID.into(),
@@ -1066,9 +1072,27 @@ impl Prompt {
                 if let Some(host) = &host
                     && host.apply
                 {
-                    if let Some(pinned) = &pinned_list {
-                        changes.retain(|change| change_source(change) != crate::skills::LIST);
-                        match pinned {
+                    let list = if force_list {
+                        pinned_list.clone()
+                    } else {
+                        match self.session_skills() {
+                            Ok(Some(skills)) => Some(skills.list_entry(
+                                host.mount.effective_skills(&host.config),
+                                root_scope.clone(),
+                            )),
+                            Ok(None) => None,
+                            Err(error @ AgentError::Reloading(_)) if selection_changed => {
+                                return Err(error);
+                            }
+                            Err(AgentError::Reloading(_)) => None,
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    if let Some(entry) = &list {
+                        if force_list {
+                            changes.retain(|change| change_source(change) != crate::skills::LIST);
+                        }
+                        match entry {
                             Some(entry) => changes.push(PromptChange::Set {
                                 entry: entry.clone(),
                             }),
@@ -1077,18 +1101,8 @@ impl Prompt {
                                 scope: root_scope.clone(),
                             }),
                         }
-                    } else if list_needed && let Some(skills) = self.session_skills()? {
-                        push_entry_change(
-                            &current.snapshot.entries,
-                            &mut changes,
-                            crate::skills::LIST.to_owned(),
-                            root_scope.clone(),
-                            skills.list_entry(
-                                host.mount.effective_skills(&host.config),
-                                root_scope.clone(),
-                            ),
-                        );
                     }
+                    list_written = list.is_some();
                 }
                 let model = host.as_ref().filter(|_| tools_changed).and_then(|host| {
                     current
@@ -1169,11 +1183,14 @@ impl Prompt {
                                 if let Some(host) = &host
                                     && host.apply
                                 {
-                                    for source in [LIST, INSTRUCTIONS_SOURCE] {
-                                        if let Some(owner) = state
-                                            .owners
-                                            .get(&(source.to_owned(), root_scope.clone()))
-                                            .cloned()
+                                    for (source, written) in
+                                        [(LIST, list_written), (INSTRUCTIONS_SOURCE, true)]
+                                    {
+                                        if written
+                                            && let Some(owner) = state
+                                                .owners
+                                                .get(&(source.to_owned(), root_scope.clone()))
+                                                .cloned()
                                         {
                                             Self::supersede(state, &owner);
                                         }

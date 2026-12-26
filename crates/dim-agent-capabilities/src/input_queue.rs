@@ -681,21 +681,6 @@ impl InputQueue {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-            if origin == SteerOrigin::Promoted
-                && let Some(user) = steer.user.as_mut()
-                && crate::skills::has_skill_blocks(user)
-            {
-                let branch = line_owner::<crate::skills::SkillsBranch>(
-                    &self.scope,
-                    &self.timeline.branch_id(),
-                )
-                .map_err(|_| AgentError::Reloading("skills".into()))?;
-                let selection = crate::skills::branch_selection(&branch)
-                    .map_err(|_| AgentError::Reloading("skills".into()))?;
-                if let Some(selection) = selection {
-                    crate::skills::strip_unselected_skill_blocks(user, &selection);
-                }
-            }
             warnings = self
                 .run_submit_checks(
                     SubmitEntry::Steer,
@@ -705,6 +690,36 @@ impl InputQueue {
                     origin == SteerOrigin::Client,
                 )
                 .await?;
+            if origin == SteerOrigin::Promoted
+                && let Some(user) = steer.user.as_mut()
+                && crate::skills::has_skill_blocks(user)
+            {
+                let branch = line_owner::<crate::skills::SkillsBranch>(
+                    &self.scope,
+                    &self.timeline.branch_id(),
+                )
+                .map_err(AgentError::from);
+                let branch = match branch {
+                    Ok(branch) => Some(branch),
+                    Err(error @ (AgentError::Reloading(_) | AgentError::Closed(_))) => {
+                        return Err(error);
+                    }
+                    Err(_) => None,
+                };
+                if let Some(branch) = branch {
+                    let selection = crate::skills::branch_selection(&branch);
+                    match selection {
+                        Ok(Some(selection)) => {
+                            crate::skills::strip_unselected_skill_blocks(user, &selection);
+                        }
+                        Ok(None) => {}
+                        Err(crate::skills::SkillsFaceError::Closed) => {
+                            return Err(AgentError::Reloading("skills".into()));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
         let warnings = if replacement.is_some() {
