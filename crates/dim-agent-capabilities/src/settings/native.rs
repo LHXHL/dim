@@ -1,14 +1,13 @@
 use super::*;
-use crate::storage::{ImportUser, ReplaceUser, UserDecision, UserDocument, UserWriteError};
 
 fn token(source: &str, version: i64) -> String {
     format!("native:user/{source}:{version}")
 }
 
-fn write_error(error: dim_agent_runtime::AgentError) -> SettingsError {
+fn write_error(error: AgentError) -> SettingsError {
     match error {
-        dim_agent_runtime::AgentError::Cancelled(_) => SettingsError::Cancelled,
-        dim_agent_runtime::AgentError::Closed(_) => SettingsError::Closed,
+        AgentError::Cancelled(_) => SettingsError::Cancelled,
+        AgentError::Closed(_) => SettingsError::Closed,
         _ => SettingsError::Persistence,
     }
 }
@@ -74,7 +73,7 @@ impl SettingsEngine {
                     .map_err(|_| SettingsError::Invalid("cannot encode settings"))?;
                 let row = db
                     .import_user_if_absent(
-                        ImportUser {
+                        ImportUserDocument {
                             source: format.source().to_owned(),
                             document: body,
                             imported_revision: imported.revision,
@@ -127,7 +126,7 @@ impl SettingsEngine {
             .as_ref()
             .expect("native settings binding")
             .replace_user(
-                ReplaceUser {
+                ReplaceUserDocument {
                     source: format.source().to_owned(),
                     expected_version: version,
                     decision,

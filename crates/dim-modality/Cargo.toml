@@ -19,7 +19,6 @@ jiff.workspace = true
 dim-agent-capabilities.workspace = true
 dim-agent-runtime.workspace = true
 dim-agent-types.workspace = true
-dim-app-server.workspace = true
 dim-ocr.workspace = true
 jsonschema = { version = "0.50.1", default-features = false }
 rutis.workspace = true
@@ -36,6 +35,7 @@ uuid.workspace = true
 libc = "0.2.189"
 
 [dev-dependencies]
+dim-app-server.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

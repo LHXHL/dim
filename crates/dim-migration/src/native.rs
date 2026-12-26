@@ -777,7 +777,6 @@ fn validate_settings(source: &str, value: &Value) -> Result<()> {
     let fields = value.as_object().ok_or_else(invalid)?;
     match source {
         "mcp" => {
-            use dim_app_server::settings::BusinessDocument;
             let document: dim_app_server::mcp::config::McpSettings =
                 serde_json::from_value(value.clone()).map_err(|_| invalid())?;
             document.validate().map_err(|_| invalid())?;

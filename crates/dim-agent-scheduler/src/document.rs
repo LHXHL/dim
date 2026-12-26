@@ -1,6 +1,6 @@
 use croner::Cron;
+use dim_agent_capabilities::settings::{SettingsError, SourceDeclaration};
 use dim_agent_types::{DEFAULT_BRANCH_ID, InputMode, ModelId, PermissionPolicy, PermissionPreset};
-use dim_app_server::settings::{BusinessDocument, SettingsError};
 use jiff::{
     SignedDuration, Timestamp,
     tz::{AmbiguousOffset, TimeZone},
@@ -59,10 +59,10 @@ impl ScheduleDocument {
     }
 }
 
-impl BusinessDocument for ScheduleDocument {
-    const NAMESPACE: &'static str = "schedule";
-    const USER_FILE: &'static str = "schedule.json";
-    fn validate(&self) -> Result<(), SettingsError> {
+pub const SCHEDULE_SOURCE: &str = "schedule";
+
+impl ScheduleDocument {
+    pub fn validate(&self) -> Result<(), SettingsError> {
         if self.format_version != self.required_version() {
             return Err(SettingsError::Invalid(
                 "unsupported schedule document format_version",
@@ -81,6 +81,32 @@ impl BusinessDocument for ScheduleDocument {
             job.validate()?;
         }
         Ok(())
+    }
+}
+
+pub(crate) fn check_document(value: &serde_json::Value) -> Result<(), &'static str> {
+    let document: ScheduleDocument =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid schedule document")?;
+    document
+        .validate()
+        .map_err(|error| error.reason().unwrap_or("invalid schedule document"))
+}
+
+pub(crate) fn source_declaration() -> SourceDeclaration {
+    SourceDeclaration {
+        source: SCHEDULE_SOURCE.into(),
+        user_file: "schedule.json".into(),
+        project_file: None,
+        schema: serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "format_version": { "type": "integer" },
+                "jobs": { "type": "array", "default": [] },
+                "max_concurrent_runs": { "type": "integer", "minimum": 1, "default": 4 }
+            }
+        }),
+        user_only: Vec::new(),
     }
 }
 

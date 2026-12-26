@@ -11,7 +11,6 @@ use dim_agent_capabilities::{
     host_platform::{HostFacts, HostPlatform, ShellStatus},
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
-    skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
     toolchain::ToolchainSourceHost,
     workspace_tools::WorkspaceToolsConfig,
@@ -176,11 +175,13 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
     dim_agent_capabilities::hooks::install(&mut builder);
     dim_agent_attachments::install(&mut builder);
     dim_agent_questions::install(&mut builder);
-    builder.plugin(|names| Ok(Box::new(SkillsCatalogPlugin::new(names)?)));
+    builder.plugin(|names| {
+        Ok(Box::new(SkillsCatalogPlugin::with_settings(
+            names,
+            Arc::new(MemorySkillSettings::default()),
+        )?))
+    });
     let agent = MinimalHost::start_with(&builder, |root, _| {
-        root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
-            MemorySkillSettings::default(),
-        ))))?;
         root.provide_as::<SessionFiles>(Arc::new(SessionFiles(Arc::new(GraphFiles))))?;
         root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
             Default::default(),

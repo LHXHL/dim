@@ -161,6 +161,10 @@
       "old": "CODEMODE_TOOL",
       "new": "RUN_JS_TOOL",
       "note": "the Code Mode entry tool is named run_js; the mode keeps the name codemode"
-    }
+    },
+    { "old": "BusinessDocument", "new": "NativeDocument" },
+    { "old": "SkillSettingsHost", "new": "SkillsCatalogPlugin::with_settings" },
+    { "old": "CompactionSettingsHost", "new": "CompactionSettingsBinding" },
+    { "old": "CompactionSettingsCell", "new": "CompactionSettingsBinding" }
   ]
 }

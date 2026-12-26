@@ -1,4 +1,4 @@
-use dim_agent_capabilities::compaction_settings::CompactionSettingsCell;
+use dim_agent_capabilities::compaction_settings::CompactionSettingsBinding;
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
@@ -38,7 +38,7 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         let catalog = dim_app_server::catalog();
         let build = Build::default();
         let names = || dim_agent_runtime::Names::copy(&catalog, &build);
-        let cell = CompactionSettingsCell::default();
+        let cell = CompactionSettingsBinding::default();
         let plugin = CompactionSettingsPlugin::new(&names(), cell.clone()).unwrap();
         let views = vec![
             root.plugin(FileStoragePlugin::new(vec![home.clone()])),
@@ -83,8 +83,19 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
             .unwrap();
         assert_eq!(saved.document, document, "valid values round-trip unchanged");
 
-        let host = cell.host().expect("the row publishes the port");
-        let typed = (host.0)(cancel.clone()).await.unwrap();
+        let (bound_settings, bound_source) = cell.get().expect("the row publishes the binding");
+        let raw = bound_settings
+            .read(
+                dim_app_server::settings::ReadSettings {
+                    source: bound_source,
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
+            .await
+            .unwrap();
+        let typed: dim_agent_types::compaction_settings::CompactionSettings =
+            serde_json::from_value(raw).unwrap();
         assert_eq!(typed.default, CompactionWindowSpec::Percent(40.0));
         assert_eq!(typed.models["p/m"], CompactionWindowSpec::Tokens(400_000));
         assert_eq!(typed.models["m"], CompactionWindowSpec::Tokens(128_000));
@@ -205,7 +216,7 @@ async fn the_compaction_source_is_listed_in_settings_sources() {
         let catalog = dim_app_server::catalog();
         let build = Build::default();
         let names = || Names::copy(&catalog, &build);
-        let cell = CompactionSettingsCell::default();
+        let cell = CompactionSettingsBinding::default();
         let plugin = CompactionSettingsPlugin::new(&names(), cell).unwrap();
         let views = vec![
             root.plugin(FileStoragePlugin::new(vec![home.clone()])),

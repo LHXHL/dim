@@ -63,6 +63,7 @@ const rules=[
   [/^crates\/dim-cli\/src\/(?:lib\.rs|plugins\.rs|session_host(?:\.rs|\/)|ui\/)/,['rust','windows','debug']],
   [/^crates\/dim-cli\//,['rust','windows']],
   [/^crates\/dim-client\//,['rust','windows','node']],
+  [/^crates\/dim-agent-types\/src\/lib\.rs$/,['rust','windows','node','web','scripts']],
   [/^crates\/dim-agent-types\//,['rust','windows','node']],
   // Debug-build acceptances (#2218) leave ordinary workspace tests. The owning
   // test files and the production paths they protect select the dedicated step.

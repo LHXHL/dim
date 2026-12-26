@@ -215,15 +215,84 @@ export interface WorktreeAssociations {
   associate(request: WorktreeAssociation): Promise<void>
 }
 
+export type WithLock = {
+  name: string
+}
+
+export type WithLockChange = {
+  text?: string | null
+  value: import('./plugin.js').BridgeJsonValue
+}
+
+export type PluginFileError =
+  | { code: "closed" }
+  | { code: "cancelled" }
+  | { code: "invalid_path" }
+  | { code: "invalid_data" }
+  | { code: "rejected"; message: { reason: string; message: string } }
+  | { code: "unsynced"; message: string }
+  | { code: "io"; message: string }
+
+export type Read = {
+  name: string
+  offset: number | bigint
+  length: number | bigint
+}
+
+export type Bytes = string
+
+export type ReadReply = {
+  data?: Bytes | null
+  size: number | bigint
+  eof: boolean
+}
+
+export type NameRequest = {
+  name: string
+}
+
+export type WriteRequestBytes = {
+  name: string
+  bytes: Bytes
+}
+
+export type ListRequest = {
+  prefix: string
+}
+
+export type EntryKind = "file" | "directory" | "other"
+
+export type PluginFileEntry = {
+  name: string
+  kind: EntryKind
+}
+
+export interface PluginFiles {
+  /** @throws {PluginFileErrorThrown} */
+  withLock(request: WithLock, change: (arg0: string | null) => WithLockChange | null | Promise<WithLockChange | null>): Promise<import('./plugin.js').BridgeJsonValue>
+  /** @throws {PluginFileErrorThrown} */
+  read(request: Read): Promise<ReadReply>
+  /** @throws {PluginFileErrorThrown} */
+  readBytes(request: NameRequest): Promise<Bytes | null>
+  /** @throws {PluginFileErrorThrown} */
+  replaceBytes(request: WriteRequestBytes): Promise<void>
+  /** @throws {PluginFileErrorThrown} */
+  write(request: NameRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<void>
+  /** @throws {PluginFileErrorThrown} */
+  createDirectory(request: NameRequest): Promise<string>
+  /** @throws {PluginFileErrorThrown} */
+  list(request: ListRequest): Promise<PluginFileEntry[]>
+  /** @throws {PluginFileErrorThrown} */
+  remove(request: NameRequest): Promise<void>
+}
+
 export type ReadRequest = {
   path: string
   offset?: number | bigint | null
   length?: number | bigint | null
 }
 
-export type Bytes = string
-
-export type ReadReply = {
+export type ReadReply2 = {
   data?: Bytes | null
   size: number | bigint
   eof: boolean
@@ -283,8 +352,6 @@ export type UpdateRequest = {
 export type Updated = {
   applied: boolean
 }
-
-export type EntryKind = "file" | "directory" | "other"
 
 export type Entry = {
   name: import('./plugin.js').FsEntryName
@@ -427,7 +494,7 @@ export type StageSessionFileReply = {
 
 export interface FileStorage {
   /** @throws {FileErrorThrown} */
-  read(request: ReadRequest): Promise<ReadReply>
+  read(request: ReadRequest): Promise<ReadReply2>
   /** @throws {FileErrorThrown} */
   rootPath(request: RootRef): Promise<RootPathReply>
   /** @throws {FileErrorThrown} */
@@ -1107,6 +1174,15 @@ export interface SessionMethods {
   listed(): Promise<MethodListed[]>
 }
 
+export interface ManagementMethods {
+  /** @throws {MethodRegistrationErrorThrown} */
+  register(namespace: string, declarations: MethodDecl[], call: (arg0: ForeignMethodCall) => ForeignMethodReply | Promise<ForeignMethodReply>): Promise<void>
+  cancelled(callId: string): Promise<boolean>
+  progress(callId: string, data: import('./plugin.js').BridgeJsonValue): Promise<void>
+  holds(name: string): Promise<boolean>
+  listed(): Promise<MethodListed[]>
+}
+
 export type ToolProgress = {
   callId: string
   name: string
@@ -1228,6 +1304,37 @@ export interface Permission {
   advise(name: string, advise: (arg0: AdviceRequest) => AdviceReply | Promise<AdviceReply>): Promise<void>
   /** @throws {PermissionUpdateErrorThrown} */
   update(expected: number | bigint, policy: import('./plugin.js').PermissionPolicy): Promise<number | bigint>
+}
+
+export type ProcessActivityError =
+  | { code: "paused"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "work_failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export type ShutdownRequest = {
+  force?: boolean
+}
+
+export type ShutdownReply = {
+  success: boolean
+}
+
+export type ShutdownError = { code: "conflict"; message: string }
+
+export type ProcessFault = {
+  code: string
+  message: string
+}
+
+export interface ProcessActivity {
+  activated(): Promise<boolean>
+  closing(): Promise<void>
+  /** @throws {ProcessActivityErrorThrown} */
+  keep(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>): Promise<import('./plugin.js').BridgeJsonValue>
+  holds(): Promise<number | bigint>
+  /** @throws {ShutdownErrorThrown} */
+  shutdown(request: ShutdownRequest): Promise<ShutdownReply>
+  fault(fault: ProcessFault): Promise<void>
 }
 
 export type PromptScope =
@@ -1766,6 +1873,115 @@ export interface ProviderService {
   mediaRoute(request: MediaRouteRequest): Promise<MediaRouteReply>
   /** @throws {ModelPortErrorThrown} */
   credential(request: CredentialRequest): Promise<CredentialReply>
+}
+
+export type SourceDeclaration = {
+  source: string
+  userFile: string
+  projectFile?: string | null
+  schema: import('./plugin.js').BridgeJsonValue
+  userOnly?: string[]
+}
+
+export type SourceId = {
+  instance: string
+  source: string
+}
+
+export type SettingsFaceError =
+  | { code: "invalid" }
+  | { code: "unknown_source" }
+  | { code: "invalid_scope"; message: string }
+  | { code: "invalid_document"; message: string }
+  | { code: "user_only"; pointer: string }
+  | { code: "conflict" }
+  | { code: "rejected"; reason: string; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "storage"; message: string }
+  | { code: "closed" }
+  | { code: "cancelled" }
+
+export type SettingsScope = "user" | { project: number | bigint }
+
+export type ReadSettings = {
+  source: SourceId
+  scope: SettingsScope
+}
+
+export type Change = {
+  source: SourceId
+  scope: SettingsScope
+}
+
+export type ReadUser = {
+  source: string
+  scope: SettingsScope
+}
+
+export type SettingsSnapshot<D> = {
+  revision: string
+  document: D
+}
+
+export type ReplaceUser = {
+  source: string
+  scope: SettingsScope
+  expectedRevision: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+export type AgentDocument = {
+  document: import('./plugin.js').BridgeJsonValue
+  writeOnly: string[]
+}
+
+export type AgentSet = {
+  source: string
+  scope: SettingsScope
+  pointer: string
+  value: import('./plugin.js').BridgeJsonValue
+}
+
+export type DeclaredSources = {
+  instance?: string | null
+}
+
+export type DeclaredSource = {
+  id: SourceId
+  schema: import('./plugin.js').BridgeJsonValue
+  project: boolean
+  userOnly: string[]
+  writeOnlyHint: boolean
+}
+
+export type AuthorizeProject = {
+  cwd: string
+}
+
+export type ProjectAuthorized = {
+  root: number | bigint
+  cwd: string
+}
+
+export interface Settings {
+  /** @throws {SettingsFaceErrorThrown} */
+  register(declaration: SourceDeclaration): Promise<SourceId>
+  /** @throws {SettingsFaceErrorThrown} */
+  read(request: ReadSettings, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
+  /** @throws {SettingsFaceErrorThrown} */
+  change(request: Change, change: (arg0: import('./plugin.js').BridgeJsonValue) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
+  /** @throws {SettingsFaceErrorThrown} */
+  readUser(request: ReadUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
+  /** @throws {SettingsFaceErrorThrown} */
+  replaceUser(request: ReplaceUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
+  /** @throws {SettingsFaceErrorThrown} */
+  agentRead(request: ReadUser, cancelled: () => void | Promise<void>): Promise<AgentDocument>
+  /** @throws {SettingsFaceErrorThrown} */
+  agentSet(request: AgentSet, cancelled: () => void | Promise<void>): Promise<AgentDocument>
+  declaredSources(request: DeclaredSources): Promise<DeclaredSource[]>
+  /** @throws {SettingsFaceErrorThrown} */
+  authorizeProject(request: AuthorizeProject, cancelled: () => void | Promise<void>): Promise<number | bigint>
+  authorizedProjects(): Promise<ProjectAuthorized[]>
 }
 
 export type CallContext = {
@@ -3405,42 +3621,6 @@ export interface CallChannel {
   closed(request: ClosedRequest): Promise<void>
 }
 
-export type ProcessActivityError =
-  | { code: "paused"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "work_failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
-
-export type ShutdownRequest = {
-  force?: boolean
-}
-
-export type ShutdownReply = {
-  success: boolean
-}
-
-export type ShutdownError = { code: "conflict"; message: string }
-
-export type ProcessFault = {
-  code: string
-  message: string
-}
-
-export interface ProcessActivity {
-  activated(): Promise<boolean>
-  closing(): Promise<void>
-  /**
-   * Holds process admission while `work` runs and releases it on return,
-   * failure, panic, caller drop, or row unload. A paused or closing process
-   * rejects with `paused` without invoking `work`.
-   * @throws {ProcessActivityErrorThrown}
-   */
-  keep(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>): Promise<import('./plugin.js').BridgeJsonValue>
-  holds(): Promise<number | bigint>
-  /** @throws {ShutdownErrorThrown} */
-  shutdown(request: ShutdownRequest): Promise<ShutdownReply>
-  fault(fault: ProcessFault): Promise<void>
-}
-
 export type ProgressKind = "text" | "thinking" | "tool_output"
 
 export type EmitProgressRequest = {
@@ -3647,191 +3827,6 @@ export interface McpSession {
   widget(published: string): Promise<McpWidgetResult>
   /** @throws {McpAppErrorThrown} */
   call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
-}
-
-export interface ManagementMethods {
-  /** @throws {MethodRegistrationErrorThrown} */
-  register(namespace: string, declarations: MethodDecl[], call: (arg0: ForeignMethodCall) => ForeignMethodReply | Promise<ForeignMethodReply>): Promise<void>
-  cancelled(callId: string): Promise<boolean>
-  progress(callId: string, data: import('./plugin.js').BridgeJsonValue): Promise<void>
-  holds(name: string): Promise<boolean>
-  listed(): Promise<MethodListed[]>
-}
-
-export type WithLock = {
-  name: string
-}
-
-export type WithLockChange = {
-  text?: string | null
-  value: import('./plugin.js').BridgeJsonValue
-}
-
-export type PluginFileError =
-  | { code: "closed" }
-  | { code: "cancelled" }
-  | { code: "invalid_path" }
-  | { code: "invalid_data" }
-  | { code: "rejected"; message: { reason: string; message: string } }
-  | { code: "unsynced"; message: string }
-  | { code: "io"; message: string }
-
-export type Read = {
-  name: string
-  offset: number | bigint
-  length: number | bigint
-}
-
-export type ReadReply2 = {
-  data?: Bytes | null
-  size: number | bigint
-  eof: boolean
-}
-
-export type NameRequest = {
-  name: string
-}
-
-export type WriteRequestBytes = {
-  name: string
-  bytes: Bytes
-}
-
-export type ListRequest = {
-  prefix: string
-}
-
-export type PluginFileEntry = {
-  name: string
-  kind: EntryKind
-}
-
-export interface PluginFiles {
-  /** @throws {PluginFileErrorThrown} */
-  withLock(request: WithLock, change: (arg0: string | null) => WithLockChange | null | Promise<WithLockChange | null>): Promise<import('./plugin.js').BridgeJsonValue>
-  /** @throws {PluginFileErrorThrown} */
-  read(request: Read): Promise<ReadReply2>
-  /** @throws {PluginFileErrorThrown} */
-  readBytes(request: NameRequest): Promise<Bytes | null>
-  /** @throws {PluginFileErrorThrown} */
-  replaceBytes(request: WriteRequestBytes): Promise<void>
-  /** @throws {PluginFileErrorThrown} */
-  write(request: NameRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<void>
-  /** @throws {PluginFileErrorThrown} */
-  createDirectory(request: NameRequest): Promise<string>
-  /** @throws {PluginFileErrorThrown} */
-  list(request: ListRequest): Promise<PluginFileEntry[]>
-  /** @throws {PluginFileErrorThrown} */
-  remove(request: NameRequest): Promise<void>
-}
-
-export type SourceDeclaration = {
-  source: string
-  userFile: string
-  projectFile?: string | null
-  schema: import('./plugin.js').BridgeJsonValue
-  userOnly?: string[]
-}
-
-export type SourceId = {
-  instance: string
-  source: string
-}
-
-export type SettingsFaceError =
-  | { code: "invalid" }
-  | { code: "unknown_source" }
-  | { code: "invalid_scope"; message: string }
-  | { code: "invalid_document"; message: string }
-  | { code: "user_only"; pointer: string }
-  | { code: "conflict" }
-  | { code: "rejected"; reason: string; message: string }
-  | { code: "unsynced"; message: string }
-  | { code: "storage"; message: string }
-  | { code: "closed" }
-  | { code: "cancelled" }
-
-export type SettingsScope = "user" | { project: number | bigint }
-
-export type ReadSettings = {
-  source: SourceId
-  scope: SettingsScope
-}
-
-export type Change = {
-  source: SourceId
-  scope: SettingsScope
-}
-
-export type ReadUser = {
-  source: string
-  scope: SettingsScope
-}
-
-export type SettingsSnapshot<D> = {
-  revision: string
-  document: D
-}
-
-export type ReplaceUser = {
-  source: string
-  scope: SettingsScope
-  expectedRevision: string
-  document: import('./plugin.js').BridgeJsonValue
-}
-
-export type AgentDocument = {
-  document: import('./plugin.js').BridgeJsonValue
-  writeOnly: string[]
-}
-
-export type AgentSet = {
-  source: string
-  scope: SettingsScope
-  pointer: string
-  value: import('./plugin.js').BridgeJsonValue
-}
-
-export type DeclaredSources = {
-  instance?: string | null
-}
-
-export type DeclaredSource = {
-  id: SourceId
-  schema: import('./plugin.js').BridgeJsonValue
-  project: boolean
-  userOnly: string[]
-  writeOnlyHint: boolean
-}
-
-export type AuthorizeProject = {
-  cwd: string
-}
-
-export type ProjectAuthorized = {
-  root: number | bigint
-  cwd: string
-}
-
-export interface Settings {
-  /** @throws {SettingsFaceErrorThrown} */
-  register(declaration: SourceDeclaration): Promise<SourceId>
-  /** @throws {SettingsFaceErrorThrown} */
-  read(request: ReadSettings, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
-  /** @throws {SettingsFaceErrorThrown} */
-  change(request: Change, change: (arg0: import('./plugin.js').BridgeJsonValue) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
-  /** @throws {SettingsFaceErrorThrown} */
-  readUser(request: ReadUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
-  /** @throws {SettingsFaceErrorThrown} */
-  replaceUser(request: ReplaceUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
-  /** @throws {SettingsFaceErrorThrown} */
-  agentRead(request: ReadUser, cancelled: () => void | Promise<void>): Promise<AgentDocument>
-  /** @throws {SettingsFaceErrorThrown} */
-  agentSet(request: AgentSet, cancelled: () => void | Promise<void>): Promise<AgentDocument>
-  declaredSources(request: DeclaredSources): Promise<DeclaredSource[]>
-  /** @throws {SettingsFaceErrorThrown} */
-  authorizeProject(request: AuthorizeProject, cancelled: () => void | Promise<void>): Promise<number | bigint>
-  authorizedProjects(): Promise<ProjectAuthorized[]>
 }
 
 export type CatalogResult = {
@@ -4793,6 +4788,7 @@ export interface Services {
   connection: Connection
   executionSettings: ExecutionSettings
   worktreeAssociations: WorktreeAssociations
+  pluginFiles: PluginFiles
   fsHost: FileStorage
   credentialVariablesHost: CredentialVariablesHost
   toolHost: ToolHost
@@ -4802,9 +4798,11 @@ export interface Services {
   submitChecks: SubmitChecks
   reservedMethods: ReservedMethods
   sessionMethods: SessionMethods
+  managementMethods: ManagementMethods
   modelProvider: ModelProvider
   permissionRules: PermissionRules
   permission: Permission
+  processActivity: ProcessActivity
   prompt: Prompt
   guideEntries: GuideEntries
   promptSettings: PromptSettings
@@ -4812,6 +4810,7 @@ export interface Services {
   promptSources: PromptSources
   promptSuggestionSettings: PromptSuggestionSettings
   providerService: ProviderService
+  settings: Settings
   shellSession: ShellSession
   skillsCatalog: SkillsCatalog
   skillsBranch: SkillsBranch
@@ -4841,14 +4840,10 @@ export interface Services {
   collaborationMembers: CollaborationMembers
   collaborationMember: PeerMemberService
   callChannel: CallChannel
-  processActivity: ProcessActivity
   externalTurnSink: ExternalTurnSink
   hooksService: HooksService
   mcpService: McpService
   mcpSession: McpSession
-  managementMethods: ManagementMethods
-  pluginFiles: PluginFiles
-  settings: Settings
   store: SessionStore
   listenAddresses: ListenAddresses
   uiExtensions: UiExtensions

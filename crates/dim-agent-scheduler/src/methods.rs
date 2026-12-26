@@ -1,8 +1,7 @@
 use crate::{
     clock::Clock,
     document::{
-        Job, JobView, MAX_TOOL_JOBS_PER_SESSION, Mode, Origin, Schedule, ScheduleDocument, Target,
-        canonical_instant,
+        Job, JobView, MAX_TOOL_JOBS_PER_SESSION, Mode, Origin, Schedule, Target, canonical_instant,
     },
     loops::{Lookup, LoopView, Loops, wire_loop},
     runs::{self, Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
@@ -23,7 +22,7 @@ use dim_app_server::{
     SessionsErrorKind,
     methods::ManagementMethods,
     plugin_files::PluginFiles,
-    settings::{BusinessDocument, Settings, SettingsChanged, SettingsError, settings_changes},
+    settings::{Settings, SettingsChanged, settings_changes},
 };
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
@@ -387,8 +386,11 @@ impl DynPlugin for SchedulerPlugin {
             #[cfg(feature = "testing")]
             let testing = self.testing.clone();
             ProcessActivity::keep_typed(&activity, ctx, || async move {
-                dim_app_server::settings::register_typed::<crate::document::ScheduleDocument>(
-                    &settings, &apply_ctx,
+                dim_agent_capabilities::settings::register_private_checked(
+                    &settings,
+                    &apply_ctx,
+                    crate::document::source_declaration(),
+                    crate::document::check_document,
                 )?;
                 let shared = Arc::new(Shared {
                     ctx: apply_ctx.clone(),
@@ -459,7 +461,7 @@ impl DynPlugin for SchedulerPlugin {
                 let jobs_notifier = shared.clone();
                 let settings_disposer = apply_ctx
                     .listen::<SettingsChanged>()
-                    .name(settings_changes(ScheduleDocument::NAMESPACE))
+                    .name(settings_changes(crate::document::SCHEDULE_SOURCE))
                     .on(move |_, _| {
                         jobs_notifier.notify_jobs();
                         async { Ok(None) }
@@ -930,21 +932,21 @@ impl From<SchedulerError> for RpcError {
     }
 }
 
-fn read_failure(error: SettingsError) -> SchedulerError {
+fn read_failure(error: dim_agent_capabilities::settings::SettingsFaceError) -> SchedulerError {
+    use dim_agent_capabilities::settings::SettingsFaceError;
     match error {
-        SettingsError::Invalid(_)
-        | SettingsError::Document(_)
-        | SettingsError::DocumentShape { .. } => SchedulerError::invalid_data(error.to_string()),
+        SettingsFaceError::Invalid | SettingsFaceError::InvalidDocument { .. } => {
+            SchedulerError::invalid_data(error.to_string())
+        }
         error => SchedulerError::service_unavailable(error.to_string()),
     }
 }
 
-fn write_failure(error: SettingsError) -> SchedulerError {
+fn write_failure(error: dim_agent_capabilities::settings::SettingsFaceError) -> SchedulerError {
+    use dim_agent_capabilities::settings::SettingsFaceError;
     match error {
-        SettingsError::Conflict => SchedulerError::schedule_conflict(error.to_string()),
-        SettingsError::Invalid(_)
-        | SettingsError::Document(_)
-        | SettingsError::DocumentShape { .. } => {
+        SettingsFaceError::Conflict => SchedulerError::schedule_conflict(error.to_string()),
+        SettingsFaceError::Invalid | SettingsFaceError::InvalidDocument { .. } => {
             SchedulerError::schedule_invalid(error.to_string())
         }
         error => SchedulerError::service_unavailable(error.to_string()),
@@ -955,16 +957,59 @@ pub(crate) async fn read_document(
     shared: &Shared,
     cancel: &CancellationToken,
 ) -> Result<
-    dim_app_server::settings::SettingsSnapshot<crate::document::ScheduleDocument>,
+    dim_agent_capabilities::settings::SettingsSnapshot<crate::document::ScheduleDocument>,
     SchedulerError,
 > {
-    dim_app_server::settings::read_typed::<crate::document::ScheduleDocument>(
+    let snapshot = dim_agent_capabilities::settings::read_private(
         &shared.settings,
+        crate::document::SCHEDULE_SOURCE,
         SettingsScope::User,
         cancel,
     )
     .await
-    .map_err(read_failure)
+    .map_err(dim_agent_capabilities::settings::SettingsFaceError::from)
+    .map_err(read_failure)?;
+    let document: crate::document::ScheduleDocument = serde_json::from_value(snapshot.document)
+        .map_err(|error| SchedulerError::invalid_data(error.to_string()))?;
+    Ok(dim_agent_capabilities::settings::SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
+}
+
+pub(crate) async fn replace_document(
+    shared: &Shared,
+    expected_revision: &str,
+    document: crate::document::ScheduleDocument,
+    cancel: &CancellationToken,
+) -> Result<
+    dim_agent_capabilities::settings::SettingsSnapshot<crate::document::ScheduleDocument>,
+    dim_agent_capabilities::settings::SettingsFaceError,
+> {
+    let value = serde_json::to_value(&document).map_err(|error| {
+        dim_agent_capabilities::settings::SettingsFaceError::InvalidDocument {
+            message: error.to_string(),
+        }
+    })?;
+    let snapshot = dim_agent_capabilities::settings::replace_private(
+        &shared.settings,
+        crate::document::SCHEDULE_SOURCE,
+        SettingsScope::User,
+        expected_revision,
+        value,
+        cancel,
+    )
+    .await?;
+    let document: crate::document::ScheduleDocument = serde_json::from_value(snapshot.document)
+        .map_err(
+            |error| dim_agent_capabilities::settings::SettingsFaceError::InvalidDocument {
+                message: error.to_string(),
+            },
+        )?;
+    Ok(dim_agent_capabilities::settings::SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
 }
 
 async fn dispatch(
@@ -1456,15 +1501,9 @@ async fn save_job(
         None => document.jobs.push(job.clone()),
     }
     document.update_version();
-    dim_app_server::settings::replace_typed(
-        &shared.settings,
-        SettingsScope::User,
-        &snapshot.revision,
-        document,
-        cancel,
-    )
-    .await
-    .map_err(write_failure)?;
+    replace_document(shared, &snapshot.revision, document, cancel)
+        .await
+        .map_err(write_failure)?;
     Ok((job, previous))
 }
 
@@ -1567,15 +1606,9 @@ async fn delete(
     }
     document.jobs.remove(index);
     document.update_version();
-    dim_app_server::settings::replace_typed(
-        &shared.settings,
-        SettingsScope::User,
-        &snapshot.revision,
-        document,
-        cancel,
-    )
-    .await
-    .map_err(write_failure)?;
+    replace_document(shared, &snapshot.revision, document, cancel)
+        .await
+        .map_err(write_failure)?;
     shared.spawn(crate::engine::prune(shared.clone()));
     Ok(DeleteJobReply {
         job_id: input.job_id,
@@ -1607,15 +1640,9 @@ async fn set_enabled(
     }
     job.revision += 1;
     let job = job.clone();
-    dim_app_server::settings::replace_typed(
-        &shared.settings,
-        SettingsScope::User,
-        &snapshot.revision,
-        document,
-        cancel,
-    )
-    .await
-    .map_err(write_failure)?;
+    replace_document(shared, &snapshot.revision, document, cancel)
+        .await
+        .map_err(write_failure)?;
     Ok(job)
 }
 

@@ -4,7 +4,6 @@ use crate::{
     runs,
     runs::{Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
 };
-use dim_agent_capabilities::settings::SettingsScope;
 use dim_agent_runtime::InputWrite;
 use dim_agent_types::{
     AgentEvent, ContentBlock, DEFAULT_BRANCH_ID, InputBlock, InputMessageData, InputMode,
@@ -12,7 +11,7 @@ use dim_agent_types::{
 };
 use dim_app_server::{
     CallRequest, LaunchOrigin, LaunchRequest, SessionRequest, Sessions, SessionsError,
-    SessionsErrorKind, settings::SettingsError,
+    SessionsErrorKind,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
@@ -304,16 +303,8 @@ async fn disable(shared: &Arc<Shared>, job_id: &str) -> Result<(), SchedulerErro
     job.enabled = false;
     job.enabled_at = None;
     job.revision += 1;
-    match dim_app_server::settings::replace_typed(
-        &shared.settings,
-        SettingsScope::User,
-        &snapshot.revision,
-        document,
-        &cancel,
-    )
-    .await
-    {
-        Ok(_) | Err(SettingsError::Conflict) => Ok(()),
+    match crate::methods::replace_document(shared, &snapshot.revision, document, &cancel).await {
+        Ok(_) | Err(dim_agent_capabilities::settings::SettingsFaceError::Conflict) => Ok(()),
         Err(error) => Err(SchedulerError::service_unavailable(error.to_string())),
     }
 }
@@ -367,17 +358,12 @@ async fn disable_gone(shared: &Arc<Shared>, run: &Delivery, code: &str, at: Stri
             at: at.clone(),
         });
         job.revision += 1;
-        match dim_app_server::settings::replace_typed(
-            &shared.settings,
-            SettingsScope::User,
-            &snapshot.revision,
-            document,
-            &cancel,
-        )
-        .await
+        match crate::methods::replace_document(shared, &snapshot.revision, document, &cancel).await
         {
             Ok(_) => return,
-            Err(SettingsError::Conflict) if attempt < 2 => continue,
+            Err(dim_agent_capabilities::settings::SettingsFaceError::Conflict) if attempt < 2 => {
+                continue;
+            }
             Err(_) => return,
         }
     }

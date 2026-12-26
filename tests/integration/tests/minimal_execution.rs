@@ -15,8 +15,7 @@ use dim_agent_capabilities::{
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
     shell_session::{CallContext, ShellCommandRequest, ShellSession},
-    skill_settings::SkillSettingsHost,
-    skills::{MemorySkillSettings, SkillsCatalogPlugin},
+    skills::SkillsCatalogPlugin,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -225,9 +224,6 @@ impl Harness {
         );
         builder.plugin(|names| Ok(Box::new(SkillsCatalogPlugin::new(names)?)));
         let agent = MinimalHost::start_with(&builder, |root, _| {
-            root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
-                MemorySkillSettings::default(),
-            ))))?;
             root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
                 Switches::default(),
             )))?;

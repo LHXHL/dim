@@ -1,4 +1,6 @@
-use crate::settings::{BusinessDocument, Result, Settings, SettingsError, SettingsScope};
+use crate::settings::{
+    Result, Settings, SettingsError, SettingsScope, SettingsSnapshot, SourceDeclaration,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -810,11 +812,10 @@ impl McpSecrets {
         removed.is_some()
     }
 }
-impl BusinessDocument for McpSecrets {
-    const NAMESPACE: &'static str = "mcp-secrets";
-    const USER_FILE: &'static str = "mcp-secrets.json";
+impl McpSecrets {
+    pub const NAMESPACE: &'static str = "mcp-secrets";
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         for (workspace, servers) in &self.entries {
             if !Path::new(workspace).is_absolute() || workspace.is_empty() {
                 return Err(SettingsError::Invalid("invalid MCP secret workspace"));
@@ -827,6 +828,30 @@ impl BusinessDocument for McpSecrets {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn declaration() -> SourceDeclaration {
+        SourceDeclaration {
+            source: Self::NAMESPACE.into(),
+            user_file: "mcp-secrets.json".into(),
+            project_file: None,
+            schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "entries": { "type": "object", "default": {} }
+                }
+            }),
+            user_only: Vec::new(),
+        }
+    }
+
+    pub(crate) fn check(value: &Value) -> std::result::Result<(), &'static str> {
+        let document: Self =
+            serde_json::from_value(value.clone()).map_err(|_| "invalid MCP secrets document")?;
+        document
+            .validate()
+            .map_err(|error| error.reason().unwrap_or("invalid MCP secrets document"))
     }
 }
 
@@ -1208,16 +1233,10 @@ pub(crate) fn strip_secret(config: &mut McpServerSettings, secret: &McpSecretEnt
     }
 }
 
-impl BusinessDocument for McpSettings {
-    const NAMESPACE: &'static str = "mcp";
-    const USER_FILE: &'static str = "mcp.json";
-    const PROJECT_FILE: Option<&'static str> = Some(".mcp.json");
+impl McpSettings {
+    pub const NAMESPACE: &'static str = "mcp";
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::from_file(bytes)
-    }
-
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.extra.contains_key("mcpServers") {
             return Err(SettingsError::Invalid("reserved MCP configuration field"));
         }
@@ -1225,6 +1244,30 @@ impl BusinessDocument for McpSettings {
             return Err(EMPTY_ENTRY_ID);
         }
         Ok(())
+    }
+
+    pub(crate) fn declaration() -> SourceDeclaration {
+        SourceDeclaration {
+            source: Self::NAMESPACE.into(),
+            user_file: "mcp.json".into(),
+            project_file: Some(".mcp.json".into()),
+            schema: serde_json::json!({
+                "type": "object",
+                "required": ["mcpServers"],
+                "properties": {
+                    "mcpServers": { "type": "object", "default": {} }
+                }
+            }),
+            user_only: Vec::new(),
+        }
+    }
+
+    pub(crate) fn check(value: &Value) -> std::result::Result<(), &'static str> {
+        let document = Self::from_value(value.clone())
+            .map_err(|error| error.reason().unwrap_or("invalid MCP document"))?;
+        document
+            .validate()
+            .map_err(|error| error.reason().unwrap_or("invalid MCP document"))
     }
 }
 
@@ -1260,11 +1303,10 @@ impl McpProjectEnablement {
         changed
     }
 }
-impl BusinessDocument for McpProjectEnablement {
-    const NAMESPACE: &'static str = "mcp-projects";
-    const USER_FILE: &'static str = "mcp-projects.json";
+impl McpProjectEnablement {
+    pub const NAMESPACE: &'static str = "mcp-projects";
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.extra.contains_key("enabled")
             || self.enabled.iter().any(|(workspace, ids)| {
                 !Path::new(workspace).is_absolute()
@@ -1275,6 +1317,29 @@ impl BusinessDocument for McpProjectEnablement {
             return Err(SettingsError::Invalid("invalid MCP project enablement"));
         }
         Ok(())
+    }
+
+    pub(crate) fn declaration() -> SourceDeclaration {
+        SourceDeclaration {
+            source: Self::NAMESPACE.into(),
+            user_file: "mcp-projects.json".into(),
+            project_file: None,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "object", "default": {} }
+                }
+            }),
+            user_only: Vec::new(),
+        }
+    }
+
+    pub(crate) fn check(value: &Value) -> std::result::Result<(), &'static str> {
+        let document: Self =
+            serde_json::from_value(value.clone()).map_err(|_| "invalid MCP project enablement")?;
+        document
+            .validate()
+            .map_err(|error| error.reason().unwrap_or("invalid MCP project enablement"))
     }
 }
 
@@ -1365,11 +1430,10 @@ impl McpPluginServers {
             .map(|(plugin, id)| self.plugins[plugin].servers.entries()[id].clone()))
     }
 }
-impl BusinessDocument for McpPluginServers {
-    const NAMESPACE: &'static str = "mcp-plugins";
-    const USER_FILE: &'static str = "mcp-plugins.json";
+impl McpPluginServers {
+    pub const NAMESPACE: &'static str = "mcp-plugins";
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.extra.contains_key("plugins") {
             return Err(SettingsError::Invalid("reserved MCP plugin field"));
         }
@@ -1393,6 +1457,73 @@ impl BusinessDocument for McpPluginServers {
         }
         Ok(())
     }
+
+    pub(crate) fn declaration() -> SourceDeclaration {
+        SourceDeclaration {
+            source: Self::NAMESPACE.into(),
+            user_file: "mcp-plugins.json".into(),
+            project_file: None,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "plugins": { "type": "object", "default": {} }
+                }
+            }),
+            user_only: Vec::new(),
+        }
+    }
+
+    pub(crate) fn check(value: &Value) -> std::result::Result<(), &'static str> {
+        let document: Self =
+            serde_json::from_value(value.clone()).map_err(|_| "invalid MCP plugin registration")?;
+        document
+            .validate()
+            .map_err(|error| error.reason().unwrap_or("invalid MCP plugin registration"))
+    }
+}
+
+pub(crate) async fn read_doc<D: serde::de::DeserializeOwned>(
+    settings: &Settings,
+    source: &str,
+    scope: SettingsScope,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<SettingsSnapshot<D>> {
+    let snapshot = crate::settings::read_private(settings, source, scope, cancel)
+        .await
+        .map_err(|error| match error {
+            SettingsError::Invalid(
+                message @ ("invalid settings document"
+                | "persisted settings document does not match its schema"),
+            ) => SettingsError::Document(message.to_owned()),
+            other => other,
+        })?;
+    let document = serde_json::from_value(snapshot.document)
+        .map_err(|error| SettingsError::Document(error.to_string()))?;
+    Ok(SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
+}
+
+pub(crate) async fn replace_doc<D: Serialize + serde::de::DeserializeOwned>(
+    settings: &Settings,
+    source: &str,
+    scope: SettingsScope,
+    expected_revision: &str,
+    document: D,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<SettingsSnapshot<D>> {
+    let value = serde_json::to_value(document)
+        .map_err(|error| SettingsError::Document(error.to_string()))?;
+    let snapshot =
+        crate::settings::replace_private(settings, source, scope, expected_revision, value, cancel)
+            .await?;
+    let document = serde_json::from_value(snapshot.document)
+        .map_err(|error| SettingsError::Document(error.to_string()))?;
+    Ok(SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
 }
 
 pub(crate) const OUTSIDE_PLUGIN: SettingsError =

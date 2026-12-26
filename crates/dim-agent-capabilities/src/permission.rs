@@ -168,6 +168,44 @@ impl PermissionRules {
         Self(read)
     }
 
+    pub fn from_settings(settings: Arc<crate::settings::Settings>, source: String) -> Self {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Document {
+            #[serde(default)]
+            command_rules: Vec<CommandRule>,
+        }
+        struct SettingsRules {
+            settings: Arc<crate::settings::Settings>,
+            source: String,
+        }
+        impl ReadCommandRules for SettingsRules {
+            fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
+                Box::pin(async move {
+                    match crate::settings::read_private(
+                        &self.settings,
+                        &self.source,
+                        crate::settings::SettingsScope::User,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok(snapshot) => {
+                            let document: Document = serde_json::from_value(snapshot.document)
+                                .map_err(|error| HostError::failed(error.to_string()))?;
+                            Ok(document.command_rules)
+                        }
+                        Err(crate::settings::SettingsError::Cancelled) => {
+                            Err(HostError::Cancelled("command rules read cancelled".into()))
+                        }
+                        Err(error) => Err(HostError::failed(error.to_string())),
+                    }
+                })
+            }
+        }
+        Self(Arc::new(SettingsRules { settings, source }))
+    }
+
     pub fn empty() -> Self {
         struct Empty;
         impl ReadCommandRules for Empty {
