@@ -1,6 +1,6 @@
 use super::indexed::{OLD_OFFICIAL_SELECTION, replay_request};
 use super::*;
-use dim_agent_capabilities::context_model::ProductContextModel;
+use dim_agent_capabilities::context::model::ProductContextModel;
 use dim_agent_capabilities::host::ResolveContextModel;
 use dim_app_server::provider::{CatalogAdoption, ProviderRouteCell, RouteContextModel};
 

@@ -1,6 +1,6 @@
+use super::{self as narrative, Person, Query};
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
-    narrative::{self, Person, Query},
     timeline_tree::TimelineTree,
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
 };
@@ -13,11 +13,11 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "testing")]
-pub use crate::narrative::testing;
+pub use super::testing;
 
 pub const RECALL_TOOL: &str = "recall";
 
-pub fn feature() -> Feature {
+pub(crate) fn feature() -> Feature {
     Feature::new("Recall").session("Recall", |names| Ok(Box::new(RecallPlugin::new(names)?)))
 }
 
@@ -40,7 +40,7 @@ fn recall_definition() -> ToolDefinition {
     definition
 }
 
-pub struct RecallPlugin {
+pub(crate) struct RecallPlugin {
     tree: Key<TimelineTree>,
     tools: Key<ToolRegistry>,
 }

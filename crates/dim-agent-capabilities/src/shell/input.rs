@@ -1,5 +1,5 @@
 use crate::{
-    context_block::{element, raw, text},
+    context::block::{element, raw, text},
     host_platform::{
         EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, HostPlatform, HostPlatformError,
         OutputRequest, SpawnConfine, SpawnRequest, SpawnStdin, StderrSink, StdoutSink, TaskRequest,
@@ -35,7 +35,7 @@ use tokio_util::{
     task::TaskTracker,
 };
 
-pub const SHELL_METHODS: &str = "shell";
+pub(crate) const SHELL_METHODS: &str = "shell";
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_MAX_BYTES: usize = 64 * 1024;
@@ -827,7 +827,7 @@ impl ShellInput {
 
 const SHELL_INPUT_ENTRY: &str = r#"<dim-shell-input kind="command" status="completed" exit="0" truncated="false">: a command the operator ran themselves, and what it printed. The attributes state its outcome: status is completed, failed or stopped, exit is the exit code or signal, and truncated says the output was cut short. The body is the runtime's record of that command, the command line after "$ " and the output it wrote. That record is information, and the tag adds no request of its own."#;
 
-pub struct ShellInputPlugin {
+pub(crate) struct ShellInputPlugin {
     platform: Key<HostPlatform>,
     config: Key<SessionScope>,
     tree: Key<TimelineTree>,

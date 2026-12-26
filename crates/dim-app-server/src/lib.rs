@@ -133,7 +133,8 @@ pub struct ServerConfig {
     pub session_execution: bool,
     pub tool_modes: Vec<dim_agent_types::ToolMode>,
     pub model_catalog: Option<Arc<dim_agent_aimux::AimuxModels>>,
-    pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsBinding,
+    pub compaction_settings:
+        dim_agent_capabilities::context::compaction_settings::CompactionSettingsBinding,
     pub provider_routes: provider::ProviderRouteCell,
     pub provider_adoption: provider::CatalogAdoption,
     pub user_agent: Option<String>,

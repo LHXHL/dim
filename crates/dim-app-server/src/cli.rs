@@ -7,12 +7,12 @@ use crate::{
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
-    context_model::ProductContextModel,
+    context::model::ProductContextModel,
+    context::summary_strategy::ProductSummaryStrategyConfig,
     defaults,
     history::HistoryRenderer,
     host::PrepareContextHost,
     model_provider::ModelProviderPlugin,
-    summary_strategy::ProductSummaryStrategyConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
@@ -761,18 +761,17 @@ pub fn run_with(
                 );
                 dim_agent_aimux::install(&mut builder);
             } else {
+                use dim_agent_capabilities::context::compaction_settings::CompactionContextModel;
                 defaults::install_compaction(
                     &mut builder,
-                    Arc::new(
-                        dim_agent_capabilities::compaction_settings::CompactionContextModel::new(
-                            Arc::new(crate::provider::RouteContextModel::new(
-                                Arc::new(ProductContextModel),
-                                config.provider_routes.clone(),
-                                config.provider_adoption.clone(),
-                            )),
-                            config.compaction_settings.clone(),
-                        ),
-                    ),
+                    Arc::new(CompactionContextModel::new(
+                        Arc::new(crate::provider::RouteContextModel::new(
+                            Arc::new(ProductContextModel),
+                            config.provider_routes.clone(),
+                            config.provider_adoption.clone(),
+                        )),
+                        config.compaction_settings.clone(),
+                    )),
                     ProductSummaryStrategyConfig::default(),
                 );
                 builder.require_feature(

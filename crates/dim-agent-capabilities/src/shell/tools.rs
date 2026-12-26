@@ -1,7 +1,7 @@
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
     host_platform::{HostInfo, HostPlatform},
-    shell_session::{CallContext, INVALID_TITLE_REASON, ShellCommandRequest},
+    shell::session::{CallContext, INVALID_TITLE_REASON, ShellCommandRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{AgentBuilder, LineCall, Names, SessionScope};
@@ -108,7 +108,7 @@ pub fn install(builder: &mut AgentBuilder) {
     );
 }
 
-pub struct ShellToolsPlugin {
+pub(crate) struct ShellToolsPlugin {
     tools: Key<ToolRegistry>,
     platform: Key<HostPlatform>,
     scope: Key<SessionScope>,

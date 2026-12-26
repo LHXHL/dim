@@ -237,7 +237,7 @@ async fn usage(
         _ = cancel.cancelled() => return Err(RpcError::interrupted()),
     };
     match reply_or_cancel.and_then(|reply| {
-        serde_json::from_value::<crate::context_preparation::ContextUsage>(
+        serde_json::from_value::<crate::context::preparation::ContextUsage>(
             reply.unwrap_or_default(),
         )
         .map_err(|error| dim_agent_runtime::RouteError::Owner {

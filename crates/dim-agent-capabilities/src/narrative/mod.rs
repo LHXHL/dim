@@ -1,5 +1,5 @@
 use crate::{
-    context_policy::check_cancel,
+    context::policy::check_cancel,
     host::{HostError, HostFuture},
     timeline_tree::TimelineTree,
 };
@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::{collections::HashMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
+pub mod recall;
 mod search;
 
 const PAGE_ENTRIES: usize = 20;
@@ -1972,7 +1973,7 @@ pub mod testing {
         }
 
         pub fn answer(&self, calling_turn: &str, input: &JsonObject) -> ToolResult {
-            match super::Query::parse(crate::recall::RECALL_TOOL, input) {
+            match super::Query::parse(super::recall::RECALL_TOOL, input) {
                 Ok(arguments) => self.0.answer(calling_turn, &arguments),
                 Err(message) => ToolResult::error(message),
             }

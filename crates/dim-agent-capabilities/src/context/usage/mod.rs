@@ -1,5 +1,5 @@
 use crate::{
-    context_preparation::{ContextOpError, ContextUsage as UsageRead},
+    context::preparation::{ContextOpError, ContextUsage as UsageRead},
     host::{ContextContribution as Contribution, ContextModel, ContextModelHost, HostError},
     tool_registry::ToolRegistry,
 };

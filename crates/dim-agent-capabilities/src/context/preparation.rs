@@ -1,5 +1,5 @@
 use crate::{
-    context_policy::ContextPolicy,
+    context::policy::ContextPolicy,
     history::{HistoryRenderer, StreamedContext},
     host::*,
     prompt_guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
@@ -418,13 +418,13 @@ pub struct ContextPreparationOwner {
     errors: Mutex<Vec<AgentError>>,
     host: Arc<PrepareContextHost>,
     policy: Option<ContextPolicy>,
-    usage: Arc<crate::context_usage::ContextUsage>,
+    usage: Arc<crate::context::usage::ContextUsage>,
     references: Mutex<
         std::collections::HashMap<
             String,
             (
                 std::sync::Weak<ModelRequest>,
-                crate::context_usage::PreparedEstimate,
+                crate::context::usage::PreparedEstimate,
             ),
         >,
     >,
@@ -899,7 +899,7 @@ impl ContextPreparationOwner {
         generation: &CancellationToken,
     ) -> std::result::Result<Arc<ModelRequest>, HostError> {
         let projection = self.take_projection(&source);
-        crate::context_policy::check_cancel(&cancel)?;
+        crate::context::policy::check_cancel(&cancel)?;
         let request = self
             .host
             .0
@@ -914,7 +914,7 @@ impl ContextPreparationOwner {
             )
             .await?;
         validate_capability_snapshot(&request)?;
-        crate::context_policy::check_cancel(&cancel)?;
+        crate::context::policy::check_cancel(&cancel)?;
         if request.messages.len() < source.request.messages.len()
             || !source
                 .request
@@ -957,7 +957,7 @@ impl ContextPreparationOwner {
                     )
                     .await
             }
-            None => Ok(crate::context_policy::PreparedRequest {
+            None => Ok(crate::context::policy::PreparedRequest {
                 request,
                 estimate: None,
             }),
@@ -989,7 +989,7 @@ pub struct ContextPreparationPlugin {
     publisher: Key<ConfigurationPublisher>,
     context: Key<ContextPreparationOwner>,
     instance: rutis::host::InstanceId,
-    usage: Key<crate::context_usage::ContextUsage>,
+    usage: Key<crate::context::usage::ContextUsage>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     host: Key<PrepareContextHost>,

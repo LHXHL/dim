@@ -1,5 +1,5 @@
 use crate::{
-    context_preparation::ToolSetAdoption,
+    context::preparation::ToolSetAdoption,
     host::{ModelSettings, ToolExecutionContext},
     host_config::{HostAdoption, Mount, SettledInstructions},
     prompt::{Prompt, ToolAdoptOutcome},

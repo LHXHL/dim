@@ -1,8 +1,8 @@
 use super::*;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel},
-    context_methods::ContextMethodsPlugin,
-    context_model::window_facts,
+    context::methods::ContextMethodsPlugin,
+    context::model::window_facts,
     history::HistoryRenderer,
     host::{
         CompactionInput, CompactionStrategy, CompactionStrategyHost, ContextModel,

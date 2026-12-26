@@ -14,7 +14,7 @@ use dim_agent_capabilities::{
     },
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
-    shell_session::{CallContext, ShellCommandRequest, ShellSession},
+    shell::session::{CallContext, ShellCommandRequest, ShellSession},
     skills::SkillsCatalogPlugin,
 };
 use dim_agent_runtime::testing::MinimalHost;
