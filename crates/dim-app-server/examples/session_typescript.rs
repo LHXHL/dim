@@ -3,7 +3,9 @@
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use dim_agent_capabilities::defaults;
     use dim_agent_runtime::{AgentBuilder, AgentConfig};
-    use dim_app_server::{ServerConfig, serve, session_typescript::SessionTypeScriptConfig};
+    use dim_app_server::{
+        ServerConfig, plugin_manager::session_typescript::SessionTypeScriptConfig, serve,
+    };
     use serde_json::{Value, json};
     use std::path::PathBuf;
     use tokio::{

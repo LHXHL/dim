@@ -12,7 +12,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, SessionConfig, SessionLines};
 use dim_agent_types::{ModelSelection, ROOT_BRANCH_ID};
 use dim_app_server::{
-    RunningServer, ServerConfig, serve, session_typescript::SessionTypeScriptConfig,
+    RunningServer, ServerConfig, plugin_manager::session_typescript::SessionTypeScriptConfig, serve,
 };
 use rutis::host::{FiberState, InstanceId, PluginId, diagnostics::RuntimeDiagnostics};
 use serde_json::Value;

@@ -4,7 +4,7 @@ use crate::{
         Notification, UiAttach, UiAttached, UiInstance, UiOpen, UiOpened, UiReplace,
         UiShutdownNotice, UiStatusResult,
     },
-    ui_leaf::{LeafSpec, UiLeaves, leaf_failed},
+    ui::leaf::{LeafSpec, UiLeaves, leaf_failed},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::methods::RpcError;

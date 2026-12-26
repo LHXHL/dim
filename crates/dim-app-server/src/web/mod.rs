@@ -1,4 +1,5 @@
 mod content;
+pub(crate) mod entry;
 mod network;
 
 use crate::{

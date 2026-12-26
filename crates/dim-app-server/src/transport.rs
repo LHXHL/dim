@@ -2,9 +2,9 @@ pub(crate) mod upload;
 
 use crate::{
     ServerConfig,
+    connection::outbound::MAX_FRAME_BYTES,
     connection::{ConnectionHub, Entry, Reader, Writer},
     control::{ProcessActivity, ProcessFault},
-    outbound::MAX_FRAME_BYTES,
     storage::SqliteStorage,
 };
 use axum::{

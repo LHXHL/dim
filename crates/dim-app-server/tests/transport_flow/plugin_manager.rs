@@ -4,8 +4,8 @@ use super::*;
 use dim_agent_runtime::testing::chain_events;
 use dim_app_server::{
     plugin_manager::Defaults,
-    runtime_manager::{Environment, Kind, Runtimes},
-    session_typescript::SessionTypeScriptConfig,
+    plugin_manager::runtime_manager::{Environment, Kind, Runtimes},
+    plugin_manager::session_typescript::SessionTypeScriptConfig,
 };
 use std::path::{Path, PathBuf};
 
@@ -2450,13 +2450,15 @@ async fn python_plugin_installs_and_reloads_through_its_link() {
     std::fs::create_dir_all(&python).unwrap();
     let mut parts = fixture();
     parts.rows.clear();
-    parts.python = Some(dim_app_server::session_typescript::PythonConfig {
-        interpreter: std::env::var_os("DIM_TEST_PYTHON")
-            .expect("DIM_TEST_PYTHON")
-            .into(),
-        project: python.canonicalize().unwrap(),
-        packages: None,
-    });
+    parts.python = Some(
+        dim_app_server::plugin_manager::session_typescript::PythonConfig {
+            interpreter: std::env::var_os("DIM_TEST_PYTHON")
+                .expect("DIM_TEST_PYTHON")
+                .into(),
+            project: python.canonicalize().unwrap(),
+            packages: None,
+        },
+    );
     config.session_typescript = Some(parts);
     let (server, _requests, _) = start(config).await;
     let mut client = Client::new_version(&server, false, 3).await;

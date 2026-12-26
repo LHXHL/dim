@@ -2,8 +2,8 @@ mod resources;
 mod uploads;
 
 use crate::{
+    connection::outbound::MAX_FRAME_BYTES,
     connection::{ConnectionHub, Entry, Reader, Writer},
-    outbound::MAX_FRAME_BYTES,
     protocol::{SERVER_VERSION, WebOpened, WebStatus, WebToggled},
 };
 use axum::{

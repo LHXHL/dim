@@ -1,4 +1,5 @@
 use crate::support;
+use dim_agent_capabilities::file_storage::plugin_files::{PluginFiles, WithLock, WithLockChange};
 use rutis::Ctx;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -584,7 +585,7 @@ async fn hold_runs_file(
     use rutis::host::CtxHost;
     let caller = rutis::Ctx::root().unwrap();
     let files = server
-        .service::<dim_app_server::plugin_files::PluginFiles>()
+        .service::<PluginFiles>()
         .expect("the App Server provides pluginFiles");
     let (release, held) = std::sync::mpsc::channel();
     let held = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
@@ -594,7 +595,7 @@ async fn hold_runs_file(
         files
             .with_lock(
                 &Ctx::root().unwrap(),
-                dim_app_server::plugin_files::WithLock {
+                WithLock {
                     name: "scheduler/runs.json".into(),
                 },
                 move |_| {
@@ -614,7 +615,7 @@ async fn hold_runs_file(
                         })
                         .await
                         .unwrap();
-                        Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                        Ok(Some(WithLockChange {
                             text: None,
                             value: serde_json::Value::Null,
                         }))

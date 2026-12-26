@@ -3,7 +3,7 @@
     reason = "shared EventHub test fixture keeps unused helper hooks"
 )]
 use super::wait_for;
-use dim_agent_capabilities::file_storage::FileStoragePlugin;
+use dim_agent_capabilities::file_storage::{FileStoragePlugin, plugin_files::PluginFilesPlugin};
 use dim_agent_capabilities::host::{
     SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService, StoredSessionFile,
 };
@@ -12,7 +12,7 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig, InputWrite, Names, PartRegist
 use dim_agent_types::{AgentEvent, EventKind, InputMessageData, InputMode};
 use dim_app_server::{
     CallRequest, DefaultBranchReply, ExistsReply, SessionRequest, Sessions, SessionsError,
-    SessionsTestBackend, plugin_files::PluginFilesPlugin,
+    SessionsTestBackend,
 };
 use dim_event_hub::{
     DeclareRequest, EventHub, EventHubError, EventHubPlugin, InstanceState, TypeDeclaration,

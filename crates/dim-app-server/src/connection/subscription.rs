@@ -1,9 +1,9 @@
 use super::*;
-use crate::outbound::Sender;
+use crate::connection::outbound::Sender;
 use crate::session_tree::ended_head;
 use crate::session_tree::lines;
 use crate::tree_protocol as wire;
-use crate::{mcp_identity, mcp_identity::ToolIdentities};
+use crate::{mcp::identity as mcp_identity, mcp::identity::ToolIdentities};
 use dim_agent_capabilities::approval::ApprovalToolMetas;
 use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
@@ -1577,7 +1577,7 @@ mod tests {
     async fn a_full_progress_allowance_maps_to_dropped_and_recovers_after_a_read() {
         let (sender, mut queue) = Sender::new(
             tokio_util::sync::CancellationToken::new(),
-            crate::close::CloseRecorder::default(),
+            crate::connection::close::CloseRecorder::default(),
         );
         let notice = || {
             Notification::Lagged(crate::protocol::LaggedNotice {

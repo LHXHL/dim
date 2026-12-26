@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     agents::AgentIndex,
-    ui_extensions::{
+    ui::extensions::{
         ExtensionPageRequest, ExtensionResourceRequest, ResourcePage, ResourcePageRequest,
         ResourceRequest, ResourceStat, UiExtensions, UiResources,
     },
