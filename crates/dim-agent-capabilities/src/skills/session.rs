@@ -741,7 +741,7 @@ impl ToolHandler for SkillTool {
                         .map_err(HostError::from_agent)?
                 }
             };
-            let view = match self.skills.find(selection.as_deref(), name) {
+            let skill = match self.skills.find(selection.as_deref(), name) {
                 Ok(SkillLookup::Found(skill)) => skill,
                 Ok(SkillLookup::NotOffered) => {
                     return Ok(failure(format!(
@@ -754,7 +754,6 @@ impl ToolHandler for SkillTool {
                 Ok(SkillLookup::Unknown) => return Ok(failure(unknown_skill(name))),
                 Err(error) => return Ok(failure(format!("Skills unavailable: {error}"))),
             };
-            let skill = view;
             if !skill.model_invocable {
                 return Ok(failure(format!(
                     "Skill {name} is operator-only: ask the operator to invoke it with /skill:{name}"

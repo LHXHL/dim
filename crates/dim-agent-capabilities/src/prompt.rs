@@ -1091,15 +1091,23 @@ impl Prompt {
                     if let Some(entry) = &list {
                         if force_list {
                             changes.retain(|change| change_source(change) != crate::skills::LIST);
-                        }
-                        match entry {
-                            Some(entry) => changes.push(PromptChange::Set {
-                                entry: entry.clone(),
-                            }),
-                            None => changes.push(PromptChange::Revoke {
-                                source: crate::skills::LIST.into(),
-                                scope: root_scope.clone(),
-                            }),
+                            match entry {
+                                Some(entry) => changes.push(PromptChange::Set {
+                                    entry: entry.clone(),
+                                }),
+                                None => changes.push(PromptChange::Revoke {
+                                    source: crate::skills::LIST.into(),
+                                    scope: root_scope.clone(),
+                                }),
+                            }
+                        } else {
+                            push_entry_change(
+                                &current.snapshot.entries,
+                                &mut changes,
+                                crate::skills::LIST.to_owned(),
+                                root_scope.clone(),
+                                entry.clone(),
+                            );
                         }
                     }
                     list_written = list.is_some();
