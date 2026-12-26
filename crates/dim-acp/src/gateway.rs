@@ -471,6 +471,7 @@ pub(crate) struct Gateway {
     auth_methods: Vec<crate::auth::Method>,
     authenticating: std::collections::HashSet<String>,
     subagent_events: bool,
+    lody_elicitation: bool,
     compaction_updates: bool,
     recovering: bool,
     recovering_sessions: usize,
@@ -593,6 +594,7 @@ impl Gateway {
             auth_methods: Vec::new(),
             authenticating: std::collections::HashSet::new(),
             subagent_events: false,
+            lody_elicitation: false,
             compaction_updates: false,
             recovering: false,
             recovering_sessions: 0,
@@ -828,6 +830,14 @@ impl Gateway {
                 .params
                 .pointer("/clientCapabilities/_meta/lody/subagentEvents/version")
                 == Some(&json!(1));
+            self.lody_elicitation = request
+                .params
+                .pointer("/clientCapabilities/_meta/lody/elicitation/version")
+                == Some(&json!(1))
+                || request
+                    .params
+                    .pointer("/clientCapabilities/_meta/ai.lody~1elicitation/version")
+                    == Some(&json!(1));
             let initialize: acp::InitializeRequest = match params(request.params) {
                 Ok(value) => value,
                 Err(error) => return reply.respond_with_error(error),
@@ -3532,11 +3542,20 @@ impl Gateway {
             let cx = self.cx.clone();
             let outbox = self.outbox.clone();
             let id = id.to_owned();
+            let lody_elicitation = self.lody_elicitation;
             self.spawn(async move {
                 Work::Answer {
                     key,
                     method: "session.question.respond",
-                    args: crate::interaction::question(cx, outbox, token, &id, &call).await,
+                    args: crate::interaction::question(
+                        cx,
+                        outbox,
+                        token,
+                        &id,
+                        &call,
+                        lody_elicitation,
+                    )
+                    .await,
                 }
             });
         }

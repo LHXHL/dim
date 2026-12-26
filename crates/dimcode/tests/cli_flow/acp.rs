@@ -2000,6 +2000,21 @@ fn question_form(request: &str, shapes: &[Shape]) -> Value {
     })
 }
 
+fn lody_question_form(request: &str, shapes: &[Shape]) -> Value {
+    let mut form = question_form(request, shapes);
+    form["_meta"] = json!({"lody":{"elicitation":{"version":1}}});
+    let properties = form["requestedSchema"]["properties"]
+        .as_object_mut()
+        .unwrap();
+    for (index, &(_, allow_custom)) in shapes.iter().enumerate() {
+        if allow_custom {
+            properties[&format!("custom{index}")]["_meta"] =
+                json!({"lody":{"elicitation":{"version":1,"customAnswerFor":format!("q{index}")}}});
+        }
+    }
+    form
+}
+
 #[test]
 fn acp_stdio_routes_modes_permissions_and_question_forms_through_native_owners() {
     let home = Home::new();
@@ -2191,6 +2206,363 @@ fn acp_stdio_routes_modes_permissions_and_question_forms_through_native_owners()
             |frame| frame["params"]["update"]["configOptions"][0]["currentValue"] == "read-only"
         )
     );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[derive(Clone)]
+struct LodyCase {
+    request: &'static str,
+    shapes: Vec<Shape>,
+    content: Option<Value>,
+    answers: Option<Value>,
+}
+
+fn lody_cases() -> Vec<LodyCase> {
+    vec![
+        LodyCase {
+            request: "pick",
+            shapes: vec![(false, false)],
+            content: Some(json!({"q0":"A"})),
+            answers: Some(json!([{"questionId":"choice0","selected":["A"]}])),
+        },
+        LodyCase {
+            request: "typed",
+            shapes: vec![(false, true)],
+            content: Some(json!({"custom0":"typed answer"})),
+            answers: Some(json!([{"questionId":"choice0","selected":[],"custom":"typed answer"}])),
+        },
+        LodyCase {
+            request: "multi",
+            shapes: vec![(true, false)],
+            content: Some(json!({"q0":["A","B"]})),
+            answers: Some(json!([{"questionId":"choice0","selected":["A","B"]}])),
+        },
+        LodyCase {
+            request: "multi-typed",
+            shapes: vec![(true, true)],
+            content: Some(json!({"custom0":"typed answer"})),
+            answers: Some(json!([{"questionId":"choice0","selected":[],"custom":"typed answer"}])),
+        },
+        LodyCase {
+            request: "multi-typed-same-as-option",
+            shapes: vec![(true, true)],
+            content: Some(json!({"q0":"A"})),
+            answers: Some(json!([{"questionId":"choice0","selected":["A"]}])),
+        },
+        LodyCase {
+            request: "single-custom",
+            shapes: vec![(false, true)],
+            content: Some(json!({"custom0":"one typed"})),
+            answers: Some(json!([{"questionId":"choice0","selected":[],"custom":"one typed"}])),
+        },
+        LodyCase {
+            request: "single-no-custom",
+            shapes: vec![(false, false)],
+            content: Some(json!({"q0":"B"})),
+            answers: Some(json!([{"questionId":"choice0","selected":["B"]}])),
+        },
+        LodyCase {
+            request: "mixed",
+            shapes: vec![(false, true), (true, false), (false, false)],
+            content: Some(json!({"custom0":"first typed","q1":["A","B"],"q2":"B"})),
+            answers: Some(json!([
+                {"questionId":"choice0","selected":[],"custom":"first typed"},
+                {"questionId":"choice1","selected":["A","B"]},
+                {"questionId":"choice2","selected":["B"]}
+            ])),
+        },
+        LodyCase {
+            request: "cancel",
+            shapes: vec![(false, true)],
+            content: None,
+            answers: None,
+        },
+        LodyCase {
+            request: "after-cancel",
+            shapes: vec![(false, false)],
+            content: Some(json!({"q0":"A"})),
+            answers: Some(json!([{"questionId":"choice0","selected":["A"]}])),
+        },
+    ]
+}
+
+fn run_lody_handshake_question(name: &'static str, initialize: Value, lody: bool) {
+    let home = Home::new();
+    let shapes = vec![(false, true)];
+    let daemon_shapes = shapes.clone();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&[METHODS, &["session.methods"]].concat());
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        let methods = wire.read("session.methods");
+        wire.reply(
+            &methods,
+            json!({"methods":[{"name":"session.question.respond","mutating":true}]}),
+        );
+        let submit = wire.read("session.submit");
+        wire.reply(
+            &submit,
+            json!({"event":event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}))}),
+        );
+        let fact = |wire: &mut Wire, value: Value| {
+            wire.notice(
+                "session.event",
+                json!({"sessionId":"session","branchId":"main","event":value}),
+            )
+        };
+        fact(
+            wire,
+            event(10, "start", "turn", "start", json!({"turn_id":"turn"})),
+        );
+        fact(
+            wire,
+            event(11, "consumed", "input", "consumed", json!({"input_id":"input"})),
+        );
+        fact(
+            wire,
+            event(
+                12,
+                "ask",
+                "step",
+                "tool-call",
+                json!({"turn_id":"turn","request_id":"capability","calls":[{"id":"question","name":"ask_user","input":ask_user_input(&daemon_shapes)}]}),
+            ),
+        );
+        let answer = wire.read("session.question.respond");
+        assert_eq!(
+            answer["params"]["answers"],
+            json!([{"questionId":"choice0","selected":[],"custom":"typed answer"}]),
+            "{name}"
+        );
+        wire.reply(&answer, json!({}));
+        fact(
+            wire,
+            event(
+                13,
+                "result",
+                "step",
+                "tool-result",
+                json!({"turn_id":"turn","request_id":"capability","call_event_id":"ask","results":[{"call_id":"question","result":{"content":"settled"}}]}),
+            ),
+        );
+        fact(
+            wire,
+            event(
+                14,
+                "end",
+                "turn",
+                "end",
+                json!({"turn_id":"turn","status":"completed","reason":"end_turn"}),
+            ),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", initialize);
+    let initialized = peer.response(1);
+    assert!(initialized.get("error").is_none(), "{name}: {initialized}");
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"ask"}]}),
+    );
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("elicitation/create") => {
+                assert_property_order(&peer.received, &shapes);
+                let expected = if lody {
+                    lody_question_form("capability", &shapes)
+                } else {
+                    question_form("capability", &shapes)
+                };
+                assert_eq!(frame["params"], expected, "{name}: {frame}");
+                peer.answer(
+                    &frame,
+                    json!({"action":"accept","content":{"custom0":"typed answer"}}),
+                );
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 3, "{name}: {frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{name}: {frame}");
+                break;
+            }
+        }
+    }
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_reads_the_lody_elicitation_declaration_from_each_handshake_shape() {
+    for (name, initialize, lody) in [
+        (
+            "a v2 handshake declares it at the top level",
+            json!({
+                "protocolVersion":2,
+                "info":{"name":"Lody","version":"0.125.1"},
+                "capabilities":{"elicitation":{"form":{}},"_meta":{"lody":{"elicitation":{"version":1}}}},
+                "clientCapabilities":{"elicitation":{"form":{}}}
+            }),
+            true,
+        ),
+        (
+            "a dotted key alone declares it",
+            json!({
+                "protocolVersion":1,
+                "clientCapabilities":{"elicitation":{"form":{}},"_meta":{"ai.lody/elicitation":{"version":1}}}
+            }),
+            true,
+        ),
+        (
+            "a plain form capability does not",
+            json!({
+                "protocolVersion":1,
+                "clientCapabilities":{"elicitation":{"form":{}}}
+            }),
+            false,
+        ),
+    ] {
+        run_lody_handshake_question(name, initialize, lody);
+    }
+}
+
+#[test]
+fn acp_stdio_links_lody_custom_answers_to_their_questions() {
+    let home = Home::new();
+    let cases = lody_cases();
+    let daemon_cases = cases.clone();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&[METHODS, &["session.methods"]].concat());
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        let methods = wire.read("session.methods");
+        wire.reply(
+            &methods,
+            json!({"methods":[{"name":"session.question.respond","mutating":true}]}),
+        );
+        let submit = wire.read("session.submit");
+        wire.reply(
+            &submit,
+            json!({"event":event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}))}),
+        );
+        let fact = |wire: &mut Wire, value: Value| {
+            wire.notice(
+                "session.event",
+                json!({"sessionId":"session","branchId":"main","event":value}),
+            )
+        };
+        fact(
+            wire,
+            event(10, "start", "turn", "start", json!({"turn_id":"turn"})),
+        );
+        fact(
+            wire,
+            event(11, "consumed", "input", "consumed", json!({"input_id":"input"})),
+        );
+        for (index, case) in daemon_cases.iter().enumerate() {
+            let sequence = 12 + index as u64 * 2;
+            let ask = format!("ask-{index}");
+            fact(
+                wire,
+                event(
+                    sequence,
+                    &ask,
+                    "step",
+                    "tool-call",
+                    json!({"turn_id":"turn","request_id":case.request,"calls":[{"id":"question","name":"ask_user","input":ask_user_input(&case.shapes)}]}),
+                ),
+            );
+            let answer = wire.read("session.question.respond");
+            assert_eq!(answer["params"]["requestId"], case.request);
+            match &case.answers {
+                Some(answers) => assert_eq!(answer["params"]["answers"], *answers),
+                None => assert_eq!(answer["params"]["declined"], true),
+            }
+            wire.reply(&answer, json!({}));
+            fact(
+                wire,
+                event(
+                    sequence + 1,
+                    &format!("result-{index}"),
+                    "step",
+                    "tool-result",
+                    json!({"turn_id":"turn","request_id":case.request,"call_event_id":ask,"results":[{"call_id":"question","result":{"content":"settled"}}]}),
+                ),
+            );
+        }
+        fact(
+            wire,
+            event(
+                12 + daemon_cases.len() as u64 * 2,
+                "end",
+                "turn",
+                "end",
+                json!({"turn_id":"turn","status":"completed","reason":"end_turn"}),
+            ),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(
+        1,
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}},"_meta":{"lody":{"elicitation":{"version":1}}}}}),
+    );
+    peer.response(1);
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"ask"}]}),
+    );
+    let mut answered = 0;
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("elicitation/create") => {
+                let case = &cases[answered];
+                assert_property_order(&peer.received, &case.shapes);
+                assert_eq!(
+                    frame["params"],
+                    lody_question_form(case.request, &case.shapes),
+                    "{frame}"
+                );
+                let result = match &case.content {
+                    Some(content) => json!({"action":"accept","content":content}),
+                    None => json!({"action":"cancel"}),
+                };
+                peer.answer(&frame, result);
+                answered += 1;
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 3, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    assert_eq!(answered, cases.len());
     peer.close();
     daemon.join().unwrap();
 }

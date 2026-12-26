@@ -200,6 +200,7 @@ pub(crate) async fn question(
     stop: CancellationToken,
     session: &str,
     call: &Call,
+    lody: bool,
 ) -> Option<Value> {
     let mut schema = acp::ElicitationSchema::new();
     for (index, question) in call.questions.iter().enumerate() {
@@ -230,24 +231,27 @@ pub(crate) async fn question(
         };
         schema = schema.property(format!("q{index}"), property, !question.allow_custom);
         if question.allow_custom {
-            schema = schema.property(
-                format!("custom{index}"),
-                acp::StringPropertySchema::new()
-                    .title(format!("Custom answer: {}", question.question)),
-                false,
-            );
+            let mut custom = acp::StringPropertySchema::new()
+                .title(format!("Custom answer: {}", question.question));
+            if lody {
+                custom = custom.meta(crate::lody::elicitation_meta(Some(&format!("q{index}"))));
+            }
+            schema = schema.property(format!("custom{index}"), custom, false);
         }
     }
     schema.required.get_or_insert_default();
-    let mut params = serde_json::to_value(acp::CreateElicitationRequest::new(
+    let mut request = acp::CreateElicitationRequest::new(
         acp::ElicitationFormMode::new(
             acp::ElicitationSessionScope::new(acp::SessionId::new(session))
                 .tool_call_id(tool_call_id(call)),
             schema,
         ),
         "Answer the agent's questions",
-    ))
-    .ok()?;
+    );
+    if lody {
+        request = request.meta(crate::lody::elicitation_meta(None));
+    }
+    let mut params = serde_json::to_value(request).ok()?;
     let serialized = params["requestedSchema"]["properties"]
         .as_object_mut()
         .expect("a serialized schema carries its properties as an object");
@@ -293,7 +297,9 @@ pub(crate) async fn question(
                     let selection = content.get(&format!("q{index}"));
                     let selected: Vec<String> = match selection {
                         None => Vec::new(),
-                        Some(Value::String(value)) if !question.multi_select => vec![value.clone()],
+                        Some(Value::String(value)) if !question.multi_select || lody => {
+                            vec![value.clone()]
+                        }
                         Some(Value::Array(values)) if question.multi_select => values
                             .iter()
                             .map(|value| value.as_str().map(str::to_owned))
