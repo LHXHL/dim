@@ -5,7 +5,10 @@ use crate::{
         acquire::{self, Staging},
     },
     protocol::{canonical_cwd, optional_non_null},
-    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
+    settings::{
+        Settings, SettingsError, SettingsFaceError, SettingsScope, SettingsSnapshot,
+        SourceDeclaration,
+    },
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -19,7 +22,7 @@ use dim_agent_capabilities::{
     host_platform::HostPlatform,
     skill_settings::{
         SOURCE, SettingsVersion, SkillInstallSource, SkillInstallation, SkillSettings,
-        SkillSettingsError, SkillSettingsHost, SkillSettingsSnapshot,
+        SkillSettingsError, SkillSettingsSnapshot,
     },
 };
 use dim_agent_runtime::Names;
@@ -46,9 +49,7 @@ pub(crate) struct SkillDocument {
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
-impl BusinessDocument for SkillDocument {
-    const NAMESPACE: &'static str = SOURCE;
-    const USER_FILE: &'static str = "skills.json";
+impl SkillDocument {
     fn validate(&self) -> crate::settings::Result<()> {
         if self.extra.contains_key("disabledSkillIds")
             || self.extra.contains_key("pluginSkills")
@@ -98,6 +99,86 @@ impl BusinessDocument for SkillDocument {
     }
 }
 
+fn check_skill_document(value: &serde_json::Value) -> Result<(), &'static str> {
+    let document: SkillDocument =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid Skill settings document")?;
+    document
+        .validate()
+        .map_err(|error| error.reason().unwrap_or("invalid Skill settings document"))
+}
+
+fn skill_declaration() -> SourceDeclaration {
+    SourceDeclaration {
+        source: SOURCE.into(),
+        user_file: "skills.json".into(),
+        project_file: None,
+        schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "disabledSkillIds": { "type": "array", "default": [] },
+                "pluginSkills": { "type": "object" },
+                "installations": { "type": "object" }
+            }
+        }),
+        user_only: Vec::new(),
+    }
+}
+
+async fn read_skill_document(
+    settings: &Settings,
+    cancel: &CancellationToken,
+) -> std::result::Result<SettingsSnapshot<SkillDocument>, SkillSettingsError> {
+    let snapshot = crate::settings::read_private(settings, SOURCE, SettingsScope::User, cancel)
+        .await
+        .map_err(SettingsFaceError::from)
+        .map_err(settings_face_error)?;
+    let document: SkillDocument = serde_json::from_value(snapshot.document)
+        .map_err(|error| SkillSettingsError::Failed(error.to_string()))?;
+    Ok(SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
+}
+
+async fn replace_skill_document(
+    settings: &Settings,
+    expected_revision: &str,
+    document: SkillDocument,
+    cancel: &CancellationToken,
+) -> std::result::Result<SettingsSnapshot<SkillDocument>, SkillSettingsError> {
+    let value = serde_json::to_value(document)
+        .map_err(|error| SkillSettingsError::Failed(error.to_string()))?;
+    let snapshot = crate::settings::replace_private(
+        settings,
+        SOURCE,
+        SettingsScope::User,
+        expected_revision,
+        value,
+        cancel,
+    )
+    .await
+    .map_err(SettingsFaceError::from)
+    .map_err(settings_face_error)?;
+    let document: SkillDocument = serde_json::from_value(snapshot.document)
+        .map_err(|error| SkillSettingsError::Failed(error.to_string()))?;
+    Ok(SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
+}
+
+fn settings_face_error(error: SettingsFaceError) -> SkillSettingsError {
+    match error {
+        SettingsFaceError::Conflict => SkillSettingsError::Conflict,
+        SettingsFaceError::Invalid | SettingsFaceError::InvalidDocument { .. } => {
+            SkillSettingsError::Invalid(error.to_string())
+        }
+        SettingsFaceError::Closed => SkillSettingsError::Closed,
+        SettingsFaceError::Cancelled => SkillSettingsError::Cancelled,
+        error => SkillSettingsError::Failed(error.to_string()),
+    }
+}
+
 struct SkillStorage {
     settings: Arc<Settings>,
 }
@@ -108,12 +189,7 @@ impl SkillSettings for SkillStorage {
     ) -> BoxFuture<'_, Result<SkillSettingsSnapshot, SkillSettingsError>> {
         Box::pin(async move {
             let snapshot = loop {
-                let mut current = crate::settings::read_typed::<SkillDocument>(
-                    &self.settings,
-                    SettingsScope::User,
-                    &cancel,
-                )
-                .await?;
+                let mut current = read_skill_document(&self.settings, &cancel).await?;
                 let mut upgraded = false;
                 for record in current.document.installations.values_mut() {
                     if record.instance_id.is_nil() {
@@ -124,9 +200,8 @@ impl SkillSettings for SkillStorage {
                 if !upgraded {
                     break current;
                 }
-                match crate::settings::replace_typed(
+                match replace_skill_document(
                     &self.settings,
-                    SettingsScope::User,
                     &current.revision,
                     current.document,
                     &cancel,
@@ -134,8 +209,8 @@ impl SkillSettings for SkillStorage {
                 .await
                 {
                     Ok(saved) => break saved,
-                    Err(SettingsError::Conflict) => continue,
-                    Err(error) => return Err(error.into()),
+                    Err(SkillSettingsError::Conflict) => continue,
+                    Err(error) => return Err(error),
                 }
             };
             Ok(SkillSettingsSnapshot {
@@ -157,12 +232,7 @@ impl SkillSettings for SkillStorage {
             if id.trim().is_empty() {
                 return Err(SkillSettingsError::Invalid("empty Skill id".into()));
             }
-            let current = crate::settings::read_typed::<SkillDocument>(
-                &self.settings,
-                SettingsScope::User,
-                &cancel,
-            )
-            .await?;
+            let current = read_skill_document(&self.settings, &cancel).await?;
             if current.revision != expected {
                 return Err(SkillSettingsError::Conflict);
             }
@@ -175,15 +245,11 @@ impl SkillSettings for SkillStorage {
             } else {
                 document.disabled_skill_ids.push(id);
             }
-            Ok(crate::settings::replace_typed(
-                &self.settings,
-                SettingsScope::User,
-                &expected,
-                document,
-                &cancel,
+            Ok(
+                replace_skill_document(&self.settings, &expected, document, &cancel)
+                    .await?
+                    .revision,
             )
-            .await?
-            .revision)
         })
     }
     fn set_plugin(
@@ -213,12 +279,7 @@ impl SkillStorage {
         cancel: CancellationToken,
     ) -> Result<SettingsVersion, SkillSettingsError> {
         loop {
-            let current = crate::settings::read_typed::<SkillDocument>(
-                &self.settings,
-                SettingsScope::User,
-                &cancel,
-            )
-            .await?;
+            let current = read_skill_document(&self.settings, &cancel).await?;
             let mut document = current.document;
             let unchanged = match &root {
                 Some(root) => document.plugin_skills.get(&plugin) == Some(root),
@@ -231,18 +292,11 @@ impl SkillStorage {
                 Some(root) => document.plugin_skills.insert(plugin.clone(), root.clone()),
                 None => document.plugin_skills.remove(&plugin),
             };
-            match crate::settings::replace_typed(
-                &self.settings,
-                SettingsScope::User,
-                &current.revision,
-                document,
-                &cancel,
-            )
-            .await
+            match replace_skill_document(&self.settings, &current.revision, document, &cancel).await
             {
                 Ok(snapshot) => return Ok(snapshot.revision),
-                Err(SettingsError::Conflict) => continue,
-                Err(error) => return Err(error.into()),
+                Err(SkillSettingsError::Conflict) => continue,
+                Err(error) => return Err(error),
             }
         }
     }
@@ -254,12 +308,7 @@ impl SkillStorage {
         cancel: CancellationToken,
     ) -> Result<SettingsVersion, SkillSettingsError> {
         loop {
-            let current = crate::settings::read_typed::<SkillDocument>(
-                &self.settings,
-                SettingsScope::User,
-                &cancel,
-            )
-            .await?;
+            let current = read_skill_document(&self.settings, &cancel).await?;
             let mut document = current.document;
             let unchanged = match &installation {
                 Some(installation) => document.installations.get(&id) == Some(installation),
@@ -274,30 +323,12 @@ impl SkillStorage {
                     .insert(id.clone(), installation.clone()),
                 None => document.installations.remove(&id),
             };
-            match crate::settings::replace_typed(
-                &self.settings,
-                SettingsScope::User,
-                &current.revision,
-                document,
-                &cancel,
-            )
-            .await
+            match replace_skill_document(&self.settings, &current.revision, document, &cancel).await
             {
                 Ok(snapshot) => return Ok(snapshot.revision),
-                Err(SettingsError::Conflict) => continue,
-                Err(error) => return Err(error.into()),
+                Err(SkillSettingsError::Conflict) => continue,
+                Err(error) => return Err(error),
             }
-        }
-    }
-}
-impl From<SettingsError> for SkillSettingsError {
-    fn from(error: SettingsError) -> Self {
-        match error {
-            SettingsError::Conflict => Self::Conflict,
-            SettingsError::Invalid(reason) => Self::Invalid(reason.into()),
-            SettingsError::Closed => Self::Closed,
-            SettingsError::Cancelled => Self::Cancelled,
-            error => Self::Failed(error.to_string()),
         }
     }
 }
@@ -679,8 +710,13 @@ impl DynPlugin for SkillsCatalogPlugin {
                     .home,
             );
             clean_staging(&home);
-            crate::settings::register_typed::<SkillDocument>(&settings, ctx)?;
-            let settings = Arc::new(SkillSettingsHost(Arc::new(SkillStorage { settings })));
+            crate::settings::register_private_checked(
+                &settings,
+                ctx,
+                skill_declaration(),
+                check_skill_document,
+            )?;
+            let settings: Arc<dyn SkillSettings> = Arc::new(SkillStorage { settings });
             let catalog = dim_agent_capabilities::skills::SkillsCatalogPlugin::mount(
                 ctx,
                 platform,

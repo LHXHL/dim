@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub mod plugin_files;
 mod service;
 pub(crate) mod workspace;
 use crate::workspace_tools::files::{FileToolBoundary, WorkspaceFs};

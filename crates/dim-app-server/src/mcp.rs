@@ -25,7 +25,7 @@ pub use session::{
     McpStateChanged, McpWidgetResult, install, state_changes as session_state_changes,
 };
 
-use crate::settings::{BusinessDocument, Settings, SettingsError, SettingsScope};
+use crate::settings::{Settings, SettingsError, SettingsScope};
 use config::{
     McpEntryError, McpPluginDocument, McpPluginServers, McpProjectEnablement, McpSecretEntry,
     McpSecrets, McpServerSettings, McpSettings,
@@ -758,8 +758,9 @@ impl McpService {
         let _cancelled = cancel.clone().drop_guard();
         Ok(self
             .run(&cancel, move |settings, cancel| async move {
-                Ok(crate::settings::read_typed::<McpPluginServers>(
+                Ok(config::read_doc::<McpPluginServers>(
                     &settings,
+                    McpPluginServers::NAMESPACE,
                     SettingsScope::User,
                     &cancel,
                 )
@@ -840,8 +841,9 @@ impl McpService {
         let changed = self
             .run(cancel, move |settings, cancel| async move {
                 loop {
-                    let current = crate::settings::read_typed::<McpPluginServers>(
+                    let current = config::read_doc::<McpPluginServers>(
                         &settings,
+                        McpPluginServers::NAMESPACE,
                         SettingsScope::User,
                         &cancel,
                     )
@@ -860,8 +862,9 @@ impl McpService {
                             document.plugins.remove(&plugin);
                         }
                     }
-                    match crate::settings::replace_typed(
+                    match config::replace_doc(
                         &settings,
+                        McpPluginServers::NAMESPACE,
                         SettingsScope::User,
                         &current.revision,
                         document,
@@ -905,8 +908,9 @@ impl McpService {
             };
             let mut invalid: BTreeMap<(McpSource, String), McpEntryError> = BTreeMap::new();
             let enablement = match project {
-                Some(_) => crate::settings::read_typed::<McpProjectEnablement>(
+                Some(_) => config::read_doc::<McpProjectEnablement>(
                     &settings,
+                    McpProjectEnablement::NAMESPACE,
                     SettingsScope::User,
                     &cancel,
                 )
@@ -917,8 +921,9 @@ impl McpService {
             };
             let secrets = match project {
                 Some(_) => {
-                    crate::settings::read_typed::<McpSecrets>(
+                    config::read_doc::<McpSecrets>(
                         &settings,
+                        McpSecrets::NAMESPACE,
                         SettingsScope::User,
                         &cancel,
                     )
@@ -929,8 +934,9 @@ impl McpService {
             };
             for source in sources_in_precedence(project) {
                 let Some(scope) = source.scope() else {
-                    let mut plugins = crate::settings::read_typed::<McpPluginServers>(
+                    let mut plugins = config::read_doc::<McpPluginServers>(
                         &settings,
+                        McpPluginServers::NAMESPACE,
                         SettingsScope::User,
                         &cancel,
                     )
@@ -959,8 +965,13 @@ impl McpService {
                     SettingsScope::Project(_) => Some(config::workspace(&settings, scope)?),
                     SettingsScope::User => None,
                 };
-                let snapshot =
-                    crate::settings::read_typed::<McpSettings>(&settings, scope, &cancel).await?;
+                let snapshot = config::read_doc::<McpSettings>(
+                    &settings,
+                    McpSettings::NAMESPACE,
+                    scope,
+                    &cancel,
+                )
+                .await?;
                 match scope {
                     SettingsScope::User => catalog.user_revision = snapshot.revision,
                     SettingsScope::Project(_) => {
@@ -1022,8 +1033,9 @@ impl McpService {
         self.run(cancel, move |settings, cancel| async move {
             let protected = credentials.variables().variables;
             let Some(scope) = source.scope() else {
-                let mut plugins = crate::settings::read_typed::<McpPluginServers>(
+                let mut plugins = config::read_doc::<McpPluginServers>(
                     &settings,
+                    McpPluginServers::NAMESPACE,
                     SettingsScope::User,
                     &cancel,
                 )
@@ -1048,7 +1060,8 @@ impl McpService {
             };
             let source = scope;
             let snapshot =
-                crate::settings::read_typed::<McpSettings>(&settings, source, &cancel).await?;
+                config::read_doc::<McpSettings>(&settings, McpSettings::NAMESPACE, source, &cancel)
+                    .await?;
             let document = snapshot.document;
             let Some(configuration) = document.get(&id).cloned() else {
                 return match document.invalid_error(&id) {
@@ -1084,8 +1097,9 @@ impl McpService {
         let publication = self.publication.clone();
         self.run(cancel, move |settings, cancel| async move {
             let Some(scope) = source.scope() else {
-                let mut plugins = crate::settings::read_typed::<McpPluginServers>(
+                let mut plugins = config::read_doc::<McpPluginServers>(
                     &settings,
+                    McpPluginServers::NAMESPACE,
                     SettingsScope::User,
                     &cancel,
                 )
@@ -1120,7 +1134,8 @@ impl McpService {
                 });
             };
             let snapshot =
-                crate::settings::read_typed::<McpSettings>(&settings, scope, &cancel).await?;
+                config::read_doc::<McpSettings>(&settings, McpSettings::NAMESPACE, scope, &cancel)
+                    .await?;
             let Some(mut configuration) = snapshot.document.get(&id).cloned() else {
                 return match snapshot.document.invalid_error(&id) {
                     Some(error) => Err(McpError::InvalidEntry(error.clone())),
@@ -1342,7 +1357,8 @@ impl McpService {
     ) -> Result<import::ImportPreview> {
         self.run(cancel, move |settings, cancel| async move {
             let snapshot =
-                crate::settings::read_typed::<McpSettings>(&settings, source, &cancel).await?;
+                config::read_doc::<McpSettings>(&settings, McpSettings::NAMESPACE, source, &cancel)
+                    .await?;
             let overlays = overlays(&settings, source, &cancel).await?;
             Ok(import::preview(
                 &document,
@@ -1394,10 +1410,20 @@ impl McpService {
         }
         let into_project = matches!(to_scope, SettingsScope::Project(_));
         self.run(cancel, move |settings, cancel| async move {
-            let from_snapshot =
-                crate::settings::read_typed::<McpSettings>(&settings, from_scope, &cancel).await?;
-            let to_snapshot =
-                crate::settings::read_typed::<McpSettings>(&settings, to_scope, &cancel).await?;
+            let from_snapshot = config::read_doc::<McpSettings>(
+                &settings,
+                McpSettings::NAMESPACE,
+                from_scope,
+                &cancel,
+            )
+            .await?;
+            let to_snapshot = config::read_doc::<McpSettings>(
+                &settings,
+                McpSettings::NAMESPACE,
+                to_scope,
+                &cancel,
+            )
+            .await?;
             let from_overlays = overlays(&settings, from_scope, &cancel).await?;
             let to_overlays = overlays(&settings, to_scope, &cancel).await?;
             if source_revision(from_scope, &from_snapshot.revision, &from_overlays) != expected_from
@@ -1433,8 +1459,9 @@ impl McpService {
                     set_project_enabled(&settings, to_scope, &id, false, &cancel).await?;
                     let mut destination = to_snapshot.document;
                     destination.insert(id.clone(), skeleton);
-                    crate::settings::replace_typed(
+                    config::replace_doc(
                         &settings,
+                        McpSettings::NAMESPACE,
                         to_scope,
                         &to_snapshot.revision,
                         destination,
@@ -1454,8 +1481,9 @@ impl McpService {
                     }
                     let mut source = from_snapshot.document;
                     source.remove(&id);
-                    crate::settings::replace_typed(
+                    config::replace_doc(
                         &settings,
+                        McpSettings::NAMESPACE,
                         from_scope,
                         &from_snapshot.revision,
                         source,
@@ -1472,8 +1500,9 @@ impl McpService {
                     *field = Some(enabled);
                     let mut destination = to_snapshot.document;
                     destination.insert(id.clone(), entry);
-                    crate::settings::replace_typed(
+                    config::replace_doc(
                         &settings,
+                        McpSettings::NAMESPACE,
                         to_scope,
                         &to_snapshot.revision,
                         destination,
@@ -1492,8 +1521,9 @@ impl McpService {
                     }
                     let mut source = from_snapshot.document;
                     source.remove(&id);
-                    crate::settings::replace_typed(
+                    config::replace_doc(
                         &settings,
+                        McpSettings::NAMESPACE,
                         from_scope,
                         &from_snapshot.revision,
                         source,
@@ -1548,8 +1578,9 @@ async fn enablement(
 ) -> McpProjectEnablement {
     match scope {
         SettingsScope::User => McpProjectEnablement::default(),
-        SettingsScope::Project(_) => crate::settings::read_typed::<McpProjectEnablement>(
+        SettingsScope::Project(_) => config::read_doc::<McpProjectEnablement>(
             settings,
+            McpProjectEnablement::NAMESPACE,
             SettingsScope::User,
             cancel,
         )
@@ -1569,8 +1600,13 @@ async fn secret(
         return Ok(None);
     };
     let workspace = config::workspace(settings, scope)?;
-    let snapshot =
-        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel).await?;
+    let snapshot = config::read_doc::<McpSecrets>(
+        settings,
+        McpSecrets::NAMESPACE,
+        SettingsScope::User,
+        cancel,
+    )
+    .await?;
     Ok(snapshot.document.get(&workspace, id).cloned())
 }
 
@@ -1592,7 +1628,8 @@ async fn write(
 ) -> Result<WriteOutcome> {
     let project = matches!(source, SettingsScope::Project(_));
     if project && matches!(change, McpChange::SetEnabled(false)) {
-        let snapshot = crate::settings::read_typed::<McpSettings>(settings, source, cancel).await;
+        let snapshot =
+            config::read_doc::<McpSettings>(settings, McpSettings::NAMESPACE, source, cancel).await;
         if let Ok(snapshot) = &snapshot
             && let Some(error) = snapshot.document.invalid_error(&id)
         {
@@ -1605,7 +1642,8 @@ async fn write(
             entry_absent: false,
         });
     }
-    let snapshot = crate::settings::read_typed::<McpSettings>(settings, source, cancel).await?;
+    let snapshot =
+        config::read_doc::<McpSettings>(settings, McpSettings::NAMESPACE, source, cancel).await?;
     let overlays = overlays(settings, source, cancel).await?;
     if source_revision(source, &snapshot.revision, &overlays) != expected {
         return Err(SettingsError::Conflict.into());
@@ -1655,9 +1693,15 @@ async fn write(
         }
     };
     let Some(present) = removed else {
-        let written =
-            crate::settings::replace_typed(settings, source, &snapshot.revision, document, cancel)
-                .await?;
+        let written = config::replace_doc(
+            settings,
+            McpSettings::NAMESPACE,
+            source,
+            &snapshot.revision,
+            document,
+            cancel,
+        )
+        .await?;
         return Ok(WriteOutcome {
             revision: Some(written.revision),
             captured: None,
@@ -1666,9 +1710,16 @@ async fn write(
     };
     let captured = overlays.get(&id).map(|secret| secret.generation.clone());
     let revision = if present {
-        crate::settings::replace_typed(settings, source, &snapshot.revision, document, cancel)
-            .await?
-            .revision
+        config::replace_doc(
+            settings,
+            McpSettings::NAMESPACE,
+            source,
+            &snapshot.revision,
+            document,
+            cancel,
+        )
+        .await?
+        .revision
     } else {
         snapshot.revision.clone()
     };
@@ -1687,7 +1738,8 @@ async fn write_import(
     resolutions: BTreeMap<String, import::ImportResolution>,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let snapshot = crate::settings::read_typed::<McpSettings>(settings, source, cancel).await?;
+    let snapshot =
+        config::read_doc::<McpSettings>(settings, McpSettings::NAMESPACE, source, cancel).await?;
     let project = matches!(source, SettingsScope::Project(_));
     let overlays = overlays(settings, source, cancel).await?;
     if source_revision(source, &snapshot.revision, &overlays) != expected {
@@ -1708,9 +1760,15 @@ async fn write_import(
         for (id, configuration) in changes {
             target.insert(id, configuration);
         }
-        let written =
-            crate::settings::replace_typed(settings, source, &snapshot.revision, target, cancel)
-                .await?;
+        let written = config::replace_doc(
+            settings,
+            McpSettings::NAMESPACE,
+            source,
+            &snapshot.revision,
+            target,
+            cancel,
+        )
+        .await?;
         return Ok(source_revision(source, &written.revision, &overlays));
     }
     let workspace = config::workspace(settings, source)?;
@@ -1723,10 +1781,16 @@ async fn write_import(
         target.insert(id.clone(), skeleton);
         records.push((id, record));
     }
-    let revision =
-        crate::settings::replace_typed(settings, source, &snapshot.revision, target, cancel)
-            .await?
-            .revision;
+    let revision = config::replace_doc(
+        settings,
+        McpSettings::NAMESPACE,
+        source,
+        &snapshot.revision,
+        target,
+        cancel,
+    )
+    .await?
+    .revision;
     #[cfg(feature = "testing")]
     import::testing::pause(&workspace).await;
     write_import_secrets(settings, &workspace, &records, &overlays, cancel)
@@ -1743,9 +1807,13 @@ async fn write_import_secrets(
     cancel: &CancellationToken,
 ) -> Result<()> {
     loop {
-        let snapshot =
-            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
-                .await?;
+        let snapshot = config::read_doc::<McpSecrets>(
+            settings,
+            McpSecrets::NAMESPACE,
+            SettingsScope::User,
+            cancel,
+        )
+        .await?;
         let current = snapshot
             .document
             .entries
@@ -1771,8 +1839,9 @@ async fn write_import_secrets(
                 }
             }
         }
-        match crate::settings::replace_typed(
+        match config::replace_doc(
             settings,
+            McpSecrets::NAMESPACE,
             SettingsScope::User,
             &snapshot.revision,
             document,
@@ -1797,10 +1866,15 @@ async fn overlays(
     };
     let workspace = config::workspace(settings, source)?;
     Ok(
-        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
-            .await?
-            .document
-            .overlays(&workspace),
+        config::read_doc::<McpSecrets>(
+            settings,
+            McpSecrets::NAMESPACE,
+            SettingsScope::User,
+            cancel,
+        )
+        .await?
+        .document
+        .overlays(&workspace),
     )
 }
 
@@ -1855,12 +1929,18 @@ async fn write_secret(
     cancel: &CancellationToken,
 ) -> Result<()> {
     secret.generation = uuid::Uuid::new_v4().to_string();
-    let snapshot =
-        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel).await?;
+    let snapshot = config::read_doc::<McpSecrets>(
+        settings,
+        McpSecrets::NAMESPACE,
+        SettingsScope::User,
+        cancel,
+    )
+    .await?;
     let mut document = snapshot.document;
     document.set(workspace, id, secret);
-    crate::settings::replace_typed(
+    config::replace_doc(
         settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &snapshot.revision,
         document,
@@ -1876,14 +1956,20 @@ async fn remove_secret(
     id: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let snapshot =
-        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel).await?;
+    let snapshot = config::read_doc::<McpSecrets>(
+        settings,
+        McpSecrets::NAMESPACE,
+        SettingsScope::User,
+        cancel,
+    )
+    .await?;
     let mut document = snapshot.document;
     if !document.remove(workspace, id) {
         return Ok(());
     }
-    crate::settings::replace_typed(
+    config::replace_doc(
         settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &snapshot.revision,
         document,
@@ -1901,9 +1987,13 @@ async fn remove_secret_if(
     cancel: &CancellationToken,
 ) -> Result<()> {
     loop {
-        let snapshot =
-            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
-                .await?;
+        let snapshot = config::read_doc::<McpSecrets>(
+            settings,
+            McpSecrets::NAMESPACE,
+            SettingsScope::User,
+            cancel,
+        )
+        .await?;
         let Some(current) = snapshot.document.get(workspace, id) else {
             return Ok(());
         };
@@ -1912,8 +2002,9 @@ async fn remove_secret_if(
         }
         let mut document = snapshot.document;
         document.remove(workspace, id);
-        match crate::settings::replace_typed(
+        match config::replace_doc(
             settings,
+            McpSecrets::NAMESPACE,
             SettingsScope::User,
             &snapshot.revision,
             document,
@@ -1937,8 +2028,9 @@ async fn set_project_enabled(
 ) -> Result<()> {
     let workspace = config::workspace(settings, source)?;
     loop {
-        let current = crate::settings::read_typed::<McpProjectEnablement>(
+        let current = config::read_doc::<McpProjectEnablement>(
             settings,
+            McpProjectEnablement::NAMESPACE,
             SettingsScope::User,
             cancel,
         )
@@ -1947,8 +2039,9 @@ async fn set_project_enabled(
         if !record.set(&workspace, id, enabled) {
             return Ok(());
         }
-        match crate::settings::replace_typed(
+        match config::replace_doc(
             settings,
+            McpProjectEnablement::NAMESPACE,
             SettingsScope::User,
             &current.revision,
             record,
@@ -2014,10 +2107,30 @@ impl DynPlugin for McpPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let parts = ctx.require_at(&self.parts)?;
             let credentials = ctx.require_at(&self.credentials)?;
-            crate::settings::register_typed::<McpSettings>(&settings, ctx)?;
-            crate::settings::register_typed::<McpProjectEnablement>(&settings, ctx)?;
-            crate::settings::register_typed::<McpPluginServers>(&settings, ctx)?;
-            crate::settings::register_typed::<McpSecrets>(&settings, ctx)?;
+            crate::settings::register_private_checked(
+                &settings,
+                ctx,
+                McpSettings::declaration(),
+                McpSettings::check,
+            )?;
+            crate::settings::register_private_checked(
+                &settings,
+                ctx,
+                McpProjectEnablement::declaration(),
+                McpProjectEnablement::check,
+            )?;
+            crate::settings::register_private_checked(
+                &settings,
+                ctx,
+                McpPluginServers::declaration(),
+                McpPluginServers::check,
+            )?;
+            crate::settings::register_private_checked(
+                &settings,
+                ctx,
+                McpSecrets::declaration(),
+                McpSecrets::check,
+            )?;
             let auth = McpAuth::new(files, self.home_root).map_err(ErrorKind::PluginFailed)?;
             let service = Arc::new(McpService {
                 settings,

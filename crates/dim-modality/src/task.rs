@@ -1,9 +1,10 @@
 use crate::adapter::AdapterProgress;
 use dim_agent_capabilities::file_storage::Bytes;
-use dim_agent_types::ModelId;
-use dim_app_server::plugin_files::{
-    NameRequest, PluginFileError, PluginFiles, WithLock, WithLockChange,
+use dim_agent_capabilities::file_storage::plugin_files::{
+    NameRequest, PAGE_BYTES, PluginFileError, PluginFiles, Read as PluginRead, WithLock,
+    WithLockChange,
 };
+use dim_agent_types::ModelId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -546,10 +547,10 @@ pub async fn stage_result_from(
             Box::pin(async move {
                 let at = *page.lock().unwrap();
                 let reply = files_ref
-                    .read(dim_app_server::plugin_files::Read {
+                    .read(PluginRead {
                         name: source_name.clone(),
                         offset: at,
-                        length: dim_app_server::plugin_files::PAGE_BYTES,
+                        length: PAGE_BYTES,
                     })
                     .await?;
                 let mut wanted = wanted.lock().unwrap();
@@ -625,10 +626,10 @@ pub async fn commit_staged_result(
             Box::pin(async move {
                 let at = *page.lock().unwrap();
                 let reply = files_ref
-                    .read(dim_app_server::plugin_files::Read {
+                    .read(PluginRead {
                         name: staging,
                         offset: at,
-                        length: dim_app_server::plugin_files::PAGE_BYTES,
+                        length: PAGE_BYTES,
                     })
                     .await?;
                 let Some(data) = reply.data else {

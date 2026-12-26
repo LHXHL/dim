@@ -1,6 +1,7 @@
 use super::*;
 use dim_agent_runtime::{CancelledFn, call_until_cancelled, read_until_cancelled};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -50,7 +51,7 @@ impl Declared {
             check,
         };
         declared
-            .prepare(json!({}))
+            .prepare_with(json!({}), true)
             .map_err(|error| format!("default document is invalid: {error}"))?;
         Ok(declared)
     }
@@ -63,11 +64,18 @@ impl Declared {
             self.declaration.project_file.clone(),
         )
     }
-    fn prepare(&self, mut document: Value) -> std::result::Result<Value, String> {
+    fn prepare(&self, document: Value) -> std::result::Result<Value, String> {
+        self.prepare_with(document, false)
+    }
+    fn prepare_with(
+        &self,
+        mut document: Value,
+        fill_required: bool,
+    ) -> std::result::Result<Value, String> {
         if !document.is_object() {
             return Err("document must be an object".into());
         }
-        fill(&self.declaration.schema, &mut document);
+        fill(&self.declaration.schema, &mut document, fill_required);
         if let Some(error) = self.validator.iter_errors(&document).next() {
             return Err(format!("{}: {}", error.instance_path(), error.masked()));
         }
@@ -94,12 +102,15 @@ impl Format for Declared {
         &self.declaration.source
     }
     fn decode(&self, bytes: Option<&[u8]>) -> Result<Value> {
-        let document = match bytes {
-            Some(bytes) => serde_json::from_slice(bytes)
-                .map_err(|_| SettingsError::Invalid("invalid settings document"))?,
-            None => json!({}),
+        let (document, fill_required) = match bytes {
+            Some(bytes) => (
+                serde_json::from_slice(bytes)
+                    .map_err(|_| SettingsError::Invalid("invalid settings document"))?,
+                false,
+            ),
+            None => (json!({}), true),
         };
-        self.prepare(document).map_err(|_| {
+        self.prepare_with(document, fill_required).map_err(|_| {
             SettingsError::Invalid("persisted settings document does not match its schema")
         })
     }
@@ -136,7 +147,14 @@ fn holds_write_only(schema: &Value) -> bool {
             .is_some_and(|properties| properties.values().any(holds_write_only))
 }
 
-fn fill(schema: &Value, value: &mut Value) {
+fn fill(schema: &Value, value: &mut Value, fill_required: bool) {
+    let required: BTreeSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let (Some(properties), Value::Object(members)) =
         (schema.get("properties").and_then(Value::as_object), value)
     else {
@@ -145,11 +163,12 @@ fn fill(schema: &Value, value: &mut Value) {
     for (name, property) in properties {
         if let Some(default) = property.get("default")
             && !members.contains_key(name)
+            && (fill_required || !required.contains(name.as_str()))
         {
             members.insert(name.clone(), default.clone());
         }
         if let Some(member) = members.get_mut(name) {
-            fill(property, member);
+            fill(property, member, fill_required);
         }
     }
 }
@@ -333,6 +352,14 @@ impl From<rutis::host::CallError> for SettingsFaceError {
 
 pub struct Settings(pub(super) Arc<SettingsEngine>);
 
+pub fn make_settings(engine: Arc<SettingsEngine>) -> Settings {
+    Settings(engine)
+}
+
+pub async fn shutdown_settings(settings: &Settings) {
+    settings.0.shutdown().await;
+}
+
 #[rutis::service(name = "settings")]
 impl Settings {
     pub fn register(
@@ -496,19 +523,54 @@ impl Settings {
     }
 }
 
+pub async fn read_private(
+    settings: &Settings,
+    source: &str,
+    scope: SettingsScope,
+    cancel: &CancellationToken,
+) -> Result<SettingsSnapshot<Value>> {
+    settings.0.check_open(cancel)?;
+    let (declared, path) = settings.0.private(source, scope)?;
+    settings.0.read_source(declared, path, scope, cancel).await
+}
+
+pub async fn replace_private(
+    settings: &Settings,
+    source: &str,
+    scope: SettingsScope,
+    expected_revision: &str,
+    document: Value,
+    cancel: &CancellationToken,
+) -> Result<SettingsSnapshot<Value>> {
+    settings.0.check_open(cancel)?;
+    let (declared, path) = settings.0.private(source, scope)?;
+    let document = declared
+        .prepare(document)
+        .map_err(SettingsError::Document)?;
+    settings
+        .0
+        .replace(
+            declared,
+            path,
+            scope,
+            expected_revision,
+            document,
+            |_, _| Ok(()),
+            cancel,
+        )
+        .await
+}
+
 impl SettingsEngine {
-    pub(super) fn declared(
+    fn locate_in(
         &self,
+        registry: &Registrations<Source>,
         source: &str,
         scope: SettingsScope,
     ) -> Result<(Arc<Declared>, String)> {
-        let declared = self
-            .sources
+        let declared = registry
             .get(source)
-            .and_then(|registered| match &registered.value.kind {
-                Kind::Declared(declared) => Some(declared.clone()),
-                Kind::Rust(_) => None,
-            })
+            .map(|registered| registered.value.declared.clone())
             .ok_or(SettingsError::UnknownSource)?;
         if let SettingsScope::Project(root) = scope {
             if declared.declaration.project_file.is_none() {
@@ -524,6 +586,20 @@ impl SettingsEngine {
             scope,
         )?;
         Ok((declared, path))
+    }
+    pub(super) fn declared(
+        &self,
+        source: &str,
+        scope: SettingsScope,
+    ) -> Result<(Arc<Declared>, String)> {
+        self.locate_in(&self.sources, source, scope)
+    }
+    pub(super) fn private(
+        &self,
+        source: &str,
+        scope: SettingsScope,
+    ) -> Result<(Arc<Declared>, String)> {
+        self.locate_in(&self.private_sources, source, scope)
     }
     pub(super) fn declared_of(
         &self,
@@ -679,21 +755,19 @@ impl SettingsEngine {
             .all()
             .iter()
             .filter(|registered| instance.is_none_or(|instance| registered.value.owner == instance))
-            .filter_map(|registered| match &registered.value.kind {
-                Kind::Declared(declared) => {
-                    let declaration = declared.declaration();
-                    Some(DeclaredSource {
-                        id: SourceId {
-                            instance: registered.value.owner.clone(),
-                            source: declaration.source.clone(),
-                        },
-                        schema: declaration.schema.clone(),
-                        project: declaration.project_file.is_some(),
-                        user_only: declaration.user_only.clone(),
-                        write_only_hint: holds_write_only(&declaration.schema),
-                    })
+            .map(|registered| {
+                let declared = &registered.value.declared;
+                let declaration = declared.declaration();
+                DeclaredSource {
+                    id: SourceId {
+                        instance: registered.value.owner.clone(),
+                        source: declaration.source.clone(),
+                    },
+                    schema: declaration.schema.clone(),
+                    project: declaration.project_file.is_some(),
+                    user_only: declaration.user_only.clone(),
+                    write_only_hint: holds_write_only(&declaration.schema),
                 }
-                Kind::Rust(_) => None,
             })
             .collect()
     }

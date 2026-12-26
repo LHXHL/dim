@@ -25,7 +25,7 @@ pub(crate) struct Model {
 pub struct AimuxModels {
     default_model: ModelId,
     providers: HashMap<String, HashMap<String, Model>>,
-    compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
+    compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsBinding,
 }
 impl std::fmt::Debug for AimuxModels {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -264,7 +264,7 @@ fn validate_network(network: &ModelNetwork, provider: &str) -> Result<(), HostEr
 impl AimuxModels {
     pub fn compaction_settings(
         &self,
-    ) -> dim_agent_capabilities::compaction_settings::CompactionSettingsCell {
+    ) -> dim_agent_capabilities::compaction_settings::CompactionSettingsBinding {
         self.compaction_settings.clone()
     }
 }
@@ -287,10 +287,11 @@ impl ResolveContextModel for AimuxModels {
                     .any(|name| name.eq_ignore_ascii_case("host")),
             )
             .is_some();
-            if let Some(host) = self.compaction_settings.host()
+            if let Some((settings, source)) = self.compaction_settings.get()
                 && let Some((tokens, raised_from)) =
                     dim_agent_capabilities::compaction_settings::overlay_window(
-                        &host,
+                        &settings,
+                        &source,
                         &request,
                         model.context_window,
                         cancel.clone(),

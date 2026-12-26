@@ -67,8 +67,7 @@ pub(crate) enum LaunchKeyLookup {
 }
 
 pub(crate) use sqlite::{
-    ImportUser, LaunchKeyInput, LaunchKeyRecord, ReplaceUser, UserDecision, UserDocument,
-    UserWriteError,
+    ImportUser, LaunchKeyInput, LaunchKeyRecord, ReplaceUser, UserDecision, UserWriteError,
 };
 pub use text::initialize_session_text_index;
 #[cfg(feature = "testing")]

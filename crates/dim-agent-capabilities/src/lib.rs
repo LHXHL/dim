@@ -32,7 +32,13 @@ mod os_string;
 mod output;
 pub mod permission;
 mod port_faces;
-pub use port_faces::Empty;
+#[cfg(feature = "testing")]
+pub use port_faces::process_activity_with_shutdown;
+pub use port_faces::{
+    Empty, ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication, ShutdownError,
+    ShutdownReply, ShutdownRequest, closing_token, forced, is_ready, is_shutdown_requested, open,
+    request_shutdown, settle_shutdown, settled, shutdown_requested, take_fault, try_pause,
+};
 pub mod prompt;
 pub mod prompt_guide;
 pub mod prompt_settings;
@@ -114,6 +120,11 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared(dim_agent_runtime::names::name_of::<
         file_access::WorktreeAssociations,
     >());
+    register::<ProcessActivity>(catalog, None);
+    register::<file_storage::plugin_files::PluginFiles>(catalog, None);
+    register::<settings::Settings>(catalog, None);
+    register::<methods::ManagementMethods>(catalog, None);
+    catalog.register_shared(name_of::<methods::ManagementMethods>());
     register::<methods::SessionMethods>(catalog, session);
     let branch = Some(BRANCH_GROUP);
     register::<input_queue::InputQueue>(catalog, branch);
@@ -157,7 +168,6 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared(name_of::<host::CredentialVariablesHost>());
     catalog.register_shared("sessionFiles");
     register::<workspace_tools::mentions::MentionIndex>(catalog, None);
-    register::<skill_settings::SkillSettingsHost>(catalog, None);
     register::<skills::SkillsCatalog>(catalog, None);
     catalog.register_shared(name_of::<environment_clients::Connection>());
     catalog.register_shared(name_of::<toolchain::ToolchainSourceHost>());

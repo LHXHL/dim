@@ -11,17 +11,18 @@ pub use adapter::{
     RemoteCancel, Submitted,
 };
 use dim_agent_capabilities::{
+    Empty,
+    file_storage::plugin_files::PluginFiles,
     host::{HostError, HostErrorKind, ModelPortError},
-    methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
+    methods::{Interruption, ManagementMethods, MethodCall, MethodDecl, RpcError, params, reply},
     provider_service::{ProviderService, ResolveRequest, SelectableRequest},
+    settings::{
+        Settings, SettingsError, SettingsFaceError, SettingsScope, SourceDeclaration, read_private,
+        register_private_checked, replace_private,
+    },
 };
 use dim_agent_runtime::{AgentBuilder, Names};
 use dim_agent_types::{ModalityModelSnapshot, ModelCapabilitySnapshot, ModelId, ModelProtocol};
-use dim_app_server::{
-    methods::ManagementMethods,
-    protocol::Empty,
-    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
-};
 pub use engine::{
     ArtifactHook, Clock, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, MAX_RESULT_BYTES,
     MAX_RUNNING_PER_CATEGORY, MAX_SUBMISSION_BYTES, MAX_WAIT_MS, ModalityTasks, ModalityTasksError,
@@ -319,10 +320,10 @@ pub struct ModalitySettings {
     #[serde(default, deserialize_with = "closed_defaults")]
     pub defaults: BTreeMap<String, ModelId>,
 }
-impl BusinessDocument for ModalitySettings {
-    const NAMESPACE: &'static str = "modality";
-    const USER_FILE: &'static str = "modality.json";
-    fn validate(&self) -> dim_app_server::settings::Result<()> {
+pub const MODALITY_SOURCE: &str = "modality";
+
+impl ModalitySettings {
+    pub fn validate(&self) -> std::result::Result<(), SettingsError> {
         for (key, model) in &self.defaults {
             if !valid_key(key) {
                 return Err(SettingsError::Invalid("invalid modality default key"));
@@ -332,6 +333,35 @@ impl BusinessDocument for ModalitySettings {
             }
         }
         Ok(())
+    }
+}
+
+fn check_modality_document(value: &serde_json::Value) -> std::result::Result<(), &'static str> {
+    let settings: ModalitySettings =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid modality settings document")?;
+    settings.validate().map_err(|error| {
+        error
+            .reason()
+            .unwrap_or("invalid modality settings document")
+    })
+}
+
+fn modality_declaration() -> SourceDeclaration {
+    SourceDeclaration {
+        source: MODALITY_SOURCE.into(),
+        user_file: "modality.json".into(),
+        project_file: None,
+        schema: serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "defaults": {
+                    "type": "object",
+                    "default": {}
+                }
+            }
+        }),
+        user_only: Vec::new(),
     }
 }
 
@@ -933,11 +963,11 @@ impl Evaluation {
     }
 }
 
-fn settings_error(error: SettingsError) -> RpcError {
+fn settings_face_error(error: SettingsFaceError) -> RpcError {
     match error {
-        SettingsError::Closed => RpcError::reloading(),
-        SettingsError::Cancelled => RpcError::interrupted(),
-        SettingsError::Conflict => RpcError::app(
+        SettingsFaceError::Closed => RpcError::reloading(),
+        SettingsFaceError::Cancelled => RpcError::interrupted(),
+        SettingsFaceError::Conflict => RpcError::app(
             -32000,
             "modality_conflict",
             "Modality defaults changed; read the current snapshot before saving again",
@@ -979,13 +1009,12 @@ pub(crate) async fn evaluate(
     cancel: &CancellationToken,
     ocr: OcrLookup,
 ) -> Result<(String, Evaluation), RpcError> {
-    let snapshot = dim_app_server::settings::read_typed::<ModalitySettings>(
-        settings,
-        SettingsScope::User,
-        cancel,
-    )
-    .await
-    .map_err(settings_error)?;
+    let snapshot = read_private(settings, MODALITY_SOURCE, SettingsScope::User, cancel)
+        .await
+        .map_err(SettingsFaceError::from)
+        .map_err(settings_face_error)?;
+    let document: ModalitySettings = serde_json::from_value(snapshot.document)
+        .map_err(|error| RpcError::app(-32000, "modality_failed", error.to_string()))?;
     let selectable = model
         .selectable(SelectableRequest {})
         .await
@@ -1001,7 +1030,7 @@ pub(crate) async fn evaluate(
     Ok((
         snapshot.revision,
         Evaluation {
-            defaults: snapshot.document.defaults,
+            defaults: document.defaults,
             selectable: selectable.models,
             declared: selectable.modality,
             global,
@@ -1109,7 +1138,7 @@ pub struct ModalityPlugin {
     settings: Key<Settings>,
     methods: Key<ManagementMethods>,
     model: Key<ProviderService>,
-    files: Key<dim_app_server::plugin_files::PluginFiles>,
+    files: Key<PluginFiles>,
     options: InstallOptions,
 }
 impl ModalityPlugin {
@@ -1141,7 +1170,12 @@ impl DynPlugin for ModalityPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let model = ctx.require_at(&self.model)?;
             let files = ctx.require_at(&self.files)?;
-            dim_app_server::settings::register_typed::<ModalitySettings>(&settings, ctx)?;
+            register_private_checked(
+                &settings,
+                ctx,
+                modality_declaration(),
+                check_modality_document,
+            )?;
             let shared = Arc::new(engine::Shared::new(
                 files,
                 settings.clone(),
@@ -1271,17 +1305,25 @@ impl DynPlugin for ModalityPlugin {
                                         document.defaults.remove(configured.key);
                                     }
                                 }
-                                let updated =
-                                    dim_app_server::settings::replace_typed::<ModalitySettings>(
-                                        &settings,
-                                        SettingsScope::User,
-                                        &params.expected_revision,
-                                        document,
-                                        &stopping,
-                                    )
-                                    .await
-                                    .map_err(settings_error)?;
-                                evaluation.defaults = updated.document.defaults;
+                                let value = serde_json::to_value(&document).map_err(|error| {
+                                    RpcError::app(-32000, "modality_failed", error.to_string())
+                                })?;
+                                let updated = replace_private(
+                                    &settings,
+                                    MODALITY_SOURCE,
+                                    SettingsScope::User,
+                                    &params.expected_revision,
+                                    value,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(SettingsFaceError::from)
+                                .map_err(settings_face_error)?;
+                                let saved: ModalitySettings =
+                                    serde_json::from_value(updated.document).map_err(|error| {
+                                        RpcError::app(-32000, "modality_failed", error.to_string())
+                                    })?;
+                                evaluation.defaults = saved.defaults;
                                 reply(evaluation.snapshot(&updated.revision))
                             }
                             "modality.task.submit" => {

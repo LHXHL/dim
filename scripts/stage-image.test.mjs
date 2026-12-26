@@ -10,7 +10,7 @@ const root = path.resolve(import.meta.dirname, '..');
 const script = path.join(root, 'scripts/stage-image.mjs');
 const version = '0.1.0-alpha.1';
 const commit = 'a'.repeat(40);
-const protocolVersion = Number(readFileSync(path.join(root, 'crates/dim-app-server/src/protocol.rs'), 'utf8')
+const protocolVersion = Number(readFileSync(path.join(root, 'crates/dim-agent-types/src/lib.rs'), 'utf8')
   .match(/pub const PROTOCOL_VERSION: u32 = (\d+);/)[1]);
 const skipped = process.platform === 'win32' ? 'stage-image assembly targets Linux archives' : false;
 const gnuTar = spawnSync('tar', ['--version'], {encoding: 'utf8'}).stdout.includes('GNU tar');

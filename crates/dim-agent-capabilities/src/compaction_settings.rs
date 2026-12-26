@@ -1,11 +1,13 @@
-use crate::host::{ContextModel, HostFuture, ResolveContextModel};
+use crate::host::{ContextModel, HostFuture, ResolveContextModel, cancelled_on};
+use crate::settings::{ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceId};
 use dim_agent_types::ModelRequest;
 use dim_agent_types::compaction_settings::{
     CompactionSettings, ShapedWindow, shape_compaction_window,
 };
-use futures_util::future::BoxFuture;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
+
+pub const COMPACTION_SOURCE: &str = "compaction";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CompactionSettingsError {
@@ -16,44 +18,43 @@ pub enum CompactionSettingsError {
 }
 
 #[derive(Clone)]
-pub struct CompactionSettingsHost(
-    pub  Arc<
-        dyn Fn(
-                CancellationToken,
-            )
-                -> BoxFuture<'static, Result<CompactionSettings, CompactionSettingsError>>
-            + Send
-            + Sync,
-    >,
-);
-
-#[derive(Clone, Default)]
-pub struct CompactionSettingsCell {
-    host: Arc<Mutex<Option<CompactionSettingsHost>>>,
+struct BoundCompactionSettings {
+    settings: Arc<Settings>,
+    source: SourceId,
 }
 
-impl CompactionSettingsCell {
-    pub fn set(&self, host: CompactionSettingsHost) {
-        *self.host.lock().unwrap() = Some(host);
+#[derive(Clone, Default)]
+pub struct CompactionSettingsBinding {
+    source: Arc<Mutex<Option<BoundCompactionSettings>>>,
+}
+
+impl CompactionSettingsBinding {
+    pub fn set(&self, settings: Arc<Settings>, source: SourceId) {
+        *self.source.lock().unwrap() = Some(BoundCompactionSettings { settings, source });
     }
 
     pub fn clear(&self) {
-        *self.host.lock().unwrap() = None;
+        *self.source.lock().unwrap() = None;
     }
 
-    pub fn host(&self) -> Option<CompactionSettingsHost> {
-        self.host.lock().unwrap().clone()
+    pub fn get(&self) -> Option<(Arc<Settings>, SourceId)> {
+        self.source
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|bound| (bound.settings.clone(), bound.source.clone()))
     }
 }
 
-impl std::fmt::Debug for CompactionSettingsCell {
+impl std::fmt::Debug for CompactionSettingsBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CompactionSettingsCell")
+        f.write_str("CompactionSettingsBinding")
     }
 }
 
 pub async fn overlay_window(
-    host: &CompactionSettingsHost,
+    settings: &Settings,
+    source: &SourceId,
     request: &ModelRequest,
     context_window: u64,
     cancel: CancellationToken,
@@ -66,15 +67,24 @@ pub async fn overlay_window(
     {
         return None;
     }
-    let document = match crate::port_faces::read(
-        cancel,
-        || CompactionSettingsError::Cancelled,
-        |read| (host.0)(read),
-    )
-    .await
+    let document = match settings
+        .read(
+            ReadSettings {
+                source: source.clone(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
     {
-        Ok(document) => document,
-        Err(CompactionSettingsError::Cancelled) => return None,
+        Ok(value) => match serde_json::from_value::<CompactionSettings>(value) {
+            Ok(document) => document,
+            Err(error) => {
+                tracing::warn!(%error, "compaction settings decode failed; preparing without the overlay");
+                return None;
+            }
+        },
+        Err(SettingsFaceError::Cancelled) => return None,
         Err(error) => {
             tracing::warn!(%error, "compaction settings read failed; preparing without the overlay");
             return None;
@@ -103,15 +113,15 @@ pub fn inject_window(request: &ModelRequest, tokens: u64) -> ModelRequest {
 
 pub struct CompactionContextModel {
     inner: Arc<dyn ResolveContextModel>,
-    cell: CompactionSettingsCell,
+    binding: CompactionSettingsBinding,
 }
 
 impl CompactionContextModel {
     pub fn new(
         inner: Arc<dyn ResolveContextModel>,
-        cell: CompactionSettingsCell,
+        binding: CompactionSettingsBinding,
     ) -> CompactionContextModel {
-        CompactionContextModel { inner, cell }
+        CompactionContextModel { inner, binding }
     }
 }
 
@@ -122,14 +132,15 @@ impl ResolveContextModel for CompactionContextModel {
         cancel: CancellationToken,
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
         Box::pin(async move {
-            let host = self.cell.host();
+            let binding = self.binding.get();
             let context_window = request
                 .capability_snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.capabilities.context_window);
-            if let (Some(host), Some(context_window)) = (host, context_window)
+            if let (Some((settings, source)), Some(context_window)) = (binding, context_window)
                 && let Some((tokens, raised_from)) =
-                    overlay_window(&host, &request, context_window, cancel.clone()).await
+                    overlay_window(&settings, &source, &request, context_window, cancel.clone())
+                        .await
             {
                 if let Some(configured) = raised_from {
                     tracing::warn!(

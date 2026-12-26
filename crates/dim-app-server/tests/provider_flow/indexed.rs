@@ -1,7 +1,7 @@
 use super::*;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
-    compaction_settings::{CompactionContextModel, CompactionSettingsCell},
+    compaction_settings::{CompactionContextModel, CompactionSettingsBinding},
     context_model::ProductContextModel,
     defaults,
     history::HistoryRenderer,
@@ -2412,7 +2412,7 @@ async fn drift_turn_host(
             routes.clone(),
             CatalogAdoption::default(),
         )),
-        CompactionSettingsCell::default(),
+        CompactionSettingsBinding::default(),
     ));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder

@@ -18,6 +18,49 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey
 use rutis::{Ctx, Plugin};
 use rutis_loader::resolve::Build;
 use serde_json::{Value, json};
+
+async fn read_mcp<D: serde::de::DeserializeOwned>(
+    settings: &Settings,
+    source: &str,
+    scope: SettingsScope,
+    cancel: &CancellationToken,
+) -> dim_app_server::settings::Result<dim_app_server::settings::SettingsSnapshot<D>> {
+    let snapshot = dim_app_server::settings::read_private(settings, source, scope, cancel).await?;
+    let document = serde_json::from_value(snapshot.document)
+        .map_err(|error| dim_app_server::settings::SettingsError::Document(error.to_string()))?;
+    Ok(dim_app_server::settings::SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
+}
+
+async fn replace_mcp<D: serde::Serialize + serde::de::DeserializeOwned>(
+    settings: &Settings,
+    source: &str,
+    scope: SettingsScope,
+    expected_revision: &str,
+    document: D,
+    cancel: &CancellationToken,
+) -> dim_app_server::settings::Result<dim_app_server::settings::SettingsSnapshot<D>> {
+    let value = serde_json::to_value(document)
+        .map_err(|error| dim_app_server::settings::SettingsError::Document(error.to_string()))?;
+    let snapshot = dim_app_server::settings::replace_private(
+        settings,
+        source,
+        scope,
+        expected_revision,
+        value,
+        cancel,
+    )
+    .await?;
+    let document = serde_json::from_value(snapshot.document)
+        .map_err(|error| dim_app_server::settings::SettingsError::Document(error.to_string()))?;
+    Ok(dim_app_server::settings::SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
+}
+
 use std::{
     fs,
     path::PathBuf,
@@ -358,8 +401,9 @@ async fn a_project_application_follows_a_records_only_change() {
     let application = settled_at(&fixture, SettingsScope::Project(1), &token).await;
     assert_eq!(application.applied_revision, Some(token.clone()));
 
-    let snapshot = dim_app_server::settings::read_typed::<McpSecrets>(
+    let snapshot = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -374,8 +418,9 @@ async fn a_project_application_follows_a_records_only_change() {
         .expect("the workspace's record is stored");
     record.generation = "two".into();
     record.args = Some(vec!["--second".into()]);
-    dim_app_server::settings::replace_typed(
+    replace_mcp(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &revision,
         records,
@@ -843,7 +888,7 @@ async fn directory_preserves_scope_and_cas_through_plugin_management() {
     fs::write(fixture.home.join("project/.mcp.json"), b"{").unwrap();
     assert!(matches!(
         mcp.catalog(Some(1), &cancel).await,
-        Err(McpError::Settings(SettingsError::DocumentShape { .. }))
+        Err(McpError::Settings(SettingsError::Document(ref message))) if !message.is_empty()
     ));
     assert!(mcp.catalog(None, &cancel).await.is_ok());
     fixture.close().await;
@@ -1117,8 +1162,9 @@ async fn admitted_writes_survive_dropped_waiters_and_stop_with_the_plugin() {
     ));
     lease.abort();
     assert!(matches!(
-        dim_app_server::settings::read_typed::<McpSettings>(
+        read_mcp::<McpSettings>(
             &fixture.settings,
+            McpSettings::NAMESPACE,
             SettingsScope::User,
             &cancel
         )
@@ -1148,8 +1194,9 @@ async fn scope_move_needs_readable_records_and_remove_cleans_the_overlay() {
         )
         .await;
     assert!(result.is_err(), "{result:?}");
-    let project = dim_app_server::settings::read_typed::<McpSettings>(
+    let project = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::Project(1),
         &cancel,
     )
@@ -1157,8 +1204,9 @@ async fn scope_move_needs_readable_records_and_remove_cleans_the_overlay() {
     .unwrap()
     .document;
     assert!(!project.contains("user-only"));
-    let user = dim_app_server::settings::read_typed::<McpSettings>(
+    let user = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -1170,8 +1218,9 @@ async fn scope_move_needs_readable_records_and_remove_cleans_the_overlay() {
     fs::remove_dir(&secrets_path).unwrap();
     let catalog = fixture.mcp.catalog(Some(1), &cancel).await.unwrap();
     assert_eq!(catalog.servers["user-only"].source, McpSource::User);
-    let document_revision = dim_app_server::settings::read_typed::<McpSettings>(
+    let document_revision = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::Project(1),
         &cancel,
     )
@@ -1206,8 +1255,9 @@ async fn scope_move_needs_readable_records_and_remove_cleans_the_overlay() {
         .unwrap();
     let catalog = fixture.mcp.catalog(Some(1), &cancel).await.unwrap();
     assert_eq!(catalog.servers["user-only"].source, McpSource::Project(1));
-    let project = dim_app_server::settings::read_typed::<McpSettings>(
+    let project = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::Project(1),
         &cancel,
     )
@@ -1224,8 +1274,9 @@ async fn scope_move_needs_readable_records_and_remove_cleans_the_overlay() {
     assert!(skeleton.get("auth").is_none());
     assert!(skeleton.get("future").is_none());
 
-    let secrets = dim_app_server::settings::read_typed::<McpSecrets>(
+    let secrets = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -1255,8 +1306,9 @@ async fn scope_move_needs_readable_records_and_remove_cleans_the_overlay() {
         )
         .await
         .unwrap();
-    let secrets = dim_app_server::settings::read_typed::<McpSecrets>(
+    let secrets = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -1321,8 +1373,9 @@ async fn scope_move_back_to_user_keeps_the_merged_entry_and_its_enablement() {
         .await
         .unwrap();
 
-    let user = dim_app_server::settings::read_typed::<McpSettings>(
+    let user = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -1347,8 +1400,9 @@ async fn scope_move_back_to_user_keeps_the_merged_entry_and_its_enablement() {
         user.entries()["user-only"].enabled(),
         "the user entry keeps the destination's effective enablement"
     );
-    let project = dim_app_server::settings::read_typed::<McpSettings>(
+    let project = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::Project(1),
         &cancel,
     )
@@ -1356,8 +1410,9 @@ async fn scope_move_back_to_user_keeps_the_merged_entry_and_its_enablement() {
     .unwrap()
     .document;
     assert!(!project.contains("user-only"));
-    let secrets = dim_app_server::settings::read_typed::<McpSecrets>(
+    let secrets = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -1365,8 +1420,9 @@ async fn scope_move_back_to_user_keeps_the_merged_entry_and_its_enablement() {
     .unwrap()
     .document;
     assert!(secrets.entries.is_empty(), "the overlay is deleted");
-    let enablement = dim_app_server::settings::read_typed::<McpProjectEnablement>(
+    let enablement = read_mcp::<McpProjectEnablement>(
         &fixture.settings,
+        McpProjectEnablement::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -1396,8 +1452,9 @@ async fn an_overlay_timeout_is_not_the_limit_a_move_to_user_carries() {
             .await
             .unwrap();
 
-        let project = dim_app_server::settings::read_typed::<McpSettings>(
+        let project = read_mcp::<McpSettings>(
             &fixture.settings,
+            McpSettings::NAMESPACE,
             SettingsScope::Project(1),
             &cancel,
         )
@@ -1411,8 +1468,9 @@ async fn an_overlay_timeout_is_not_the_limit_a_move_to_user_carries() {
             panic!("the moved entry is remote");
         };
         *timeout = declared;
-        dim_app_server::settings::replace_typed(
+        replace_mcp(
             &fixture.settings,
+            McpSettings::NAMESPACE,
             SettingsScope::Project(1),
             &project.revision,
             project_document,
@@ -1421,8 +1479,9 @@ async fn an_overlay_timeout_is_not_the_limit_a_move_to_user_carries() {
         .await
         .unwrap();
 
-        let overlay = dim_app_server::settings::read_typed::<McpSecrets>(
+        let overlay = read_mcp::<McpSecrets>(
             &fixture.settings,
+            McpSecrets::NAMESPACE,
             SettingsScope::User,
             &cancel,
         )
@@ -1436,8 +1495,9 @@ async fn an_overlay_timeout_is_not_the_limit_a_move_to_user_carries() {
             .next()
             .expect("the move withheld a record");
         record.extra.insert("timeout".into(), json!(5_000));
-        dim_app_server::settings::replace_typed(
+        replace_mcp(
             &fixture.settings,
+            McpSecrets::NAMESPACE,
             SettingsScope::User,
             &overlay.revision,
             overlay_document,
@@ -1459,8 +1519,9 @@ async fn an_overlay_timeout_is_not_the_limit_a_move_to_user_carries() {
             )
             .await
             .unwrap();
-        let user = dim_app_server::settings::read_typed::<McpSettings>(
+        let user = read_mcp::<McpSettings>(
             &fixture.settings,
+            McpSettings::NAMESPACE,
             SettingsScope::User,
             &cancel,
         )
@@ -1565,8 +1626,9 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
         .unwrap()
         .project_revision
         .unwrap();
-    let snapshot = dim_app_server::settings::read_typed::<McpSettings>(
+    let snapshot = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::Project(1),
         &cancel,
     )
@@ -1577,8 +1639,9 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
         panic!("the moved entry is remote");
     };
     extra.insert("note".into(), json!(1));
-    dim_app_server::settings::replace_typed(
+    replace_mcp(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::Project(1),
         &snapshot.revision,
         document,
@@ -1609,8 +1672,9 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
     ));
     let catalog = fixture.mcp.catalog(Some(1), &cancel).await.unwrap();
     assert_eq!(catalog.servers["user-only"].source, McpSource::Project(1));
-    let secrets = dim_app_server::settings::read_typed::<McpSecrets>(
+    let secrets = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -1652,8 +1716,9 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
             .is_err(),
         "the removal waits for the project document"
     );
-    let secrets = dim_app_server::settings::read_typed::<McpSecrets>(
+    let secrets = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -1669,8 +1734,9 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
     );
     lease.abort();
     pending.await.unwrap();
-    let secrets = dim_app_server::settings::read_typed::<McpSecrets>(
+    let secrets = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -1689,8 +1755,9 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
 async fn an_into_project_partial_is_finished_after_a_restart() {
     let fixture = Fixture::new().await;
     let cancel = CancellationToken::new();
-    let snapshot = dim_app_server::settings::read_typed::<McpSettings>(
+    let snapshot = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::Project(1),
         &cancel,
     )
@@ -1701,8 +1768,9 @@ async fn an_into_project_partial_is_finished_after_a_restart() {
         "user-only",
         serde_json::from_value(json!({"type":"http","url":"https://example.test"})).unwrap(),
     );
-    dim_app_server::settings::replace_typed(
+    replace_mcp(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::Project(1),
         &snapshot.revision,
         project,
@@ -1745,8 +1813,9 @@ async fn an_into_project_partial_is_finished_after_a_restart() {
         )
         .await
         .unwrap();
-    let secrets = dim_app_server::settings::read_typed::<McpSecrets>(
+    let secrets = read_mcp::<McpSecrets>(
         &restarted.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -2091,8 +2160,9 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
     );
     assert_eq!(fs::read(&project_path).unwrap(), project_bytes);
     assert_eq!(
-        dim_app_server::settings::read_typed::<McpSettings>(
+        read_mcp::<McpSettings>(
             &fixture.settings,
+            McpSettings::NAMESPACE,
             SettingsScope::User,
             &cancel
         )
@@ -2210,8 +2280,9 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
             .any(|entry| entry.id == "project-broken")
     );
     assert!(!catalog.servers.contains_key("project-broken"));
-    let stored = dim_app_server::settings::read_typed::<McpSecrets>(
+    let stored = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -2236,8 +2307,9 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
         )
         .await
         .unwrap();
-    let stored = dim_app_server::settings::read_typed::<McpSecrets>(
+    let stored = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -2289,8 +2361,9 @@ async fn a_write_keeps_the_documents_id_order() {
         "extension": {"preserve": 17}
     });
     fs::write(&path, serde_json::to_vec_pretty(&source).unwrap()).unwrap();
-    let snapshot = dim_app_server::settings::read_typed::<McpSettings>(
+    let snapshot = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -2317,8 +2390,9 @@ async fn a_write_keeps_the_documents_id_order() {
     assert!(position(&after, "alpha") < position(&after, "middle"));
     assert!(after.contains("m-edited"), "{after}");
 
-    let snapshot = dim_app_server::settings::read_typed::<McpSettings>(
+    let snapshot = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -2340,8 +2414,9 @@ async fn a_write_keeps_the_documents_id_order() {
     assert!(position(&after, "middle") < position(&after, "new"));
     assert!(position(&after, "new") < after.find("  \"extension\"").unwrap());
 
-    let snapshot = dim_app_server::settings::read_typed::<McpSettings>(
+    let snapshot = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -2447,8 +2522,9 @@ async fn a_moved_entry_keeps_a_reference_name_in_the_project_file() {
     );
     assert!(project["mcpServers"]["reference"].get("headers").is_none());
 
-    let secrets = dim_app_server::settings::read_typed::<McpSecrets>(
+    let secrets = read_mcp::<McpSecrets>(
         &fixture.settings,
+        McpSecrets::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -3043,8 +3119,9 @@ async fn unread_entry_members_are_kept_and_a_reserved_generation_is_broken() {
         "the reserved member breaks only its own entry"
     );
 
-    let revision = dim_app_server::settings::read_typed::<McpSettings>(
+    let revision = read_mcp::<McpSettings>(
         &fixture.settings,
+        McpSettings::NAMESPACE,
         SettingsScope::User,
         &cancel,
     )
@@ -3215,6 +3292,96 @@ async fn mcp_service_face_pins_wire_error_codes_and_structured_data() {
         .invoke("plugins", BridgeValue::List(vec![json!({}).into()]))
         .unwrap_err();
     assert!(extra.to_string().contains("0 arguments"), "{extra}");
+
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn private_mcp_documents_stay_hidden_from_the_settings_data_face() {
+    use dim_app_server::settings::{DeclaredSources, ReadUser, SettingsFaceError};
+
+    let fixture = Fixture::new().await;
+    let cancel = CancellationToken::new();
+    let project_file = fixture.home.join("project/.mcp.json");
+    fs::write(
+        &project_file,
+        json!({"mcpServers":{"shared":{"command":"project-server"}}}).to_string(),
+    )
+    .unwrap();
+    let workspace = fs::canonicalize(fixture.home.join("project")).unwrap();
+    fs::write(
+        fixture.home.join("mcp-secrets.json"),
+        json!({
+            "entries": {
+                (workspace.to_str().unwrap()): {
+                    "shared": {"$generation": "one", "env": {"API_KEY": "top-secret"}}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let declared: Vec<String> = fixture
+        .settings
+        .declared_sources(DeclaredSources { instance: None })
+        .into_iter()
+        .map(|entry| entry.id.source)
+        .collect();
+    for hidden in ["mcp-secrets", "mcp", "mcp-projects", "mcp-plugins"] {
+        assert!(
+            !declared.iter().any(|name| name == hidden),
+            "{hidden} must stay out of declared_sources: {declared:?}"
+        );
+    }
+
+    assert!(matches!(
+        fixture
+            .settings
+            .read_user(
+                ReadUser {
+                    source: "mcp-secrets".into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
+            .await,
+        Err(SettingsFaceError::UnknownSource)
+    ));
+    assert!(matches!(
+        fixture
+            .settings
+            .agent_read(
+                ReadUser {
+                    source: "mcp-secrets".into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
+            .await,
+        Err(SettingsFaceError::UnknownSource)
+    ));
+
+    let private = dim_app_server::settings::read_private(
+        &fixture.settings,
+        "mcp-secrets",
+        SettingsScope::User,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        private.document["entries"][workspace.to_str().unwrap()]["shared"]["env"]["API_KEY"],
+        "top-secret"
+    );
+
+    set_project(&fixture.mcp, 1, true, &cancel).await.unwrap();
+    let view = fixture
+        .mcp
+        .server(Some(1), "shared".into(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(view.source(), Some(McpSource::Project(1)));
 
     fixture.close().await;
 }

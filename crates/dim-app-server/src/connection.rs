@@ -4605,7 +4605,9 @@ impl RpcService {
                 if self.stopping.is_cancelled() {
                     return Err(RpcError::reloading());
                 }
-                if connection.hub.is_draining() && self.management.is_mutating(&method) {
+                if connection.hub.is_draining()
+                    && dim_agent_capabilities::methods::is_mutating(&self.management, &method)
+                {
                     return Err(daemon_draining_error());
                 }
                 let rpc = self.clone();

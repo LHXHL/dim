@@ -132,7 +132,7 @@ pub struct ServerConfig {
     pub session_execution: bool,
     pub tool_modes: Vec<dim_agent_types::ToolMode>,
     pub model_catalog: Option<Arc<dim_agent_aimux::AimuxModels>>,
-    pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
+    pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsBinding,
     pub provider_routes: provider::ProviderRouteCell,
     pub provider_adoption: provider::CatalogAdoption,
     pub user_agent: Option<String>,
@@ -2165,7 +2165,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     use dim_agent_runtime::{SESSION_GROUP, names::register};
-    register::<ProcessActivity>(catalog, None);
     register::<storage::SqliteStorage>(catalog, None);
     catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
@@ -2184,7 +2183,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         ui_extensions::UiExtensions,
     >());
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
-    register::<settings::Settings>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
     register::<grok_oauth::GrokOAuthService>(catalog, None);
@@ -2195,10 +2193,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared("mcpService");
     register::<hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
-    register::<methods::ManagementMethods>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<
-        methods::ManagementMethods,
-    >());
     register::<environment::ExecutionEnvironments>(catalog, None);
     register::<external_agents::ExternalTurnRegistry>(catalog, None);
     register::<external_agents::ExternalTurnSink>(catalog, None);
