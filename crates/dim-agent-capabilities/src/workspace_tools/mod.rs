@@ -297,8 +297,9 @@ impl WorkspaceTools {
             }
         };
         let result = tokio::select! {
-            result = work => result,
+            biased;
             _ = link => unreachable!("the link never completes"),
+            result = work => result,
         };
         let mut result = match result {
             Err(HostError::Cancelled(_)) if self.lifecycle.is_cancelled() => {

@@ -2299,6 +2299,8 @@ async fn hand_off(
             return Ok((offload_failed(&error.to_string()), None));
         }
     };
+    #[cfg(feature = "testing")]
+    super::background::testing::pause_retain(request.command).await;
     if cancel.is_cancelled() {
         stop_and_settle(platform, host_task_id).await;
         return Ok((cancelled_result(), None));
@@ -2805,6 +2807,8 @@ async fn hand_off_remote(
             ));
         }
     };
+    #[cfg(feature = "testing")]
+    super::background::testing::pause_retain(request.command).await;
     if cancel.is_cancelled() {
         return Ok((
             cancel_after_retention(remote, target, host_task_id, on_demand).await,

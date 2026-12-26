@@ -14884,11 +14884,13 @@ async fn saved_switch_overlapping_refresh_succeeds_and_unsaved_switch_keeps_erro
 mod background_disconnect {
     use super::*;
     use dim_agent_capabilities::environment::{RemoteHostInfo, RemoteShellStatus};
+    use dim_agent_capabilities::host::{ToolExecutionContext, cancelled_on};
     use dim_agent_capabilities::host_platform::{
         ExecShellRuntime, Os, OutputEncoding, OutputPathReply, ShellEdition, ShellSource,
         SpawnReply, SpawnRequest, TaskFailure, WaitReply, WaitRequest, WaitStatus,
     };
-    use dim_agent_capabilities::workspace_tools::background::testing::hold_start;
+    use dim_agent_capabilities::tool_registry::{RunCall, ToolRegistry};
+    use dim_agent_capabilities::workspace_tools::background::testing::{hold_retain, hold_start};
     use dim_agent_capabilities::workspace_tools::background::{BackgroundExec, WAKE_TASK_TAG};
     use rutis::host::CtxHost;
     use rutis_bridge::session::{
@@ -14966,6 +14968,7 @@ mod background_disconnect {
         wait_started: Arc<Notify>,
         wait_release: Arc<Notify>,
         wait_calls: Arc<Mutex<HashMap<String, usize>>>,
+        kills: Arc<Mutex<Vec<String>>>,
     }
 
     impl HostDispatch for DisconnectPlatform {
@@ -15209,6 +15212,7 @@ mod background_disconnect {
                         .unwrap()
                         .to_owned();
                     let command = self.tasks.lock().unwrap()[&task_id].0.clone();
+                    self.kills.lock().unwrap().push(command.clone());
                     if matches!(
                         command.as_str(),
                         "stop-unload-probe-pending"
@@ -15286,6 +15290,7 @@ mod background_disconnect {
         retain_release: Arc<Notify>,
         wait_started: Arc<Notify>,
         wait_release: Arc<Notify>,
+        kills: Arc<Mutex<Vec<String>>>,
     }
 
     impl rutis::host::DynPlugin for AbsentRemotePlugin {
@@ -15305,6 +15310,7 @@ mod background_disconnect {
             let retain_release = self.retain_release.clone();
             let wait_started = self.wait_started.clone();
             let wait_release = self.wait_release.clone();
+            let kills = self.kills.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
                     host_key(&format!("fsHost@{target}")),
@@ -15322,6 +15328,7 @@ mod background_disconnect {
                         wait_started,
                         wait_release,
                         wait_calls: Arc::new(Mutex::new(HashMap::new())),
+                        kills: kills.clone(),
                     }),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -15345,6 +15352,7 @@ mod background_disconnect {
         wait_started: Arc<Notify>,
         wait_release: Arc<Notify>,
         home: String,
+        kills: Arc<Mutex<Vec<String>>>,
     }
 
     async fn mount_absent(
@@ -15358,6 +15366,7 @@ mod background_disconnect {
         let retain_release = Arc::new(Notify::new());
         let wait_started = Arc::new(Notify::new());
         let wait_release = Arc::new(Notify::new());
+        let kills = Arc::new(Mutex::new(Vec::new()));
         let view = server.root().plugin(AbsentRemotePlugin {
             plugin_name: format!("absent-remote-{target}"),
             target,
@@ -15368,6 +15377,7 @@ mod background_disconnect {
             retain_release: retain_release.clone(),
             wait_started: wait_started.clone(),
             wait_release: wait_release.clone(),
+            kills: kills.clone(),
         });
         wait_fiber_active(&view).await;
         let envs = server
@@ -15388,6 +15398,7 @@ mod background_disconnect {
             wait_started,
             wait_release,
             home: remote_home,
+            kills,
         }
     }
 
@@ -16551,6 +16562,209 @@ mod background_disconnect {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn handoff_successful_retention_then_interrupted_lost_kill_no_terminal() {
         handoff_case("retain-success-cancel-missing", true, true).await;
+    }
+
+    const RETAIN_RACE_ROUNDS: usize = 64;
+
+    struct StopGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl StopGuard {
+        fn new(path: PathBuf) -> Self {
+            Self { path, armed: true }
+        }
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let Ok(text) = std::fs::read_to_string(&self.path) else {
+                return;
+            };
+            let Ok(pid) = text.trim().parse::<u32>() else {
+                return;
+            };
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+    async fn stopped_pid(path: &Path) -> u32 {
+        tokio::time::timeout(WAIT_TIMEOUT, async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    return pid;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the command writes its pid")
+    }
+    fn process_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    async fn retained_handoff_stop_race(env: &str, remote: bool) {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![]);
+        let server = launch_server(&home, model, false).await;
+        let mounted = if remote {
+            Some(mount_absent(&server, "worker-a", &home.worker_a().to_string_lossy()).await)
+        } else {
+            None
+        };
+        let mut client = Client::connect(&server).await;
+        let envs: &[&str] = if remote {
+            &["local", "worker-a"]
+        } else {
+            &["local"]
+        };
+        let sid = create_session(&mut client, &home, envs).await;
+        attach(&mut client, &sid).await;
+        let session = live_session(&server, &sid);
+        let line = session.line("main").unwrap();
+        let registry = session.session_service::<ToolRegistry>().unwrap();
+        let declarations = registry.declarations();
+        let adoption = registry
+            .adopt(server.root(), declarations.tools, declarations.sources)
+            .unwrap()
+            .adoption;
+        let background = line.service::<BackgroundExec>().unwrap();
+        let prefix = format!("dim-retain-race-{}", uuid::Uuid::new_v4());
+        for round in 0..RETAIN_RACE_ROUNDS {
+            let pid_path = home
+                .local_dir()
+                .join(format!("dim-stop-{prefix}-{round}.pid"));
+            let command = if remote {
+                format!("sleep 60 # {prefix}-{round}")
+            } else {
+                format!(
+                    "echo $$ > {}; exec sleep 60 # {prefix}-{round}",
+                    pid_path.display()
+                )
+            };
+            let mut guard = StopGuard::new(pid_path.clone());
+            let mut hold = hold_retain(&prefix);
+            let stop = CancellationToken::new();
+            let call = ToolCall {
+                id: format!("race-call-{round}"),
+                name: "exec".into(),
+                input: json!({
+                    "command": command,
+                    "runInBackground": true,
+                    "env": env,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            };
+            let context = ToolExecutionContext {
+                turn_id: format!("race-turn-{round}"),
+                request_id: format!("race-request-{round}"),
+                branch_id: line.id().to_owned(),
+                env_cwd: None,
+            };
+            let task = tokio::spawn({
+                let registry = registry.clone();
+                let adoption = adoption.clone();
+                let cancelled = cancelled_on(&stop);
+                async move {
+                    registry
+                        .run(
+                            RunCall {
+                                adoption,
+                                call,
+                                caller: context,
+                            },
+                            cancelled,
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(WAIT_TIMEOUT, hold.arrived())
+                .await
+                .expect("the retention result is reached");
+            let pid = if remote {
+                None
+            } else {
+                Some(stopped_pid(&pid_path).await)
+            };
+            stop.cancel();
+            drop(hold);
+            let result = tokio::time::timeout(WAIT_TIMEOUT, task)
+                .await
+                .expect("the handoff settles")
+                .expect("the tool call does not panic")
+                .expect("the tool call answers");
+            if result.is_error != Some(true) || result_text(&result) != "Tool execution cancelled."
+            {
+                if let Some(task_id) = result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|fields| fields.get("taskId"))
+                    .and_then(Value::as_str)
+                {
+                    let _ = background.stop(task_id.to_owned()).await;
+                }
+                panic!("round {round}: the dispatched stop was missed: {result:?}");
+            }
+            if let Some(pid) = pid {
+                assert!(
+                    !process_alive(pid),
+                    "round {round}: the stopped command is still running (pid {pid})"
+                );
+                guard.disarm();
+                let _ = std::fs::remove_file(&pid_path);
+            }
+            if let Some(mounted) = &mounted {
+                let kills = mounted.kills.lock().unwrap();
+                assert!(
+                    kills
+                        .iter()
+                        .any(|killed| killed.contains(&format!("{prefix}-{round}"))),
+                    "round {round}: the remote stop was not sent: {kills:?}"
+                );
+            }
+        }
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert!(
+            !events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ExecStarted(_) | EventKind::ExecEnded(_)
+            )),
+            "a stopped handoff wrote an exec terminal"
+        );
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dispatched_stop_during_local_retention_is_never_missed() {
+        retained_handoff_stop_race("local", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_dispatched_stop_during_remote_retention_is_never_missed() {
+        retained_handoff_stop_race("worker-a", true).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
