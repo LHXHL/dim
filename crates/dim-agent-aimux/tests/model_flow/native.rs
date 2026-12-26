@@ -6958,3 +6958,140 @@ async fn google_ultra_turn_uses_the_plan_route_and_bearer() {
     assert!(!sent.headers.contains_key("x-goog-api-key"));
     assert_eq!(sent.body_json::<Value>().unwrap()["store"], false);
 }
+
+fn native_texts(value: &Value) -> Vec<String> {
+    match value {
+        Value::String(text) => vec![text.clone()],
+        Value::Array(items) => items.iter().flat_map(native_texts).collect(),
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                return vec![text.to_owned()];
+            }
+            map.get("content")
+                .or_else(|| map.get("parts"))
+                .map(native_texts)
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn consecutive_users(container: &Value, merged: bool) -> Vec<String> {
+    let items = container.as_array().expect("a message list");
+    if merged {
+        assert_eq!(items.len(), 1, "{container}");
+        assert_eq!(items[0]["role"], "user", "{container}");
+        native_texts(&items[0])
+    } else {
+        assert_eq!(items.len(), 2, "{container}");
+        assert!(
+            items.iter().all(|item| item["role"] == "user"),
+            "{container}"
+        );
+        items.iter().flat_map(native_texts).collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_consecutive_user_messages_keep_their_place_in_every_native_protocol() {
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(AimuxPlugin::default()).await.unwrap();
+    let host = root.get::<ModelHost>().unwrap();
+    let messages = || {
+        vec![
+            Message::text(Role::User, "first replacement target"),
+            Message::text(Role::User, "edited second message"),
+        ]
+    };
+    let expected = vec![
+        "first replacement target".to_owned(),
+        "edited second message".to_owned(),
+    ];
+    for (kind, protocol) in [
+        ("openai-chat", ModelProtocol::OpenaiChat),
+        ("openai-chat", ModelProtocol::OpenaiCompatible),
+        ("openai-chat", ModelProtocol::Xai),
+        ("openai-responses", ModelProtocol::OpenaiResponses),
+        ("openai-responses", ModelProtocol::XaiResponses),
+        ("anthropic", ModelProtocol::Anthropic),
+        ("gemini", ModelProtocol::Gemini),
+    ] {
+        let server = NativeServer::start(kind).await;
+        let connection = ModelConnection::Http(HttpModelConnection {
+            protocol,
+            base_url: server.url.clone(),
+            network: Default::default(),
+            headers: Default::default(),
+            bearer: None,
+            api_key: None,
+            preset: None,
+        });
+        let request = ModelRequest::new("local", server.model_id(), messages());
+        let mut stream = host
+            .0
+            .invoke(Arc::new(request), connection, CancellationToken::new())
+            .await
+            .unwrap();
+        while stream.next().await.is_some() {}
+        let captured = server.endpoint.requests.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1, "{protocol:?}");
+        let body = &captured[0].2;
+        let (container, merged) = match protocol {
+            ModelProtocol::Anthropic => (&body["messages"], true),
+            ModelProtocol::OpenaiResponses | ModelProtocol::XaiResponses => (&body["input"], false),
+            ModelProtocol::Gemini => (&body["contents"], false),
+            _ => (&body["messages"], false),
+        };
+        assert_eq!(
+            consecutive_users(container, merged),
+            expected,
+            "{protocol:?}: {body}"
+        );
+        server.close().await;
+    }
+
+    let server = wiremock::MockServer::start().await;
+    let response = [
+        bedrock_frame("messageStart", json!({"role":"assistant"})),
+        bedrock_frame(
+            "contentBlockDelta",
+            json!({"contentBlockIndex":0,"delta":{"text":"answer"}}),
+        ),
+        bedrock_frame("contentBlockStop", json!({"contentBlockIndex":0})),
+        bedrock_frame("messageStop", json!({"stopReason":"end_turn"})),
+        bedrock_frame(
+            "metadata",
+            json!({"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}),
+        ),
+    ]
+    .concat();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(response),
+        )
+        .mount(&server)
+        .await;
+    let connection = ModelConnection::Bedrock(BedrockModelConnection {
+        base_url: server.uri(),
+        network: Default::default(),
+        headers: Default::default(),
+        auth: BedrockAuth::Bearer("bedrock-test".into()),
+    });
+    let request = ModelRequest::new("bedrock", "test-model", messages());
+    let mut stream = host
+        .0
+        .invoke(Arc::new(request), connection, CancellationToken::new())
+        .await
+        .unwrap();
+    while stream.next().await.is_some() {}
+    let sent = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+    assert_eq!(
+        consecutive_users(&body["messages"], true),
+        expected,
+        "bedrock: {body}"
+    );
+    root.shutdown().await.unwrap();
+}

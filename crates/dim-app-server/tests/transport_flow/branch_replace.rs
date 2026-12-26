@@ -1,10 +1,30 @@
+use super::collaboration::GateTools;
 use super::deletion::Store;
 use super::*;
+use dim_agent_capabilities::host::{
+    HostError, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream,
+};
 use dim_agent_runtime::testing::branch_events;
-use dim_agent_types::{AgentEvent, EventKind, MessageContent, MessagePart, ModelRequest};
+use dim_agent_types::{AgentEvent, EventKind, MessageContent, MessagePart, ModelRequest, Role};
 
 const THREAD_REF_FEATURE: &str = "session.submit.threadRef";
 const REPLACE_FEATURE: &str = dim_app_server::protocol::BRANCH_REPLACE_FEATURE;
+
+async fn created_session(
+    server: &RunningServer,
+    agent: &dim_agent_runtime::Agent,
+    version: u32,
+    tools: Value,
+) -> (Client, String, dim_agent_runtime::Session) {
+    let mut client = Client::new_version(server, false, version).await;
+    let mut options = create_with_branch();
+    options["tools"] = tools;
+    let created = client.rpc("session.create", options).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    (client, id, session)
+}
 
 fn create_with_branch() -> Value {
     json!({
@@ -69,17 +89,7 @@ fn sent_text(request: &ModelRequest) -> String {
     request
         .messages
         .iter()
-        .map(|message| match &message.content {
-            MessageContent::Text(text) => text.clone(),
-            MessageContent::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| match part {
-                    MessagePart::Text { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        })
+        .map(|message| message_text(message))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -3433,6 +3443,780 @@ async fn a_same_key_call_that_wins_the_second_attempt_is_reused() {
         .idle(winner["result"]["defaultBranchId"].as_str().unwrap())
         .await
         .unwrap();
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+fn tool_call_chunks(message_id: &str, calls: Vec<ToolCall>) -> Vec<Result<ModelChunk, HostError>> {
+    let mut chunks = vec![Ok(ModelChunk::MessageStart {
+        message_id: message_id.into(),
+    })];
+    for call in calls {
+        chunks.push(Ok(ModelChunk::ToolStart {
+            id: call.id.clone(),
+            name: call.name.clone(),
+        }));
+        chunks.push(Ok(ModelChunk::ToolUse(call)));
+    }
+    chunks.push(Ok(ModelChunk::MessageStop {
+        message_id: message_id.into(),
+        reason: ModelStopReason::ToolUse,
+    }));
+    chunks
+}
+
+fn tool_input(value: Value) -> serde_json::Map<String, Value> {
+    value.as_object().cloned().expect("a tool input object")
+}
+
+struct ToolRoundsModel {
+    calls: Arc<AtomicUsize>,
+}
+impl ModelDriver for ToolRoundsModel {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let message_id = uuid::Uuid::new_v4().to_string();
+            let chunks = match index {
+                0 => tool_call_chunks(
+                    &message_id,
+                    vec![ToolCall {
+                        id: "echo-call".into(),
+                        name: "echo".into(),
+                        input: tool_input(json!({"text": "looked up"})),
+                    }],
+                ),
+                1 => tool_call_chunks(
+                    &message_id,
+                    [("hold-call", "hold"), ("hold-call-2", "hold")]
+                        .into_iter()
+                        .map(|(id, name)| ToolCall {
+                            id: id.into(),
+                            name: name.into(),
+                            input: tool_input(json!({})),
+                        })
+                        .collect(),
+                ),
+                _ => vec![
+                    Ok(ModelChunk::MessageStart {
+                        message_id: message_id.clone(),
+                    }),
+                    Ok(ModelChunk::Text("Later answer".into())),
+                    Ok(ModelChunk::TextEnd),
+                    Ok(ModelChunk::MessageStop {
+                        message_id,
+                        reason: ModelStopReason::EndTurn,
+                    }),
+                ],
+            };
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+struct StreamingModel {
+    calls: Arc<AtomicUsize>,
+    entered: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+impl ModelDriver for StreamingModel {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        Box::pin(async move {
+            let message_id = uuid::Uuid::new_v4().to_string();
+            if index > 0 {
+                let chunks = vec![
+                    Ok(ModelChunk::MessageStart {
+                        message_id: message_id.clone(),
+                    }),
+                    Ok(ModelChunk::Text("Later answer".into())),
+                    Ok(ModelChunk::TextEnd),
+                    Ok(ModelChunk::MessageStop {
+                        message_id,
+                        reason: ModelStopReason::EndTurn,
+                    }),
+                ];
+                return Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream);
+            }
+            let stream = futures_util::stream::unfold(
+                (0u8, entered, release, message_id),
+                |(step, entered, release, message_id)| async move {
+                    match step {
+                        0 => Some((
+                            Ok(ModelChunk::MessageStart {
+                                message_id: message_id.clone(),
+                            }),
+                            (1, entered, release, message_id),
+                        )),
+                        1 => Some((
+                            Ok(ModelChunk::Text("Partial answer".into())),
+                            (2, entered, release, message_id),
+                        )),
+                        2 => {
+                            entered.add_permits(1);
+                            release
+                                .acquire()
+                                .await
+                                .expect("the release stays open")
+                                .forget();
+                            Some((Ok(ModelChunk::TextEnd), (3, entered, release, message_id)))
+                        }
+                        3 => Some((
+                            Ok(ModelChunk::MessageStop {
+                                message_id: message_id.clone(),
+                                reason: ModelStopReason::EndTurn,
+                            }),
+                            (4, entered, release, message_id),
+                        )),
+                        _ => None,
+                    }
+                },
+            );
+            Ok(Box::pin(stream) as ModelStream)
+        })
+    }
+}
+
+fn message_text(message: &dim_agent_types::Message) -> String {
+    match &message.content {
+        MessageContent::Text(text) => text.clone(),
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+fn tool_use_ids(request: &ModelRequest) -> Vec<String> {
+    request
+        .messages
+        .iter()
+        .filter_map(|message| match &message.content {
+            MessageContent::Parts(parts) => Some(parts),
+            MessageContent::Text(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            MessagePart::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_result_ids(request: &ModelRequest) -> Vec<String> {
+    request
+        .messages
+        .iter()
+        .filter_map(|message| match &message.content {
+            MessageContent::Parts(parts) => Some(parts),
+            MessageContent::Text(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            MessagePart::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_names(request: &ModelRequest) -> Vec<String> {
+    request
+        .messages
+        .iter()
+        .filter_map(|message| match &message.content {
+            MessageContent::Parts(parts) => Some(parts),
+            MessageContent::Text(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            MessagePart::ToolUse { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn user_message_at(request: &ModelRequest, needle: &str) -> Option<usize> {
+    request
+        .messages
+        .iter()
+        .position(|message| message.role == Role::User && message_text(message).contains(needle))
+}
+
+fn first_user_followed_by(request: &ModelRequest, first: &str, second: &str) {
+    let first = user_message_at(request, first).expect("the kept user message reaches the model");
+    let second = user_message_at(request, second).expect("the edited message reaches the model");
+    assert_eq!(
+        second,
+        first + 1,
+        "the shortened history is the first user message directly followed by the edited one: {:?}",
+        request.messages
+    );
+}
+
+async fn model_start_before(session: &dim_agent_runtime::Session, branch: &str, below: u64) -> u64 {
+    branch_events(session, branch, ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.sequence < below)
+        .filter_map(|event| {
+            matches!(&event.kind, EventKind::ModelStart(_)).then_some(event.sequence)
+        })
+        .next_back()
+        .expect("the line made a model request before the message")
+}
+
+async fn submit_message(
+    client: &mut Client,
+    session: &str,
+    branch: &str,
+    text: &str,
+) -> (String, u64) {
+    submit_mode(client, session, branch, text, "queue").await
+}
+
+async fn submit_mode(
+    client: &mut Client,
+    session: &str,
+    branch: &str,
+    text: &str,
+    mode: &str,
+) -> (String, u64) {
+    let reply = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": branch, "text": text, "mode": mode}),
+        )
+        .await;
+    assert_ok(&reply);
+    event_of(&reply)
+}
+
+fn event_of(reply: &Value) -> (String, u64) {
+    (
+        reply["result"]["event"]["id"].as_str().unwrap().to_owned(),
+        reply["result"]["event"]["sequence"].as_u64().unwrap(),
+    )
+}
+
+async fn wait_input_consumed(session: &dim_agent_runtime::Session, branch: &str, input: &str) {
+    settled("the queued message is consumed", async {
+        loop {
+            let events = branch_events(session, branch, ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == input)
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_sent_while_a_tool_runs_is_replaced_before_the_output_that_called_it() {
+    let home = tempfile::tempdir().unwrap();
+    let tools = GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with(
+        Arc::new(tools.clone()),
+        ServerConfig {
+            target_home: Some(home.path().join("state")),
+            ..Default::default()
+        },
+        dim_agent_attachments::install,
+    )
+    .await;
+    let (mut client, id, session) =
+        created_session(&server, &agent, 4, json!(["branch", "wait", "hold"])).await;
+    let first = submit(&mut client, &id, "main", "tool:hold").await;
+    settled("the tool runs", tools.started()).await;
+    let (first_queued_id, _) =
+        submit_message(&mut client, &id, "main", "first queued follow-up").await;
+    let file = super::fork::put_attachment(&mut client, &id, "notes.txt", "uploaded notes").await;
+    let sent = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id, "branchId": "main",
+                "user": {"content": [
+                    json!({"type": "text", "text": "second queued follow-up"}), file
+                ]}
+            }),
+        )
+        .await;
+    assert_ok(&sent);
+    let (second_id, second) = event_of(&sent);
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+    wait_input_consumed(&session, "main", &first_queued_id).await;
+    wait_input_consumed(&session, "main", &second_id).await;
+    session.idle("main").await.unwrap();
+
+    let start = model_start_before(&session, "main", second).await;
+    assert!(
+        start > first,
+        "the tool call belongs to the first model output"
+    );
+    let reply = replace_at(&mut client, &id, "main", second, "edited follow-up").await;
+    assert_eq!(
+        reply["result"]["branch"]["branchPoint"],
+        start - 1,
+        "the new line starts right before the model output that made the tool call: {reply}"
+    );
+    let line = reply["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&line).await.unwrap();
+    let request = last_request(&session, &line).await;
+    let text = sent_text(request.as_ref());
+    assert!(text.contains("tool:hold"), "{text}");
+    assert!(text.contains("edited follow-up"), "{text}");
+    assert!(!text.contains("first queued follow-up"), "{text}");
+    assert!(!text.contains("second queued follow-up"), "{text}");
+    assert!(!text.contains("[file]"), "{text}");
+    assert!(
+        tool_use_ids(request.as_ref()).is_empty(),
+        "the discarded tool call never reaches the new line: {request:?}"
+    );
+    assert!(
+        tool_result_ids(request.as_ref()).is_empty(),
+        "the discarded tool result never reaches the new line: {request:?}"
+    );
+    first_user_followed_by(request.as_ref(), "tool:hold", "edited follow-up");
+
+    let after = events_of(&history(&mut client, &id, "main").await);
+    assert!(
+        carries(&after, "first queued follow-up") && carries(&after, "second queued follow-up"),
+        "the original line keeps both queued messages"
+    );
+    assert_eq!(directory(&mut client, &id).await["defaultBranchId"], line);
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId": id, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert!(carries(
+        &events_of(&history(&mut client, &id, "main").await),
+        "tool:hold"
+    ));
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_steered_messages_are_adopted_into_one_request_as_consecutive_users() {
+    let tools = GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with_agent(Arc::new(tools.clone()), ServerConfig::default()).await;
+    let (mut client, id, session) =
+        created_session(&server, &agent, 3, json!(["branch", "wait", "hold"])).await;
+    submit(&mut client, &id, "main", "tool:hold").await;
+    settled("the tool runs", tools.started()).await;
+    submit_mode(&mut client, &id, "main", "first steered message", "steer").await;
+    submit_mode(&mut client, &id, "main", "second steered message", "steer").await;
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+
+    let request = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ModelCall(data) => Some(data.request.clone()),
+            _ => None,
+        })
+        .find(|request| {
+            let text = sent_text(request.as_ref());
+            text.contains("first steered message") && text.contains("second steered message")
+        })
+        .expect("one request carries both steered messages");
+    first_user_followed_by(
+        request.as_ref(),
+        "first steered message",
+        "second steered message",
+    );
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_finished_round_stays_while_an_output_with_several_tools_is_left_out() {
+    let tools = GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let model = Arc::new(ToolRoundsModel {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let (server, agent) =
+        launch_with_model(Arc::new(tools.clone()), model, ServerConfig::default()).await;
+    let (mut client, id, session) = created_session(
+        &server,
+        &agent,
+        3,
+        json!(["branch", "wait", "hold", "echo"]),
+    )
+    .await;
+    let first = submit(&mut client, &id, "main", "first question").await;
+    settled("both held tools run", tools.started_many(2)).await;
+    let reported = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ToolResult(_)))
+        .count();
+    assert_eq!(
+        reported, 1,
+        "the message is sent while both held tools run and only the finished round has reported"
+    );
+    let (second_id, second) = submit_message(&mut client, &id, "main", "queued follow-up").await;
+    tools.add_permits(2);
+    session.idle("main").await.unwrap();
+    wait_input_consumed(&session, "main", &second_id).await;
+    session.idle("main").await.unwrap();
+
+    let calls = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => Some(data.calls.len()),
+            _ => None,
+        })
+        .max()
+        .expect("the output called its tools");
+    assert_eq!(calls, 2, "one output made both tool calls");
+    let start = model_start_before(&session, "main", second).await;
+    assert!(start > first, "the holds belong to the second model output");
+    let reply = replace_at(&mut client, &id, "main", second, "edited follow-up").await;
+    assert_eq!(
+        reply["result"]["branch"]["branchPoint"],
+        start - 1,
+        "the cut keeps the finished round and leaves out the whole output of holds: {reply}"
+    );
+    let line = reply["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&line).await.unwrap();
+    let request = last_request(&session, &line).await;
+    let text = sent_text(request.as_ref());
+    assert!(text.contains("first question"), "{text}");
+    assert!(text.contains("edited follow-up"), "{text}");
+    assert!(!text.contains("queued follow-up"), "{text}");
+    assert_eq!(
+        tool_names(request.as_ref()),
+        vec!["echo".to_owned()],
+        "the finished round stays and only its call remains: {request:?}"
+    );
+    let uses = tool_use_ids(request.as_ref());
+    let results = tool_result_ids(request.as_ref());
+    assert_eq!(uses.len(), 1, "{request:?}");
+    assert_eq!(
+        results, uses,
+        "the kept tool call carries its result: {request:?}"
+    );
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_sent_while_the_model_is_writing_is_replaced_before_its_output() {
+    let model = Arc::new(StreamingModel {
+        calls: Arc::new(AtomicUsize::new(0)),
+        entered: Arc::new(tokio::sync::Semaphore::new(0)),
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+    });
+    let gate = model.entered.clone();
+    let release = model.release.clone();
+    let (server, agent) =
+        launch_with_model(Arc::new(MockTools), model, ServerConfig::default()).await;
+    let (mut client, id, session) =
+        created_session(&server, &agent, 3, json!(["branch", "wait"])).await;
+    let first = submit(&mut client, &id, "main", "first question").await;
+    settled("the model writes its output", async {
+        gate.acquire().await.expect("the gate stays open").forget();
+    })
+    .await;
+    let (steer_id, steer) =
+        submit_mode(&mut client, &id, "main", "steered follow-up", "steer").await;
+    release.add_permits(1);
+    session.idle("main").await.unwrap();
+    wait_input_consumed(&session, "main", &steer_id).await;
+    session.idle("main").await.unwrap();
+
+    let start = model_start_before(&session, "main", steer).await;
+    assert!(start > first, "the message arrived during the first output");
+    let reply = replace_at(&mut client, &id, "main", steer, "edited follow-up").await;
+    assert_eq!(
+        reply["result"]["branch"]["branchPoint"],
+        start - 1,
+        "the unfinished output is left out as a whole: {reply}"
+    );
+    let line = reply["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&line).await.unwrap();
+    let request = last_request(&session, &line).await;
+    let text = sent_text(request.as_ref());
+    assert!(text.contains("edited follow-up"), "{text}");
+    assert!(text.contains("first question"), "{text}");
+    assert!(!text.contains("Partial answer"), "{text}");
+    assert!(!text.contains("steered follow-up"), "{text}");
+    assert!(tool_use_ids(request.as_ref()).is_empty(), "{request:?}");
+    first_user_followed_by(request.as_ref(), "first question", "edited follow-up");
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_server_returns_the_same_replaced_line_for_the_same_submission() {
+    let store = Store::new();
+    let tools = GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with_agent(Arc::new(tools.clone()), store.config()).await;
+    let (mut client, id, session) =
+        created_session(&server, &agent, 3, json!(["branch", "wait", "hold"])).await;
+    submit(&mut client, &id, "main", "tool:hold").await;
+    settled("the tool runs", tools.started()).await;
+    let (second_id, second) = submit_message(&mut client, &id, "main", "queued follow-up").await;
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+    wait_input_consumed(&session, "main", &second_id).await;
+    session.idle("main").await.unwrap();
+
+    let submission = uuid::Uuid::new_v4().to_string();
+    let request = json!({
+        "sessionId": id, "parentBranchId": "main", "at": second,
+        "submissionId": submission, "text": "edited follow-up"
+    });
+    let reply = client.rpc("session.branch_replace", request.clone()).await;
+    assert_ok(&reply);
+    let line = reply["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let branch_point = reply["result"]["branch"]["branchPoint"].clone();
+    let answer = reply["result"]["event"].clone();
+    session.idle(&line).await.unwrap();
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let tools = GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with_agent(Arc::new(tools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
+    let session = agent.get_session(&id).unwrap();
+    let retried = client.rpc("session.branch_replace", request).await;
+    assert_ok(&retried);
+    assert_eq!(retried["result"]["event"], answer);
+    assert_eq!(retried["result"]["branch"]["branchId"], line);
+    assert_eq!(retried["result"]["branch"]["branchPoint"], branch_point);
+    assert_eq!(directory(&mut client, &id).await["defaultBranchId"], line);
+    assert!(carries(
+        &events_of(&history(&mut client, &id, &line).await),
+        "edited follow-up"
+    ));
+    assert!(carries(
+        &events_of(&history(&mut client, &id, "main").await),
+        "queued follow-up"
+    ));
+
+    let fresh = replace_at(&mut client, &id, "main", second, "edited after restart").await;
+    let new_line = fresh["result"]["branch"]["branchId"].as_str().unwrap();
+    assert_ne!(new_line, line.as_str());
+    assert_eq!(
+        fresh["result"]["branch"]["branchPoint"],
+        model_start_before(&session, "main", second).await - 1
+    );
+    session.idle(new_line).await.unwrap();
+    let request = last_request(&session, new_line).await;
+    first_user_followed_by(&request, "tool:hold", "edited after restart");
+    assert!(tool_use_ids(&request).is_empty() && tool_result_ids(&request).is_empty());
+    let events = branch_events(&session, new_line, ..).await.unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::Text(data) if data.delta.contains("Echo: edited after restart"))));
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::TurnEnd(data)
+            if matches!(data.outcome, dim_agent_types::TurnOutcome::Completed { .. }))));
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_background_command_started_by_the_discarded_tool_refuses_the_replacement() {
+    let tools = GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with_agent(Arc::new(tools.clone()), ServerConfig::default()).await;
+    let (mut client, id, session) =
+        created_session(&server, &agent, 3, json!(["branch", "wait", "hold"])).await;
+    submit(&mut client, &id, "main", "tool:hold").await;
+    settled("the tool runs", tools.started()).await;
+    let parent = session.line("main").unwrap();
+    let started = parent
+        .timeline()
+        .append(
+            EventKind::ExecStarted(dim_agent_types::ExecStartedData {
+                turn_id: "turn".into(),
+                request_id: "request".into(),
+                call_id: "hold-call".into(),
+                task_id: "task-7".into(),
+                description: "sleep 900".into(),
+                title: None,
+                output_path: String::new(),
+                env: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    published(&session, "main", started.sequence).await;
+    drop(parent);
+    let (second_id, second) = submit_message(&mut client, &id, "main", "queued follow-up").await;
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+    wait_input_consumed(&session, "main", &second_id).await;
+    session.idle("main").await.unwrap();
+
+    let before_branches = branch_ids(&mut client, &id).await;
+    let before = history(&mut client, &id, "main").await["events"].clone();
+    let reply = client
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": id, "parentBranchId": "main", "at": second,
+                "submissionId": uuid::Uuid::new_v4().to_string(), "text": "edited follow-up"
+            }),
+        )
+        .await;
+    assert_eq!(
+        reply["error"]["data"]["appError"], "branch_replace_background",
+        "{reply}"
+    );
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("task-7")),
+        "{reply}"
+    );
+    replacement_is_unchanged(&mut client, &id, &before_branches).await;
+    assert_eq!(
+        history(&mut client, &id, "main").await["events"],
+        before,
+        "a refused replacement leaves the conversation unchanged"
+    );
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_second_message_of_a_rewritten_queue_batch_can_be_replaced() {
+    let home = tempfile::tempdir().unwrap();
+    let tools = GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with(
+        Arc::new(tools.clone()),
+        ServerConfig {
+            target_home: Some(home.path().join("state")),
+            ..Default::default()
+        },
+        dim_agent_attachments::install,
+    )
+    .await;
+    let (mut client, id, session) =
+        created_session(&server, &agent, 4, json!(["branch", "hold"])).await;
+    let (message, _companion) =
+        super::fork::rewritten_queue_batch(&mut client, &id, "main", "tool:hold", tools.started())
+            .await;
+    assert_ok(
+        &client
+            .rpc("session.stop", json!({"sessionId": id, "branchId": "main"}))
+            .await,
+    );
+    session.idle("main").await.unwrap();
+    settled("the rewritten queue is consumed", async {
+        loop {
+            let events = branch_events(&session, "main", ..).await.unwrap();
+            let consumed = events
+                .iter()
+                .filter(|event| {
+                    event.sequence > message && matches!(&event.kind, EventKind::InputConsumed(_))
+                })
+                .count();
+            if consumed >= 2 && !session.state("main").is_ok_and(|state| state.running) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    session.idle("main").await.unwrap();
+
+    let second = message + 2;
+    let start = model_start_before(&session, "main", second).await;
+    let reply = replace_at(&mut client, &id, "main", second, "edited second").await;
+    assert_eq!(
+        reply["result"]["branch"]["branchPoint"],
+        start - 1,
+        "the rewritten batch is left out as a whole: {reply}"
+    );
+    let line = reply["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&line).await.unwrap();
+    let request = last_request(&session, &line).await;
+    let text = sent_text(request.as_ref());
+    assert!(text.contains("edited second"), "{text}");
+    assert!(!text.contains("rewritten first"), "{text}");
+    assert!(!text.contains("queued second"), "{text}");
+    assert!(tool_use_ids(request.as_ref()).is_empty(), "{request:?}");
+
     drop(client);
     drop(session);
     drop(agent);

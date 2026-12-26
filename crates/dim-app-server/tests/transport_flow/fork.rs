@@ -4614,15 +4614,18 @@ pub(super) async fn rewritten_queue_batch(
     client: &mut Client,
     session: &str,
     branch: &str,
+    tool: &str,
+    started: impl std::future::Future<Output = ()>,
 ) -> (u64, u64) {
     assert_ok(
         &client
             .rpc(
                 "session.submit",
-                json!({"sessionId":session,"branchId":branch,"text":"tool:wait {\"millis\":60000}"}),
+                json!({"sessionId":session,"branchId":branch,"text":tool}),
             )
             .await,
     );
+    started.await;
     let first = client
         .rpc(
             "session.submit",
@@ -4905,7 +4908,14 @@ async fn forking_inside_another_batch_keeps_the_existing_refusal() {
     let sid = session(&mut client).await;
     turn(&mut client, &sid, "prefix before the held turn").await;
     let source = agent.get_session(&sid).unwrap();
-    let (message, companion) = rewritten_queue_batch(&mut client, &sid, "main").await;
+    let (message, companion) = rewritten_queue_batch(
+        &mut client,
+        &sid,
+        "main",
+        "tool:wait {\"millis\":60000}",
+        async {},
+    )
+    .await;
     let events = history(&source, "main").await;
     let event = |sequence| {
         events

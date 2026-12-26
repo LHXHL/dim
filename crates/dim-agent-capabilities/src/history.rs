@@ -1,8 +1,8 @@
 use crate::prompt_state::PromptSnapshot;
 use dim_agent_runtime::{
     AgentError, ContextHistory, QueryCursor, QueryEvent, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QuerySelect, QuerySpec, QueryValue, Timeline, TimelineQuery, TimelineQueryReply,
-    TimelineQueryScope,
+    QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline, TimelineQuery,
+    TimelineQueryReply, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use serde::{Deserialize, Serialize};
@@ -1698,10 +1698,11 @@ async fn folded(
     Ok(Ok(state.unwrap_or_default()))
 }
 
-pub async fn validate_context_boundary_at(
+async fn folded_state_at(
     timeline: &Timeline,
     through: u64,
-) -> dim_agent_runtime::Result<Result<(), String>> {
+    floor: u64,
+) -> dim_agent_runtime::Result<Result<ProjectionCheckpointState, String>> {
     if through > timeline.sequence() {
         return Err(AgentError::InvalidInput(format!(
             "future timeline sequence {through}"
@@ -1709,14 +1710,96 @@ pub async fn validate_context_boundary_at(
     }
     timeline.batch_end(through).await?;
     let cut = ContextReads::Timeline(timeline).cut(through).await?;
-    let local = FoldRead::from_sequence(timeline, cut.unwrap_or(1), through);
-    let projection = match folded(local).await? {
+    let from = cut.map_or(1, |cut| cut.min(floor));
+    match folded(FoldRead::from_sequence(timeline, from, through)).await? {
         Err(_) if cut.is_some() || !timeline.ancestors().is_empty() => {
-            folded(FoldRead::timeline(timeline, None, through)).await?
+            folded(FoldRead::timeline(timeline, None, through)).await
         }
-        result => result,
+        result => Ok(result),
+    }
+}
+
+pub async fn validate_context_boundary_at(
+    timeline: &Timeline,
+    through: u64,
+) -> dim_agent_runtime::Result<Result<(), String>> {
+    Ok(folded_state_at(timeline, through, u64::MAX)
+        .await?
+        .and_then(|state| boundary(&state)))
+}
+
+pub async fn resolve_context_boundary_at(
+    timeline: &Timeline,
+    through: u64,
+    allow_step_back: bool,
+) -> dim_agent_runtime::Result<Result<u64, String>> {
+    let start = last_model_start(timeline, through).await?;
+    let state = match folded_state_at(timeline, through, start.unwrap_or(u64::MAX)).await? {
+        Ok(state) => state,
+        Err(cause) => return Ok(Err(cause)),
     };
-    Ok(projection.and_then(|state| boundary(&state)))
+    let Err(cause) = boundary(&state) else {
+        return Ok(Ok(through));
+    };
+    let (true, Some(start)) = (allow_step_back, start) else {
+        return Ok(Err(cause));
+    };
+    Ok(validate_context_boundary_at(timeline, start - 1)
+        .await?
+        .map(|()| start - 1))
+}
+
+async fn last_model_start(
+    timeline: &Timeline,
+    through: u64,
+) -> dim_agent_runtime::Result<Option<u64>> {
+    let operand = |path: &str| QueryOperand::Field { path: path.into() };
+    let QueryOutput::Rows { rows } = ContextReads::Timeline(timeline)
+        .query(TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: Some(through),
+            include_publishing: false,
+            query: QuerySpec {
+                filter: Some(QueryFilter::And {
+                    conditions: vec![
+                        QueryFilter::In {
+                            value: operand("kind"),
+                            values: vec!["step/model-start".into()],
+                        },
+                        QueryFilter::Not {
+                            condition: Box::new(QueryFilter::Present {
+                                value: operand("parent_call_id"),
+                            }),
+                        },
+                    ],
+                }),
+                select: QuerySelect::Fields {
+                    fields: vec!["position.sequence".into()],
+                },
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        })
+        .await?
+        .result
+    else {
+        unreachable!("field selection returns rows")
+    };
+    Ok(rows
+        .into_iter()
+        .next()
+        .map(|row| match row.values.as_slice() {
+            [QueryValue::Value { value }] => value
+                .as_u64()
+                .expect("position sequence is an unsigned integer"),
+            _ => unreachable!("event has a sequence"),
+        }))
 }
 
 pub(crate) fn settled_output_message(
