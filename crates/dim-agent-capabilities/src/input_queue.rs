@@ -8,8 +8,8 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentError, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result, SessionScope,
-    StateCell, Timeline, line_owner,
+    AgentError, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result, SESSION_GROUP,
+    SessionScope, StateCell, Timeline, line_owner,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -326,6 +326,8 @@ pub struct InputQueue {
     lifecycle: CancellationToken,
     checks: Arc<SubmitChecks>,
     scope: Arc<dim_agent_runtime::SessionScope>,
+    ctx: Ctx,
+    skills_config: Key<crate::skills::SkillsConfig>,
 }
 
 struct WithdrawalWaiter<'a> {
@@ -681,6 +683,7 @@ impl InputQueue {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+            self.filter_promoted_skills(origin, &mut steer.user)?;
             warnings = self
                 .run_submit_checks(
                     SubmitEntry::Steer,
@@ -690,36 +693,7 @@ impl InputQueue {
                     origin == SteerOrigin::Client,
                 )
                 .await?;
-            if origin == SteerOrigin::Promoted
-                && let Some(user) = steer.user.as_mut()
-                && crate::skills::has_skill_blocks(user)
-            {
-                let branch = line_owner::<crate::skills::SkillsBranch>(
-                    &self.scope,
-                    &self.timeline.branch_id(),
-                )
-                .map_err(AgentError::from);
-                let branch = match branch {
-                    Ok(branch) => Some(branch),
-                    Err(error @ (AgentError::Reloading(_) | AgentError::Closed(_))) => {
-                        return Err(error);
-                    }
-                    Err(_) => None,
-                };
-                if let Some(branch) = branch {
-                    let selection = crate::skills::branch_selection(&branch);
-                    match selection {
-                        Ok(Some(selection)) => {
-                            crate::skills::strip_unselected_skill_blocks(user, &selection);
-                        }
-                        Ok(None) => {}
-                        Err(crate::skills::SkillsFaceError::Closed) => {
-                            return Err(AgentError::Reloading("skills".into()));
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
+            self.filter_promoted_skills(origin, &mut steer.user)?;
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
         let warnings = if replacement.is_some() {
@@ -733,6 +707,31 @@ impl InputQueue {
             warnings,
         })
     }
+    fn filter_promoted_skills(
+        &self,
+        origin: SteerOrigin,
+        user: &mut Option<UserInput>,
+    ) -> Result<()> {
+        let Some(user) = user.as_mut().filter(|_| origin == SteerOrigin::Promoted) else {
+            return Ok(());
+        };
+        if !crate::skills::has_skill_blocks(user) || self.ctx.get_at(&self.skills_config).is_none()
+        {
+            return Ok(());
+        }
+        let branch =
+            line_owner::<crate::skills::SkillsBranch>(&self.scope, &self.timeline.branch_id())
+                .map_err(AgentError::from)?;
+        match branch.selection() {
+            Ok(Some(selection)) => crate::skills::strip_unselected_skill_blocks(user, &selection),
+            Err(crate::skills::SkillsFaceError::Closed) => {
+                return Err(AgentError::Reloading("skills".into()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     async fn withdraw_commit(&self, command: InputWithdrawData) -> Result<WithdrawalAnswer> {
         command
             .validate_external()
@@ -806,6 +805,7 @@ pub struct InputQueuePlugin {
     dispatcher: Key<Dispatcher>,
     checks: Key<SubmitChecks>,
     scope: Key<dim_agent_runtime::SessionScope>,
+    skills_config: Key<crate::skills::SkillsConfig>,
 }
 impl InputQueuePlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -816,6 +816,7 @@ impl InputQueuePlugin {
             dispatcher: names.key()?,
             checks: names.key()?,
             scope: names.key()?,
+            skills_config: crate::skills::config_key(names.instance(SESSION_GROUP)?),
         })
     }
 }
@@ -849,6 +850,8 @@ impl DynPlugin for InputQueuePlugin {
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
                 scope,
+                ctx: ctx.clone(),
+                skills_config: self.skills_config.clone(),
             });
             let owner = queue.clone();
             let read = queue.clone();
