@@ -1,14 +1,17 @@
-use crate::{Result, args::Options, sanitize::safe};
-use dim_migration::{Migration, MigrationPlugin, TaskStatus};
+use crate::{Migration, MigrationPlugin, Outcome, TaskStatus};
 use rutis::host::CtxHost;
 use serde_json::{Map, Value, json};
 use std::{
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
+pub type CliError = Box<dyn std::error::Error + Send + Sync>;
+pub type CliResult<T> = std::result::Result<T, CliError>;
+
 #[derive(Clone, Debug)]
-pub(crate) enum Operation {
+pub enum Operation {
     Inspect,
     Run,
     Retry(String),
@@ -18,10 +21,23 @@ pub(crate) enum Operation {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Command {
+pub struct MigrationCommand {
+    pub home: PathBuf,
+    pub home_explicit: bool,
+    pub json: bool,
+    pub channel: &'static str,
+    pub themes: Vec<String>,
     pub operation: Operation,
     pub source: Option<PathBuf>,
     pub source_stopped: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportCommand {
+    pub home: PathBuf,
+    pub themes: Vec<String>,
+    pub export: PathBuf,
+    pub cwd: PathBuf,
 }
 
 const USAGE: &str = "Use migration [run|inspect] [--source OLD_HOME], migration retry TASK [--source OLD_HOME], or migration list|show TASK|cancel TASK; scripts must pass --source-stopped";
@@ -30,45 +46,46 @@ const MAIN_DISTRIBUTIONS: &[(&str, &str, &str, &str)] = &[
     ("cn", ".dimcode", ".dimcode", "dimcode.sqlite"),
 ];
 
-pub(crate) fn parse(
-    args: &mut std::iter::Peekable<impl Iterator<Item = String>>,
-) -> Result<crate::args::Action> {
-    let operation = match args.peek() {
-        Some(value) if value.starts_with('-') => None,
-        _ => args.next(),
-    };
-    let operation = match operation.as_deref() {
-        None => Operation::Run,
-        Some("inspect") => Operation::Inspect,
-        Some("run") => Operation::Run,
-        Some("retry") => Operation::Retry(args.next().ok_or(USAGE)?),
-        Some("list") => Operation::List,
-        Some("show") => Operation::Show(args.next().ok_or(USAGE)?),
-        Some("cancel") => Operation::Cancel(args.next().ok_or(USAGE)?),
-        _ => return Err(USAGE.into()),
-    };
-    if matches!(&operation,Operation::Retry(id)|Operation::Show(id)|Operation::Cancel(id) if id=="--help" || id=="-h")
-    {
-        return Ok(crate::args::Action::Help);
+pub async fn run_import(
+    command: ImportCommand,
+    sanitize_line: fn(&str) -> String,
+) -> CliResult<i32> {
+    if !command.cwd.is_absolute() || !command.cwd.is_dir() {
+        return Err("The workspace must be an absolute path to an existing directory".into());
     }
-    Ok(crate::args::Action::Migration(Command {
-        operation,
-        source: None,
-        source_stopped: false,
-    }))
+    let cwd = command.cwd.canonicalize()?;
+    let cwd = cwd
+        .to_str()
+        .ok_or("The workspace path must be valid UTF-8")?;
+    let export = std::fs::read_to_string(&command.export)?;
+    let transcripts = dim_import_openwebui::parse_export(&export, cwd)
+        .map_err(|error| sanitize_line(&error.to_string()))?;
+    let outcomes = run_in_root(async |root| {
+        with_migration(root, &command.home, command.themes, async |service| {
+            Ok(service.import_transcripts(transcripts).await?)
+        })
+        .await
+    })
+    .await?;
+    let mut code = 0;
+    for (id, outcome) in outcomes {
+        if !matches!(outcome, Outcome::Imported | Outcome::AlreadyImported) {
+            code = 2;
+        }
+        println!("{}\t{outcome:?}", sanitize_line(&id));
+    }
+    Ok(code)
 }
 
-pub(crate) async fn run(
-    root: &rutis::Ctx,
-    options: &Options,
-    command: &Command,
-    locale: crate::locale::Locale,
-) -> Result<i32> {
-    let channel = crate::update::channel(env!("CARGO_PKG_VERSION"));
-    if channel == "nightly" && !options.home_explicit {
+pub async fn run_migration(
+    command: MigrationCommand,
+    stop_daemon: impl AsyncFn(&rutis::Ctx, &Path) -> CliResult<()>,
+    sanitize: fn(&str) -> String,
+) -> CliResult<i32> {
+    if command.channel == "nightly" && !command.home_explicit {
         return Err("Nightly migration requires --home TARGET".into());
     }
-    let terminal = dim_migration::terminal::Terminal::new(options.json);
+    let terminal = crate::terminal::Terminal::new(command.json);
     let json_output = !terminal.is_interactive()
         || !matches!(command.operation, Operation::Run | Operation::Retry(_));
     if matches!(
@@ -89,26 +106,29 @@ pub(crate) async fn run(
         return Err(USAGE.into());
     }
     let importing = matches!(command.operation, Operation::Run | Operation::Inspect);
-    let alpha = channel == "alpha";
+    let alpha = command.channel == "alpha";
     let user_home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .ok_or("Cannot locate the distribution homes; pass --home TARGET");
-    if options.home_explicit || importing && command.source.is_some() {
-        let mut options = options.clone();
-        if !options.home_explicit
+    if command.home_explicit || importing && command.source.is_some() {
+        let mut command = command;
+        if !command.home_explicit
             && let Some(source) = &command.source
         {
             if source.file_name() != Some(std::ffi::OsStr::new("v2")) {
                 return Err("A custom source without a v2 directory requires --home TARGET".into());
             }
-            options.home = if alpha {
+            command.home = if alpha {
                 user_home?.join(".dimcode-alpha")
             } else {
                 let source = std::env::current_dir()?.join(source);
                 std::fs::canonicalize(source.parent().ok_or(USAGE)?)?
             };
         }
-        let (code, output) = run_home(root, &options, command, &terminal, locale).await?;
+        let (code, output) = run_in_root(async |root| {
+            run_home(root, &command, &terminal, &stop_daemon, sanitize).await
+        })
+        .await?;
         if let Some(output) = output {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&output)?);
@@ -149,6 +169,7 @@ pub(crate) async fn run(
             homes
                 .iter()
                 .map(|(_, source, home)| (source.as_path(), home.as_path())),
+            sanitize,
         )?
     {
         return Ok(130);
@@ -156,20 +177,16 @@ pub(crate) async fn run(
     let mut results = Map::new();
     let mut code = 0;
     for (name, source, home) in homes {
-        let mut options = options.clone();
-        options.home = home.clone();
         let mut command = command.clone();
+        command.home = home.clone();
         if importing {
             command.source = Some(source);
             command.source_stopped = true;
         }
-        let invocation = rutis::Ctx::root()?;
-        let outcome = run_home(&invocation, &options, &command, &terminal, locale).await;
-        let closed = invocation.shutdown().await;
-        let outcome = match closed {
-            Ok(()) => outcome,
-            Err(error) => Err(error.into()),
-        };
+        let outcome = run_in_root(async |root| {
+            run_home(root, &command, &terminal, &stop_daemon, sanitize).await
+        })
+        .await;
         match outcome {
             Ok((status, output)) => {
                 if let Some(output) = output {
@@ -185,8 +202,8 @@ pub(crate) async fn run(
             }
             Err(error) => {
                 let cancelled = matches!(
-                    error.downcast_ref::<dim_migration::Error>(),
-                    Some(dim_migration::Error::Cancelled)
+                    error.downcast_ref::<crate::Error>(),
+                    Some(crate::Error::Cancelled)
                 );
                 if !json_output {
                     terminal.error(&home, &error.to_string())?;
@@ -203,7 +220,10 @@ pub(crate) async fn run(
         return Ok(code);
     }
     if results.is_empty() && !matches!(command.operation, Operation::List) {
-        return Err("Migration task was not found in the distribution homes; use --home for a custom target".into());
+        return Err(
+            "Migration task was not found in the distribution homes; use --home for a custom target"
+                .into(),
+        );
     }
     if json_output {
         println!("{}", serde_json::to_string_pretty(&results)?);
@@ -211,63 +231,71 @@ pub(crate) async fn run(
     Ok(code)
 }
 
+async fn run_in_root<T>(run: impl AsyncFnOnce(&rutis::Ctx) -> CliResult<T>) -> CliResult<T> {
+    let invocation = rutis::Ctx::root()?;
+    let outcome = run(&invocation).await;
+    let closed = invocation.shutdown().await;
+    match closed {
+        Ok(()) => outcome,
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn run_home(
     root: &rutis::Ctx,
-    options: &Options,
-    command: &Command,
-    terminal: &dim_migration::terminal::Terminal,
-    locale: crate::locale::Locale,
-) -> Result<(i32, Option<Value>)> {
+    command: &MigrationCommand,
+    terminal: &crate::terminal::Terminal,
+    stop_daemon: &(impl AsyncFn(&rutis::Ctx, &Path) -> CliResult<()> + ?Sized),
+    sanitize: fn(&str) -> String,
+) -> CliResult<(i32, Option<Value>)> {
     let mut command = command.clone();
     if matches!(command.operation, Operation::Inspect | Operation::Run) {
         let source = command
             .source
             .take()
-            .unwrap_or_else(|| options.home.join("v2"));
-        let source = dim_migration::validate_source_home(&source, &options.home)?;
+            .unwrap_or_else(|| command.home.join("v2"));
+        let source = crate::validate_source_home(&source, &command.home)?;
         if !command.source_stopped
-            && !confirm_sources([(source.as_path(), options.home.as_path())])?
+            && !confirm_sources([(source.as_path(), command.home.as_path())], sanitize)?
         {
             return Ok((130, None));
         }
         command.source = Some(source);
         command.source_stopped = true;
     }
-    with_migration(root, options, async |service| {
-        let task = match &command.operation {
-            Operation::Show(id) | Operation::Retry(id) | Operation::Cancel(id) => Some(id),
-            _ => None,
-        };
-        if let Some(id) = task
-            && !service.list().await?.iter().any(|task| &task.id == id)
-        {
-            return Ok((0, None));
-        }
-        execute(root, service, options, &command, terminal, locale).await
-    })
+    with_migration(
+        root,
+        &command.home,
+        command.themes.clone(),
+        async |service| {
+            let task = match &command.operation {
+                Operation::Show(id) | Operation::Retry(id) | Operation::Cancel(id) => Some(id),
+                _ => None,
+            };
+            if let Some(id) = task
+                && !service.list().await?.iter().any(|task| &task.id == id)
+            {
+                return Ok((0, None));
+            }
+            execute(root, service, &command, terminal, stop_daemon, sanitize).await
+        },
+    )
     .await
 }
 
-pub(crate) async fn with_migration<T>(
+pub async fn with_migration<T>(
     root: &rutis::Ctx,
-    options: &Options,
-    run: impl AsyncFnOnce(&std::sync::Arc<Migration>) -> Result<T>,
-) -> Result<T> {
-    std::fs::create_dir_all(&options.home)?;
-    let themes = std::iter::once("system")
-        .chain(
-            crate::ui::theme::themes::THEMES
-                .iter()
-                .map(|theme| theme.id),
-        )
-        .map(str::to_owned)
-        .collect();
+    home: &Path,
+    themes: Vec<String>,
+    run: impl AsyncFnOnce(&Arc<Migration>) -> CliResult<T>,
+) -> CliResult<T> {
+    std::fs::create_dir_all(home)?;
     let plugin = root.plugin(MigrationPlugin::new(
-        options.home.clone(),
+        home.to_path_buf(),
         PathBuf::from("rust"),
         themes,
     ));
-    (&plugin).await.map_err(crate::plugin_error)?;
+    (&plugin).await.map_err(plugin_error)?;
     let service = root
         .get::<Migration>()
         .ok_or("Migration plugin provided no service")?;
@@ -276,10 +304,20 @@ pub(crate) async fn with_migration<T>(
     result
 }
 
-fn confirm_sources<'a>(sources: impl IntoIterator<Item = (&'a Path, &'a Path)>) -> Result<bool> {
+fn plugin_error(error: Arc<rutis::host::ErrorKind>) -> CliError {
+    match &*error {
+        rutis::host::ErrorKind::PluginFailed(source) => source.to_string().into(),
+        other => other.to_string().into(),
+    }
+}
+
+fn confirm_sources<'a>(
+    sources: impl IntoIterator<Item = (&'a Path, &'a Path)>,
+    sanitize: fn(&str) -> String,
+) -> CliResult<bool> {
     for (source, target) in sources {
-        eprintln!("Source: {}", safe(&source.to_string_lossy()));
-        eprintln!("Target: {}", safe(&target.to_string_lossy()));
+        eprintln!("Source: {}", sanitize(&source.to_string_lossy()));
+        eprintln!("Target: {}", sanitize(&target.to_string_lossy()));
     }
     eprint!("Close legacy and native clients using these homes. Continue? [y/N] ");
     std::io::stderr().flush()?;
@@ -293,12 +331,12 @@ fn confirm_sources<'a>(sources: impl IntoIterator<Item = (&'a Path, &'a Path)>) 
 
 async fn execute(
     root: &rutis::Ctx,
-    service: &std::sync::Arc<Migration>,
-    options: &Options,
-    command: &Command,
-    terminal: &dim_migration::terminal::Terminal,
-    locale: crate::locale::Locale,
-) -> Result<(i32, Option<Value>)> {
+    service: &Arc<Migration>,
+    command: &MigrationCommand,
+    terminal: &crate::terminal::Terminal,
+    stop_daemon: &(impl AsyncFn(&rutis::Ctx, &Path) -> CliResult<()> + ?Sized),
+    sanitize: fn(&str) -> String,
+) -> CliResult<(i32, Option<Value>)> {
     match &command.operation {
         Operation::List => Ok((0, Some(serde_json::to_value(service.list().await?)?))),
         Operation::Show(id) => Ok((0, Some(serde_json::to_value(service.report(id).await?)?))),
@@ -325,17 +363,13 @@ async fn execute(
                         .source_home
                 }
             };
-            let source = dim_migration::validate_source_home(&source, &options.home)?;
+            let source = crate::validate_source_home(&source, &command.home)?;
             if !command.source_stopped
-                && !confirm_sources([(source.as_path(), options.home.as_path())])?
+                && !confirm_sources([(source.as_path(), command.home.as_path())], sanitize)?
             {
                 return Ok((130, None));
             }
-            let (link, connection) = crate::daemon_link(root, options, false, locale, &[]).await?;
-            if let Some(client) = connection.take() {
-                crate::client::shutdown(client).await?;
-            }
-            link.dispose().await?;
+            stop_daemon(root, &command.home).await?;
             let report = terminal.run(service, source, true, retry).await?;
             let code = match report.task.status {
                 TaskStatus::Completed => 0,
@@ -346,62 +380,4 @@ async fn execute(
             Ok((code, Some(serde_json::to_value(report)?)))
         }
     }
-}
-
-pub(crate) fn take_legacy_v2_notice(options: &Options) -> Option<String> {
-    if crate::update::channel(env!("CARGO_PKG_VERSION")) != "beta" {
-        return None;
-    }
-    let marker = options.home.join("rust/legacy-v2-notified");
-    if marker.exists() {
-        return None;
-    }
-    let isolated = options.home_explicit || std::env::var_os("DIMCODE_HOME").is_some();
-    let user_home = if isolated {
-        None
-    } else {
-        Some(PathBuf::from(std::env::var_os(if cfg!(windows) {
-            "USERPROFILE"
-        } else {
-            "HOME"
-        })?))
-    };
-    let mut sources: Vec<_> = MAIN_DISTRIBUTIONS
-        .iter()
-        .filter_map(|&(_, directory, _, database)| {
-            let source = match &user_home {
-                Some(home) => home.join(directory).join("v2"),
-                None => options.home.join("v2"),
-            };
-            source.join(database).is_file().then_some(source)
-        })
-        .collect();
-    sources.dedup();
-    if sources.is_empty() {
-        return None;
-    }
-    let mut file = std::fs::OpenOptions::new();
-    file.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        file.mode(0o600);
-    }
-    file.open(marker).ok()?;
-    let listed = sources
-        .iter()
-        .map(|path| safe(&path.to_string_lossy()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let command = if isolated {
-        format!(
-            "dimcode --home {}",
-            crate::client::shell_word(&options.home.display().to_string())
-        )
-    } else {
-        "dimcode".to_owned()
-    };
-    Some(format!(
-        "Legacy v2 data detected at {listed}.\n  You can postpone importing it indefinitely. Your legacy data stays untouched until you import it.\n  Importing large histories can take a while. Close the legacy CLI and Desktop before running `{command} migration`.\n  Use `{command} migration list` to check progress or `{command} migration retry TASK` to resume an interrupted import."
-    ))
 }

@@ -1,5 +1,6 @@
 mod accounts;
 mod archives;
+pub mod cli;
 mod engine;
 mod inventory;
 mod ledger;
