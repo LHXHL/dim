@@ -17599,3 +17599,2050 @@ mod background_disconnect {
         server.join().await.unwrap();
     }
 }
+
+mod decoupled_and_on_demand_wake {
+    use super::*;
+    use dim_agent_capabilities::environment::{EnvManifestPlugin, EnvService, EnvironmentManifest};
+    use dim_agent_capabilities::file_storage::FileStoragePlugin;
+    use dim_agent_capabilities::host_platform::{HostPlatformPlugin, Os};
+    use dim_agent_capabilities::workspace_tools::FileToolBoundary;
+    use dim_app_server::environment::{
+        ExecutionBackend, ExecutionProviderError, ExecutionProviderTargetStatus,
+        ExecutionProvisionRequest, ExecutionProvisionedTarget, ExecutionWakeOutcome,
+        ExecutionWakeRequest,
+    };
+    use rutis::Ctx;
+    use rutis::host::BoxFuture;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    async fn mount_files_only(
+        server: &RunningServer,
+        name: &str,
+        root_dir: &Path,
+    ) -> (FiberView, FiberView) {
+        let target = MountTarget::remote(name).unwrap();
+        let canonical = root_dir.canonicalize().unwrap();
+        let files_plugin = FileStoragePlugin::for_target(vec![canonical.clone()], target.clone())
+            .resolution_home(canonical.clone())
+            .workspace_boundary(FileToolBoundary {
+                workspace: canonical.clone(),
+                home: canonical.clone(),
+                write_roots: Vec::new(),
+                read_only_roots: Vec::new(),
+            });
+        let files_view = server.root().plugin(files_plugin);
+        wait_fiber_active(&files_view).await;
+        let manifest_view = server.root().plugin(EnvManifestPlugin::new(
+            target.clone(),
+            EnvironmentManifest {
+                target: target.as_str().to_owned(),
+                os: Os::CURRENT,
+                arch: std::env::consts::ARCH.to_owned(),
+                home: canonical.to_string_lossy().into_owned(),
+                roots: vec![canonical.to_string_lossy().into_owned()],
+                services: vec![SERVICE_FS_HOST.into()],
+            },
+        ));
+        wait_fiber_active(&manifest_view).await;
+        let envs = server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+        envs.wait_target(&target, &[SERVICE_FS_HOST], WAIT_TIMEOUT)
+            .await
+            .expect("files-only target ready");
+        (files_view, manifest_view)
+    }
+
+    async fn mount_platform_only(server: &RunningServer, name: &str, home_dir: &Path) -> FiberView {
+        let target = MountTarget::remote(name).unwrap();
+        let canonical = home_dir.canonicalize().unwrap();
+        let view = server.root().plugin(HostPlatformPlugin::standalone(
+            target.clone(),
+            Some(canonical),
+        ));
+        wait_fiber_active(&view).await;
+        let envs = server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+        envs.wait_target(&target, &[SERVICE_HOST_PLATFORM], WAIT_TIMEOUT)
+            .await
+            .expect("hostPlatform ready");
+        view
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_only_target_admits_file_tools_and_rejects_unmarked_exec() {
+        let home = Home::new();
+        std::fs::write(home.worker_a().join("notes.txt"), "hello alpha\n").unwrap();
+        let (model, requests) = CapturingScriptedModel::new(vec![
+            vec![("read", json!({"path": "notes.txt"}))],
+            vec![(
+                "write",
+                json!({"path": "created.txt", "content": "line one\nline two\n"}),
+            )],
+            vec![(
+                "edit",
+                json!({"path": "created.txt", "oldText": "line two", "newText": "line beta"}),
+            )],
+            vec![("glob", json!({"pattern": "*.txt"}))],
+            vec![("grep", json!({"pattern": "beta"}))],
+            vec![(
+                "exec",
+                json!({"command": "touch should-not-run.txt", "title": "Check exec"}),
+            )],
+            vec![("read", json!({"path": "created.txt"}))],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, false).await;
+        let (files_view, manifest_view) =
+            mount_files_only(&server, "worker-a", &home.worker_a()).await;
+        let mut client = Client::connect(&server).await;
+
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": [
+                        {"target": "local", "cwd": home.local_dir()},
+                        {"target": "worker-a", "cwd": home.worker_a()}
+                    ],
+                    "defaultEnv": "worker-a",
+                    "permissionPolicy": {"preset": "workspace-write"}
+                }),
+            )
+            .await;
+        let session_id = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_owned();
+
+        let env_state = client
+            .rpc("session.env.get", json!({"sessionId": session_id}))
+            .await;
+        let worker_view = env_state["result"]["envs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["target"] == "worker-a")
+            .expect("worker-a in session.env.get");
+        assert_eq!(worker_view["online"], true, "{env_state}");
+        assert_eq!(worker_view["services"], json!(["fsHost"]), "{env_state}");
+
+        run_turn(&mut client, &session_id, "exercise file tools and exec").await;
+
+        assert!(
+            !client
+                .notices
+                .iter()
+                .any(|msg| msg["method"] == "approval.request"),
+            "file tools in workspace-write and rejected exec must not ask approval: {:?}",
+            client.notices
+        );
+
+        let request = requests.lock().unwrap()[0].clone();
+        assert_prompt(
+            &request,
+            r#"<environment id=\"worker-a\" status=\"partial\""#,
+        );
+        assert_prompt(&request, "<services>fsHost</services>");
+        assert_prompt(&request, "<files>online</files>");
+        assert_prompt(&request, "<execution>offline</execution>");
+
+        let events = chain_events(&live_session(&server, &session_id), "main", ..)
+            .await
+            .unwrap();
+        let results = tool_results(&events);
+        assert_eq!(results.len(), 7, "{results:?}");
+        assert!(!results[0].1, "read must succeed: {:?}", results[0]);
+        assert!(results[0].2.contains("hello alpha"), "{:?}", results[0]);
+        assert!(!results[1].1, "write must succeed: {:?}", results[1]);
+        assert!(!results[2].1, "edit must succeed: {:?}", results[2]);
+        assert!(!results[3].1, "glob must succeed: {:?}", results[3]);
+        assert!(results[3].2.contains("created.txt"), "{:?}", results[3]);
+        assert!(!results[4].1, "grep must succeed: {:?}", results[4]);
+        assert!(results[4].2.contains("line beta"), "{:?}", results[4]);
+
+        assert!(results[5].1, "exec must fail cleanly: {:?}", results[5]);
+        assert_eq!(
+            results[5].3.as_ref().and_then(|s| s.get("code")),
+            Some(&json!("env_offline")),
+            "{:?}",
+            results[5]
+        );
+        assert_eq!(
+            results[5].3.as_ref().and_then(|s| s.get("service")),
+            Some(&json!("hostPlatform")),
+            "{:?}",
+            results[5]
+        );
+        assert!(
+            !home.local_dir().join("should-not-run.txt").exists(),
+            "rejected exec must never fall back to local"
+        );
+        assert!(
+            !home.worker_a().join("should-not-run.txt").exists(),
+            "rejected exec must not run on worker-a"
+        );
+
+        assert!(
+            !results[6].1,
+            "file tools must continue working after rejected exec: {:?}",
+            results[6]
+        );
+        assert!(results[6].2.contains("line beta"), "{:?}", results[6]);
+
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, manifest_view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, files_view.dispose()).await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    struct LazyComputeBackend {
+        provider_name: String,
+        root: Ctx,
+        target: MountTarget,
+        home_dir: PathBuf,
+        wake_calls: Arc<AtomicUsize>,
+        mounted: Mutex<Option<FiberView>>,
+    }
+
+    impl LazyComputeBackend {
+        async fn scale_down(&self) {
+            let view = self.mounted.lock().unwrap().take();
+            if let Some(view) = view {
+                let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+            }
+        }
+    }
+
+    impl ExecutionBackend for LazyComputeBackend {
+        fn name(&self) -> &str {
+            &self.provider_name
+        }
+
+        fn wake<'a>(
+            &'a self,
+            request: ExecutionWakeRequest,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<ExecutionWakeOutcome, ExecutionProviderError>> {
+            Box::pin(async move {
+                if request.target != self.target || request.service != EnvService::HostPlatform {
+                    return Ok(ExecutionWakeOutcome::NotHandled);
+                }
+                self.wake_calls.fetch_add(1, Ordering::SeqCst);
+                if cancel.is_cancelled() {
+                    return Err(ExecutionProviderError::Cancelled {
+                        target: request.target,
+                    });
+                }
+                let view = self.root.plugin(HostPlatformPlugin::standalone(
+                    self.target.clone(),
+                    Some(self.home_dir.clone()),
+                ));
+                wait_fiber_active(&view).await;
+                let previous = self.mounted.lock().unwrap().replace(view);
+                if let Some(previous) = previous {
+                    let _ = tokio::time::timeout(WAIT_TIMEOUT, previous.dispose()).await;
+                }
+                Ok(ExecutionWakeOutcome::Ready)
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_demand_target_wakes_host_platform_pins_generation_and_runs_after_approval() {
+        let home = Home::new();
+        std::fs::write(home.worker_a().join("readme.txt"), "lazy-ready").unwrap();
+        let (model, requests) = CapturingScriptedModel::new(vec![
+            vec![("read", json!({"path": "readme.txt"}))],
+            vec![],
+        ]);
+        let server = launch_server(&home, model.clone(), false).await;
+        let envs = server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+        assert!(
+            envs.has_provider("e2b"),
+            "built-in E2B provider must be registered: {:?}",
+            envs.provider_names()
+        );
+        let (files_view, manifest_view) =
+            mount_files_only(&server, "worker-a", &home.worker_a()).await;
+
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(LazyComputeBackend {
+            provider_name: "custom-compute".into(),
+            root: server.root().clone(),
+            target: MountTarget::remote("worker-a").unwrap(),
+            home_dir: home.worker_a(),
+            wake_calls: wake_calls.clone(),
+            mounted: Mutex::new(None),
+        });
+        let duplicate_err = envs
+            .register_provider_guard(Arc::new(LazyComputeBackend {
+                provider_name: "e2b".into(),
+                root: server.root().clone(),
+                target: MountTarget::remote("worker-a").unwrap(),
+                home_dir: home.worker_a(),
+                wake_calls: Arc::new(AtomicUsize::new(0)),
+                mounted: Mutex::new(None),
+            }))
+            .err()
+            .expect("duplicate e2b provider must be rejected");
+        assert!(matches!(
+            duplicate_err,
+            ExecutionProviderError::AlreadyRegistered { ref provider } if provider == "e2b"
+        ));
+        let _provider_guard = envs
+            .register_provider_guard(backend.clone())
+            .expect("register custom-compute backend");
+        assert!(envs.provider_names().contains(&"custom-compute".to_owned()));
+
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": [
+                        {"target": "local", "cwd": home.local_dir()},
+                        {"target": "worker-a", "cwd": home.worker_a(), "onDemand": true}
+                    ],
+                    "defaultEnv": "worker-a",
+                    "permissionPolicy": {"preset": "workspace-write"}
+                }),
+            )
+            .await;
+        let session_id = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_owned();
+        let attached = client
+            .rpc("session.attach", json!({"sessionId": session_id}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+
+        run_turn(&mut client, &session_id, "read file without waking compute").await;
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            0,
+            "file-only read must not wake hostPlatform"
+        );
+        let first_prompt = requests.lock().unwrap()[0].clone();
+        assert_prompt(
+            &first_prompt,
+            r#"<environment id=\"worker-a\" status=\"partial\""#,
+        );
+        assert_prompt(&first_prompt, "<files>online</files>");
+        assert_prompt(&first_prompt, "<execution>not_started</execution>");
+
+        model.push_turn(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "printf woken > woken-marker.txt && cat woken-marker.txt",
+                    "title": "Run on lazy compute"
+                }),
+            )],
+            vec![],
+        ]);
+        let submitted = client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "text": "run exec on lazy compute"
+                }),
+            )
+            .await;
+        assert!(submitted.get("error").is_none(), "{submitted}");
+
+        let approval = client
+            .next_notice(|msg| msg["method"] == "approval.request")
+            .await;
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            1,
+            "exec must trigger wake before prompting for approval"
+        );
+        assert_eq!(approval["params"]["env"], "worker-a", "{approval}");
+        let decided = client
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "requestId": approval["params"]["requestId"],
+                    "decision": "allow"
+                }),
+            )
+            .await;
+        assert!(decided.get("error").is_none(), "{decided}");
+        let idle_res = client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await;
+        assert!(idle_res.get("error").is_none(), "{idle_res}");
+
+        assert_eq!(
+            std::fs::read_to_string(home.worker_a().join("woken-marker.txt")).unwrap(),
+            "woken"
+        );
+        assert!(!home.local_dir().join("woken-marker.txt").exists());
+
+        backend.scale_down().await;
+        let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+        while envs.has_service_ready(
+            &MountTarget::remote("worker-a").unwrap(),
+            EnvService::HostPlatform,
+        ) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        model.push_turn(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "printf replaced > replaced-marker.txt",
+                    "title": "Generation check"
+                }),
+            )],
+            vec![],
+        ]);
+        let submitted2 = client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "text": "test generation pinning"
+                }),
+            )
+            .await;
+        assert!(submitted2.get("error").is_none(), "{submitted2}");
+
+        let approval2 = client
+            .next_notice(|msg| msg["method"] == "approval.request")
+            .await;
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 2);
+
+        backend.scale_down().await;
+        let replacement = mount_platform_only(&server, "worker-a", &home.worker_a()).await;
+
+        let decided2 = client
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "requestId": approval2["params"]["requestId"],
+                    "decision": "allow"
+                }),
+            )
+            .await;
+        assert!(decided2.get("error").is_none(), "{decided2}");
+        let idle_res2 = client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await;
+        assert!(idle_res2.get("error").is_none(), "{idle_res2}");
+
+        let events = chain_events(&live_session(&server, &session_id), "main", ..)
+            .await
+            .unwrap();
+        let results = tool_results(&events);
+        let last = results.last().unwrap();
+        assert!(last.1, "{last:?}");
+        assert!(
+            last.2.contains("was replaced while approval was pending"),
+            "{last:?}"
+        );
+        assert!(!home.worker_a().join("replaced-marker.txt").exists());
+        assert!(!home.local_dir().join("replaced-marker.txt").exists());
+
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, replacement.dispose()).await;
+        backend.scale_down().await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, manifest_view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, files_view.dispose()).await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    struct GatedWakeBackend {
+        name: String,
+        target: MountTarget,
+        root: Ctx,
+        home_dir: PathBuf,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        observed_cancel: Arc<AtomicBool>,
+        mount_after_gate: bool,
+        mounted: Mutex<Option<FiberView>>,
+    }
+
+    impl GatedWakeBackend {
+        async fn cleanup(&self) {
+            let view = self.mounted.lock().unwrap().take();
+            if let Some(view) = view {
+                let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+            }
+        }
+    }
+
+    impl ExecutionBackend for GatedWakeBackend {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn wake<'a>(
+            &'a self,
+            request: ExecutionWakeRequest,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<ExecutionWakeOutcome, ExecutionProviderError>> {
+            Box::pin(async move {
+                if request.target != self.target || request.service != EnvService::HostPlatform {
+                    return Ok(ExecutionWakeOutcome::NotHandled);
+                }
+                self.entered.notify_waiters();
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => true,
+                    _ = self.release.notified() => false,
+                };
+                if cancelled {
+                    self.observed_cancel.store(true, Ordering::SeqCst);
+                    return Err(ExecutionProviderError::Cancelled {
+                        target: request.target,
+                    });
+                }
+                if self.mount_after_gate {
+                    let view = self.root.plugin(HostPlatformPlugin::standalone(
+                        self.target.clone(),
+                        Some(self.home_dir.clone()),
+                    ));
+                    wait_fiber_active(&view).await;
+                    let prev = self.mounted.lock().unwrap().replace(view);
+                    if let Some(prev) = prev {
+                        let _ = tokio::time::timeout(WAIT_TIMEOUT, prev.dispose()).await;
+                    }
+                }
+                Ok(ExecutionWakeOutcome::Ready)
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_demand_wake_cancellation_timeout_and_detach_abort_without_execution_or_fallback() {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![vec![(
+            "exec",
+            json!({
+                "command": "printf cancelled > cancelled-marker.txt",
+                "title": "Cancelled wake"
+            }),
+        )]]);
+        let server = launch_server(&home, model.clone(), false).await;
+        let envs = server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+        let (files_view, manifest_view) =
+            mount_files_only(&server, "worker-a", &home.worker_a()).await;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(GatedWakeBackend {
+            name: "gated-wake".into(),
+            target: MountTarget::remote("worker-a").unwrap(),
+            root: server.root().clone(),
+            home_dir: home.worker_a(),
+            entered: entered.clone(),
+            release: release.clone(),
+            observed_cancel: observed_cancel.clone(),
+            mount_after_gate: true,
+            mounted: Mutex::new(None),
+        });
+        let _guard = envs.register_provider_guard(backend.clone()).unwrap();
+
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": [
+                        {"target": "local", "cwd": home.local_dir()},
+                        {"target": "worker-a", "cwd": home.worker_a(), "onDemand": true}
+                    ],
+                    "defaultEnv": "worker-a",
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        let attached = client
+            .rpc("session.attach", json!({"sessionId": session_id}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
+        let submitted = client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "text": "trigger cancel during wake"
+                }),
+            )
+            .await;
+        assert!(submitted.get("error").is_none(), "{submitted}");
+        tokio::time::timeout(WAIT_TIMEOUT, entered_wait)
+            .await
+            .expect("wake entered");
+
+        let stopped = client
+            .rpc(
+                "session.stop",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await;
+        assert!(stopped.get("error").is_none(), "{stopped}");
+        let idle_res = client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await;
+        assert!(idle_res.get("error").is_none(), "{idle_res}");
+        assert!(
+            observed_cancel.load(Ordering::SeqCst),
+            "wake provider must observe cancellation"
+        );
+
+        let late_platform = mount_platform_only(&server, "worker-a", &home.worker_a()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!home.worker_a().join("cancelled-marker.txt").exists());
+        assert!(!home.local_dir().join("cancelled-marker.txt").exists());
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, late_platform.dispose()).await;
+        let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+        while envs.has_service_ready(
+            &MountTarget::remote("worker-a").unwrap(),
+            EnvService::HostPlatform,
+        ) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        envs.set_wake_timeout(Duration::from_millis(150));
+        observed_cancel.store(false, Ordering::SeqCst);
+        model.push_turn(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "printf timedout > timeout-marker.txt",
+                    "title": "Timed out wake"
+                }),
+            )],
+            vec![],
+        ]);
+        run_turn(&mut client, &session_id, "trigger timeout during wake").await;
+        let events = chain_events(&live_session(&server, &session_id), "main", ..)
+            .await
+            .unwrap();
+        let results = tool_results(&events);
+        let timeout_result = results.last().unwrap();
+        assert!(timeout_result.1, "{timeout_result:?}");
+        assert_eq!(
+            timeout_result.3.as_ref().and_then(|s| s.get("code")),
+            Some(&json!("env_wake_timeout")),
+            "{timeout_result:?}"
+        );
+        assert_eq!(
+            timeout_result.3.as_ref().and_then(|s| s.get("service")),
+            Some(&json!("hostPlatform")),
+            "{timeout_result:?}"
+        );
+        let late_platform_2 = mount_platform_only(&server, "worker-a", &home.worker_a()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!home.worker_a().join("timeout-marker.txt").exists());
+        assert!(!home.local_dir().join("timeout-marker.txt").exists());
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, late_platform_2.dispose()).await;
+        let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+        while envs.has_service_ready(
+            &MountTarget::remote("worker-a").unwrap(),
+            EnvService::HostPlatform,
+        ) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        envs.set_wake_timeout(Duration::from_secs(10));
+        model.push_turn(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "printf detached > detached-marker.txt",
+                    "title": "Detached while waking"
+                }),
+            )],
+            vec![],
+        ]);
+        let entered_wait_2 = entered.notified();
+        tokio::pin!(entered_wait_2);
+        entered_wait_2.as_mut().enable();
+        let submitted_detach = client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "text": "trigger detach during wake"
+                }),
+            )
+            .await;
+        assert!(
+            submitted_detach.get("error").is_none(),
+            "{submitted_detach}"
+        );
+        tokio::time::timeout(WAIT_TIMEOUT, entered_wait_2)
+            .await
+            .expect("wake entered for detach test");
+
+        let detached = client
+            .rpc(
+                "session.env.detach",
+                json!({"sessionId": session_id, "target": "worker-a"}),
+            )
+            .await;
+        assert!(detached.get("error").is_none(), "{detached}");
+        release.notify_waiters();
+
+        let idle_detach = client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await;
+        assert!(idle_detach.get("error").is_none(), "{idle_detach}");
+        let events = chain_events(&live_session(&server, &session_id), "main", ..)
+            .await
+            .unwrap();
+        let results = tool_results(&events);
+        let detach_result = results.last().unwrap();
+        assert!(detach_result.1, "{detach_result:?}");
+        assert_eq!(
+            detach_result.3.as_ref().and_then(|s| s.get("code")),
+            Some(&json!("env_not_allowed")),
+            "{detach_result:?}"
+        );
+        assert!(!home.worker_a().join("detached-marker.txt").exists());
+        assert!(!home.local_dir().join("detached-marker.txt").exists());
+
+        backend.cleanup().await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, manifest_view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, files_view.dispose()).await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    struct CustomSlot {
+        files: FiberView,
+        platform: FiberView,
+        manifest: FiberView,
+        remote_root: String,
+        owner_session: Option<String>,
+        claim_id: Option<u64>,
+    }
+
+    struct CustomProvisionBackend {
+        root: Ctx,
+        environments: Arc<ExecutionEnvironments>,
+        base_dir: PathBuf,
+        canonical_target: Option<MountTarget>,
+        slots: Mutex<BTreeMap<MountTarget, CustomSlot>>,
+    }
+
+    impl CustomProvisionBackend {
+        async fn dispose_slot(&self, target: &MountTarget, slot: CustomSlot) {
+            let _ = tokio::time::timeout(WAIT_TIMEOUT, slot.manifest.dispose()).await;
+            let _ = tokio::time::timeout(WAIT_TIMEOUT, slot.platform.dispose()).await;
+            let _ = tokio::time::timeout(WAIT_TIMEOUT, slot.files.dispose()).await;
+            let _ = self.environments.wait_removed(target, WAIT_TIMEOUT).await;
+        }
+    }
+
+    impl ExecutionBackend for CustomProvisionBackend {
+        fn name(&self) -> &str {
+            "custom-sandbox"
+        }
+
+        fn provision<'a>(
+            &'a self,
+            request: ExecutionProvisionRequest,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<ExecutionProvisionedTarget, ExecutionProviderError>> {
+            Box::pin(async move {
+                let target = match (&self.canonical_target, request.target) {
+                    (Some(canonical), _) => canonical.clone(),
+                    (None, Some(target)) => target,
+                    (None, None) => {
+                        MountTarget::remote(self.default_target_name()).map_err(|error| {
+                            ExecutionProviderError::InvalidArgument(error.to_string())
+                        })?
+                    }
+                };
+                if self.slots.lock().unwrap().contains_key(&target) {
+                    return Err(ExecutionProviderError::AlreadyConnected { target });
+                }
+                let dir = self.base_dir.join(target.as_str());
+                std::fs::create_dir_all(&dir).unwrap();
+                let canonical = dir.canonicalize().unwrap();
+                let remote_root = request
+                    .remote_root
+                    .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
+                let files = self.root.plugin(
+                    FileStoragePlugin::for_target(vec![canonical.clone()], target.clone())
+                        .resolution_home(canonical.clone())
+                        .workspace_boundary(FileToolBoundary {
+                            workspace: canonical.clone(),
+                            home: canonical.clone(),
+                            write_roots: Vec::new(),
+                            read_only_roots: Vec::new(),
+                        }),
+                );
+                wait_fiber_active(&files).await;
+                let platform = self.root.plugin(HostPlatformPlugin::standalone(
+                    target.clone(),
+                    Some(canonical.clone()),
+                ));
+                wait_fiber_active(&platform).await;
+                let manifest = self.root.plugin(EnvManifestPlugin::new(
+                    target.clone(),
+                    EnvironmentManifest {
+                        target: target.as_str().to_owned(),
+                        os: Os::CURRENT,
+                        arch: std::env::consts::ARCH.to_owned(),
+                        home: canonical.to_string_lossy().into_owned(),
+                        roots: vec![canonical.to_string_lossy().into_owned()],
+                        services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                    },
+                ));
+                wait_fiber_active(&manifest).await;
+                let snapshot = self
+                    .environments
+                    .wait_target(
+                        &target,
+                        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+                        WAIT_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|error| ExecutionProviderError::ProviderFailed {
+                        code: "custom_sandbox_failed",
+                        message: error.to_string(),
+                    })?;
+                self.slots.lock().unwrap().insert(
+                    target.clone(),
+                    CustomSlot {
+                        files,
+                        platform,
+                        manifest,
+                        remote_root: remote_root.clone(),
+                        owner_session: request.owner_session,
+                        claim_id: request.claim_id,
+                    },
+                );
+                Ok(ExecutionProvisionedTarget {
+                    target,
+                    remote_root,
+                    environment: snapshot,
+                })
+            })
+        }
+
+        fn status(&self) -> BoxFuture<'_, Vec<ExecutionProviderTargetStatus>> {
+            Box::pin(async move {
+                self.slots
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(target, slot)| ExecutionProviderTargetStatus {
+                        provider: self.name().to_owned(),
+                        target: target.clone(),
+                        remote_root: Some(slot.remote_root.clone()),
+                        owner_session: slot.owner_session.clone(),
+                    })
+                    .collect()
+            })
+        }
+
+        fn manages(&self, target: &MountTarget) -> bool {
+            self.slots.lock().unwrap().contains_key(target)
+        }
+
+        fn teardown<'a>(
+            &'a self,
+            target: &'a MountTarget,
+        ) -> BoxFuture<'a, Result<bool, ExecutionProviderError>> {
+            Box::pin(async move {
+                let removed = self.slots.lock().unwrap().remove(target);
+                if let Some(slot) = removed {
+                    self.dispose_slot(target, slot).await;
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+        }
+
+        fn teardown_if_owned_by<'a>(
+            &'a self,
+            target: &'a MountTarget,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, ExecutionProviderError>> {
+            Box::pin(async move {
+                let removed = {
+                    let mut slots = self.slots.lock().unwrap();
+                    let owned = slots
+                        .get(target)
+                        .is_some_and(|slot| slot.owner_session.as_deref() == Some(session_id));
+                    owned.then(|| slots.remove(target)).flatten()
+                };
+                if let Some(slot) = removed {
+                    self.dispose_slot(target, slot).await;
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+        }
+
+        fn teardown_owned_by<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                let owned: Vec<(MountTarget, CustomSlot)> = {
+                    let mut slots = self.slots.lock().unwrap();
+                    let targets: Vec<MountTarget> = slots
+                        .iter()
+                        .filter(|(_, slot)| slot.owner_session.as_deref() == Some(session_id))
+                        .map(|(target, _)| target.clone())
+                        .collect();
+                    targets
+                        .into_iter()
+                        .filter_map(|target| slots.remove(&target).map(|slot| (target, slot)))
+                        .collect()
+                };
+                for (target, slot) in owned {
+                    self.dispose_slot(&target, slot).await;
+                }
+            })
+        }
+
+        fn claims_intact(&self, claim_id: u64, targets: &[MountTarget]) -> bool {
+            let slots = self.slots.lock().unwrap();
+            targets.iter().all(|target| {
+                slots
+                    .get(target)
+                    .is_some_and(|slot| slot.claim_id == Some(claim_id))
+            })
+        }
+
+        fn commit_claim_owner(
+            &self,
+            claim_id: u64,
+            targets: &[MountTarget],
+            session_id: &str,
+        ) -> bool {
+            let mut slots = self.slots.lock().unwrap();
+            let all_match = targets.iter().all(|target| {
+                slots
+                    .get(target)
+                    .is_some_and(|slot| slot.claim_id == Some(claim_id))
+            });
+            if !all_match {
+                return false;
+            }
+            for target in targets {
+                if let Some(slot) = slots.get_mut(target) {
+                    slot.claim_id = None;
+                    slot.owner_session = Some(session_id.to_owned());
+                }
+            }
+            true
+        }
+
+        fn rollback_claim<'a>(
+            &'a self,
+            claim_id: u64,
+            target: &'a MountTarget,
+        ) -> BoxFuture<'a, Result<(), ExecutionProviderError>> {
+            Box::pin(async move {
+                let removed = {
+                    let mut slots = self.slots.lock().unwrap();
+                    let owned = slots
+                        .get(target)
+                        .is_some_and(|slot| slot.claim_id == Some(claim_id));
+                    owned.then(|| slots.remove(target)).flatten()
+                };
+                if let Some(slot) = removed {
+                    self.dispose_slot(target, slot).await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_execution_backend_provisions_tracks_status_and_tears_down_via_pluggable_seam() {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "printf custom-ok > custom-marker.txt",
+                    "title": "Run in custom backend"
+                }),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, false).await;
+        let envs = server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+        let backend = Arc::new(CustomProvisionBackend {
+            root: server.root().clone(),
+            environments: envs.clone(),
+            base_dir: home.0.join("custom-sandboxes"),
+            canonical_target: None,
+            slots: Mutex::new(BTreeMap::new()),
+        });
+        let guard = envs
+            .register_provider_guard(backend.clone())
+            .expect("register custom-sandbox provider");
+        assert!(envs.has_provider("e2b"));
+        assert!(envs.has_provider("custom-sandbox"));
+
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": [
+                        {"target": "local", "cwd": home.local_dir()},
+                        {"target": "custom-1", "provision": "custom-sandbox"}
+                    ],
+                    "defaultEnv": "custom-1",
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        assert!(created.get("error").is_none(), "{created}");
+        let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+        let statuses = envs.provider_statuses().await;
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert_eq!(statuses[0].provider, "custom-sandbox");
+        assert_eq!(statuses[0].target.as_str(), "custom-1");
+        assert_eq!(
+            statuses[0].owner_session.as_deref(),
+            Some(session_id.as_str())
+        );
+
+        run_turn(&mut client, &session_id, "run on custom provisioned target").await;
+        assert_eq!(
+            std::fs::read_to_string(
+                home.0
+                    .join("custom-sandboxes")
+                    .join("custom-1")
+                    .join("custom-marker.txt")
+            )
+            .unwrap(),
+            "custom-ok"
+        );
+
+        let detached = client
+            .rpc(
+                "session.env.detach",
+                json!({"sessionId": session_id, "target": "custom-1"}),
+            )
+            .await;
+        assert!(detached.get("error").is_none(), "{detached}");
+        assert!(
+            envs.provider_statuses().await.is_empty(),
+            "detach must tear down session-owned custom sandbox"
+        );
+
+        let attached_custom = client
+            .rpc(
+                "session.env.attach",
+                json!({
+                    "sessionId": session_id,
+                    "provision": "custom-sandbox",
+                    "makeDefault": true
+                }),
+            )
+            .await;
+        assert!(attached_custom.get("error").is_none(), "{attached_custom}");
+        let statuses_after_attach = envs.provider_statuses().await;
+        assert_eq!(statuses_after_attach.len(), 1, "{statuses_after_attach:?}");
+        assert!(
+            statuses_after_attach[0]
+                .target
+                .as_str()
+                .starts_with("custom-sandbox-"),
+            "{statuses_after_attach:?}"
+        );
+
+        let closed = client
+            .rpc("session.close", json!({"sessionId": session_id}))
+            .await;
+        assert!(closed.get("error").is_none(), "{closed}");
+        assert!(
+            envs.provider_statuses().await.is_empty(),
+            "closing session must tear down session-owned custom sandbox"
+        );
+
+        let direct_target = MountTarget::remote("custom-direct").unwrap();
+        let direct = envs
+            .provision_target(
+                "custom-sandbox",
+                ExecutionProvisionRequest {
+                    target: Some(direct_target.clone()),
+                    remote_root: None,
+                    owner_session: None,
+                    claim_id: None,
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("provision standalone custom target");
+        assert_eq!(direct.target, direct_target);
+        assert_eq!(envs.provider_statuses().await.len(), 1);
+        assert!(
+            envs.teardown_target(&direct_target)
+                .await
+                .expect("teardown managed target")
+        );
+        assert!(envs.provider_statuses().await.is_empty());
+        assert!(
+            !envs
+                .teardown_target(&MountTarget::remote("unmanaged-box").unwrap())
+                .await
+                .expect("teardown unmanaged target returns false")
+        );
+
+        guard.unregister();
+        assert!(!envs.has_provider("custom-sandbox"));
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    struct FailingWakeBackend {
+        target: MountTarget,
+    }
+
+    impl ExecutionBackend for FailingWakeBackend {
+        fn name(&self) -> &str {
+            "failing-wake"
+        }
+
+        fn wake<'a>(
+            &'a self,
+            request: ExecutionWakeRequest,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<ExecutionWakeOutcome, ExecutionProviderError>> {
+            Box::pin(async move {
+                if request.target != self.target || request.service != EnvService::HostPlatform {
+                    return Ok(ExecutionWakeOutcome::NotHandled);
+                }
+                Err(ExecutionProviderError::ProviderFailed {
+                    code: "compute_quota_exceeded",
+                    message: "compute quota exhausted".into(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_only_attachment_staging_concurrent_wake_coalescing_and_wake_failure() {
+        let home = Home::new();
+        let (model, requests) = CapturingScriptedModel::new(vec![vec![]]);
+        let server = launch_server(&home, model.clone(), false).await;
+        let envs = server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+        let (files_view, manifest_view) =
+            mount_files_only(&server, "worker-a", &home.worker_a()).await;
+        let mut client = Client::connect(&server).await;
+
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": [
+                        {"target": "local", "cwd": home.local_dir()},
+                        {"target": "worker-a", "cwd": home.worker_a(), "onDemand": true}
+                    ],
+                    "defaultEnv": "worker-a",
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+        let paste_content = "staged-on-files-only\n";
+        let put_paste = client
+            .rpc(
+                "attachment.put",
+                json!({"sessionId": session_id, "text": paste_content}),
+            )
+            .await;
+        assert!(put_paste.get("error").is_none(), "{put_paste}");
+        let paste_id = put_paste["result"]["attachmentId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let paste_local_path = put_paste["result"]["path"].as_str().unwrap().to_owned();
+
+        let submitted = client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "user": {
+                        "content": [
+                            {"type": "text", "text": "stage without hostPlatform"},
+                            {
+                                "type": "attachment",
+                                "fileId": paste_id,
+                                "name": "paste.txt",
+                                "bytes": paste_content.len(),
+                                "text": format!("[Pasted text: {paste_local_path} (1 line)]")
+                            }
+                        ]
+                    }
+                }),
+            )
+            .await;
+        assert!(submitted.get("error").is_none(), "{submitted}");
+        let idle = client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await;
+        assert!(idle.get("error").is_none(), "{idle}");
+        let request_json = prompt_json(&requests.lock().unwrap()[0]);
+        assert!(
+            request_json.contains(".dim/session-files/") && request_json.contains("env: worker-a"),
+            "files-only target must stage session attachments without hostPlatform: {request_json}"
+        );
+
+        let fail_guard = envs
+            .register_provider_guard(Arc::new(FailingWakeBackend {
+                target: MountTarget::remote("worker-a").unwrap(),
+            }))
+            .unwrap();
+        model.push_turn(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "printf fail > fail-marker.txt",
+                    "title": "Failing wake"
+                }),
+            )],
+            vec![],
+        ]);
+        run_turn(&mut client, &session_id, "wake failure test").await;
+        let events = chain_events(&live_session(&server, &session_id), "main", ..)
+            .await
+            .unwrap();
+        let results = tool_results(&events);
+        let failed_wake = results.last().unwrap();
+        assert!(failed_wake.1, "{failed_wake:?}");
+        assert_eq!(
+            failed_wake.3.as_ref().and_then(|s| s.get("code")),
+            Some(&json!("env_wake_failed")),
+            "{failed_wake:?}"
+        );
+        assert!(
+            failed_wake.2.contains("compute quota exhausted"),
+            "{failed_wake:?}"
+        );
+        assert!(!home.local_dir().join("fail-marker.txt").exists());
+        fail_guard.unregister();
+
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let coalesce_backend = Arc::new(CoalescingWakeBackend {
+            target: MountTarget::remote("worker-a").unwrap(),
+            root: server.root().clone(),
+            home_dir: home.worker_a(),
+            wake_calls: wake_calls.clone(),
+            observed_cancel: observed_cancel.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+            mounted: Mutex::new(None),
+        });
+        let coalesce_guard = envs
+            .register_provider_guard(coalesce_backend.clone())
+            .unwrap();
+        envs.set_wake_timeout(Duration::from_millis(200));
+        let short_req = dim_agent_capabilities::environment::EnvironmentWakeRequest {
+            target: "worker-a".into(),
+            service: EnvService::HostPlatform,
+            timeout_ms: Some(150),
+        };
+        let long_req = dim_agent_capabilities::environment::EnvironmentWakeRequest {
+            target: "worker-a".into(),
+            service: EnvService::HostPlatform,
+            timeout_ms: Some(10_000),
+        };
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
+        let root_a = server.root().clone();
+        let root_b = server.root().clone();
+        let task_a = tokio::spawn(async move {
+            dim_agent_capabilities::environment::wake_env_service(
+                &root_a,
+                &short_req,
+                &CancellationToken::new(),
+            )
+            .await
+        });
+        tokio::time::timeout(WAIT_TIMEOUT, entered_wait)
+            .await
+            .expect("first wake entered");
+        let task_b = tokio::spawn(async move {
+            dim_agent_capabilities::environment::wake_env_service(
+                &root_b,
+                &long_req,
+                &CancellationToken::new(),
+            )
+            .await
+        });
+        let res_a = task_a.await.unwrap();
+        assert!(
+            matches!(
+                res_a,
+                Err(
+                    dim_agent_capabilities::environment::EnvironmentWakeError::Timeout {
+                        ref target,
+                        service: EnvService::HostPlatform,
+                    }
+                ) if target == "worker-a"
+            ),
+            "short-timeout caller must time out on its own budget: {res_a:?}"
+        );
+        assert!(
+            !observed_cancel.load(Ordering::SeqCst),
+            "short-timeout caller must not cancel a coalesced wake while longer waiters remain"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        release.notify_waiters();
+        let res_b = task_b.await.unwrap();
+        assert_eq!(
+            res_b.unwrap(),
+            dim_agent_capabilities::environment::EnvironmentWakeReply::Ready,
+            "longer coalesced waiter must survive past initial caller timeout and default wake timeout"
+        );
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent wakes for the same (target, service) must coalesce"
+        );
+        envs.set_wake_timeout(Duration::from_secs(60));
+
+        let worker_target = MountTarget::remote("worker-a").unwrap();
+        coalesce_backend.cleanup().await;
+        envs.wait_target(&worker_target, &[SERVICE_FS_HOST], WAIT_TIMEOUT)
+            .await
+            .expect("worker-a returns to files-only after cleanup");
+        while envs
+            .available_services(&worker_target)
+            .iter()
+            .any(|service| service == SERVICE_HOST_PLATFORM)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let lone_entered = entered.notified();
+        tokio::pin!(lone_entered);
+        lone_entered.as_mut().enable();
+        let lone_short_req = dim_agent_capabilities::environment::EnvironmentWakeRequest {
+            target: "worker-a".into(),
+            service: EnvService::HostPlatform,
+            timeout_ms: Some(120),
+        };
+        let lone_root = server.root().clone();
+        let lone_task = tokio::spawn(async move {
+            dim_agent_capabilities::environment::wake_env_service(
+                &lone_root,
+                &lone_short_req,
+                &CancellationToken::new(),
+            )
+            .await
+        });
+        tokio::time::timeout(WAIT_TIMEOUT, lone_entered)
+            .await
+            .expect("lone short wake entered");
+        let lone_res = lone_task.await.unwrap();
+        assert!(
+            matches!(
+                lone_res,
+                Err(
+                    dim_agent_capabilities::environment::EnvironmentWakeError::Timeout {
+                        ref target,
+                        service: EnvService::HostPlatform,
+                    }
+                ) if target == "worker-a"
+            ),
+            "lone short-timeout caller must time out: {lone_res:?}"
+        );
+        assert!(
+            observed_cancel.load(Ordering::SeqCst),
+            "lone short-timeout caller must cancel the backend wake when no waiters remain"
+        );
+
+        coalesce_guard.unregister();
+        coalesce_backend.cleanup().await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, manifest_view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, files_view.dispose()).await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    struct CoalescingWakeBackend {
+        target: MountTarget,
+        root: Ctx,
+        home_dir: PathBuf,
+        wake_calls: Arc<AtomicUsize>,
+        observed_cancel: Arc<AtomicBool>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        mounted: Mutex<Option<FiberView>>,
+    }
+
+    impl CoalescingWakeBackend {
+        async fn cleanup(&self) {
+            let view = self.mounted.lock().unwrap().take();
+            if let Some(view) = view {
+                let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+            }
+        }
+    }
+
+    impl ExecutionBackend for CoalescingWakeBackend {
+        fn name(&self) -> &str {
+            "coalesce-wake"
+        }
+
+        fn wake<'a>(
+            &'a self,
+            request: ExecutionWakeRequest,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<ExecutionWakeOutcome, ExecutionProviderError>> {
+            Box::pin(async move {
+                if request.target != self.target || request.service != EnvService::HostPlatform {
+                    return Ok(ExecutionWakeOutcome::NotHandled);
+                }
+                self.wake_calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        self.observed_cancel.store(true, Ordering::SeqCst);
+                        return Err(ExecutionProviderError::Cancelled {
+                            target: request.target,
+                        });
+                    }
+                    _ = tokio::time::sleep(request.timeout) => {
+                        return Err(ExecutionProviderError::Timeout {
+                            target: request.target,
+                        });
+                    }
+                    _ = self.release.notified() => {}
+                }
+                let view = self.root.plugin(HostPlatformPlugin::standalone(
+                    self.target.clone(),
+                    Some(self.home_dir.clone()),
+                ));
+                wait_fiber_active(&view).await;
+                let prev = self.mounted.lock().unwrap().replace(view);
+                if let Some(prev) = prev {
+                    let _ = tokio::time::timeout(WAIT_TIMEOUT, prev.dispose()).await;
+                }
+                Ok(ExecutionWakeOutcome::Ready)
+            })
+        }
+    }
+
+    struct CancelSlotProvisionBackend {
+        provider_name: &'static str,
+        allocated_slots: Arc<AtomicUsize>,
+        entered: Arc<Notify>,
+        finish_on_cancel: bool,
+    }
+
+    impl ExecutionBackend for CancelSlotProvisionBackend {
+        fn name(&self) -> &str {
+            self.provider_name
+        }
+
+        fn provision<'a>(
+            &'a self,
+            request: ExecutionProvisionRequest,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<ExecutionProvisionedTarget, ExecutionProviderError>> {
+            Box::pin(async move {
+                let target = request
+                    .target
+                    .unwrap_or_else(|| MountTarget::remote("slot-box").unwrap());
+                self.allocated_slots.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                cancel.cancelled().await;
+                tokio::task::yield_now().await;
+                if self.finish_on_cancel {
+                    return Ok(ExecutionProvisionedTarget {
+                        target: target.clone(),
+                        remote_root: "/srv/raced".into(),
+                        environment: dim_app_server::environment::EnvironmentSnapshot {
+                            target,
+                            online: true,
+                            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                            manifest: None,
+                        },
+                    });
+                }
+                self.allocated_slots.fetch_sub(1, Ordering::SeqCst);
+                Err(ExecutionProviderError::Cancelled { target })
+            })
+        }
+
+        fn teardown<'a>(
+            &'a self,
+            _target: &'a MountTarget,
+        ) -> BoxFuture<'a, Result<bool, ExecutionProviderError>> {
+            Box::pin(async move {
+                self.allocated_slots.fetch_sub(1, Ordering::SeqCst);
+                Ok(true)
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_execution_backend_provision_cancel_releases_unfinished_and_raced_allocations() {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![]);
+        let server = launch_server(&home, model, false).await;
+        let envs = server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+
+        let yield_slots = Arc::new(AtomicUsize::new(0));
+        let yield_entered = Arc::new(Notify::new());
+        let yield_guard = envs
+            .register_provider_guard(Arc::new(CancelSlotProvisionBackend {
+                provider_name: "yield-cancel",
+                allocated_slots: yield_slots.clone(),
+                entered: yield_entered.clone(),
+                finish_on_cancel: false,
+            }))
+            .unwrap();
+        let wait_yield = yield_entered.notified();
+        tokio::pin!(wait_yield);
+        wait_yield.as_mut().enable();
+        let cancel_a = CancellationToken::new();
+        let envs_a = envs.clone();
+        let cancel_a_task = cancel_a.clone();
+        let handle_a = tokio::spawn(async move {
+            envs_a
+                .provision_target(
+                    "yield-cancel",
+                    ExecutionProvisionRequest {
+                        target: Some(MountTarget::remote("slot-a").unwrap()),
+                        remote_root: None,
+                        owner_session: None,
+                        claim_id: Some(101),
+                    },
+                    &cancel_a_task,
+                )
+                .await
+        });
+        tokio::time::timeout(WAIT_TIMEOUT, wait_yield)
+            .await
+            .expect("yield-cancel entered");
+        assert_eq!(yield_slots.load(Ordering::SeqCst), 1);
+        cancel_a.cancel();
+        let result_a = handle_a.await.unwrap();
+        assert!(
+            matches!(result_a, Err(ExecutionProviderError::Cancelled { .. })),
+            "{result_a:?}"
+        );
+        assert_eq!(
+            yield_slots.load(Ordering::SeqCst),
+            0,
+            "cancelled provision must allow bounded cleanup so yielded slot release finishes"
+        );
+        yield_guard.unregister();
+
+        let race_slots = Arc::new(AtomicUsize::new(0));
+        let race_entered = Arc::new(Notify::new());
+        let race_guard = envs
+            .register_provider_guard(Arc::new(CancelSlotProvisionBackend {
+                provider_name: "race-cancel",
+                allocated_slots: race_slots.clone(),
+                entered: race_entered.clone(),
+                finish_on_cancel: true,
+            }))
+            .unwrap();
+        let wait_race = race_entered.notified();
+        tokio::pin!(wait_race);
+        wait_race.as_mut().enable();
+        let cancel_b = CancellationToken::new();
+        let envs_b = envs.clone();
+        let cancel_b_task = cancel_b.clone();
+        let handle_b = tokio::spawn(async move {
+            envs_b
+                .provision_target(
+                    "race-cancel",
+                    ExecutionProvisionRequest {
+                        target: Some(MountTarget::remote("slot-b").unwrap()),
+                        remote_root: None,
+                        owner_session: None,
+                        claim_id: Some(102),
+                    },
+                    &cancel_b_task,
+                )
+                .await
+        });
+        tokio::time::timeout(WAIT_TIMEOUT, wait_race)
+            .await
+            .expect("race-cancel entered");
+        assert_eq!(race_slots.load(Ordering::SeqCst), 1);
+        cancel_b.cancel();
+        let result_b = handle_b.await.unwrap();
+        assert!(
+            matches!(result_b, Err(ExecutionProviderError::Cancelled { .. })),
+            "{result_b:?}"
+        );
+        assert_eq!(
+            race_slots.load(Ordering::SeqCst),
+            0,
+            "provision completing during cancel settle must be rolled back via teardown"
+        );
+        race_guard.unregister();
+
+        server.shutdown();
+        server.join().await.unwrap();
+        assert_eq!(yield_slots.load(Ordering::SeqCst), 0);
+        assert_eq!(race_slots.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_backend_canonical_rename_updates_default_and_rolls_back_collision() {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "printf renamed-ok > renamed-marker.txt",
+                    "title": "Run on canonical target"
+                }),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, false).await;
+        let envs = server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+        let canonical_target = MountTarget::remote("assigned-1").unwrap();
+        let backend = Arc::new(CustomProvisionBackend {
+            root: server.root().clone(),
+            environments: envs.clone(),
+            base_dir: home.0.join("renaming-sandboxes"),
+            canonical_target: Some(canonical_target.clone()),
+            slots: Mutex::new(BTreeMap::new()),
+        });
+        let guard = envs
+            .register_provider_guard(backend.clone())
+            .expect("register renaming custom-sandbox provider");
+
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": [
+                        {"target": "custom-1", "provision": "custom-sandbox"}
+                    ],
+                    "defaultEnv": "custom-1",
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        assert!(created.get("error").is_none(), "{created}");
+        let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+        let env_view = client
+            .rpc("session.env.get", json!({"sessionId": session_id}))
+            .await;
+        assert!(env_view.get("error").is_none(), "{env_view}");
+        assert_eq!(env_view["result"]["defaultEnv"], "assigned-1", "{env_view}");
+        assert_eq!(
+            env_view["result"]["envs"][0]["target"], "assigned-1",
+            "{env_view}"
+        );
+
+        run_turn(&mut client, &session_id, "run on canonical assigned-1").await;
+        assert_eq!(
+            std::fs::read_to_string(
+                home.0
+                    .join("renaming-sandboxes")
+                    .join("assigned-1")
+                    .join("renamed-marker.txt")
+            )
+            .unwrap(),
+            "renamed-ok"
+        );
+
+        let closed = client
+            .rpc("session.close", json!({"sessionId": session_id}))
+            .await;
+        assert!(closed.get("error").is_none(), "{closed}");
+        assert!(
+            envs.provider_statuses().await.is_empty(),
+            "closing session must tear down canonically renamed target"
+        );
+
+        let collided = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": [
+                        {"target": "assigned-1", "cwd": home.worker_a()},
+                        {"target": "custom-2", "provision": "custom-sandbox"}
+                    ],
+                    "defaultEnv": "custom-2",
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        assert!(
+            collided.get("error").is_some(),
+            "colliding canonical target must return a structured RPC error: {collided}"
+        );
+        assert!(
+            envs.provider_statuses().await.is_empty(),
+            "colliding canonical target must roll back its allocation"
+        );
+
+        guard.unregister();
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    struct StalledRollbackProvisionBackend {
+        allocated_slots: Arc<AtomicUsize>,
+        provision_entered: Arc<Notify>,
+        teardown_entered: Arc<Notify>,
+        release_teardown: Arc<Notify>,
+        teardown_done: Arc<Notify>,
+        fail_teardown: bool,
+    }
+
+    impl ExecutionBackend for StalledRollbackProvisionBackend {
+        fn name(&self) -> &str {
+            "stalled-rollback"
+        }
+
+        fn provision<'a>(
+            &'a self,
+            request: ExecutionProvisionRequest,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<ExecutionProvisionedTarget, ExecutionProviderError>> {
+            Box::pin(async move {
+                let target = request
+                    .target
+                    .unwrap_or_else(|| MountTarget::remote("stalled-box").unwrap());
+                self.allocated_slots.fetch_add(1, Ordering::SeqCst);
+                self.provision_entered.notify_waiters();
+                cancel.cancelled().await;
+                tokio::task::yield_now().await;
+                Ok(ExecutionProvisionedTarget {
+                    target: target.clone(),
+                    remote_root: "/srv/stalled".into(),
+                    environment: dim_app_server::environment::EnvironmentSnapshot {
+                        target,
+                        online: true,
+                        services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                        manifest: None,
+                    },
+                })
+            })
+        }
+
+        fn teardown<'a>(
+            &'a self,
+            _target: &'a MountTarget,
+        ) -> BoxFuture<'a, Result<bool, ExecutionProviderError>> {
+            Box::pin(async move {
+                self.teardown_entered.notify_waiters();
+                self.release_teardown.notified().await;
+                if self.fail_teardown {
+                    self.teardown_done.notify_waiters();
+                    return Err(ExecutionProviderError::ProviderFailed {
+                        code: "delete_failed",
+                        message: "sandbox delete failed".into(),
+                    });
+                }
+                self.allocated_slots.fetch_sub(1, Ordering::SeqCst);
+                self.teardown_done.notify_waiters();
+                Ok(true)
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_shutdown_stays_bounded_on_stalled_provision_rollback_and_releases_slot() {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![]);
+        let server = launch_server(&home, model, false).await;
+        let envs = server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+
+        let allocated_slots = Arc::new(AtomicUsize::new(0));
+        let provision_entered = Arc::new(Notify::new());
+        let teardown_entered = Arc::new(Notify::new());
+        let release_teardown = Arc::new(Notify::new());
+        let teardown_done = Arc::new(Notify::new());
+        let guard = envs
+            .register_provider_guard(Arc::new(StalledRollbackProvisionBackend {
+                allocated_slots: allocated_slots.clone(),
+                provision_entered: provision_entered.clone(),
+                teardown_entered: teardown_entered.clone(),
+                release_teardown: release_teardown.clone(),
+                teardown_done: teardown_done.clone(),
+                fail_teardown: false,
+            }))
+            .unwrap();
+
+        let wait_provision = provision_entered.notified();
+        tokio::pin!(wait_provision);
+        wait_provision.as_mut().enable();
+        let wait_teardown = teardown_entered.notified();
+        tokio::pin!(wait_teardown);
+        wait_teardown.as_mut().enable();
+        let wait_done = teardown_done.notified();
+        tokio::pin!(wait_done);
+        wait_done.as_mut().enable();
+
+        let mut client = Client::connect(&server).await;
+        let local_dir = home.local_dir();
+        let create_task = tokio::spawn(async move {
+            client
+                .rpc(
+                    "session.create",
+                    json!({
+                        "cwd": local_dir,
+                        "envs": [
+                            {"target": "stalled-1", "provision": "stalled-rollback"}
+                        ],
+                        "defaultEnv": "stalled-1",
+                        "permissionPolicy": {"preset": "full-access"}
+                    }),
+                )
+                .await
+        });
+
+        tokio::time::timeout(WAIT_TIMEOUT, wait_provision)
+            .await
+            .expect("provision entered");
+        assert_eq!(allocated_slots.load(Ordering::SeqCst), 1);
+
+        let shutdown_start = tokio::time::Instant::now();
+        server.shutdown();
+        tokio::time::timeout(WAIT_TIMEOUT, wait_teardown)
+            .await
+            .expect("raced allocation entered rollback teardown");
+        let join_result = tokio::time::timeout(Duration::from_secs(4), server.join())
+            .await
+            .expect("server.join must stay bounded while rollback teardown is stalled");
+        let join_err = join_result.expect_err(
+            "server.join must surface unresolved rollbacks instead of reporting clean shutdown",
+        );
+        assert!(
+            join_err.to_string().contains("stalled-rollback@stalled-1"),
+            "shutdown error must name the unresolved rollback target: {join_err}"
+        );
+        assert!(
+            shutdown_start.elapsed() < Duration::from_secs(4),
+            "shutdown must not wait unboundedly for stalled rollback"
+        );
+        assert_eq!(
+            allocated_slots.load(Ordering::SeqCst),
+            1,
+            "stalled teardown must still be blocked until released"
+        );
+
+        release_teardown.notify_waiters();
+        tokio::time::timeout(WAIT_TIMEOUT, wait_done)
+            .await
+            .expect("owned background rollback must complete once unblocked");
+        assert_eq!(
+            allocated_slots.load(Ordering::SeqCst),
+            0,
+            "owned background rollback must eventually release the allocation"
+        );
+
+        guard.unregister();
+        create_task.abort();
+
+        let fast_home = Home::new();
+        let (fast_model, _) = CapturingScriptedModel::new(vec![]);
+        let fast_server = launch_server(&fast_home, fast_model, false).await;
+        let fast_envs = fast_server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+        let fast_slots = Arc::new(AtomicUsize::new(0));
+        let fast_provision_entered = Arc::new(Notify::new());
+        let fast_teardown_entered = Arc::new(Notify::new());
+        let fast_release_teardown = Arc::new(Notify::new());
+        let fast_teardown_done = Arc::new(Notify::new());
+        let fast_guard = fast_envs
+            .register_provider_guard(Arc::new(StalledRollbackProvisionBackend {
+                allocated_slots: fast_slots.clone(),
+                provision_entered: fast_provision_entered.clone(),
+                teardown_entered: fast_teardown_entered.clone(),
+                release_teardown: fast_release_teardown.clone(),
+                teardown_done: fast_teardown_done.clone(),
+                fail_teardown: false,
+            }))
+            .unwrap();
+        let wait_fast_provision = fast_provision_entered.notified();
+        tokio::pin!(wait_fast_provision);
+        wait_fast_provision.as_mut().enable();
+        let wait_fast_teardown = fast_teardown_entered.notified();
+        tokio::pin!(wait_fast_teardown);
+        wait_fast_teardown.as_mut().enable();
+
+        let mut fast_client = Client::connect(&fast_server).await;
+        let fast_local_dir = fast_home.local_dir();
+        let fast_create_task = tokio::spawn(async move {
+            fast_client
+                .rpc(
+                    "session.create",
+                    json!({
+                        "cwd": fast_local_dir,
+                        "envs": [
+                            {"target": "fast-1", "provision": "stalled-rollback"}
+                        ],
+                        "defaultEnv": "fast-1",
+                        "permissionPolicy": {"preset": "full-access"}
+                    }),
+                )
+                .await
+        });
+        tokio::time::timeout(WAIT_TIMEOUT, wait_fast_provision)
+            .await
+            .expect("fast provision entered");
+        fast_server.shutdown();
+        tokio::time::timeout(WAIT_TIMEOUT, wait_fast_teardown)
+            .await
+            .expect("fast teardown entered");
+        fast_release_teardown.notify_waiters();
+        tokio::time::timeout(WAIT_TIMEOUT, fast_server.join())
+            .await
+            .expect("fast shutdown completes promptly")
+            .expect("fast rollback completing within settle window must report graceful shutdown");
+        assert_eq!(fast_slots.load(Ordering::SeqCst), 0);
+        assert!(fast_envs.unresolved_rollbacks().is_empty());
+        fast_guard.unregister();
+        fast_create_task.abort();
+
+        let fail_home = Home::new();
+        let (fail_model, _) = CapturingScriptedModel::new(vec![]);
+        let fail_server = launch_server(&fail_home, fail_model, false).await;
+        let fail_envs = fail_server
+            .service::<ExecutionEnvironments>()
+            .expect("ExecutionEnvironments");
+        let fail_slots = Arc::new(AtomicUsize::new(0));
+        let fail_provision_entered = Arc::new(Notify::new());
+        let fail_teardown_entered = Arc::new(Notify::new());
+        let fail_release_teardown = Arc::new(Notify::new());
+        let fail_teardown_done = Arc::new(Notify::new());
+        let fail_guard = fail_envs
+            .register_provider_guard(Arc::new(StalledRollbackProvisionBackend {
+                allocated_slots: fail_slots.clone(),
+                provision_entered: fail_provision_entered.clone(),
+                teardown_entered: fail_teardown_entered.clone(),
+                release_teardown: fail_release_teardown.clone(),
+                teardown_done: fail_teardown_done.clone(),
+                fail_teardown: true,
+            }))
+            .unwrap();
+        let wait_fail_provision = fail_provision_entered.notified();
+        tokio::pin!(wait_fail_provision);
+        wait_fail_provision.as_mut().enable();
+        let wait_fail_teardown = fail_teardown_entered.notified();
+        tokio::pin!(wait_fail_teardown);
+        wait_fail_teardown.as_mut().enable();
+
+        let mut fail_client = Client::connect(&fail_server).await;
+        let fail_local_dir = fail_home.local_dir();
+        let fail_create_task = tokio::spawn(async move {
+            fail_client
+                .rpc(
+                    "session.create",
+                    json!({
+                        "cwd": fail_local_dir,
+                        "envs": [
+                            {"target": "failed-1", "provision": "stalled-rollback"}
+                        ],
+                        "defaultEnv": "failed-1",
+                        "permissionPolicy": {"preset": "full-access"}
+                    }),
+                )
+                .await
+        });
+        tokio::time::timeout(WAIT_TIMEOUT, wait_fail_provision)
+            .await
+            .expect("fail provision entered");
+        fail_server.shutdown();
+        tokio::time::timeout(WAIT_TIMEOUT, wait_fail_teardown)
+            .await
+            .expect("fail teardown entered");
+        fail_release_teardown.notify_waiters();
+        let fail_join_err = tokio::time::timeout(WAIT_TIMEOUT, fail_server.join())
+            .await
+            .expect("failed rollback shutdown completes promptly")
+            .expect_err("failed rollback must be surfaced at shutdown instead of graceful exit");
+        assert!(
+            fail_join_err
+                .to_string()
+                .contains("stalled-rollback@failed-1")
+                && fail_join_err.to_string().contains("sandbox delete failed"),
+            "failed rollback error must name target and failure reason: {fail_join_err}"
+        );
+        assert_eq!(fail_slots.load(Ordering::SeqCst), 1);
+        assert_eq!(fail_envs.unresolved_rollbacks().len(), 1);
+        fail_guard.unregister();
+        fail_create_task.abort();
+    }
+}

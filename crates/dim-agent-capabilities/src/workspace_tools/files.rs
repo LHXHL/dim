@@ -14,7 +14,7 @@ pub use read::WorkspaceReadReply;
 pub use write::WorkspaceWriteReply;
 
 use super::file_reads::{FileReads, TextFileBinding, WriteBinding};
-use crate::environment::{MountTarget, RemoteEnvError, RemoteFsClient};
+use crate::environment::{EnvService, MountTarget, RemoteEnvError, RemoteFsClient};
 use crate::file_storage::{
     WorkspaceBoundary, WorkspaceEditRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
 };
@@ -206,6 +206,76 @@ pub(crate) fn env_not_started_result(target: &MountTarget) -> ToolResult {
     failed(
         not_sent_message(target),
         json!({ "code": "env_offline", "env": target.as_str() }),
+    )
+}
+
+pub(crate) fn env_service_unavailable_result(
+    target: &MountTarget,
+    service: EnvService,
+) -> ToolResult {
+    let capability = match service {
+        EnvService::FsHost => "file access",
+        EnvService::HostPlatform => "command execution",
+    };
+    failed(
+        format!(
+            "Service `{}` ({capability}) is unavailable on environment `{target}`. Do not fall back to another environment; ask the user to enable or reconnect it, or switch environments.",
+            service.as_str()
+        ),
+        json!({
+            "code": "env_offline",
+            "env": target.as_str(),
+            "service": service.as_str(),
+        }),
+    )
+}
+
+pub(crate) fn env_service_not_started_result(
+    target: &MountTarget,
+    service: EnvService,
+) -> ToolResult {
+    failed(
+        format!(
+            "Service `{}` on environment `{target}` is not connected right now, which is its normal on-demand state, not a failure. The call was not sent and will not be replayed. Do not ask the user to reconnect it and do not fall back to another environment; start it per the host's instructions, then call the tool again.",
+            service.as_str()
+        ),
+        json!({
+            "code": "env_offline",
+            "env": target.as_str(),
+            "service": service.as_str(),
+        }),
+    )
+}
+
+pub(crate) fn env_wake_timeout_result(target: &MountTarget, service: EnvService) -> ToolResult {
+    failed(
+        format!(
+            "Timed out waiting for service `{}` on on-demand environment `{target}` to start. The call was not executed and will not be replayed. Do not fall back to another environment.",
+            service.as_str()
+        ),
+        json!({
+            "code": "env_wake_timeout",
+            "env": target.as_str(),
+            "service": service.as_str(),
+        }),
+    )
+}
+
+pub(crate) fn env_wake_failed_result(
+    target: &MountTarget,
+    service: EnvService,
+    message: &str,
+) -> ToolResult {
+    failed(
+        format!(
+            "Failed to start service `{}` on on-demand environment `{target}`: {message}. The call was not executed and will not be replayed. Do not fall back to another environment.",
+            service.as_str()
+        ),
+        json!({
+            "code": "env_wake_failed",
+            "env": target.as_str(),
+            "service": service.as_str(),
+        }),
     )
 }
 

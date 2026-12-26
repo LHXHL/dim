@@ -546,7 +546,11 @@ impl ShellSession {
                 };
                 return match remote.run_in_queue(request, Some(scope)).await {
                     Ok(result) => {
-                        if !crate::environment::env_online(ctx, &resolved.target) {
+                        if !crate::environment::env_service_online(
+                            ctx,
+                            &resolved.target,
+                            crate::environment::EnvService::HostPlatform,
+                        ) {
                             let stale = self.remote_shells.lock().await.remove(&resolved.target);
                             if let Some(stale) = stale {
                                 stale.close_session().await;
@@ -555,7 +559,11 @@ impl ShellSession {
                         Ok(result)
                     }
                     Err(error) => {
-                        if !crate::environment::env_online(ctx, &resolved.target) {
+                        if !crate::environment::env_service_online(
+                            ctx,
+                            &resolved.target,
+                            crate::environment::EnvService::HostPlatform,
+                        ) {
                             let stale = self.remote_shells.lock().await.remove(&resolved.target);
                             if let Some(stale) = stale {
                                 stale.close_session().await;

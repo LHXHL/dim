@@ -560,12 +560,13 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     sessionId: "s1",
     data: {
       envs: [
-        { target: "local", cwd: "/repo", online: true, onDemand: false },
+        { target: "local", cwd: "/repo", online: true, onDemand: false, services: [] },
         {
           target: "gpu-box",
           cwd: "/work",
           online: false,
           onDemand: false,
+          services: [],
           manifest: { os: "linux", arch: "x86_64", home: "/home/user", roots: ["/work"] },
         },
       ],
@@ -581,9 +582,10 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     data: {
       envs: [
         { target: "box", cwd: "/work", online: false, onDemand: true },
+        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fsHost"] },
       ],
       defaultEnv: "box",
-      onDemandEnvs: ["box"],
+      onDemandEnvs: ["box", "files-box"],
       version: 4,
     },
   }), {
@@ -591,7 +593,8 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     sessionId: "s1",
     data: {
       envs: [
-        { target: "box", cwd: "/work", online: false, onDemand: true },
+        { target: "box", cwd: "/work", online: false, onDemand: true, services: [] },
+        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fsHost"] },
       ],
       defaultEnv: "box",
       version: 4,

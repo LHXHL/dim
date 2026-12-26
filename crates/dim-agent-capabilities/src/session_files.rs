@@ -920,7 +920,11 @@ pub(crate) async fn stage_for_environment(
     } else {
         (
             crate::environment::RemoteFsClient::resolve(stage.ctx, default_env).ok(),
-            crate::environment::env_mount_identity(stage.ctx, default_env),
+            crate::environment::env_service_mount_identity(
+                stage.ctx,
+                default_env,
+                crate::environment::EnvService::FsHost,
+            ),
         )
     };
     let target = StageTarget {

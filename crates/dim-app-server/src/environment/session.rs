@@ -25,10 +25,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::environment::e2b::{
-    E2bEnvironments, ProvisionedE2bGuard, generated_e2b_target_name, map_rpc_error,
+use crate::environment::{
+    EnvironmentAvailabilityChanged, ExecutionEnvironments, ProvisionedTargetGuard,
+    map_provider_rpc_error,
 };
-use crate::environment::{EnvironmentAvailabilityChanged, ExecutionEnvironments};
 use crate::protocol::EnvProvisionProvider;
 use crate::storage::SessionStore;
 
@@ -46,6 +46,8 @@ pub struct SessionEnvView {
     pub cwd: String,
     pub online: bool,
     pub on_demand: bool,
+    #[serde(default)]
+    pub services: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<EnvironmentManifest>,
 }
@@ -109,15 +111,11 @@ impl EnvHandler {
         self.ctx.root_ctx().get::<ExecutionEnvironments>()
     }
 
-    fn e2b(&self) -> Option<Arc<E2bEnvironments>> {
-        self.ctx.root_ctx().get::<E2bEnvironments>()
-    }
-
     fn render_snapshot(
         &self,
         snapshot: SessionEnvironmentsState,
         outcome: Option<&'static str>,
-        event_override: Option<(&MountTarget, bool, Option<EnvironmentManifest>)>,
+        event_override: Option<(&MountTarget, bool, &[String], Option<EnvironmentManifest>)>,
     ) -> SessionEnvironmentsReply {
         let registry = self.registry();
         let mut envs = Vec::with_capacity(snapshot.envs.len());
@@ -125,17 +123,20 @@ impl EnvHandler {
             let Ok(target) = MountTarget::parse(&raw_target) else {
                 continue;
             };
-            let (online, manifest) = match event_override {
-                Some((event_target, online, ref manifest)) if event_target == &target => {
-                    (online, manifest.clone())
+            let (online, services, manifest) = match event_override {
+                Some((event_target, online, services, ref manifest)) if event_target == &target => {
+                    (online, services.to_vec(), manifest.clone())
                 }
                 _ => match registry.as_deref() {
-                    Some(registry) => match registry.readiness(&target) {
-                        Some(manifest) => (true, Some(manifest)),
-                        None if target.is_local() => (true, None),
-                        None => (false, None),
-                    },
-                    None => (target.is_local(), None),
+                    Some(registry) => {
+                        let services = registry.available_services(&target);
+                        match registry.readiness(&target) {
+                            Some(manifest) => (true, services, Some(manifest)),
+                            None if target.is_local() => (true, services, None),
+                            None => (false, services, None),
+                        }
+                    }
+                    None => (target.is_local(), Vec::new(), None),
                 },
             };
             let on_demand = snapshot.on_demand_envs.contains(target.as_str());
@@ -144,6 +145,7 @@ impl EnvHandler {
                 cwd: entry.cwd,
                 online,
                 on_demand,
+                services,
                 manifest,
             });
         }
@@ -449,7 +451,20 @@ impl EnvHandler {
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned);
         let (target, resolved_cwd, mut provision_guard) = match provision {
-            Some(EnvProvisionProvider::E2b) => {
+            Some(provider) => {
+                let registry = self.registry().ok_or_else(|| {
+                    RpcError::app(-32000, UNAVAILABLE, "Execution environments unavailable")
+                })?;
+                if !registry.has_provider(provider.as_str()) {
+                    return Err(RpcError::app(
+                        -32000,
+                        UNAVAILABLE,
+                        format!(
+                            "Execution environment provider `{}` is unavailable",
+                            provider.as_str()
+                        ),
+                    ));
+                }
                 let target = match target
                     .as_deref()
                     .map(str::trim)
@@ -465,8 +480,22 @@ impl EnvHandler {
                         }
                         parsed
                     }
-                    None => MountTarget::remote(generated_e2b_target_name())
-                        .expect("generated e2b target is valid"),
+                    None => {
+                        let generated = registry
+                            .generate_target_name(provider.as_str())
+                            .ok_or_else(|| {
+                                RpcError::app(
+                                    -32000,
+                                    UNAVAILABLE,
+                                    format!(
+                                        "Execution environment provider `{}` is unavailable",
+                                        provider.as_str()
+                                    ),
+                                )
+                            })?;
+                        MountTarget::remote(generated)
+                            .map_err(|error| RpcError::invalid(error.to_string()))?
+                    }
                 };
                 let cell = self.cell()?;
                 if cell.get().on_demand_envs.contains(target.as_str()) {
@@ -474,21 +503,19 @@ impl EnvHandler {
                         "a provisioned environment cannot take over an on-demand target",
                     ));
                 }
-                let e2b = self.e2b().ok_or_else(|| {
-                    RpcError::app(-32000, UNAVAILABLE, "E2B sandbox environments unavailable")
-                })?;
-                let mut guard = ProvisionedE2bGuard::new(e2b);
-                let reply = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                    result = guard.connect(
-                        target.as_str().to_owned(),
+                let mut guard = ProvisionedTargetGuard::new(registry);
+                let reply = guard
+                    .provision(
+                        provider.as_str(),
+                        Some(target),
                         explicit_cwd.clone(),
                         Some(session_id.clone()),
-                    ) => result.map_err(map_rpc_error)?,
-                };
-                let actual_target = reply.status.target;
-                let resolved_cwd = explicit_cwd.unwrap_or(reply.status.remote_root);
+                        &cancel,
+                    )
+                    .await
+                    .map_err(map_provider_rpc_error)?;
+                let actual_target = reply.target;
+                let resolved_cwd = explicit_cwd.unwrap_or(reply.remote_root);
                 (actual_target, resolved_cwd, Some(guard))
             }
             None => {
@@ -600,10 +627,14 @@ impl EnvHandler {
                 "a provisioned environment cannot take over an on-demand target",
             ));
         }
-        if on_demand && self.e2b().is_some_and(|e2b| e2b.manages(&target)) {
-            return Err(RpcError::invalid(
-                "E2B sandbox environments cannot be marked as on-demand",
-            ));
+        if on_demand
+            && let Some(provider) = self
+                .registry()
+                .and_then(|registry| registry.forbids_on_demand(&target))
+        {
+            return Err(RpcError::invalid(format!(
+                "environments managed by provider `{provider}` cannot be marked as on-demand"
+            )));
         }
         let mut envs = current.envs;
         envs.insert(
@@ -656,8 +687,8 @@ impl EnvHandler {
             if !guard.commit_owner(&session_id) {
                 return Err(RpcError::closed());
             }
-        } else if owner && let Some(e2b) = self.e2b() {
-            e2b.bind_owner_session(&target, session_id.clone());
+        } else if owner && let Some(registry) = self.registry() {
+            registry.bind_owner_session(&target, session_id.clone());
         }
         self.finish_mutation(guard, &session_id, updated, &cancel)
             .await
@@ -763,8 +794,8 @@ impl EnvHandler {
             on_demand_envs,
         )
         .map_err(map_env_error)?;
-        if let Some(e2b) = self.e2b() {
-            let _ = e2b.disconnect_if_owned_by(&target, &session_id).await;
+        if let Some(registry) = self.registry() {
+            let _ = registry.teardown_if_owned_by(&target, &session_id).await;
         }
         self.finish_mutation(guard, &session_id, updated, &cancel)
             .await
@@ -857,7 +888,12 @@ impl DynPlugin for SessionEnvironmentsPlugin {
                     let reply = availability_handler.render_snapshot(
                         current,
                         None,
-                        Some((&event.target, event.online, event.manifest)),
+                        Some((
+                            &event.target,
+                            event.online,
+                            event.services.as_slice(),
+                            event.manifest,
+                        )),
                     );
                     availability_handler.broadcast(&availability_session_id, &reply);
                 }
@@ -867,9 +903,9 @@ impl DynPlugin for SessionEnvironmentsPlugin {
                 tasks.close();
                 tasks.wait().await;
                 if !lifecycle.unloading()
-                    && let Some(e2b) = cleanup_root.get::<E2bEnvironments>()
+                    && let Some(registry) = cleanup_root.get::<ExecutionEnvironments>()
                 {
-                    e2b.disconnect_owned_by(&session_id).await;
+                    registry.teardown_owned_by(&session_id).await;
                 }
                 Ok(())
             })?;
