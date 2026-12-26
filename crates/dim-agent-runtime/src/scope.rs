@@ -195,7 +195,7 @@ async fn settle(
             let state = states.borrow_and_update().state;
             match state {
                 FiberState::Active => continue,
-                FiberState::Pending | FiberState::Loading => {}
+                FiberState::Pending | FiberState::Loading | FiberState::Unloading => {}
                 _ => return Err(NotReady(format!("{row}: {state:?}"))),
             }
             starting = true;
@@ -351,6 +351,30 @@ mod tests {
         }
     }
 
+    struct Restartable {
+        gate: Arc<Notify>,
+        started: Arc<Notify>,
+        cleanup: Arc<Notify>,
+    }
+    impl Plugin for Restartable {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "test.restart"
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            let cleanup = self.cleanup.clone();
+            let _ = ctx.effect(move || async move {
+                cleanup.notified().await;
+                Ok(())
+            })?;
+            self.started.notify_one();
+            tokio::select! {
+                _ = self.gate.notified() => Ok(()),
+                _ = ctx.cancelled() => Ok(()),
+            }
+        }
+    }
+
     struct WithChild {
         gate: Arc<Notify>,
         started: Arc<Notify>,
@@ -491,6 +515,55 @@ mod tests {
         );
         a_gate.notify_one();
         a.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deliver_waits_while_a_row_restarts() {
+        let root = Ctx::root().unwrap();
+        let group = root.plugin(Ready);
+        let (a, a_gate) = held(&root).await;
+        let b_gate = Arc::new(Notify::new());
+        let b_started = Arc::new(Notify::new());
+        let b_cleanup = Arc::new(Notify::new());
+        let b = root.plugin(Restartable {
+            gate: b_gate.clone(),
+            started: b_started.clone(),
+            cleanup: b_cleanup.clone(),
+        });
+        tokio::time::timeout(SETTLED, b_started.notified())
+            .await
+            .expect("the row starts");
+        let two = two_rows(&group, &a, &b);
+        let closing = CancellationToken::new();
+        let mut delivery = Box::pin(deliver(LONG, &closing, &root, &two));
+        assert!(delivery.as_mut().now_or_never().is_none(), "deliver waits");
+        let restarting = tokio::spawn({
+            let b = b.clone();
+            async move { b.restart().await }
+        });
+        tokio::time::timeout(SETTLED, async {
+            while b.state().state != FiberState::Unloading {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the row is unloading");
+        if let Some(outcome) = delivery.as_mut().now_or_never() {
+            panic!("the delivery ended during a restart: {outcome:?}");
+        }
+        b_cleanup.notify_one();
+        b_gate.notify_one();
+        tokio::time::timeout(SETTLED, restarting)
+            .await
+            .expect("the restart returns")
+            .expect("the restart did not panic")
+            .expect("the row runs");
+        a_gate.notify_one();
+        tokio::time::timeout(SETTLED, delivery)
+            .await
+            .expect("the delivery returns")
+            .expect("the group is delivered");
+        b_cleanup.notify_one();
     }
 
     #[tokio::test]
