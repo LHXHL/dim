@@ -19,12 +19,15 @@ const ROOT_METHODS: [&str; 3] = ["root", "root_with", "root_with_sink"];
 const ALLOWED_ROOT_OWNERS: [(&str, usize); 9] = [
     ("crates/dim-agent-runtime/src/testing.rs", 1),
     ("crates/dim-app-server/src/lib.rs", 1),
+    (
+        "crates/dim-app-server/src/managed_provider/dim_oauth/remote_host.rs",
+        1,
+    ),
     ("crates/dim-app-server/src/storage/prompt_migration.rs", 1),
     ("crates/dim-cli/src/lib.rs", 1),
     ("crates/dim-cli/src/session_host.rs", 1),
     ("crates/dim-endpoint/src/lib.rs", 1),
     ("crates/dim-migration/src/cli.rs", 1),
-    ("crates/dim-oauth/src/remote_host.rs", 1),
     ("crates/dim-terminal-transport/src/main.rs", 1),
 ];
 

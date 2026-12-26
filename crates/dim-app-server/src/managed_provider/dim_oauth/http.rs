@@ -1,5 +1,5 @@
-use crate::{Identity, Tokens, now};
-use dim_app_server::managed_provider::ManagedError;
+use crate::managed_provider::ManagedError;
+use crate::managed_provider::dim_oauth::{Identity, Tokens, now};
 use regex::Regex;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::{Map, Value, json};
@@ -184,7 +184,7 @@ pub(super) fn expiry(body: &Body) -> Result<u64> {
 
 pub(super) async fn discover(
     client: &Client,
-    ids: &crate::ClientIds,
+    ids: &crate::managed_provider::dim_oauth::ClientIds,
     directory: &str,
     email: Option<&str>,
 ) -> Result<Config> {

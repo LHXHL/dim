@@ -1,6 +1,6 @@
-use crate::store::Store;
+use crate::managed_provider::AccountSnapshot;
+use crate::managed_provider::dim_oauth::store::Store;
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
-use dim_app_server::managed_provider::AccountSnapshot;
 use reqwest::{Client, StatusCode};
 use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
@@ -212,7 +212,7 @@ async fn operation(
             .await
             .map_err(|err| format!("Dim account: {err:?}"))?;
         for attempt in 0..2 {
-            if !crate::same_account(&grant.account, &snapshot) {
+            if !crate::managed_provider::dim_oauth::same_account(&grant.account, &snapshot) {
                 return Err("The signed-in account changed.".into());
             }
             let res = client
@@ -237,7 +237,7 @@ async fn operation(
                 .await
                 .map_err(|_| "Invalid authorization response.")?;
             if code.delegation_code.is_empty()
-                || !crate::same_account(
+                || !crate::managed_provider::dim_oauth::same_account(
                     &store
                         .read_status()
                         .await

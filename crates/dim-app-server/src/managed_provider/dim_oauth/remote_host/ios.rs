@@ -1,9 +1,9 @@
 use super::{HostClient, Registration, account_owner};
-use crate::{
+use crate::managed_provider::dim_oauth::{
     PROVIDER_ID, Tokens,
     store::{Grant, GrantRef, Store},
 };
-use dim_app_server::managed_provider::{
+use crate::managed_provider::{
     AccountSnapshot, CredentialLease, ExecutionAuthorization, ManagedError,
 };
 use reqwest::{Client, Response, StatusCode};

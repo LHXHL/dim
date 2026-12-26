@@ -33,9 +33,7 @@
       "dim-migration",
       "dimcode"
     ],
-    "legacyFragmentOrSplit": [
-      "dim-oauth"
-    ]
+    "legacyFragmentOrSplit": []
   },
   "leafPluginServerDependencies": [
     "dim-agent-scheduler",

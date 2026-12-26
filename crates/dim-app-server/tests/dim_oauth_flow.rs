@@ -18,6 +18,7 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_agent_types::{
     Message, ModelCapabilities, ModelCapabilitySnapshot, ModelId, ModelRequest, Role,
 };
+use dim_app_server::managed_provider::dim_oauth::{ClientIds, DimOAuthPlugin};
 use dim_app_server::{
     RunningServer, ServerConfig,
     managed_provider::{
@@ -35,7 +36,6 @@ use dim_app_server::{
     storage::SqliteStoragePlugin,
 };
 use dim_client::{Client, ConnectionConfig, Server};
-use dim_oauth::{ClientIds, DimOAuthPlugin};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, TypeKey};
 use serde_json::{Value, json};
@@ -260,10 +260,12 @@ async fn store_server(
             product_home: Some(home.to_path_buf()),
             database_path: Some(home.join("native.sqlite")),
             unix_path: Some(home.join("store-flow.sock")),
-            managed_provider: Some(dim_oauth::row(ClientIds {
-                global: "global-client".into(),
-                cn: "cn-client".into(),
-            })),
+            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(
+                ClientIds {
+                    global: "global-client".into(),
+                    cn: "cn-client".into(),
+                },
+            )),
             ..Default::default()
         },
     )
@@ -1407,7 +1409,7 @@ async fn a_new_session_sees_an_account_change_another_server_wrote() {
             product_home: Some(home.clone()),
             database_path: Some(second_home.join("dimcode.sqlite")),
             unix_path: Some(second_home.join("second.sock")),
-            managed_provider: Some(dim_oauth::row(ids())),
+            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(ids())),
             startup_timeout: Duration::from_secs(60),
             ..Default::default()
         },
@@ -1437,7 +1439,7 @@ async fn a_new_session_sees_an_account_change_another_server_wrote() {
             product_home: Some(home.clone()),
             database_path: Some(first_home.join("dimcode.sqlite")),
             unix_path: Some(first_home.join("first.sock")),
-            managed_provider: Some(dim_oauth::row(ids())),
+            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(ids())),
             startup_timeout: Duration::from_secs(60),
             ..Default::default()
         },
@@ -1508,10 +1510,12 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
             product_home: Some(home.clone()),
             database_path: Some(state.join("dimcode.sqlite")),
             unix_path: Some(state.join("server.sock")),
-            managed_provider: Some(dim_oauth::row(ClientIds {
-                global: "global-client".into(),
-                cn: "cn-client".into(),
-            })),
+            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(
+                ClientIds {
+                    global: "global-client".into(),
+                    cn: "cn-client".into(),
+                },
+            )),
             startup_timeout: Duration::from_secs(60),
             ..Default::default()
         },
@@ -1655,10 +1659,12 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
             product_home: Some(home.clone()),
             database_path: Some(home.join("dimcode.sqlite")),
             unix_path: Some(home.join("preview.sock")),
-            managed_provider: Some(dim_oauth::row(ClientIds {
-                global: "global-client".into(),
-                cn: "cn-client".into(),
-            })),
+            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(
+                ClientIds {
+                    global: "global-client".into(),
+                    cn: "cn-client".into(),
+                },
+            )),
             ..Default::default()
         },
     )

@@ -1,12 +1,12 @@
-use crate::http::{Body, MAX_SAFE_INTEGER, text};
-use dim_agent_capabilities::host::ModelProtocol;
-use dim_app_server::{
+use crate::managed_provider::dim_oauth::http::{Body, MAX_SAFE_INTEGER, text};
+use crate::{
     managed_provider::{ManagedError, ManagedModel},
     model_catalog::{
         BundledCatalog, ProviderProjection, declared_modalities, declared_vision,
         effective_modalities, kind_of,
     },
 };
+use dim_agent_capabilities::host::ModelProtocol;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, sync::LazyLock};
@@ -14,7 +14,7 @@ use std::{collections::HashSet, sync::LazyLock};
 type Result<T> = std::result::Result<T, ManagedError>;
 type Object = Map<String, Value>;
 
-const PROVIDER_ID: &str = crate::PROVIDER_ID;
+const PROVIDER_ID: &str = crate::managed_provider::dim_oauth::PROVIDER_ID;
 const INVALID: ManagedError = ManagedError::InvalidResponse;
 const REASONING_OFF: &str = r#"{"deepseek-v4-flash":{"kind":"chat_template_kwargs","keys":["thinking","enable_thinking"]},"deepseek-v4-pro":{"kind":"chat_template_kwargs","keys":["thinking","enable_thinking"]}}"#;
 

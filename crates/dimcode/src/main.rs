@@ -80,7 +80,7 @@ fn main() {
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sharing-account-owner"))
     {
-        if let Err(error) = dim_oauth::remote_host::run(
+        if let Err(error) = dim_app_server::managed_provider::dim_oauth::remote_host::run(
             std::env::args_os().nth(2),
             CLIENT_IDS.is_some(),
             option_env!("DIM_REMOTE_ACCESS_PROFILES"),
@@ -122,10 +122,12 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("app-server") {
         let provider = CLIENT_IDS.map(|(cn, global)| {
-            dim_oauth::row(dim_oauth::ClientIds {
-                cn: cn.into(),
-                global: global.into(),
-            })
+            dim_app_server::managed_provider::dim_oauth::row(
+                dim_app_server::managed_provider::dim_oauth::ClientIds {
+                    cn: cn.into(),
+                    global: global.into(),
+                },
+            )
         });
         if let Err(error) = dim_app_server::cli::process_entry(
             std::env::args().skip(2),

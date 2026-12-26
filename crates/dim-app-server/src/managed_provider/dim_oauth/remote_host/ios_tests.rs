@@ -1,7 +1,7 @@
 use super::{
     Error, FileStorage, FileStoragePlugin, Registration, Store, account_owner, dispatch, ios,
 };
-use crate::{Identity, now, store::validate_tokens};
+use crate::managed_provider::dim_oauth::{Identity, now, store::validate_tokens};
 use axum::{
     Json, Router,
     extract::{Request as HttpRequest, State},

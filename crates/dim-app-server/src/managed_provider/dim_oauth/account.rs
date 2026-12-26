@@ -1,9 +1,9 @@
-use crate::{DimOAuth, PROVIDER_ID};
-use dim_app_server::account::{
+use crate::account::{
     AccountError, AccountFuture, AccountOperations, AvailabilityReply, CatalogReply,
     CredentialReply, CredentialRequest, DimAccount, RejectedRequest, TitleReply, TitleRequest,
 };
-use dim_app_server::managed_provider::{
+use crate::managed_provider::dim_oauth::{DimOAuth, PROVIDER_ID};
+use crate::managed_provider::{
     ManagedCatalog, ManagedProvider, WebSearchRequest, WebSearchResponse,
 };
 use tokio_util::sync::CancellationToken;
@@ -109,7 +109,9 @@ impl AccountOperations for DimOAuth {
             if cancel.is_cancelled() {
                 return Err(AccountError::cancelled("Rejection cancelled"));
             }
-            let Some(rejected) = crate::store::GrantRef::parse(&request.generation) else {
+            let Some(rejected) =
+                crate::managed_provider::dim_oauth::store::GrantRef::parse(&request.generation)
+            else {
                 return Ok(());
             };
             owner
@@ -150,7 +152,7 @@ impl AccountOperations for DimOAuth {
             }
             if request.provider_id != PROVIDER_ID {
                 return Ok(TitleReply::Unavailable {
-                    reason: dim_app_server::account::TitleUnavailableReason::UnsupportedProvider,
+                    reason: crate::account::TitleUnavailableReason::UnsupportedProvider,
                 });
             }
             let operation = inner.stop.child_token();

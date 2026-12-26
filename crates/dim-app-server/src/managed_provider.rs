@@ -1,4 +1,5 @@
 pub(crate) mod chatgpt;
+pub mod dim_oauth;
 pub mod management;
 use crate::managed_oauth::{self, google};
 use crate::model_catalog::{MAX_MODEL_TOKENS, ModelEntry, ModelStatus};

@@ -1,5 +1,5 @@
-use crate::http::{Body, safe_integer};
-use dim_app_server::managed_provider::{
+use crate::managed_provider::dim_oauth::http::{Body, safe_integer};
+use crate::managed_provider::{
     ManagedError,
     management::{
         Referral, ResetApplied, ResetBatch, ResetBatches, ResetKind, ResetSummary, Usage,
@@ -300,12 +300,12 @@ pub(super) fn project_batches(envelope: &Body) -> Result<ResetBatches, ManagedEr
                 let batch: ResetBatch = serde_json::from_value(Value::Object(projected))
                     .map_err(|_| ManagedError::InvalidResponse)?;
                 match batch.scope_type {
-                    dim_app_server::managed_provider::management::ResetScope::Account
+                    crate::managed_provider::management::ResetScope::Account
                         if batch.subscription_id.is_some() =>
                     {
                         return Err(ManagedError::InvalidResponse);
                     }
-                    dim_app_server::managed_provider::management::ResetScope::Subscription
+                    crate::managed_provider::management::ResetScope::Subscription
                         if batch.subscription_id.is_none_or(|id| id == 0) =>
                     {
                         return Err(ManagedError::InvalidResponse);

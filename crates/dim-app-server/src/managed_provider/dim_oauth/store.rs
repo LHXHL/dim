@@ -1,12 +1,12 @@
-use crate::{
+use crate::managed_provider::dim_oauth::{
     Identity, Tokens,
     http::{self, MAX_SAFE_INTEGER, http_url, safe_integer, text},
     now,
 };
+use crate::managed_provider::{AccountSnapshot, AccountView, ManagedError};
 use dim_agent_capabilities::file_storage::{
     Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
 };
-use dim_app_server::managed_provider::{AccountSnapshot, AccountView, ManagedError};
 use reqwest::Client;
 use rutis::Ctx;
 use serde_json::{Map, Value, json};

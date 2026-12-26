@@ -8,10 +8,7 @@ mod usage;
 
 pub use http::ClientIds;
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use dim_agent_capabilities::file_storage::FileStorage;
-use dim_agent_runtime::{Names, register_part};
-use dim_app_server::{
+use crate::{
     managed_provider::{
         AccountSnapshot, CredentialLease, ExecutionAuthorization, LeaseOwner, ManagedCatalog,
         ManagedError, ManagedFuture, ManagedProvider, ManagedProviderRow, ProviderDescriptor,
@@ -24,6 +21,9 @@ use dim_app_server::{
     },
     model_catalog::BundledCatalog,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use dim_agent_capabilities::file_storage::FileStorage;
+use dim_agent_runtime::{Names, register_part};
 use http::{Config, http_url, identity_headers, rejected, request, text, trimmed};
 use reqwest::{Client, StatusCode};
 use rutis::Ctx;
@@ -1438,7 +1438,7 @@ impl DimOAuthPlugin {
 pub fn row(ids: ClientIds) -> ManagedProviderRow {
     ManagedProviderRow(Arc::new(move |builtins, root| {
         let ids = ids.clone();
-        register_part(builtins, &dim_app_server::catalog(), move |names| {
+        register_part(builtins, &crate::catalog(), move |names| {
             Ok(Box::new(DimOAuthPlugin::new(names, root, ids.clone())?))
         })
         .expect("DimOAuth dependencies")

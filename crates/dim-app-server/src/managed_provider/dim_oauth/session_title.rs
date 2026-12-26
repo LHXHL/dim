@@ -1,5 +1,5 @@
-use crate::{Inner, ManagedError, PROVIDER_ID, http::text};
-use dim_app_server::account::{TitleReply, TitleRequest, TitleUnavailableReason};
+use crate::account::{TitleReply, TitleRequest, TitleUnavailableReason};
+use crate::managed_provider::dim_oauth::{Inner, ManagedError, PROVIDER_ID, http::text};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
