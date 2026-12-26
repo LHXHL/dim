@@ -7550,9 +7550,13 @@ fn finish_prompt(peer: &mut Peer, id: i64) {
     }
 }
 
-fn ordinary_round_trip(peer: &mut Peer, id: i64, prompt: i64) -> Option<Value> {
-    peer.send(id, "session/list", json!({}));
-    loop {
+fn ordinary_round_trip(peer: &mut Peer, ids: &[i64], prompt: Option<i64>) -> Option<Value> {
+    for id in ids {
+        peer.send(*id, "session/list", json!({}));
+    }
+    let mut listed = vec![false; ids.len()];
+    let mut ended = None;
+    while !listed.iter().all(|seen| *seen) || (prompt.is_some() && ended.is_none()) {
         let frame = peer.frame();
         match frame["method"].as_str() {
             Some("session/request_permission") => {
@@ -7561,15 +7565,20 @@ fn ordinary_round_trip(peer: &mut Peer, id: i64, prompt: i64) -> Option<Value> {
             Some("session/update") => peer.updates.push(frame),
             Some("$/cancel_request") => {}
             _ => {
-                if frame["id"] == prompt {
-                    return Some(frame);
+                if let Some(index) = ids.iter().position(|id| frame["id"] == json!(id)) {
+                    assert!(frame.get("error").is_none(), "{frame}");
+                    listed[index] = true;
+                } else if Some(frame["id"].clone()) == prompt.map(Value::from) {
+                    assert!(frame.get("error").is_none(), "{frame}");
+                    assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                    ended = Some(frame);
+                } else {
+                    panic!("unexpected frame while listing: {frame}");
                 }
-                assert_eq!(frame["id"], id, "{frame}");
-                assert!(frame.get("error").is_none(), "{frame}");
-                return None;
             }
         }
     }
+    ended
 }
 
 fn session_event(wire: &mut Wire, event: Value) {
@@ -7722,7 +7731,8 @@ fn acp_stdio_resource_access_offers_only_a_session_grant() {
     let outside = tempfile::tempdir().unwrap();
     let path = outside.path().to_str().unwrap().to_owned();
     let daemon_path = path.clone();
-    let daemon = approval_daemon(&home, METHODS.to_vec(), move |wire| {
+    let daemon = home.daemon(move |wire| {
+        start_approval_session(wire, METHODS, json!({"origin":"acp"}));
         let ask = |wire: &mut Wire, request: &str, mode: &str, reason: &str| {
             ask_approval(
                 wire,
@@ -7791,11 +7801,25 @@ fn acp_stdio_resource_access_offers_only_a_session_grant() {
             );
         }
         ask(wire, "resource-disconnect", "read", "Disconnect this");
+        detached_eof(wire);
     });
     let mut peer = approval_prompt(&home);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"grant access"}]}),
+    );
     let mut titles = Vec::new();
-    let mut disconnect = None;
-    run_approval_prompt(&mut peer, "session", 3, "grant access", |peer, frame| {
+    let disconnect = loop {
+        let frame = peer.frame();
+        if frame["method"] == "session/update" {
+            peer.updates.push(frame);
+            continue;
+        }
+        if frame["method"] == "$/cancel_request" {
+            continue;
+        }
+        assert_eq!(frame["method"], "session/request_permission", "{frame}");
         assert_eq!(frame["params"]["toolCall"]["kind"], "other");
         assert!(
             frame["params"]["toolCall"].get("locations").is_none(),
@@ -7817,11 +7841,11 @@ fn acp_stdio_resource_access_offers_only_a_session_grant() {
         );
         match reason {
             "Read fixture logs" => peer.answer(
-                frame,
+                &frame,
                 json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
             ),
             "Reject this" => peer.answer(
-                frame,
+                &frame,
                 json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
             ),
             "Cancel this" => {
@@ -7829,21 +7853,26 @@ fn acp_stdio_resource_access_offers_only_a_session_grant() {
                 peer.input.flush().unwrap();
             }
             "Unknown this" => peer.answer(
-                frame,
+                &frame,
                 json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
             ),
             "Please review this request" => peer.answer(
-                frame,
+                &frame,
                 json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
             ),
-            "Disconnect this" => disconnect = Some(frame.clone()),
+            "Disconnect this" => break frame,
             other => panic!("unexpected approval reason {other}"),
         }
-        if reason != "Disconnect this" {
-            titles.push(title);
-        }
-    });
+        titles.push(title);
+    };
     assert_eq!(titles.len(), 5, "{titles:?}");
+    assert_eq!(disconnect["params"]["options"], resource_options());
+    let title = disconnect["params"]["toolCall"]["title"].as_str().unwrap();
+    assert!(title.starts_with(&format!("read dir {path}: ")), "{title}");
+    assert!(
+        disconnect["params"]["toolCall"].get("locations").is_none(),
+        "{disconnect}"
+    );
     peer.close();
     daemon.join().unwrap();
 }
@@ -8392,13 +8421,8 @@ fn acp_stdio_finished_approvals_do_not_ask_again() {
             json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
         );
         answered.recv_timeout(PATIENCE).unwrap();
-        let mut ended = None;
-        for round in 0..round_trips {
-            ended = ordinary_round_trip(&mut peer, 4 + round, 3);
-            if ended.is_some() {
-                break;
-            }
-        }
+        let ids: Vec<i64> = (0..round_trips).map(|round| 4 + round).collect();
+        let ended = ordinary_round_trip(&mut peer, &ids, Some(3));
         if let Some(frame) = ended {
             assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
         } else {
@@ -8420,6 +8444,8 @@ fn acp_stdio_loading_refusal_reasks_after_history() {
         let daemon_error = error.clone();
         let (held_signal, held_seen) = std::sync::mpsc::sync_channel::<()>(0);
         let (refused, refused_seen) = std::sync::mpsc::sync_channel::<()>(0);
+        let (listed, listed_seen) = std::sync::mpsc::sync_channel::<()>(0);
+        let (settled, settled_seen) = std::sync::mpsc::sync_channel::<()>(0);
         let (done, done_seen) = std::sync::mpsc::sync_channel::<()>(0);
         let daemon = home.daemon(move |wire| {
             wire.hello(METHODS);
@@ -8457,6 +8483,7 @@ fn acp_stdio_loading_refusal_reasks_after_history() {
             refused.send(()).unwrap();
             let list = wire.read("session.list");
             wire.reply(&list, json!([]));
+            listed_seen.recv_timeout(PATIENCE).unwrap();
             wire.reply(
                 &held,
                 json!({"events":[],"through":8,"nextAfter":8,"done":true}),
@@ -8468,8 +8495,11 @@ fn acp_stdio_loading_refusal_reasks_after_history() {
                     expected_approval("loading", "allow", false)
                 );
                 settle_approval(wire, &retry, "allow");
-                done.send(()).unwrap();
+                settled.send(()).unwrap();
             }
+            let list = wire.read("session.list");
+            wire.reply(&list, json!([]));
+            done.send(()).unwrap();
             detached_eof(wire);
         });
         let mut peer = approval_prompt(&home);
@@ -8491,11 +8521,13 @@ fn acp_stdio_loading_refusal_reasks_after_history() {
             json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
         );
         refused_seen.recv_timeout(PATIENCE).unwrap();
-        ordinary_round_trip(&mut peer, 5, 3);
+        ordinary_round_trip(&mut peer, &[5], None);
+        listed.send(()).unwrap();
         let (loaded, mut permissions) = response_with_permissions(&mut peer, 4);
         assert!(loaded.get("error").is_none(), "{loaded}");
         if resend {
             assert!(permissions.is_empty(), "{permissions:?}");
+            ordinary_round_trip(&mut peer, &[6], None);
         } else {
             if permissions.is_empty() {
                 permissions.push(approval_frame(&mut peer, PATIENCE));
@@ -8516,8 +8548,10 @@ fn acp_stdio_loading_refusal_reasks_after_history() {
                 retry,
                 json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
             );
-            done_seen.recv_timeout(PATIENCE).unwrap();
+            settled_seen.recv_timeout(PATIENCE).unwrap();
+            ordinary_round_trip(&mut peer, &[6], None);
         }
+        done_seen.recv_timeout(PATIENCE).unwrap();
         peer.close();
         daemon.join().unwrap();
     }
@@ -8605,7 +8639,7 @@ fn acp_stdio_a_settled_retry_is_withdrawn_without_an_answer() {
             other => panic!("unexpected {other:?}: {frame}"),
         }
     }
-    if ordinary_round_trip(&mut peer, 4, 3).is_none() {
+    if ordinary_round_trip(&mut peer, &[4], Some(3)).is_none() {
         finish_prompt(&mut peer, 3);
     }
     peer.close();
@@ -8713,6 +8747,7 @@ fn acp_stdio_a_native_reconnect_without_origin_changes_the_card() {
             .as_str()
             .expect("a non-empty toolCallId")
             .to_owned();
+        assert!(!first_id.is_empty());
         peer.answer(
             &first,
             json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
@@ -8728,10 +8763,12 @@ fn acp_stdio_a_native_reconnect_without_origin_changes_the_card() {
                 .as_str()
                 .expect("a non-empty toolCallId")
                 .to_owned();
+            assert!(!retry_id.is_empty());
+            assert_ne!(retry_id, first_id, "{retry}");
             card.send(()).unwrap();
             retry_id
         } else {
-            first_id
+            first_id.clone()
         };
         let second = approval_frame(&mut peer, PATIENCE);
         assert_eq!(
@@ -8749,13 +8786,17 @@ fn acp_stdio_a_native_reconnect_without_origin_changes_the_card() {
             .as_str()
             .expect("a non-empty toolCallId")
             .to_owned();
+        assert!(!second_id.is_empty());
         assert_ne!(second_id, previous, "{second}");
+        if refused {
+            assert_ne!(second_id, first_id, "{second}");
+        }
         peer.answer(
             &second,
             json!({"outcome":{"outcome":"selected","optionId":choice}}),
         );
         if refused {
-            ordinary_round_trip(&mut peer, 5, 3);
+            ordinary_round_trip(&mut peer, &[5], None);
         }
         done_seen.recv_timeout(PATIENCE).unwrap();
         peer.close();
