@@ -642,6 +642,8 @@ fn skill_block_name(index: usize, block: &ContentBlock) -> Option<&str> {
 
 pub(crate) type SelectionStamp = (Option<String>, crate::host_config::HostSkillsStamp);
 
+type ActiveSelection = (Option<Arc<[String]>>, SelectionStamp);
+
 pub(crate) struct PromotedSkillsCheck {
     branch: Arc<SkillsBranch>,
     skills: Option<Arc<[String]>>,
@@ -838,7 +840,7 @@ pub struct SkillsBranch {
     registry: Weak<ToolRegistry>,
 }
 impl SkillsBranch {
-    fn active_selection(&self) -> Result<(Option<Arc<[String]>>, SelectionStamp), SkillsFaceError> {
+    fn active_selection(&self) -> Result<ActiveSelection, SkillsFaceError> {
         let prompt = self.prompt.upgrade().ok_or(SkillsFaceError::Closed)?;
         let pinned = crate::prompt::pinned_turn_skills(&prompt);
         let registry = self.registry.upgrade().ok_or(SkillsFaceError::Closed)?;
