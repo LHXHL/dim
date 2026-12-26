@@ -6,6 +6,7 @@ import {
   readExecutionSettings,
   readSandboxBackend,
   readWorkspaceGrants,
+  writeOnlyIsolationBanner,
 } from "../rpc/general-settings"
 
 describe("permissions settings isolation", () => {
@@ -120,5 +121,33 @@ describe("permissions settings isolation", () => {
     )
     expect(savedOfflineOptions.map((item) => item.value)).toEqual(["off", "isolated", "network"])
     expect(savedOfflineOptions.find((item) => item.value === "isolated")?.label).toContain("refuses commands")
+
+    const savedOffBanner = writeOnlyIsolationBanner(writeOnly, { sandbox: false, network: true }, en)
+    expect(savedOffBanner?.kind).toBe("note")
+    expect(savedOffBanner?.message).toContain("currently off")
+    expect(savedOffBanner?.message).toContain("without a sandbox")
+    expect(savedOffBanner?.message).not.toContain("writes stay confined")
+    expect(savedOffBanner?.message).not.toContain("Active boundary")
+
+    const savedRefusedBanner = writeOnlyIsolationBanner(writeOnly, { sandbox: true, network: false }, en)
+    expect(savedRefusedBanner?.kind).toBe("error")
+    expect(savedRefusedBanner?.message).toContain("currently refused")
+    expect(savedRefusedBanner?.message).toContain("Save with network access enabled")
+
+    const unsavedSwitchOptions = isolationModeOptions(
+      writeOnly,
+      { sandbox: true, network: false },
+      { sandbox: true, network: true },
+      en,
+    )
+    expect(unsavedSwitchOptions.map((item) => item.value)).toEqual(["off", "isolated", "network"])
+
+    const savedActiveBanner = writeOnlyIsolationBanner(writeOnly, { sandbox: true, network: true }, en)
+    expect(savedActiveBanner?.kind).toBe("note")
+    expect(savedActiveBanner?.message).toContain("Active boundary: write-only sandbox")
+    expect(savedActiveBanner?.message).toContain("credential reads are not blocked")
+
+    expect(writeOnlyIsolationBanner({ available: true, writeOnly: false }, { sandbox: true, network: true }, en)).toBeUndefined()
+    expect(writeOnlyIsolationBanner({ available: false, reason: "no backend" }, { sandbox: true, network: true }, en)).toBeUndefined()
   })
 })
