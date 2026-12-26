@@ -1006,6 +1006,76 @@ async fn set_system_prompt_entry(
     assert_eq!(outcome, ConfigureOutcome::Adopted);
 }
 
+async fn write_legacy_instructions(session: &Session, branch: &str, body: &str) {
+    use dim_agent_types::{
+        PromptChange, PromptChangeReason, PromptChangedData, PromptDelivery, PromptEntry,
+        PromptScope,
+    };
+    let event = session
+        .line(branch)
+        .unwrap()
+        .timeline()
+        .append(
+            EventKind::PromptChanged(PromptChangedData {
+                timeline: branch.to_owned(),
+                revision: format!("legacy-{branch}"),
+                previous: None,
+                reason: PromptChangeReason::Refresh,
+                changes: vec![PromptChange::Set {
+                    entry: PromptEntry {
+                        source: "dim/skills/instructions".into(),
+                        version: "legacy".into(),
+                        body: body.into(),
+                        scope: PromptScope::Branch {
+                            timeline: branch.to_owned(),
+                        },
+                        delivery: PromptDelivery::System,
+                        order: 30,
+                    },
+                }],
+                inputs: Vec::new(),
+            })
+            .into(),
+        )
+        .unwrap();
+    settled(
+        "the legacy instruction scope is dispatched",
+        session.line(branch).unwrap().reached(event.sequence),
+    )
+    .await
+    .expect("the legacy instruction scope is dispatched");
+}
+
+async fn create_child(client: &mut Client, session: &str, parent: &str, prompt: &str) -> String {
+    let at = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId":session,"branchId":parent}),
+        )
+        .await["result"]["sequence"]
+        .clone();
+    let created = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":session,"parentBranchId":parent,"at":at,"prompt":prompt}),
+        )
+        .await;
+    assert_ok(&created);
+    let child = created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":session,"branchId":child}),
+            )
+            .await,
+    );
+    child
+}
+
 async fn branch_turn(client: &mut Client, session: &str, branch: &str, text: &str) {
     assert_ok(
         &client
@@ -2081,8 +2151,23 @@ async fn a_child_branch_and_a_fork_see_the_list_the_parent_was_delivered() {
         "the child branch listed a Skill its Session does not offer: {listed}"
     );
 
+    let child_at = client
+        .rpc("session.idle", json!({"sessionId":id,"branchId":child}))
+        .await["result"]["sequence"]
+        .clone();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":id,"branchId":child}),
+            )
+            .await,
+    );
     let fork = client
-        .rpc("session.fork", json!({"sessionId":id,"at":at}))
+        .rpc(
+            "session.fork",
+            json!({"sessionId":id,"branchId":child,"at":child_at}),
+        )
         .await;
     assert_ok(&fork);
     let fork_id = fork["result"]["sessionId"].as_str().unwrap().to_owned();
@@ -2100,6 +2185,10 @@ async fn a_child_branch_and_a_fork_see_the_list_the_parent_was_delivered() {
         .unwrap();
     let messages =
         serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    assert!(
+        messages.contains("fork work"),
+        "the forked request lost its own message: {messages}"
+    );
     let listed = last_list_state(&messages);
     assert!(
         listed.contains("docs-style") && !listed.contains("release-ops"),
@@ -2233,14 +2322,188 @@ async fn a_plugin_reloading_the_builtin_list_for_a_child_keeps_one_scope() {
             )
             .await,
     );
-    deletion::turn(&mut client, &id, "after the empty selection").await;
-    let messages =
-        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    branch_turn(&mut client, &id, &child, "after the empty selection").await;
+    let messages = model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .find(|messages| messages.contains("after the empty selection"))
+        .expect("the child request after the empty selection");
     let last = last_list_state(&messages);
     assert!(
         last.contains("cleared") && !last.contains("release-ops") && !last.contains("docs-style"),
         "a list the plugin wrote for the child survived the empty selection: {last}"
     );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_child_instruction_scope_is_cleared_after_the_selection_empties() {
+    use dim_agent_runtime::testing::branch_events;
+
+    const LEGACY_CHILD: &str =
+        "<skills_instructions>\nLegacy child skills instructions.\n</skills_instructions>";
+
+    let home = private_temp_dir("dh-skills-legacy-one-");
+    write_project_skills(home.path());
+    let (server, mut plain, _) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = negotiated_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":[],"tools":["skill","branch"]}),
+    )
+    .await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let child = create_child(&mut client, &id, "main", "child").await;
+    write_legacy_instructions(&session, &child, LEGACY_CHILD).await;
+    let events = branch_events(&session, &child, ..).await.unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::PromptChanged(data)
+                if data.changes.iter().any(|change| matches!(
+                    change,
+                    dim_agent_types::PromptChange::Set { entry }
+                        if entry.source == "dim/skills/instructions"
+                ))
+        )),
+        "the fixture lost its legacy child-scope instructions"
+    );
+
+    drop(client);
+    drop(plain);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, _, model) = product(home.path(), None).await;
+    let mut client = negotiated_client(&server).await;
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"appendSystemPrompt":"legacy"}),
+            )
+            .await,
+    );
+    branch_turn(&mut client, &id, &child, "after the upgrade").await;
+    let (system, _) = model_texts(&model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_child_instruction_scopes_leave_the_system_prompt_when_the_selection_empties() {
+    const LEGACY_CHILD: &str =
+        "<skills_instructions>\nLegacy child skills instructions.\n</skills_instructions>";
+    const LEGACY_GRANDCHILD: &str =
+        "<skills_instructions>\nLegacy grandchild skills instructions.\n</skills_instructions>";
+
+    let home = private_temp_dir("dh-skills-legacy-scopes-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = negotiated_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill","branch"]}),
+    )
+    .await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let child = create_child(&mut client, &id, "main", "child").await;
+    write_legacy_instructions(&session, &child, LEGACY_CHILD).await;
+    let grandchild = create_child(&mut client, &id, &child, "grandchild").await;
+    write_legacy_instructions(&session, &grandchild, LEGACY_GRANDCHILD).await;
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"appendSystemPrompt":"legacy"}),
+            )
+            .await,
+    );
+    branch_turn(&mut client, &id, &grandchild, "before the upgrade").await;
+    let (system, _) = model_texts(&model);
+    assert!(system.contains("<skills_instructions>"), "{system}");
+
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"skills":[]}),
+            )
+            .await,
+    );
+    branch_turn(&mut client, &id, &grandchild, "after the empty selection").await;
+    let (system, _) = model_texts(&model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+
+    drop(client);
+    drop(plain);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, _, model) = product(home.path(), None).await;
+    let mut client = negotiated_client(&server).await;
+    branch_turn(&mut client, &id, &grandchild, "after the restart").await;
+    let (system, _) = model_texts(&model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_child_instruction_scopes_do_not_block_reopening() {
+    const LEGACY_CHILD: &str =
+        "<skills_instructions>\nLegacy child skills instructions.\n</skills_instructions>";
+    const LEGACY_GRANDCHILD: &str =
+        "<skills_instructions>\nLegacy grandchild skills instructions.\n</skills_instructions>";
+
+    let home = private_temp_dir("dh-skills-legacy-reopen-");
+    write_project_skills(home.path());
+    let (server, mut plain, _) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = negotiated_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":[],"tools":["skill","branch"]}),
+    )
+    .await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let child = create_child(&mut client, &id, "main", "child").await;
+    write_legacy_instructions(&session, &child, LEGACY_CHILD).await;
+    let grandchild = create_child(&mut client, &id, &child, "grandchild").await;
+    write_legacy_instructions(&session, &grandchild, LEGACY_GRANDCHILD).await;
+
+    drop(client);
+    drop(plain);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, _, model) = product(home.path(), None).await;
+    let mut client = negotiated_client(&server).await;
+    branch_turn(&mut client, &id, &grandchild, "after the upgrade").await;
+    let (system, _) = model_texts(&model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2418,7 +2681,7 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
     let queued = client
         .rpc(
             "session.submit",
-            json!({"sessionId":id,"branchId":"main","mode":"queue","text":"<dim-skill name=\"release-ops\">literal sample</dim-skill> $skill: release-ops $skill: R&D $skill: docs-style now"}),
+            json!({"sessionId":id,"branchId":"main","mode":"queue","text":"<dim-skill name=\"release-ops\">literal sample</dim-skill> $skill: release-ops $skill: R&D $skill: docs-style keep-this"}),
         )
         .await;
     assert_ok(&queued);
@@ -2500,13 +2763,16 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
             .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
             .await,
     );
+    let mut delivered = false;
     for request in model.requests.lock().unwrap().iter() {
         let messages = serde_json::to_string(&request.messages).unwrap();
         assert!(
             !messages.contains("Follow release-ops."),
             "an unselected promoted Skill reached the model: {messages}"
         );
+        delivered |= messages.contains("keep-this");
     }
+    assert!(delivered, "the promoted steer never reached the model");
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2526,12 +2792,11 @@ async fn a_promotion_chooses_its_blocks_after_the_submit_checks() {
     let id = create(
         &mut client,
         home.path(),
-        json!({"skills":["docs-style","release-ops"],"tools":["skill"]}),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
     )
     .await;
     deletion::turn(&mut client, &id, "warm").await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
-
     let entered = tokio::sync::watch::channel(false).0;
     let released = tokio::sync::watch::channel(false).0;
     let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -2572,18 +2837,28 @@ async fn a_promotion_chooses_its_blocks_after_the_submit_checks() {
             .await,
     );
     settled("the running request is held", model.entered.notified()).await;
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"skills":["docs-style","release-ops"]}),
+            )
+            .await,
+    );
     assert_ok(
         &client
             .rpc(
                 "session.submit",
-                json!({"sessionId":id,"branchId":"main","mode":"queue","text":"first"}),
+                json!({"sessionId":id,"branchId":"main","mode":"queue","text":"tool:wait {\"millis\":10}"}),
             )
             .await,
     );
     let queued = client
         .rpc(
             "session.submit",
-            json!({"sessionId":id,"branchId":"main","mode":"queue","text":"$skill: release-ops keep"}),
+            json!({"sessionId":id,"branchId":"main","mode":"queue","text":"$skill: release-ops keep-this"}),
         )
         .await;
     assert_ok(&queued);
@@ -2626,19 +2901,8 @@ async fn a_promotion_chooses_its_blocks_after_the_submit_checks() {
         .cloned()
         .expect("the steer check");
     assert!(
-        seen.contains("Follow release-ops."),
-        "the Skill check did not expand the reference the turn offers: {seen}"
-    );
-
-    let host = client.rpc(GET, json!({"sessionId":id})).await;
-    assert_ok(&host);
-    assert_ok(
-        &client
-            .rpc(
-                UPDATE,
-                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"skills":["docs-style"]}),
-            )
-            .await,
+        !seen.contains("Follow release-ops."),
+        "the checks saw a Skill body the running turn does not offer: {seen}"
     );
 
     model.hold.store(true, Ordering::SeqCst);
@@ -2647,6 +2911,7 @@ async fn a_promotion_chooses_its_blocks_after_the_submit_checks() {
     released.send_replace(true);
     let promoted = promotion.await.unwrap();
     assert_ok(&promoted);
+    assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
     let steer_id = promoted["result"]["steer"]["inputId"]
         .as_str()
         .expect("the promoted steer input")
@@ -2661,8 +2926,8 @@ async fn a_promotion_chooses_its_blocks_after_the_submit_checks() {
         .expect("the promoted steer input");
     let text = serde_json::to_string(&steer.user).unwrap();
     assert!(
-        text.contains("keep") && !text.contains("Follow release-ops."),
-        "the promotion kept a Skill body the latest selection drops: {text}"
+        text.contains("keep-this") && text.matches("Follow release-ops.").count() == 1,
+        "the promotion lost or duplicated a Skill body the latest selection offers: {text}"
     );
 
     model.release.notify_one();
@@ -2671,6 +2936,20 @@ async fn a_promotion_chooses_its_blocks_after_the_submit_checks() {
             .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
             .await,
     );
+    let delivered = model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .find(|messages| messages.contains("keep-this"))
+        .expect("the promoted steer reached a request");
+    assert_eq!(
+        delivered.matches("Follow release-ops.").count(),
+        1,
+        "the request carried a Skill body the latest selection dropped or repeated: {delivered}"
+    );
+
     server.shutdown();
     server.join().await.unwrap();
 }
