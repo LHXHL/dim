@@ -11,6 +11,7 @@ use crate::{
         InstructionAdmission, InstructionLoad, InstructionStamp, PromptLoadError, PromptSources,
     },
     prompt_state::PromptSnapshot,
+    skills::{INSTRUCTIONS_SOURCE, LIST},
 };
 use dim_agent_runtime::*;
 use dim_agent_types::*;
@@ -214,12 +215,14 @@ struct PromptState {
     pending: BTreeMap<String, Pending>,
     instructions: [SourceMeta; 2],
     turn_pin: Option<(String, TurnPin)>,
+    skills: Option<Vec<String>>,
     read_owed: [u64; 2],
     read_paid: [u64; 2],
 }
 
 pub struct Prompt {
     sources: Arc<PromptSources>,
+    skills: Option<Arc<crate::skills::SessionSkills>>,
     publisher: Arc<ConfigurationPublisher>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
@@ -311,7 +314,7 @@ impl Prompt {
         gate: &InstructionGate,
         turn_adoption: bool,
     ) -> bool {
-        let Some((_, pin)) = state.turn_pin else {
+        let Some((_, pin)) = state.turn_pin.as_ref() else {
             return true;
         };
         let index = source.index();
@@ -656,6 +659,26 @@ impl Prompt {
                 loaded.push((target.clone(), value));
                 continue;
             }
+            if let Some(session_skills) = &self.skills
+                && (target.source == crate::skills::LIST
+                    || target.source == crate::skills::INSTRUCTIONS_SOURCE)
+            {
+                let selection = self.skill_selection();
+                let value = if target.source == crate::skills::LIST {
+                    let entry =
+                        session_skills.list_entry(selection.as_deref(), target.scope.clone());
+                    #[cfg(feature = "testing")]
+                    test_pause(self, "load-list").await;
+                    LoadedValue::Plain(entry)
+                } else {
+                    LoadedValue::Plain(
+                        session_skills
+                            .instructions_entry(selection.as_deref(), target.scope.clone()),
+                    )
+                };
+                loaded.push((target.clone(), value));
+                continue;
+            }
             #[cfg(feature = "testing")]
             if target.source == crate::prompt_sources::USER_INSTRUCTIONS {
                 test_pause(self, "load-user").await;
@@ -961,6 +984,9 @@ impl Prompt {
         #[cfg(feature = "testing")]
         let mut retried = false;
         loop {
+            let root_scope = PromptScope::Branch {
+                timeline: ROOT_BRANCH_ID.into(),
+            };
             let (changes, model, accepted_stamps) = {
                 let current = self.projection.lock().unwrap();
                 let mut changes = match &host {
@@ -970,6 +996,21 @@ impl Prompt {
                     }
                     _ => Vec::new(),
                 };
+                if let Some(host) = &host
+                    && host.apply
+                    && let Some(skills) = &self.skills
+                {
+                    push_entry_change(
+                        &current.snapshot.entries,
+                        &mut changes,
+                        crate::skills::LIST.to_owned(),
+                        root_scope.clone(),
+                        skills.list_entry(
+                            host.mount.effective_skills(&host.config),
+                            root_scope.clone(),
+                        ),
+                    );
+                }
                 let model = host.as_ref().filter(|_| tools_changed).and_then(|host| {
                     current
                         .configuration
@@ -1029,6 +1070,23 @@ impl Prompt {
                             &mut retry_stale,
                             |_| Ok(()),
                             |state, _| {
+                                if let Some(host) = &host
+                                    && host.apply
+                                {
+                                    for source in [LIST, INSTRUCTIONS_SOURCE] {
+                                        if let Some(owner) = state
+                                            .owners
+                                            .get(&(source.to_owned(), root_scope.clone()))
+                                            .cloned()
+                                        {
+                                            Self::supersede(state, &owner);
+                                        }
+                                    }
+                                    state.skills = host
+                                        .mount
+                                        .effective_skills(&host.config)
+                                        .map(<[String]>::to_vec);
+                                }
                                 if clear_reenable && let Some((_, pin)) = state.turn_pin.as_mut() {
                                     pin.reenable = [false; 2];
                                 }
@@ -1147,6 +1205,14 @@ impl Prompt {
                 && pin.mode(source) == InstructionMode::Auto)
     }
 
+    fn skill_selection(&self) -> Option<Vec<String>> {
+        let state = self.state.lock().unwrap();
+        state.turn_pin.as_ref().map_or_else(
+            || state.skills.clone(),
+            |(_, pin)| pin.skills.as_deref().map(<[String]>::to_vec),
+        )
+    }
+
     async fn consume_result(&self, id: &str) -> Result<()> {
         let (update, loaded, valid) = {
             let mut state = self.state.lock().unwrap();
@@ -1177,6 +1243,14 @@ impl Prompt {
         };
         if !valid {
             self.finish(id, Ok(ConfigureOutcome::Superseded));
+            #[cfg(feature = "testing")]
+            if update
+                .sources
+                .iter()
+                .any(|target| target.source == crate::skills::LIST)
+            {
+                test_pause(self, "list-result-consumed").await;
+            }
             return Ok(());
         }
         let loaded = match loaded {
@@ -1275,6 +1349,14 @@ impl Prompt {
                         None => ConfigureOutcome::Unchanged,
                     };
                     self.finish(id, Ok(outcome));
+                    #[cfg(feature = "testing")]
+                    if update
+                        .sources
+                        .iter()
+                        .any(|target| target.source == crate::skills::LIST)
+                    {
+                        test_pause(self, "list-result-consumed").await;
+                    }
                     break;
                 }
                 Err(AgentError::Cancelled(_)) if retry_stale => {
@@ -1446,6 +1528,7 @@ pub struct PromptPlugin {
     guide: rutis::host::Key<GuideEntries>,
     state: rutis::host::Key<StateCell<PromptSnapshot>>,
     prompt: rutis::host::Key<Prompt>,
+    skills: rutis::host::Key<crate::skills::SessionSkills>,
 }
 impl PromptPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -1461,6 +1544,8 @@ impl PromptPlugin {
             guide: names.key()?,
             state: names.state_cell()?,
             prompt: names.key()?,
+            skills: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
         })
     }
 }
@@ -1497,9 +1582,11 @@ impl DynPlugin for PromptPlugin {
             }
             let (adoption, mut adoptions) = tokio::sync::mpsc::unbounded_channel();
             let state = Arc::new(StateCell::new(PromptSnapshot::default()));
+            let skills = ctx.get_at(&self.skills);
             let service = Arc::new(Prompt {
                 this: std::sync::OnceLock::new(),
                 sources,
+                skills,
                 publisher,
                 timeline: timeline.clone(),
                 dispatcher: dispatcher.clone(),
@@ -2208,6 +2295,34 @@ fn scope_text(scope: &PromptScope) -> String {
 
 pub(crate) fn pin_turn(prompt: &Prompt, turn_id: String, pin: TurnPin) {
     prompt.state.lock().unwrap().turn_pin = Some((turn_id, pin));
+}
+
+pub(crate) fn seed_skills(prompt: &Prompt, skills: Option<Vec<String>>) {
+    prompt.state.lock().unwrap().skills = skills;
+}
+
+pub(crate) fn pinned_skill_selection(prompt: &Prompt) -> Option<Option<Vec<String>>> {
+    prompt
+        .state
+        .lock()
+        .unwrap()
+        .turn_pin
+        .as_ref()
+        .map(|(_, pin)| pin.skills.as_deref().map(<[String]>::to_vec))
+}
+
+pub(crate) fn skill_selection_for_turn(prompt: &Prompt, turn_id: &str) -> Option<Vec<String>> {
+    let state = prompt.state.lock().unwrap();
+    match &state.turn_pin {
+        Some((id, pin)) if id == turn_id => pin.skills.as_deref().map(<[String]>::to_vec),
+        _ => state.skills.clone(),
+    }
+}
+
+pub(crate) fn skill_selection_empty(prompt: &Prompt) -> bool {
+    prompt
+        .skill_selection()
+        .is_some_and(|skills| skills.is_empty())
 }
 
 pub(crate) fn clear_turn_pin(prompt: &Prompt, turn_id: &str) {

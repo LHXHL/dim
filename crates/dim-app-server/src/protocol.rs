@@ -463,6 +463,7 @@ pub const HOST_INSTRUCTIONS_UPDATE_FEATURE: &str = "session.host_config.update.i
 pub const HOST_INSTRUCTIONS_REENABLE_FEATURE: &str =
     "session.host_config.update.instructions.reenable";
 pub const HOST_SKILLS_FEATURE: &str = "session.host_config.skills";
+pub const HOST_SKILLS_UPDATE_FEATURE: &str = "session.host_config.update.skills";
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 14] = [
     "session.host_config.get",
@@ -555,6 +556,8 @@ pub struct UpdateHostConfig {
     pub project_instructions: Option<dim_agent_runtime::InstructionMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]

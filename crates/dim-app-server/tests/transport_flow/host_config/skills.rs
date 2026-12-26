@@ -1271,3 +1271,589 @@ async fn restore_preserves_stored_system_prompts_for_non_empty_and_agent_session
     server.shutdown();
     server.join().await.unwrap();
 }
+
+const SKILLS_UPDATE_FEATURE: &str = "session.host_config.update.skills";
+
+async fn update_client(server: &RunningServer) -> Client {
+    let client =
+        Client::new_version_offering(server, false, 3, &[SKILLS_FEATURE, SKILLS_UPDATE_FEATURE])
+            .await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!(SKILLS_UPDATE_FEATURE))
+    );
+    client
+}
+
+fn skills_instructions_body(session: &Session) -> Option<String> {
+    session
+        .line("main")
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap()
+        .entries
+        .iter()
+        .find(|((source, _), _)| source == "dim/skills/instructions")
+        .map(|(_, entry)| entry.body.clone())
+}
+
+async fn write_prompt_setting(client: &mut Client, document: Value) {
+    let read = client
+        .rpc("settings.read", json!({"source":"prompts","scope":"user"}))
+        .await;
+    assert_ok(&read);
+    let updated = client
+        .rpc(
+            "settings.update",
+            json!({
+                "source":"prompts",
+                "scope":"user",
+                "expectedRevision":read["result"]["revision"],
+                "document":document
+            }),
+        )
+        .await;
+    assert_ok(&updated);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_updates_narrow_and_widen_the_selection_for_later_turns() {
+    let home = private_temp_dir("dh-skills-update-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(&mut client, home.path(), json!({"tools":["skill"]})).await;
+    deletion::turn(&mut client, &id, "conversation-before-the-update").await;
+
+    let narrowed = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["docs-style"]}),
+        )
+        .await;
+    assert_ok(&narrowed);
+    assert_eq!(narrowed["result"]["skills"], json!(["docs-style"]));
+    assert_eq!(skill_names(&mut client, &id, "main").await, ["docs-style"]);
+
+    deletion::turn(&mut client, &id, "/skill:release-ops").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    assert!(
+        !adopted_reference(&session, "/skill:release-ops", "release-ops").await,
+        "a removed Skill was expanded after the update"
+    );
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("docs-style") && !list.contains("release-ops"),
+        "{list}"
+    );
+    deletion::turn(
+        &mut client,
+        &id,
+        "tool:skill {\"skill_name\":\"release-ops\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        error && text.contains("Skill release-ops is not offered by this Session"),
+        "{error}: {text}"
+    );
+    deletion::turn(
+        &mut client,
+        &id,
+        "tool:skill {\"skill_name\":\"docs-style\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        !error && text.contains("Skill: docs-style"),
+        "{error}: {text}"
+    );
+
+    let widened = client
+        .rpc(
+            UPDATE,
+            json!({
+                "sessionId":id,
+                "expectedVersion":narrowed["result"]["version"],
+                "skills":["docs-style","release-ops"]
+            }),
+        )
+        .await;
+    assert_ok(&widened);
+    assert_eq!(
+        widened["result"]["skills"],
+        json!(["docs-style", "release-ops"])
+    );
+    deletion::turn(&mut client, &id, "/skill:release-ops").await;
+    assert!(
+        adopted_reference(&session, "/skill:release-ops", "release-ops").await,
+        "a restored Skill was not expanded"
+    );
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("docs-style") && list.contains("release-ops"),
+        "{list}"
+    );
+    deletion::turn(
+        &mut client,
+        &id,
+        "tool:skill {\"skill_name\":\"release-ops\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        !error && text.contains("Skill: release-ops"),
+        "{error}: {text}"
+    );
+
+    let (_, messages) = model_texts(&model);
+    assert!(
+        messages.contains("conversation-before-the-update"),
+        "the conversation before the update was lost: {messages}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn emptying_the_selection_revokes_and_restoring_returns_the_original_instructions() {
+    let home = private_temp_dir("dh-skills-emptying-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let original = skills_instructions_body(&session).expect("the creation Skills instructions");
+    let (system, _) = model_texts(&model);
+    assert!(system.contains("<skills_instructions>"), "{system}");
+
+    let emptied = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":[]}),
+        )
+        .await;
+    assert_ok(&emptied);
+    assert_eq!(emptied["result"]["skills"], json!([]));
+    deletion::turn(&mut client, &id, "empty-now").await;
+    let (system, messages) = model_texts(&model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(list.contains("cleared=\"true\""), "{list}");
+    assert!(
+        messages.contains("cleared=\\\"true\\\""),
+        "the retired Skill list was not delivered: {messages}"
+    );
+    assert!(skills_instructions_body(&session).is_none());
+    assert!(skill_names(&mut client, &id, "main").await.is_empty());
+    deletion::turn(&mut client, &id, "/skill:docs-style").await;
+    assert!(!adopted_reference(&session, "/skill:docs-style", "docs-style").await);
+
+    let restored = client
+        .rpc(
+            UPDATE,
+            json!({
+                "sessionId":id,
+                "expectedVersion":emptied["result"]["version"],
+                "skills":["release-ops"]
+            }),
+        )
+        .await;
+    assert_ok(&restored);
+    deletion::turn(&mut client, &id, "/skill:release-ops").await;
+    assert!(adopted_reference(&session, "/skill:release-ops", "release-ops").await);
+    assert_eq!(skills_instructions_body(&session), Some(original));
+    let (system, _) = model_texts(&model);
+    assert!(system.contains("<skills_instructions>"), "{system}");
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("release-ops") && !list.contains("docs-style"),
+        "{list}"
+    );
+    deletion::turn(
+        &mut client,
+        &id,
+        "tool:skill {\"skill_name\":\"docs-style\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        error && text.contains("Skill docs-style is not offered by this Session"),
+        "{error}: {text}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_selection_survives_restart_and_keeps_the_sessions_own_instructions() {
+    let home = private_temp_dir("dh-skills-restart-selection-");
+    write_project_skills(home.path());
+    let (server, mut plain, _model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let original = skills_instructions_body(&session).expect("the creation Skills instructions");
+    let emptied = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":[]}),
+        )
+        .await;
+    assert_ok(&emptied);
+    let version = emptied["result"]["version"].clone();
+
+    write_prompt_setting(&mut client, json!({"skills":"REPLACED_SETTING"})).await;
+
+    drop(client);
+    drop(plain);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, _, model) = product(home.path(), None).await;
+    let mut client = update_client(&server).await;
+    let current = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&current);
+    assert_eq!(current["result"]["skills"], json!([]));
+    assert!(skill_names(&mut client, &id, "main").await.is_empty());
+
+    let restored = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,"skills":["release-ops"]}),
+        )
+        .await;
+    assert_ok(&restored);
+    deletion::turn(&mut client, &id, "after the restart").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    assert_eq!(skills_instructions_body(&session), Some(original));
+    let (system, _) = model_texts(&model);
+    assert!(system.contains("<skills_instructions>"), "{system}");
+    assert!(!system.contains("REPLACED_SETTING"), "{system}");
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("release-ops") && !list.contains("docs-style"),
+        "{list}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_update_without_skills_keeps_the_creation_selection() {
+    let home = private_temp_dir("dh-skills-no-key-");
+    write_project_skills(home.path());
+    let (server, mut plain, _model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    let updated = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"tools":["skill","glob"]}),
+        )
+        .await;
+    assert_ok(&updated);
+    assert_eq!(updated["result"]["skills"], json!(["docs-style"]));
+    deletion::turn(&mut client, &id, "after a tools-only update").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("docs-style") && !list.contains("release-ops"),
+        "{list}"
+    );
+    deletion::turn(
+        &mut client,
+        &id,
+        "tool:skill {\"skill_name\":\"release-ops\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        error && text.contains("Skill release-ops is not offered by this Session"),
+        "{error}: {text}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_host_config_version_changes_no_skill_surface() {
+    let home = private_temp_dir("dh-skills-stale-");
+    write_project_skills(home.path());
+    let (server, mut plain, _) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    let updated = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["release-ops"]}),
+        )
+        .await;
+    assert_ok(&updated);
+    let stale = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["docs-style"]}),
+        )
+        .await;
+    assert_eq!(stale["error"]["data"]["appError"], "host_config_conflict");
+    assert_eq!(skill_names(&mut client, &id, "main").await, ["release-ops"]);
+    let current = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_eq!(current["result"]["skills"], json!(["release-ops"]));
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    deletion::turn(&mut client, &id, "after the stale write").await;
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("release-ops") && !list.contains("docs-style"),
+        "{list}"
+    );
+    assert_eq!(
+        chain_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind.key() == "host-config/updated")
+            .count(),
+        1
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_turn_keeps_its_pinned_selection() {
+    let home = private_temp_dir("dh-skills-running-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    model.hold.store(true, Ordering::SeqCst);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"tool:wait {\"millis\":10}"}),
+            )
+            .await,
+    );
+    settled(
+        "the running turn reached the model",
+        model.entered.notified(),
+    )
+    .await;
+    let updated = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["release-ops"]}),
+        )
+        .await;
+    assert_ok(&updated);
+    assert_eq!(
+        skill_names(&mut client, &id, "main").await,
+        ["docs-style"],
+        "the running branch reported the newly committed selection"
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId":id,
+                    "branchId":"main",
+                    "text":"tool:skill {\"skill_name\":\"docs-style\"}",
+                    "mode":"steer"
+                }),
+            )
+            .await,
+    );
+    model.release.notify_one();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        !error && text.contains("Skill: docs-style"),
+        "the running turn lost its pinned selection: {error}: {text}"
+    );
+    assert_eq!(skill_names(&mut client, &id, "main").await, ["release-ops"]);
+
+    deletion::turn(
+        &mut client,
+        &id,
+        "tool:skill {\"skill_name\":\"release-ops\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        !error && text.contains("Skill: release-ops"),
+        "{error}: {text}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_reference_after_an_idle_update_uses_the_new_selection() {
+    let home = private_temp_dir("dh-skills-idle-ref-");
+    write_project_skills(home.path());
+    let (server, mut plain, _) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    let widened = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["docs-style","release-ops"]}),
+        )
+        .await;
+    assert_ok(&widened);
+    deletion::turn(&mut client, &id, "/skill:release-ops").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    assert!(
+        adopted_reference(&session, "/skill:release-ops", "release-ops").await,
+        "the first reference after the idle update used the previous adopted selection"
+    );
+
+    let emptied = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":widened["result"]["version"],"skills":[]}),
+        )
+        .await;
+    assert_ok(&emptied);
+    deletion::turn(&mut client, &id, "/skill:docs-style").await;
+    assert!(
+        !adopted_reference(&session, "/skill:docs-style", "docs-style").await,
+        "the first reference after the idle update still expanded a removed Skill"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_old_list_does_not_overwrite_the_adopted_selection() {
+    let home = private_temp_dir("dh-skills-late-list-");
+    write_project_skills(home.path());
+    let (server, mut plain, _) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(&mut client, home.path(), json!({"skills":["docs-style"]})).await;
+    let mut loading =
+        dim_agent_capabilities::prompt::testing::hold_read_after_check(&id, "load-list:main");
+    write_skill(
+        home.path(),
+        "docs-style",
+        "Writes product documentation, refreshed",
+        "Follow the refreshed docs-style.",
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "skills.refresh",
+                json!({"cwd":home.path().join("work").to_string_lossy()}),
+            )
+            .await,
+    );
+    settled("the old list load computed its entry", loading.arrived()).await;
+
+    let widened = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["docs-style","release-ops"]}),
+        )
+        .await;
+    assert_ok(&widened);
+    deletion::turn(&mut client, &id, "adopt the widened selection").await;
+
+    let mut consumed = dim_agent_capabilities::prompt::testing::hold_read_after_check(
+        &id,
+        "list-result-consumed:main",
+    );
+    loading.release();
+    settled("the late list result was consumed", consumed.arrived()).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("docs-style") && list.contains("release-ops"),
+        "a late list from before the adoption overwrote the adopted selection: {list}"
+    );
+    consumed.release();
+
+    server.shutdown();
+    server.join().await.unwrap();
+}

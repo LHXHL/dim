@@ -5219,6 +5219,112 @@ async fn external_agent_own_session_reopens_project_source_and_delivers_once() {
     server.join().await.expect("server shutdown");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_own_session_adopts_an_updated_skill_selection() {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-skills-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set private permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-skills-")
+        .tempdir()
+        .expect("temp dir");
+    let root = dir.path().canonicalize().expect("canonical root");
+    let work = root.join("work");
+    let user = root.join("user");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    for (name, description) in [
+        ("docs-style", "Writes product documentation"),
+        ("release-ops", "Ships releases"),
+    ] {
+        let skill = work.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\nFollow {name}.\n"),
+        )
+        .unwrap();
+    }
+
+    let server = start_instruction_server(&root).await;
+    let state = MockDriverState::new(
+        "skills-selection",
+        MockTurnBehavior::SimpleText {
+            text: "ok".into(),
+            resume_token: Some("resume-skills-selection".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@skills-selection".into(),
+        state: state.clone(),
+    });
+    let mut client =
+        RpcClient::connect_local_with_features(&server, &["session.host_config.update.skills"])
+            .await;
+    wait_for_agent(&mut client, "external:skills-selection", true).await;
+    let session_id =
+        create_attached_session(&mut client, &work, Some("external:skills-selection")).await;
+
+    submit_and_wait_turn_end(&mut client, &session_id, "task 1").await;
+    let turns = wait_for_recorded_turns(&state, 1).await;
+    let first = turn_input_text(&turns[0]);
+    assert!(
+        first.contains("docs-style") && first.contains("release-ops"),
+        "{first}"
+    );
+
+    let narrowed = client
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId":session_id,
+                "expectedVersion":0,
+                "skills":["docs-style"]
+            }),
+        )
+        .await;
+    assert_ok(&narrowed);
+    assert_eq!(narrowed["result"]["skills"], json!(["docs-style"]));
+    let version = narrowed["result"]["version"].clone();
+
+    submit_and_wait_turn_end(&mut client, &session_id, "task 2").await;
+    let turns = wait_for_recorded_turns(&state, 2).await;
+    let second = turn_input_text(&turns[1]);
+    assert!(
+        second.contains("docs-style") && !second.contains("release-ops"),
+        "{second}"
+    );
+
+    let emptied = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId":session_id,"expectedVersion":version,"skills":[]}),
+        )
+        .await;
+    assert_ok(&emptied);
+    submit_and_wait_turn_end(&mut client, &session_id, "task 3").await;
+    let turns = wait_for_recorded_turns(&state, 3).await;
+    let third = turn_input_text(&turns[2]);
+    assert!(
+        !third.contains("docs-style") && !third.contains("release-ops"),
+        "{third}"
+    );
+    assert!(third.contains("cleared=\"true\""), "{third}");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
 fn report_result_id(data: &dim_agent_types::InputMessageData) -> Option<String> {
     let [dim_agent_types::InputBlock::Raw { text, .. }] = data.blocks.as_slice() else {
         return None;

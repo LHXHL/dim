@@ -1025,6 +1025,7 @@ impl Connection {
                                             features.push(HOST_INSTRUCTIONS_UPDATE_FEATURE);
                                             features.push(HOST_INSTRUCTIONS_REENABLE_FEATURE);
                                             features.push(HOST_SKILLS_FEATURE);
+                                            features.push(HOST_SKILLS_UPDATE_FEATURE);
                                         }
                                         if local {
                                             if params.protocol_version == PROTOCOL_VERSION
@@ -2220,7 +2221,7 @@ impl Connection {
                     self.offers(HOST_INSTRUCTIONS_FEATURE)
                         || self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE)
                         || self.offers(HOST_INSTRUCTIONS_REENABLE_FEATURE),
-                    self.offers(HOST_SKILLS_FEATURE),
+                    self.offers(HOST_SKILLS_FEATURE) || self.offers(HOST_SKILLS_UPDATE_FEATURE),
                 )
                 .await?,
             ),
@@ -2231,6 +2232,7 @@ impl Connection {
                     p,
                     self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE)
                         || self.offers(HOST_INSTRUCTIONS_REENABLE_FEATURE),
+                    self.offers(HOST_SKILLS_UPDATE_FEATURE),
                 )
                 .await?,
             ),
