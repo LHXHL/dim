@@ -151,7 +151,6 @@ fn map_load_error(
         }),
     }
 }
-
 fn prompt_configure_error(error: PromptConfigureError) -> AgentError {
     match error {
         PromptConfigureError::InvalidInput { message }
@@ -162,7 +161,6 @@ fn prompt_configure_error(error: PromptConfigureError) -> AgentError {
         PromptConfigureError::Commit { message } => AgentError::fault("Prompt", message),
     }
 }
-
 fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()> {
     if entry.source != target.source || entry.scope != target.scope {
         return Err(AgentError::InvalidInput(format!(
@@ -179,7 +177,6 @@ fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()
     }
     Ok(())
 }
-
 fn context_rules(before: &PromptSnapshot, changes: &[PromptChange]) -> Vec<PublishedInput> {
     context_changes(before, changes, false)
         .into_iter()
@@ -245,7 +242,7 @@ struct PromptState {
     instructions: [SourceMeta; 2],
     turn_pin: Option<(String, TurnPin)>,
     skills: Option<Arc<[String]>>,
-    skills_list_inputs: std::collections::BTreeSet<String>,
+    skills_list_input: Option<String>,
     read_owed: [u64; 2],
     read_paid: [u64; 2],
 }
@@ -253,7 +250,7 @@ struct PromptState {
 pub struct Prompt {
     sources: Arc<PromptSources>,
     skills: rutis::host::Key<crate::skills::SessionSkills>,
-    skills_installed: bool,
+    skills_config: rutis::host::Key<crate::skills::SkillsConfig>,
     publisher: Arc<ConfigurationPublisher>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
@@ -496,7 +493,7 @@ impl Prompt {
                 && data.handover.is_none()
                 && data.blocks.iter().any(list_state_block)
             {
-                state.skills_list_inputs.insert(event.id.clone());
+                state.skills_list_input = Some(event.id.clone());
             }
         }
         Self::record_instruction_stamps_locked(&mut state, accepted_stamps, true);
@@ -698,9 +695,9 @@ impl Prompt {
                 loaded.push((target.clone(), value));
                 continue;
             }
-            if let Some(session_skills) = self.session_skills()?
-                && (target.source == crate::skills::LIST
-                    || target.source == crate::skills::INSTRUCTIONS_SOURCE)
+            if (target.source == crate::skills::LIST
+                || target.source == crate::skills::INSTRUCTIONS_SOURCE)
+                && let Some(session_skills) = self.session_skills()?
             {
                 let selection = self.skill_selection();
                 let value = if target.source == crate::skills::LIST {
@@ -965,20 +962,23 @@ impl Prompt {
         }
         let through = self.timeline.sequence();
         self.advance(through).await?;
-        let tracked = {
-            let state = self.state.lock().unwrap();
-            state.skills_list_inputs.iter().cloned().collect::<Vec<_>>()
-        };
-        if !tracked.is_empty() {
-            let consumed = recovery::consumed(&self.timeline, &tracked, through).await?;
-            if !consumed.is_empty() {
-                let mut state = self.state.lock().unwrap();
-                state.skills_list_inputs.retain(|id| !consumed.contains(id));
+        let pending = self.state.lock().unwrap().skills_list_input.clone();
+        if let Some(id) = pending {
+            let consumed =
+                recovery::consumed(&self.timeline, std::slice::from_ref(&id), through).await?;
+            if consumed.contains(&id) {
+                self.state.lock().unwrap().skills_list_input = None;
             }
         }
         let force_list = delivery.is_some()
             && host.as_ref().is_some_and(|host| host.apply)
-            && !self.state.lock().unwrap().skills_list_inputs.is_empty();
+            && self.state.lock().unwrap().skills_list_input.is_some();
+        let list_needed = force_list
+            || host.as_ref().is_some_and(|host| {
+                host.apply
+                    && host.mount.effective_skills(&host.config).map(Arc::from)
+                        != self.state.lock().unwrap().skills
+            });
         let pinned_list = if force_list {
             host.as_ref()
                 .zip(self.session_skills()?)
@@ -1077,7 +1077,7 @@ impl Prompt {
                                 scope: root_scope.clone(),
                             }),
                         }
-                    } else if let Some(skills) = self.session_skills()? {
+                    } else if list_needed && let Some(skills) = self.session_skills()? {
                         push_entry_change(
                             &current.snapshot.entries,
                             &mut changes,
@@ -1298,9 +1298,8 @@ impl Prompt {
             || (state.read_owed[index] > state.read_paid[index]
                 && pin.mode(source) == InstructionMode::Auto)
     }
-
     fn session_skills(&self) -> Result<Option<Arc<crate::skills::SessionSkills>>> {
-        if !self.skills_installed {
+        if self.ctx.get_at(&self.skills_config).is_none() {
             return Ok(None);
         }
         self.ctx
@@ -1308,7 +1307,6 @@ impl Prompt {
             .map(Some)
             .ok_or_else(|| AgentError::Reloading("skills".into()))
     }
-
     fn skill_selection(&self) -> Option<Arc<[String]>> {
         let state = self.state.lock().unwrap();
         state
@@ -1316,7 +1314,6 @@ impl Prompt {
             .as_ref()
             .map_or_else(|| state.skills.clone(), |(_, pin)| pin.skills.clone())
     }
-
     async fn consume_result(&self, id: &str) -> Result<()> {
         let (update, loaded, valid) = {
             let mut state = self.state.lock().unwrap();
@@ -1633,6 +1630,7 @@ pub struct PromptPlugin {
     state: rutis::host::Key<StateCell<PromptSnapshot>>,
     prompt: rutis::host::Key<Prompt>,
     skills: rutis::host::Key<crate::skills::SessionSkills>,
+    skills_config: rutis::host::Key<crate::skills::SkillsConfig>,
 }
 impl PromptPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -1650,6 +1648,9 @@ impl PromptPlugin {
             prompt: names.key()?,
             skills: rutis::host::Key::of()
                 .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
+            skills_config: crate::skills::config_key(
+                names.instance(dim_agent_runtime::SESSION_GROUP)?,
+            ),
         })
     }
 }
@@ -1686,12 +1687,11 @@ impl DynPlugin for PromptPlugin {
             }
             let (adoption, mut adoptions) = tokio::sync::mpsc::unbounded_channel();
             let state = Arc::new(StateCell::new(PromptSnapshot::default()));
-            let skills_installed = ctx.get_at(&self.skills).is_some();
             let service = Arc::new(Prompt {
                 this: std::sync::OnceLock::new(),
                 sources,
                 skills: self.skills.clone(),
-                skills_installed,
+                skills_config: self.skills_config.clone(),
                 publisher,
                 timeline: timeline.clone(),
                 dispatcher: dispatcher.clone(),
@@ -2004,6 +2004,7 @@ impl DynPlugin for PromptPlugin {
                             error,
                             AgentError::Cancelled(_)
                                 | AgentError::Closed(_)
+                                | AgentError::Reloading(_)
                                 | AgentError::InvalidInput(_)
                         )
                     {

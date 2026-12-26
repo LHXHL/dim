@@ -166,33 +166,26 @@ impl ConfigurationPublisher {
                 turn_id: delivery.turn_id.clone(),
                 request_id: delivery.request_id.clone(),
             });
-            let built: Vec<(EventDraft, bool)> = inputs(before, &changes)
-                .into_iter()
-                .map(|input| {
-                    let handover = input.handover.then(|| handover.clone()).flatten();
-                    let consumed = handover.is_some();
-                    (
-                        EventDraft::new(EventKind::InputMessage(InputMessageData {
-                            blocks: vec![input.block],
-                            mode: Some(InputMode::Append),
-                            handover,
-                            ..Default::default()
-                        }))
-                        .with_id(Uuid::now_v7().to_string()),
-                        consumed,
-                    )
-                })
-                .collect();
-            let delivery_ids: Vec<String> = built
-                .iter()
-                .map(|(draft, _)| draft.id.clone().expect("assigned delivery id"))
-                .collect();
-            let consumed_ids: Vec<String> = built
-                .iter()
-                .filter(|(_, consumed)| *consumed)
-                .map(|(draft, _)| draft.id.clone().expect("assigned delivery id"))
-                .collect();
-            let deliveries: Vec<EventDraft> = built.into_iter().map(|(draft, _)| draft).collect();
+            let mut deliveries = Vec::new();
+            let mut delivery_ids = Vec::new();
+            let mut consumed_ids = Vec::new();
+            for input in inputs(before, &changes) {
+                let handover = input.handover.then(|| handover.clone()).flatten();
+                let id = Uuid::now_v7().to_string();
+                if handover.is_some() {
+                    consumed_ids.push(id.clone());
+                }
+                delivery_ids.push(id.clone());
+                deliveries.push(
+                    EventDraft::new(EventKind::InputMessage(InputMessageData {
+                        blocks: vec![input.block],
+                        mode: Some(InputMode::Append),
+                        handover,
+                        ..Default::default()
+                    }))
+                    .with_id(id),
+                );
+            }
             let data = PromptChangedData {
                 timeline: self.lifecycle.identity().branch_id,
                 revision: revision.clone(),
@@ -203,7 +196,7 @@ impl ConfigurationPublisher {
                     PromptChangeReason::Initialize
                 },
                 changes,
-                inputs: delivery_ids.clone(),
+                inputs: delivery_ids,
             };
             let system = before.system_after(&data.changes);
             drafts.push(EventKind::PromptChanged(data).into());
