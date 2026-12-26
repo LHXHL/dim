@@ -38,6 +38,11 @@ pub fn with_product_home(mut platform: HostPlatform, home: impl Into<PathBuf>) -
     platform
 }
 
+pub fn with_sandbox_backend(mut platform: HostPlatform, backend: SandboxBackend) -> HostPlatform {
+    platform.backend_override = Some(backend);
+    platform
+}
+
 #[cfg(windows)]
 pub fn with_windows_write_restricted(platform: HostPlatform) -> HostPlatform {
     let cell = Arc::new(std::sync::OnceLock::new());
@@ -71,6 +76,12 @@ pub fn ensure_write_root_ace_raw(path: &Path, sid: &str, is_dir: bool) -> io::Re
         local_sid.as_ptr(),
         is_dir,
     )
+}
+
+#[cfg(windows)]
+pub fn restricted_token_default_dacl_preserves_existing_aces() -> io::Result<()> {
+    use super::windows_sandbox::write_restricted::token;
+    token::restricted_token_default_dacl_preserves_existing_aces()
 }
 
 pub fn current(shell: ShellStatus) -> HostPlatform {

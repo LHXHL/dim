@@ -1287,6 +1287,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Arbeitsbereich und freigegebene Pfade beschreibbar; andere Risiken fragen meist nach."
         }
         "No sandbox" => "Keine Sandbox",
+        "Commands refused" => "Befehle abgelehnt",
+        "Write-only sandbox" => "Nur-Schreib-Sandbox",
+        "On (write-only)" => "Ein (nur Schreiben)",
+        "On (cannot turn off)" => "Ein (nicht abschaltbar)",
+        "Off (refuses commands)" => "Aus (lehnt Befehle ab)",
+        "keep on" => "aktiv lassen",
+        "Now: new commands are refused because this server requires strict isolation that this write-only sandbox does not support." => {
+            "Aktuell: Neue Befehle werden abgelehnt, da dieser Server eine strenge Isolation erfordert, die diese Nur-Schreib-Sandbox nicht unterstützt."
+        }
+        "Now: commands write only the workspace and granted paths and can use the network, but credential reads are not blocked on this host." => {
+            "Aktuell: Befehle schreiben nur in den Arbeitsbereich und freigegebene Pfade und können das Netzwerk nutzen, aber das Lesen von Zugangsdaten wird auf diesem Host nicht blockiert."
+        }
+        "Now: new commands are refused because this write-only sandbox cannot disable network access." => {
+            "Aktuell: Neue Befehle werden abgelehnt, da diese Nur-Schreib-Sandbox den Netzwerkzugriff nicht deaktivieren kann."
+        }
+        "Write-only confinement in Workspace write and Auto review (credential reads are not blocked). Applies to new commands." => {
+            "Nur-Schreib-Beschränkung in „Arbeitsbereich schreiben“ und „Automatische Prüfung“ (Lesen von Zugangsdaten wird nicht blockiert). Gilt für neue Befehle."
+        }
+        "This write-only sandbox cannot disable network access; turning it off refuses commands. Turn it on to run commands." => {
+            "Diese Nur-Schreib-Sandbox kann den Netzwerkzugriff nicht deaktivieren; im ausgeschalteten Zustand werden Befehle abgelehnt. Zum Ausführen einschalten."
+        }
+        "This write-only sandbox cannot disable network access; disabling it would refuse commands." => {
+            "Diese Nur-Schreib-Sandbox kann den Netzwerkzugriff nicht deaktivieren; das Ausschalten würde Befehle ablehnen."
+        }
         "Read only" => "Nur lesen",
         "Workspace write" => "Arbeitsbereich schreiben",
         "Auto review" => "Automatische Prüfung",

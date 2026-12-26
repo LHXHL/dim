@@ -202,8 +202,13 @@ impl HostPlatform {
         }
         let prepared = match confine {
             SpawnConfine::Settings => {
-                self.prepare_isolated_process(spec, roots, None, grants)
-                    .await?
+                self.prepare_isolated_process(
+                    spec,
+                    roots,
+                    matches!(stdout, StdoutSink::Capture).then_some(output_dir),
+                    grants,
+                )
+                .await?
             }
             SpawnConfine::Unsandboxed | SpawnConfine::None => PreparedProcess::direct(spec),
         };

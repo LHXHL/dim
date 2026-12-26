@@ -570,6 +570,32 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
         "isolated TEMP should be cleaned up: {reported_temp}"
     );
 
+    let exit_259_reply = run_spawn(
+        &platform,
+        "wr-cmd-259",
+        comspec_exe(),
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            "exit /b 259".into(),
+        ],
+        &workspace,
+        &workspace,
+        roots.clone(),
+        Vec::new(),
+        &output_dir,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        exit_259_reply.status,
+        WaitStatus::Exited,
+        "{exit_259_reply:?}"
+    );
+    assert_eq!(exit_259_reply.exit_code, Some(259), "{exit_259_reply:?}");
+
     let ps_reply = run_spawn(
         &platform,
         "wr-ps",
@@ -819,6 +845,7 @@ async fn write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_
         },
     ];
     let ws_file = workspace.join("ws.txt");
+    let out_file = output_dir.join("child-output.txt");
     let gd_file = granted_dir.join("gd.txt");
     let sibling_file = sibling.join("escape.txt");
     let home_file = home.join("tamper.txt");
@@ -830,6 +857,7 @@ async fn write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_
            catch {{ $ex = $_.Exception.GetBaseException(); Write-Output ($name + '=DENIED:' + $ex.GetType().Name + ':' + $ex.Message) }} \
          }}; \
          Check 'WS' {{ [System.IO.File]::WriteAllText('{}', 'ws') }}; \
+         Check 'OUT' {{ [System.IO.File]::WriteAllText('{}', 'out') }}; \
          Check 'TEMP' {{ [System.IO.File]::WriteAllText((Join-Path $env:TEMP 't.txt'), 'tmp') }}; \
          Check 'GDIR' {{ [System.IO.File]::WriteAllText('{}', 'gd') }}; \
          Check 'GFILE' {{ [System.IO.File]::WriteAllText('{}', 'gf') }}; \
@@ -838,6 +866,7 @@ async fn write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_
          Check 'DIMHOME' {{ [System.IO.File]::WriteAllText('{}', 'no') }}; \
          Check 'JUNCTION' {{ [System.IO.File]::WriteAllText('{}', 'no') }}",
         ws_file.display(),
+        out_file.display(),
         gd_file.display(),
         granted_file.display(),
         ungranted_sibling_file.display(),
@@ -867,6 +896,7 @@ async fn write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_
     assert_eq!(reply.exit_code, Some(0), "{reply:?}");
     let out = reply.text.unwrap_or_default();
     assert!(out.contains("WS=OK"), "{out}");
+    assert!(out.contains("OUT=OK"), "{out}");
     assert!(out.contains("TEMP=OK"), "{out}");
     assert!(out.contains("GDIR=OK"), "{out}");
     assert!(out.contains("GFILE=OK"), "{out}");
@@ -888,6 +918,7 @@ async fn write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_
     );
 
     assert_eq!(std::fs::read_to_string(&ws_file).unwrap().trim(), "ws");
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap().trim(), "out");
     assert_eq!(std::fs::read_to_string(&gd_file).unwrap().trim(), "gd");
     assert_eq!(std::fs::read_to_string(&granted_file).unwrap().trim(), "gf");
     assert!(!ungranted_sibling_file.exists());
@@ -1030,6 +1061,7 @@ async fn write_restricted_preserves_dacl_inheritance_and_protected_flag_across_s
         inherited_after.inherited_count,
         inherited_before.inherited_count
     );
+    testing::restricted_token_default_dacl_preserves_existing_aces().unwrap();
 
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -1233,6 +1233,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "ワークスペースと許可済みパスに書き込み可能。その他のリスクは通常確認します。"
         }
         "No sandbox" => "サンドボックスなし",
+        "Commands refused" => "コマンド拒否",
+        "Write-only sandbox" => "書き込み制限サンドボックス",
+        "On (write-only)" => "オン（書き込み制限）",
+        "On (cannot turn off)" => "オン（オフ不可）",
+        "Off (refuses commands)" => "オフ（コマンド拒否）",
+        "keep on" => "オンを維持",
+        "Now: new commands are refused because this server requires strict isolation that this write-only sandbox does not support." => {
+            "現在：このサーバーは厳格な分離を必要としますが、この書き込み制限サンドボックスは未対応のため新しいコマンドは拒否されます。"
+        }
+        "Now: commands write only the workspace and granted paths and can use the network, but credential reads are not blocked on this host." => {
+            "現在：コマンドはワークスペースと許可パスへの書き込みのみ可能でネットワークも利用できますが、このホストでは認証情報の読み取りはブロックされません。"
+        }
+        "Now: new commands are refused because this write-only sandbox cannot disable network access." => {
+            "現在：この書き込み制限サンドボックスはネットワークを無効化できないため、新しいコマンドは拒否されます。"
+        }
+        "Write-only confinement in Workspace write and Auto review (credential reads are not blocked). Applies to new commands." => {
+            "ワークスペース書き込みと自動レビューで書き込み制限を適用します（認証情報の読み取りはブロックされません）。新しいコマンドに適用されます。"
+        }
+        "This write-only sandbox cannot disable network access; turning it off refuses commands. Turn it on to run commands." => {
+            "この書き込み制限サンドボックスはネットワークを無効化できないため、オフにするとコマンドが拒否されます。実行するにはオンにしてください。"
+        }
+        "This write-only sandbox cannot disable network access; disabling it would refuse commands." => {
+            "この書き込み制限サンドボックスはネットワークを無効化できません。無効にするとコマンドが拒否されます。"
+        }
         "Read only" => "読み取り専用",
         "Workspace write" => "ワークスペース書き込み",
         "Auto review" => "自動レビュー",

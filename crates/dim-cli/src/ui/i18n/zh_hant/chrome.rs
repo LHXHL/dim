@@ -1129,6 +1129,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "工作區與已授權路徑可寫；其他風險通常會詢問。"
         }
         "No sandbox" => "無沙箱",
+        "Commands refused" => "已拒絕命令",
+        "Write-only sandbox" => "僅寫沙箱",
+        "On (write-only)" => "開啟（僅寫）",
+        "On (cannot turn off)" => "開啟（無法關閉）",
+        "Off (refuses commands)" => "關閉（拒絕命令）",
+        "keep on" => "保持開啟",
+        "Now: new commands are refused because this server requires strict isolation that this write-only sandbox does not support." => {
+            "目前：新命令將被拒絕，因為此伺服器要求嚴格隔離，而此僅寫沙箱不支援該模式。"
+        }
+        "Now: commands write only the workspace and granted paths and can use the network, but credential reads are not blocked on this host." => {
+            "目前：命令只能寫入工作區與已授權路徑並可使用網路，但此主機無法封鎖讀取憑證。"
+        }
+        "Now: new commands are refused because this write-only sandbox cannot disable network access." => {
+            "目前：新命令將被拒絕，因為此僅寫沙箱無法停用網路存取。"
+        }
+        "Write-only confinement in Workspace write and Auto review (credential reads are not blocked). Applies to new commands." => {
+            "在「工作區寫入」與「自動審查」模式下提供僅寫限制（無法封鎖讀取憑證）。對新命令生效。"
+        }
+        "This write-only sandbox cannot disable network access; turning it off refuses commands. Turn it on to run commands." => {
+            "此僅寫沙箱無法停用網路存取；關閉後會拒絕命令。請開啟網路存取以執行命令。"
+        }
+        "This write-only sandbox cannot disable network access; disabling it would refuse commands." => {
+            "此僅寫沙箱無法停用網路存取；停用後會拒絕命令。"
+        }
         "Read only" => "唯讀",
         "Workspace write" => "工作區寫入",
         "Auto review" => "智慧審批",

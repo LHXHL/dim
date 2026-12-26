@@ -1195,6 +1195,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "작업 공간 및 허용된 경로 쓰기 가능. 기타 위험은 보통 확인을 요청합니다."
         }
         "No sandbox" => "샌드박스 없음",
+        "Commands refused" => "명령 거부됨",
+        "Write-only sandbox" => "쓰기 전용 샌드박스",
+        "On (write-only)" => "켜짐 (쓰기 전용)",
+        "On (cannot turn off)" => "켜짐 (끌 수 없음)",
+        "Off (refuses commands)" => "꺼짐 (명령 거부)",
+        "keep on" => "켜짐 유지",
+        "Now: new commands are refused because this server requires strict isolation that this write-only sandbox does not support." => {
+            "현재: 이 서버는 엄격한 격리를 요구하지만 쓰기 전용 샌드박스가 이를 지원하지 않아 새 명령이 거부됩니다."
+        }
+        "Now: commands write only the workspace and granted paths and can use the network, but credential reads are not blocked on this host." => {
+            "현재: 명령은 작업 공간과 허용된 경로에만 쓸 수 있고 네트워크를 사용할 수 있지만, 이 호스트에서는 자격 증명 읽기가 차단되지 않습니다."
+        }
+        "Now: new commands are refused because this write-only sandbox cannot disable network access." => {
+            "현재: 이 쓰기 전용 샌드박스는 네트워크 액세스를 비활성화할 수 없어 새 명령이 거부됩니다."
+        }
+        "Write-only confinement in Workspace write and Auto review (credential reads are not blocked). Applies to new commands." => {
+            "작업 공간 쓰기 및 자동 검토에서 쓰기 전용 제한을 적용합니다(자격 증명 읽기는 차단되지 않음). 새 명령에 적용됩니다."
+        }
+        "This write-only sandbox cannot disable network access; turning it off refuses commands. Turn it on to run commands." => {
+            "이 쓰기 전용 샌드박스는 네트워크 액세스를 끌 수 없으며 끄면 명령이 거부됩니다. 명령을 실행하려면 켜세요."
+        }
+        "This write-only sandbox cannot disable network access; disabling it would refuse commands." => {
+            "이 쓰기 전용 샌드박스는 네트워크 액세스를 비활성화할 수 없으며 비활성화하면 명령이 거부됩니다."
+        }
         "Read only" => "읽기 전용",
         "Workspace write" => "작업 공간 쓰기",
         "Auto review" => "자동 검토",

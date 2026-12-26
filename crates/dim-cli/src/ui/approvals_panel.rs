@@ -33,6 +33,10 @@ impl CommandBoundary {
         self.backend.as_ref()?.unavailable.as_deref()
     }
 
+    fn write_only_reason(&self) -> Option<&str> {
+        self.backend.as_ref()?.write_only.as_deref()
+    }
+
     fn reported_strict_workspace(&self) -> Option<bool> {
         self.backend.as_ref()?.strict_workspace
     }
@@ -58,8 +62,14 @@ impl CommandBoundary {
             Some(t("Sandbox off"))
         } else if self.unavailable_reason().is_some() {
             Some(t("No sandbox"))
+        } else if self.write_only_reason().is_some()
+            && (self.strict_workspace() || execution.is_some_and(|execution| !execution.network))
+        {
+            Some(t("Commands refused"))
         } else if execution.is_some_and(|execution| !execution.network) {
             Some(t("No network"))
+        } else if self.write_only_reason().is_some() {
+            Some(t("Write-only sandbox"))
         } else {
             None
         }
@@ -97,6 +107,18 @@ impl CommandBoundary {
             ));
         }
         let execution = execution?;
+        if self.write_only_reason().is_some() {
+            return Some(
+                t(if self.strict_workspace() {
+                    "Now: new commands are refused because this server requires strict isolation that this write-only sandbox does not support."
+                } else if execution.network {
+                    "Now: commands write only the workspace and granted paths and can use the network, but credential reads are not blocked on this host."
+                } else {
+                    "Now: new commands are refused because this write-only sandbox cannot disable network access."
+                })
+                .into(),
+            );
+        }
         Some(
             t(if self.strict_workspace() {
                 "Now: this server keeps commands inside its workspace in every mode."
@@ -184,9 +206,25 @@ impl ApprovalsPanel {
         }
         match self.switches() {
             None => t("Not available"),
-            Some(execution) if id == SANDBOX => switch_label(execution.sandbox),
+            Some(execution) if id == SANDBOX => {
+                if execution.sandbox && self.boundary.write_only_reason().is_some() {
+                    t("On (write-only)")
+                } else {
+                    switch_label(execution.sandbox)
+                }
+            }
             Some(execution) if !execution.sandbox => t("Not used while the sandbox is off"),
-            Some(execution) => switch_label(execution.network),
+            Some(execution) => {
+                if self.boundary.write_only_reason().is_some() {
+                    if execution.network {
+                        t("On (cannot turn off)")
+                    } else {
+                        t("Off (refuses commands)")
+                    }
+                } else {
+                    switch_label(execution.network)
+                }
+            }
         }
     }
 
@@ -194,7 +232,12 @@ impl ApprovalsPanel {
         let execution = self.switches().filter(|_| !self.saving)?;
         let (sandbox, network) = match id {
             SANDBOX => (!execution.sandbox, execution.network),
-            _ if execution.sandbox => (true, !execution.network),
+            _ if execution.sandbox => {
+                if self.boundary.write_only_reason().is_some() && execution.network {
+                    return None;
+                }
+                (true, !execution.network)
+            }
             _ => return None,
         };
         Some(Effect::SaveIsolation {
@@ -267,15 +310,41 @@ impl ApprovalsPanel {
                 t("switch"),
                 t(if self.boundary.strict_workspace() {
                     "Confines commands in every mode on this server. Applies to new commands."
+                } else if self.boundary.write_only_reason().is_some() {
+                    "Write-only confinement in Workspace write and Auto review (credential reads are not blocked). Applies to new commands."
                 } else {
                     "Confines commands in Workspace write and Auto review. Applies to new commands."
                 })
                 .to_owned(),
             ),
-            Some(NETWORK) => (
-                t("switch"),
-                t("Network access for sandboxed commands. Applies to new commands.").to_owned(),
-            ),
+            Some(NETWORK) => {
+                if self.boundary.write_only_reason().is_some() {
+                    if self
+                        .boundary
+                        .execution
+                        .as_ref()
+                        .is_some_and(|execution| !execution.network)
+                    {
+                        (
+                            t("switch"),
+                            t("This write-only sandbox cannot disable network access; turning it off refuses commands. Turn it on to run commands.")
+                                .to_owned(),
+                        )
+                    } else {
+                        (
+                            t("keep on"),
+                            t("This write-only sandbox cannot disable network access; disabling it would refuse commands.")
+                                .to_owned(),
+                        )
+                    }
+                } else {
+                    (
+                        t("switch"),
+                        t("Network access for sandboxed commands. Applies to new commands.")
+                            .to_owned(),
+                    )
+                }
+            }
             name => {
                 let preset = PRESETS
                     .into_iter()
@@ -412,5 +481,110 @@ mod tests {
             assert_ne!(translated, english, "{english} has no translation");
             assert!(drawn.contains(translated), "{english} drew as {drawn}");
         }
+    }
+
+    #[test]
+    fn write_only_backend_reports_read_limit_and_refuses_offline_mode() {
+        use crate::ui::terminal::{KeyCode, Modifiers};
+
+        let backend: SandboxBackend = serde_json::from_value(serde_json::json!({
+            "available": true,
+            "writeOnly": true,
+            "strictWorkspace": false,
+            "reason": "legacy Windows write-only sandbox"
+        }))
+        .unwrap();
+        assert_eq!(
+            backend.write_only.as_deref(),
+            Some("legacy Windows write-only sandbox")
+        );
+        assert!(backend.unavailable.is_none());
+
+        let palette = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
+        let render = |panel: &ApprovalsPanel| {
+            panel
+                .render(160, 30, &palette)
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut online_boundary = CommandBoundary::on(None);
+        online_boundary.backend = Some(backend.clone());
+        online_boundary.execution = Some(ExecutionSnapshot {
+            revision: "r1".into(),
+            sandbox: true,
+            network: true,
+        });
+        assert_eq!(
+            online_boundary.warning(PermissionPreset::WorkspaceWrite),
+            Some("Write-only sandbox")
+        );
+        let workspace_policy = PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            ..PermissionPolicy::default()
+        };
+        let mut online_panel =
+            ApprovalsPanel::new(Some(&workspace_policy), online_boundary).focus_sandbox();
+        let online_text = render(&online_panel);
+        assert!(online_text.contains("On (write-only)"), "{online_text}");
+        assert!(
+            online_text.contains("On (cannot turn off)"),
+            "{online_text}"
+        );
+        assert!(
+            online_text.contains("credential reads are not blocked on this host"),
+            "{online_text}"
+        );
+        assert!(
+            !online_text.contains("cannot read credentials"),
+            "{online_text}"
+        );
+
+        let _ = online_panel.handle_key(KeyEvent::new(KeyCode::Down, Modifiers::NONE));
+        let disable_attempt =
+            online_panel.handle_key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE));
+        assert!(
+            matches!(disable_attempt, Effect::None),
+            "write-only panel must not offer turning network off"
+        );
+
+        let mut saved_offline_boundary = CommandBoundary::on(None);
+        saved_offline_boundary.backend = Some(backend);
+        saved_offline_boundary.execution = Some(ExecutionSnapshot {
+            revision: "r2".into(),
+            sandbox: true,
+            network: false,
+        });
+        assert_eq!(
+            saved_offline_boundary.warning(PermissionPreset::WorkspaceWrite),
+            Some("Commands refused")
+        );
+        let mut offline_panel =
+            ApprovalsPanel::new(Some(&workspace_policy), saved_offline_boundary).focus_sandbox();
+        let offline_text = render(&offline_panel);
+        assert!(
+            offline_text.contains("Off (refuses commands)"),
+            "{offline_text}"
+        );
+        assert!(
+            offline_text.contains(
+                "new commands are refused because this write-only sandbox cannot disable network access"
+            ),
+            "{offline_text}"
+        );
+        assert!(!offline_text.contains("have no network"), "{offline_text}");
+
+        let _ = offline_panel.handle_key(KeyEvent::new(KeyCode::Down, Modifiers::NONE));
+        let recover = offline_panel.handle_key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE));
+        assert!(matches!(
+            recover,
+            Effect::SaveIsolation {
+                sandbox: true,
+                network: true,
+                ..
+            }
+        ));
     }
 }

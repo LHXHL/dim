@@ -19,14 +19,12 @@ use windows_sys::Win32::{
         TokenDefaultDacl, TokenGroups, TokenLinkedToken, WELL_KNOWN_SID_TYPE, WRITE_RESTRICTED,
         WinRestrictedCodeSid, WinWorldSid,
     },
-    Storage::FileSystem::READ_CONTROL,
     System::{
         SystemServices::SE_GROUP_LOGON_ID,
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
 
-const OWNER_RIGHTS_SID: &str = "S-1-3-4";
 const SE_CHANGE_NOTIFY_NAME: &str = "SeChangeNotifyPrivilege";
 const MAX_TOKEN_GROUPS_BYTES: usize = 4 * 1024 * 1024;
 
@@ -189,14 +187,47 @@ fn logon_sid_bytes(token: HANDLE) -> Option<Vec<u8>> {
     scan_token_groups_for_logon_sid(linked_handle.as_raw_handle() as HANDLE)
 }
 
+fn query_default_dacl_buffer(token: HANDLE) -> io::Result<Vec<u8>> {
+    let mut needed: u32 = 0;
+    // SAFETY: querying required `TokenDefaultDacl` buffer size with null output pointer is valid.
+    unsafe {
+        GetTokenInformation(token, TokenDefaultDacl, ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 || needed as usize > MAX_TOKEN_GROUPS_BYTES {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let mut returned: u32 = 0;
+    // SAFETY: `buf` has length `needed` bytes matching the queried `TokenDefaultDacl` size.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenDefaultDacl,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buf)
+}
+
 fn set_default_dacl(token: HANDLE, logon_sid: &[u8]) -> io::Result<()> {
-    let owner_rights = LocalSid::from_string(OWNER_RIGHTS_SID)?;
-    let entries = [
-        (logon_sid.as_ptr().cast_mut().cast(), GENERIC_ALL),
-        (owner_rights.as_ptr(), READ_CONTROL),
-    ]
-    .map(|(sid, access)| EXPLICIT_ACCESS_W {
-        grfAccessPermissions: access,
+    let existing_buf = query_default_dacl_buffer(token)?;
+    let existing_dacl: *const ACL =
+        if existing_buf.len() >= std::mem::size_of::<TOKEN_DEFAULT_DACL>() {
+            // SAFETY: `existing_buf` holds a `TOKEN_DEFAULT_DACL` populated by `GetTokenInformation`.
+            unsafe {
+                ptr::read_unaligned(existing_buf.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl
+            }
+            .cast_const()
+        } else {
+            ptr::null()
+        };
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: GENERIC_ALL,
         grfAccessMode: GRANT_ACCESS,
         grfInheritance: 0,
         Trustee: TRUSTEE_W {
@@ -204,19 +235,12 @@ fn set_default_dacl(token: HANDLE, logon_sid: &[u8]) -> io::Result<()> {
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: sid.cast(),
+            ptstrName: logon_sid.as_ptr().cast_mut().cast(),
         },
-    });
-    let mut dacl: *mut ACL = ptr::null_mut();
-    // SAFETY: `entries` references live SIDs for the duration of `SetEntriesInAclW`.
-    let code = unsafe {
-        SetEntriesInAclW(
-            entries.len() as u32,
-            entries.as_ptr(),
-            ptr::null(),
-            &mut dacl,
-        )
     };
+    let mut dacl: *mut ACL = ptr::null_mut();
+    // SAFETY: `entry` references `logon_sid` and `existing_dacl` points inside `existing_buf` for this call.
+    let code = unsafe { SetEntriesInAclW(1, &entry, existing_dacl, &mut dacl) };
     if code != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(code as i32));
     }
@@ -239,6 +263,94 @@ fn set_default_dacl(token: HANDLE, logon_sid: &[u8]) -> io::Result<()> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn restricted_token_default_dacl_preserves_existing_aces() -> io::Result<()> {
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, EqualSid, GetAce,
+        GetAclInformation,
+    };
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+    let current = open_current_process_token()?;
+    let before_buf = query_default_dacl_buffer(current.as_raw_handle() as HANDLE)?;
+    // SAFETY: `before_buf` holds `TOKEN_DEFAULT_DACL` from `GetTokenInformation`.
+    let before_dacl = unsafe {
+        ptr::read_unaligned(before_buf.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl
+    };
+
+    let sid = LocalSid::from_string("S-1-5-21-101-202-303-404")?;
+    let (restricted, logon_sid) = create_write_restricted_token(&[sid])?;
+    let after_buf = query_default_dacl_buffer(restricted.as_raw_handle() as HANDLE)?;
+    // SAFETY: `after_buf` holds `TOKEN_DEFAULT_DACL` from `GetTokenInformation`.
+    let after_dacl =
+        unsafe { ptr::read_unaligned(after_buf.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+    if after_dacl.is_null() {
+        return Err(io::Error::other("restricted token default DACL is null"));
+    }
+
+    let collect_allowed_sids = |acl: *mut ACL| -> io::Result<Vec<PSID>> {
+        if acl.is_null() {
+            return Ok(Vec::new());
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: `acl` is a valid non-null ACL returned by `GetTokenInformation`.
+        if unsafe {
+            GetAclInformation(
+                acl,
+                (&raw mut info).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut sids = Vec::new();
+        for index in 0..info.AceCount {
+            let mut ace_ptr: *mut std::ffi::c_void = ptr::null_mut();
+            // SAFETY: `index < info.AceCount` for the live ACL `acl`.
+            if unsafe { GetAce(acl, index, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: every ACE begins with `ACE_HEADER`.
+            let header = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
+            if u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE {
+                // SAFETY: `ACCESS_ALLOWED_ACE_TYPE` matches `ACCESS_ALLOWED_ACE`.
+                let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
+                sids.push((&raw const ace.SidStart).cast_mut().cast());
+            }
+        }
+        Ok(sids)
+    };
+
+    let before_sids = collect_allowed_sids(before_dacl)?;
+    let after_sids = collect_allowed_sids(after_dacl)?;
+    for expected in before_sids {
+        // SAFETY: both SID pointers point into live `before_buf` / `after_buf`.
+        let kept = after_sids
+            .iter()
+            .any(|candidate| unsafe { EqualSid(*candidate, expected) } != 0);
+        if !kept {
+            return Err(io::Error::other(
+                "restricted token default DACL dropped an existing default ACE",
+            ));
+        }
+    }
+    if let Some(logon) = logon_sid {
+        let logon_ptr: PSID = logon.as_ptr().cast_mut().cast();
+        // SAFETY: `logon_ptr` and every `candidate` are valid SID pointers.
+        let has_logon = after_sids
+            .iter()
+            .any(|candidate| unsafe { EqualSid(*candidate, logon_ptr) } != 0);
+        if !has_logon {
+            return Err(io::Error::other(
+                "restricted token default DACL missing merged logon SID ACE",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn enable_change_notify_best_effort(token: HANDLE) {

@@ -407,6 +407,8 @@ pub struct HostPlatform {
     product_home: Option<PathBuf>,
     protected_files: Vec<PathBuf>,
     strict_boundary: bool,
+    #[cfg(any(test, feature = "testing"))]
+    backend_override: Option<SandboxBackend>,
     #[cfg(windows)]
     windows_backend: Arc<std::sync::OnceLock<windows_sandbox::WindowsBackend>>,
 }
@@ -454,12 +456,39 @@ pub enum SandboxBackend {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaunchBoundary {
+pub enum LaunchBoundary {
     Open,
     Workspace,
     WriteOnlyWorkspace,
     StrictWorkspace,
     Refused { reason: &'static str },
+}
+
+pub fn launch_boundary(
+    backend: SandboxBackend,
+    strict_boundary: bool,
+    settings: &crate::execution_settings::Switches,
+) -> LaunchBoundary {
+    if !settings.sandbox {
+        return LaunchBoundary::Open;
+    }
+    match backend {
+        SandboxBackend::Available if strict_boundary => LaunchBoundary::StrictWorkspace,
+        SandboxBackend::Available => LaunchBoundary::Workspace,
+        SandboxBackend::WriteOnly { .. } if !settings.network => LaunchBoundary::Refused {
+            reason: WRITE_ONLY_NETWORK_OFF_UNSUPPORTED,
+        },
+        SandboxBackend::WriteOnly { .. } if strict_boundary => LaunchBoundary::Refused {
+            reason: WRITE_ONLY_STRICT_UNSUPPORTED,
+        },
+        SandboxBackend::WriteOnly { .. } => LaunchBoundary::WriteOnlyWorkspace,
+        SandboxBackend::Unavailable { reason }
+            if settings.strict || (cfg!(unix) && strict_boundary) =>
+        {
+            LaunchBoundary::Refused { reason }
+        }
+        SandboxBackend::Unavailable { .. } => LaunchBoundary::Open,
+    }
 }
 
 pub(crate) struct PreparedProcess {
@@ -998,6 +1027,8 @@ impl HostPlatform {
             product_home: None,
             protected_files: Vec::new(),
             strict_boundary: false,
+            #[cfg(any(test, feature = "testing"))]
+            backend_override: None,
             #[cfg(windows)]
             windows_backend: Arc::new(std::sync::OnceLock::new()),
         })
@@ -1307,16 +1338,28 @@ impl HostPlatform {
 
     #[cfg(windows)]
     pub fn sandbox_backend(&self) -> SandboxBackend {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(backend) = self.backend_override {
+            return backend;
+        }
         windows_sandbox::sandbox_backend(self.windows_backend())
     }
 
     #[cfg(target_os = "macos")]
     pub fn sandbox_backend(&self) -> SandboxBackend {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(backend) = self.backend_override {
+            return backend;
+        }
         SandboxBackend::Available
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn sandbox_backend(&self) -> SandboxBackend {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(backend) = self.backend_override {
+            return backend;
+        }
         match isolation::bubblewrap(&self.env) {
             Some(_) => SandboxBackend::Available,
             None => SandboxBackend::Unavailable {
@@ -1329,26 +1372,7 @@ impl HostPlatform {
         &self,
         settings: &crate::execution_settings::Switches,
     ) -> LaunchBoundary {
-        if !settings.sandbox {
-            return LaunchBoundary::Open;
-        }
-        match self.sandbox_backend() {
-            SandboxBackend::Available if self.strict_boundary => LaunchBoundary::StrictWorkspace,
-            SandboxBackend::Available => LaunchBoundary::Workspace,
-            SandboxBackend::WriteOnly { .. } if !settings.network => LaunchBoundary::Refused {
-                reason: WRITE_ONLY_NETWORK_OFF_UNSUPPORTED,
-            },
-            SandboxBackend::WriteOnly { .. } if self.strict_boundary => LaunchBoundary::Refused {
-                reason: WRITE_ONLY_STRICT_UNSUPPORTED,
-            },
-            SandboxBackend::WriteOnly { .. } => LaunchBoundary::WriteOnlyWorkspace,
-            SandboxBackend::Unavailable { reason }
-                if settings.strict || (cfg!(unix) && self.strict_boundary) =>
-            {
-                LaunchBoundary::Refused { reason }
-            }
-            SandboxBackend::Unavailable { .. } => LaunchBoundary::Open,
-        }
+        launch_boundary(self.sandbox_backend(), self.strict_boundary, settings)
     }
 
     fn exec_root_path(&self) -> PathBuf {

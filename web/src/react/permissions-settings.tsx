@@ -6,7 +6,7 @@ import { Plus, Trash2 } from "lucide-react"
 import { useEffect, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import {
-  buildIsolationDocument, readApprovalReviewSettings, readExecutionSettings, readRevision, readRules, readSandboxBackend, readWorkspaceGrants,
+  buildIsolationDocument, isolationModeOptions, readApprovalReviewSettings, readExecutionSettings, readRevision, readRules, readSandboxBackend, readWorkspaceGrants,
   type ApprovalReviewSettings, type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend, type WorkspaceGrant,
 } from "../rpc/general-settings"
 import type { ModelId } from "../rpc/protocol"
@@ -258,6 +258,17 @@ export function PermissionsSettings({ text, onDirty }: {
       {backend?.available === false && <p className="rw-error">
         {text("Sandbox unavailable on this host", "此主机上沙盒不可用")} · {backend.reason}
       </p>}
+      {backend?.available === true && backend.writeOnly && <p className={mode === "isolated" ? "rw-error" : "rw-muted"} role={mode === "isolated" ? "alert" : undefined}>
+        {mode === "isolated"
+          ? text(
+              `New commands are refused while network access is off on this write-only sandbox. Enable network access or turn process isolation off to run commands. (${backend.reason})`,
+              `当前仅写沙盒在关闭网络时会拒绝启动新命令。请允许网络或关闭进程隔离后再运行命令。（${backend.reason}）`,
+            )
+          : text(
+              `Write-only sandbox on this host: writes stay confined, but credential reads are not blocked and network-off is unsupported (refuses commands). (${backend.reason})`,
+              `此主机使用仅写沙盒：写入受限于工作区与授权路径，但无法屏蔽凭据读取，也不支持关闭网络（关闭网络将拒绝命令）。（${backend.reason}）`,
+            )}
+      </p>}
       <div className="rw-select-field">
         {text("Isolation mode", "隔离模式")}
         <FieldSelect label={text("Isolation mode", "隔离模式")} value={mode} disabled={disabled || !canSetIsolation}
@@ -265,11 +276,7 @@ export function PermissionsSettings({ text, onDirty }: {
             const value = selectedValue
             setIsolation({ sandbox: value !== "off", network: value === "network" })
             setStatus("")
-          }} options={[
-            { value: "off", label: text("Off · Host files and network", "关闭 · 使用主机文件和网络") },
-            { value: "isolated", label: text("Sandboxed · No network", "沙盒隔离 · 禁止网络") },
-            { value: "network", label: text("Sandboxed · Network allowed", "沙盒隔离 · 允许网络") },
-          ]} />
+          }} options={isolationModeOptions(backend, execution, isolation, text)} />
       </div>
       <div className="rw-setting-options">
         <Button type="button" size="sm" variant="secondary"

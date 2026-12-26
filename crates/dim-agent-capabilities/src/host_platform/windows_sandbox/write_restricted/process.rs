@@ -18,8 +18,8 @@ use std::{
 use tokio::sync::oneshot;
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
-        SetHandleInformation, WAIT_OBJECT_0,
+        CloseHandle, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        SetHandleInformation, WAIT_FAILED, WAIT_OBJECT_0,
     },
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{
@@ -455,16 +455,16 @@ impl SandboxedProcess {
         let handle = self.process.as_raw_handle() as HANDLE;
         // SAFETY: `handle` is a live process handle owned by `self`.
         let wait = unsafe { WaitForSingleObject(handle, 0) };
+        if wait == WAIT_FAILED {
+            return Err(io::Error::last_os_error());
+        }
         if wait != WAIT_OBJECT_0 {
             return Ok(None);
         }
         let mut code: u32 = 0;
-        // SAFETY: `handle` is live and `code` is writable.
+        // SAFETY: `handle` is live and signaled (`WAIT_OBJECT_0`), and `code` is writable.
         if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
             return Err(io::Error::last_os_error());
-        }
-        if code == STILL_ACTIVE as u32 {
-            return Ok(None);
         }
         Ok(Some(ExitStatus::from_raw(code)))
     }

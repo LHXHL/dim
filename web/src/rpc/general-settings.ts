@@ -336,10 +336,43 @@ export function buildIsolationDocument(
   return document
 }
 
-export type SandboxBackend = { available: true } | { available: false; reason: string }
+export type SandboxBackend =
+  | { available: true; writeOnly: false }
+  | { available: true; writeOnly: true; reason: string }
+  | { available: false; reason: string }
 export function readSandboxBackend(value: unknown): SandboxBackend {
   const source = object(value)
-  return boolean(source.available) ? { available: true } : { available: false, reason: string(source.reason) }
+  if (!boolean(source.available)) {
+    return { available: false, reason: string(source.reason) }
+  }
+  const writeOnly = source.writeOnly === undefined ? false : boolean(source.writeOnly)
+  return writeOnly
+    ? { available: true, writeOnly: true, reason: string(source.reason) }
+    : { available: true, writeOnly: false }
+}
+export function isolationModeOptions(
+  backend: SandboxBackend | undefined,
+  execution: Pick<ExecutionSettings, "sandbox" | "network"> | undefined,
+  isolation: Pick<ExecutionSettings, "sandbox" | "network">,
+  text: (en: string, zh: string) => string,
+): Array<{ value: string; label: string }> {
+  const writeOnly = backend?.available === true && backend.writeOnly
+  if (!writeOnly) {
+    return [
+      { value: "off", label: text("Off · Host files and network", "关闭 · 使用主机文件和网络") },
+      { value: "isolated", label: text("Sandboxed · No network", "沙盒隔离 · 禁止网络") },
+      { value: "network", label: text("Sandboxed · Network allowed", "沙盒隔离 · 允许网络") },
+    ]
+  }
+  const showSavedNetworkOff = (execution !== undefined && execution.sandbox && !execution.network)
+    || (isolation.sandbox && !isolation.network)
+  return [
+    { value: "off", label: text("Off · Host files and network", "关闭 · 使用主机文件和网络") },
+    ...(showSavedNetworkOff
+      ? [{ value: "isolated", label: text("Write-only sandbox · Network off (refuses commands)", "仅写沙盒 · 关闭网络（拒绝命令）") }]
+      : []),
+    { value: "network", label: text("Write-only sandbox · Network allowed (reads not masked)", "仅写沙盒 · 允许网络（不屏蔽读取）") },
+  ]
 }
 
 export type ApprovalReviewSettings = { revision: string; model?: ModelId; decisionModel?: ModelId }

@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest"
-import { buildIsolationDocument, readApprovalReviewSettings, readExecutionSettings, readWorkspaceGrants } from "../rpc/general-settings"
+import {
+  buildIsolationDocument,
+  isolationModeOptions,
+  readApprovalReviewSettings,
+  readExecutionSettings,
+  readSandboxBackend,
+  readWorkspaceGrants,
+} from "../rpc/general-settings"
 
 describe("permissions settings isolation", () => {
   it("preserves execution.strict and execution.env across save and reset", () => {
@@ -73,5 +80,45 @@ describe("permissions settings isolation", () => {
       model: { providerId: "openai", modelId: "gpt-4o-mini" },
       decisionModel: { providerId: "jev", modelId: "jev-fast" },
     })
+  })
+
+  it("preserves writeOnly sandbox backend state and avoids offering offline execution", () => {
+    const en = (english: string) => english
+    const writeOnly = readSandboxBackend({
+      available: true,
+      writeOnly: true,
+      reason: "write isolation only",
+    })
+    expect(writeOnly).toEqual({
+      available: true,
+      writeOnly: true,
+      reason: "write isolation only",
+    })
+    expect(readSandboxBackend({ available: true })).toEqual({
+      available: true,
+      writeOnly: false,
+    })
+    expect(readSandboxBackend({ available: false, reason: "no backend" })).toEqual({
+      available: false,
+      reason: "no backend",
+    })
+
+    const normalOptions = isolationModeOptions(
+      writeOnly,
+      { sandbox: true, network: true },
+      { sandbox: true, network: true },
+      en,
+    )
+    expect(normalOptions.map((item) => item.value)).toEqual(["off", "network"])
+    expect(normalOptions.find((item) => item.value === "network")?.label).toContain("reads not masked")
+
+    const savedOfflineOptions = isolationModeOptions(
+      writeOnly,
+      { sandbox: true, network: false },
+      { sandbox: true, network: false },
+      en,
+    )
+    expect(savedOfflineOptions.map((item) => item.value)).toEqual(["off", "isolated", "network"])
+    expect(savedOfflineOptions.find((item) => item.value === "isolated")?.label).toContain("refuses commands")
   })
 })

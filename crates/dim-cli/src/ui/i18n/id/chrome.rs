@@ -1255,6 +1255,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Ruang kerja dan jalur yang diizinkan dapat ditulis; risiko lain biasanya meminta konfirmasi."
         }
         "No sandbox" => "Tanpa sandbox",
+        "Commands refused" => "Perintah ditolak",
+        "Write-only sandbox" => "Sandbox tulis-saja",
+        "On (write-only)" => "Aktif (tulis-saja)",
+        "On (cannot turn off)" => "Aktif (tidak dapat dimatikan)",
+        "Off (refuses commands)" => "Nonaktif (menolak perintah)",
+        "keep on" => "tetap aktif",
+        "Now: new commands are refused because this server requires strict isolation that this write-only sandbox does not support." => {
+            "Sekarang: perintah baru ditolak karena server ini memerlukan isolasi ketat yang tidak didukung sandbox tulis-saja ini."
+        }
+        "Now: commands write only the workspace and granted paths and can use the network, but credential reads are not blocked on this host." => {
+            "Sekarang: perintah hanya menulis ke ruang kerja dan jalur yang diizinkan serta dapat menggunakan jaringan, tetapi pembacaan kredensial tidak diblokir di host ini."
+        }
+        "Now: new commands are refused because this write-only sandbox cannot disable network access." => {
+            "Sekarang: perintah baru ditolak karena sandbox tulis-saja ini tidak dapat menonaktifkan akses jaringan."
+        }
+        "Write-only confinement in Workspace write and Auto review (credential reads are not blocked). Applies to new commands." => {
+            "Pembatasan tulis-saja di Tulis ruang kerja dan Tinjauan otomatis (pembacaan kredensial tidak diblokir). Berlaku untuk perintah baru."
+        }
+        "This write-only sandbox cannot disable network access; turning it off refuses commands. Turn it on to run commands." => {
+            "Sandbox tulis-saja ini tidak dapat menonaktifkan akses jaringan; mematikannya menolak perintah. Aktifkan untuk menjalankan perintah."
+        }
+        "This write-only sandbox cannot disable network access; disabling it would refuse commands." => {
+            "Sandbox tulis-saja ini tidak dapat menonaktifkan akses jaringan; mematikannya akan menolak perintah."
+        }
         "Read only" => "Hanya baca",
         "Workspace write" => "Tulis ruang kerja",
         "Auto review" => "Tinjauan otomatis",
