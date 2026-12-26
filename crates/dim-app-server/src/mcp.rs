@@ -19,7 +19,9 @@ pub use import::testing as import_testing;
 pub mod server;
 mod session;
 mod temporary;
+pub use config::{McpStdioTarget, SESSION_DEFAULT_TARGET};
 pub use publication::{McpApplication, McpOwner, McpPublication};
+pub use server::McpStdioPolicy;
 pub use session::{
     McpAppCallResult, McpAppError, McpSession, McpSessionPlugin, McpSessionState, McpSourceState,
     McpStateChanged, McpWidgetResult, install, state_changes as session_state_changes,
@@ -458,6 +460,10 @@ impl McpOperations {
         self.0.publication.refresh();
     }
 
+    pub fn policy(&self) -> McpStdioPolicy {
+        self.0.publication.policy()
+    }
+
     pub async fn server(
         &self,
         instance_owner: McpOwner,
@@ -573,6 +579,12 @@ pub enum McpFaceError {
     #[error("{message}")]
     OperationInterrupted { message: String },
     #[error("{message}")]
+    McpLocalStdioDisabled { message: String },
+    #[error("{message}")]
+    McpTargetNotAllowed { message: String },
+    #[error("{message}")]
+    McpTargetOffline { message: String },
+    #[error("{message}")]
     McpUnavailable { message: String },
 }
 
@@ -620,6 +632,21 @@ impl From<McpError> for McpFaceError {
             McpError::Worker(_) => Self::McpUnavailable {
                 message: "MCP worker failed".into(),
             },
+            error @ McpError::Server(McpServerError::LocalStdioDisabled) => {
+                Self::McpLocalStdioDisabled {
+                    message: error.to_string(),
+                }
+            }
+            error @ McpError::Server(McpServerError::TargetNotAllowed { .. }) => {
+                Self::McpTargetNotAllowed {
+                    message: error.to_string(),
+                }
+            }
+            error @ McpError::Server(McpServerError::TargetOffline { .. }) => {
+                Self::McpTargetOffline {
+                    message: error.to_string(),
+                }
+            }
             error => Self::McpUnavailable {
                 message: error.to_string(),
             },
@@ -1266,10 +1293,15 @@ impl McpService {
                 return Ok(McpProbe::unresolved(&unresolved));
             }
         }
+        let policy = self.publication.policy();
+        if let Some(target) = configuration.stdio_target() {
+            server::resolve_stdio_target(&ctx, policy, None, target)?;
+        }
         self.run(cancel, move |_, cancel| async move {
             let key = Key::<McpServer>::dynamic(format!("mcp-test:{}", uuid::Uuid::new_v4()))
                 .instance(ctx.instance());
-            let plugin = server::McpServerPlugin::new(&id, configuration, key.clone())?;
+            let plugin =
+                server::McpServerPlugin::new(&id, configuration, key.clone())?.with_policy(policy);
             let started = std::time::Instant::now();
             let view = ctx.plugin(plugin);
             let operation = async {
@@ -1285,6 +1317,13 @@ impl McpService {
             let latency = started.elapsed();
             let probe = match outcome {
                 Ok(Ok(tools)) => Ok(McpProbe::connected(tools, latency)),
+                Ok(Err(
+                    error @ McpError::Server(
+                        server::McpServerError::LocalStdioDisabled
+                        | server::McpServerError::TargetNotAllowed { .. }
+                        | server::McpServerError::TargetOffline { .. },
+                    ),
+                )) => Err(error),
                 Ok(Err(McpError::Server(error))) => Ok(McpProbe::ended(error, latency)),
                 Ok(Err(error)) => Err(error),
                 Err(_deadline) => Ok(McpProbe::failed(
@@ -2131,6 +2170,7 @@ impl DynPlugin for McpPlugin {
                 McpSecrets::declaration(),
                 McpSecrets::check,
             )?;
+            let policy = publication.policy();
             let auth = McpAuth::new(files, self.home_root).map_err(ErrorKind::PluginFailed)?;
             let service = Arc::new(McpService {
                 settings,
@@ -2175,7 +2215,12 @@ impl DynPlugin for McpPlugin {
                 ctx,
                 dim_agent_runtime::PartScope::Session,
                 "TemporaryMcp",
-                |mount| Ok(Some(Box::new(temporary::TemporaryMcp::new(mount.names)?))),
+                move |mount| {
+                    Ok(Some(Box::new(temporary::TemporaryMcp::new(
+                        mount.names,
+                        policy,
+                    )?)))
+                },
             )?;
             Ok(Effect::Done)
         })

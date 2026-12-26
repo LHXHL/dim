@@ -3763,6 +3763,9 @@ export type McpFaceError =
   | { code: "mcp_settings_read"; message: string }
   | { code: "service_reloading" }
   | { code: "operation_interrupted"; message: string }
+  | { code: "mcp_local_stdio_disabled"; message: string }
+  | { code: "mcp_target_not_allowed"; message: string }
+  | { code: "mcp_target_offline"; message: string }
   | { code: "mcp_unavailable"; message: string }
 
 export type McpPluginRequest = {
@@ -4650,7 +4653,7 @@ export type McpAppErrorThrown = RustError<"McpAppError", "Absent" | "Unsupported
 export type McpErrorThrown = RustError<"McpError", "Settings" | "InvalidId" | "UnknownServer" | "InvalidEntry" | "MoveConflict" | "MovePartial" | "CredentialsAreUserScoped" | "StaleSecretRecord" | "ImportConflict" | "ImportPartial" | "Disabled" | "Unavailable" | "Server" | "Auth" | "Closed" | "Cancelled" | "Worker", undefined>
 
 /** What a method returning `Err(McpFaceError)` throws. */
-export type McpFaceErrorThrown = RustError<"McpFaceError", "mcp_invalid_config" | "mcp_settings_conflict" | "mcp_settings_read" | "service_reloading" | "operation_interrupted" | "mcp_unavailable", McpFaceError>
+export type McpFaceErrorThrown = RustError<"McpFaceError", "mcp_invalid_config" | "mcp_settings_conflict" | "mcp_settings_read" | "service_reloading" | "operation_interrupted" | "mcp_local_stdio_disabled" | "mcp_target_not_allowed" | "mcp_target_offline" | "mcp_unavailable", McpFaceError>
 
 /** What a method returning `Err(MemberError)` throws. */
 export type MemberErrorThrown = RustError<"MemberError", "agent_not_found" | "member_not_found" | "busy" | "member_closed" | "unavailable" | "invalid_input" | "failed", MemberError>
