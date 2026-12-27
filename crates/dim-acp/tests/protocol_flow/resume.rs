@@ -118,12 +118,22 @@ async fn replay_walks_an_ended_parent_to_its_cut_and_settles_inherited_work() {
         {"branchId":"child","state":"open","head":3,"parentBranchId":"main","branchPoint":18}
     ]});
     c.answer("session.branches", tree.clone()).await;
+    let fence = c.call("session.history").await;
+    assert_eq!(
+        fence["params"],
+        json!({"sessionId":"session","branchId":"child","after":3})
+    );
+    c.ok(&fence, page(3, json!([])));
     for after in (0..18).step_by(2) {
         let read = c.call("session.history").await;
         assert_eq!(
             read["params"],
             json!({"sessionId":"session","branchId":"main","after":after,"through":18})
         );
+        if after == 2 {
+            c.event("child", message("live", 4));
+            c.event("child", terminal("live", 5, "applied"));
+        }
         let events = match after {
             0 => json!([message("root", 1), terminal("root", 2, "applied")]),
             2 => json!([terminal("root", 3, "consumed"), message("queue", 4)]),
@@ -142,6 +152,7 @@ async fn replay_walks_an_ended_parent_to_its_cut_and_settles_inherited_work() {
     let child = c.call("session.history").await;
     assert_eq!(child["params"]["branchId"], "child");
     assert_eq!(child["params"]["after"], 0);
+    assert_eq!(child["params"]["through"], 3);
     c.ok(
         &child,
         page(
@@ -164,6 +175,7 @@ async fn replay_walks_an_ended_parent_to_its_cut_and_settles_inherited_work() {
         assert_eq!(update(&mut h, "user_message").await["messageId"], id);
     }
     update(&mut h, "replay_complete").await;
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "live");
     assert_eq!(
         update(&mut h, "state_update").await["background"],
         json!([])

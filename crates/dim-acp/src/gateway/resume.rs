@@ -434,6 +434,7 @@ async fn prepare(
     let tree = directory(rpc, id).await?;
     let branch = default_branch(Some(&tree), &attached);
     let mut config = branch_config(rpc, id, branch, Some(&attached)).await?;
+    let configuring = !args.config_options.is_empty();
     for option in args.config_options {
         if let Some(value) = option.value.as_id() {
             match step(
@@ -451,7 +452,37 @@ async fn prepare(
             }
         }
     }
-    let replay = replay.map(|replay| (replay, Chain::new(Some(&tree), branch)));
+    let replay = if let Some(replay) = replay {
+        let updated;
+        let tree = if configuring {
+            updated = directory(rpc, id).await?;
+            if default_branch(Some(&updated), &attached) != branch {
+                return Err(busy());
+            }
+            &updated
+        } else {
+            &tree
+        };
+        let chain = Chain::new(Some(tree), branch);
+        if !chain.reaches_root {
+            return Err(Error::new(-32603, "Session ancestry is incomplete"));
+        }
+        let head = if branch != ROOT_BRANCH_ID {
+            let head = tree
+                .branches
+                .iter()
+                .find(|b| b.branch_id == branch)
+                .ok_or_else(Error::internal_error)?
+                .head;
+            step(forward(rpc, id, branch, head, None)).await?;
+            Some(head)
+        } else {
+            None
+        };
+        Some((replay, chain, head))
+    } else {
+        None
+    };
     let mut snapshot = snapshot(rpc, id, branch, cwd, config, replay).await?;
     if snapshot.default.as_deref().is_some_and(|b| b != branch) {
         return Err(busy());
@@ -468,7 +499,7 @@ async fn snapshot(
     branch: &str,
     cwd: String,
     config: Config,
-    replay: Option<(Replay, Chain)>,
+    replay: Option<(Replay, Chain, Option<u64>)>,
 ) -> Result<Snapshot, Error> {
     let mut session = Box::new(Session {
         v2: prompts::State::default(),
@@ -498,11 +529,8 @@ async fn snapshot(
         before: None,
     });
     let mut read = Read::new(id, branch);
-    if let Some((replay, chain)) = replay {
-        if !chain.reaches_root {
-            return Err(Error::new(-32603, "Session ancestry is incomplete"));
-        }
-        read.through = Some(replay.history(rpc, id, &chain, &mut session).await?);
+    if let Some((replay, chain, head)) = replay {
+        read.through = Some(replay.history(rpc, id, &chain, head, &mut session).await?);
     } else {
         read.current(rpc, &mut session).await?;
     }
@@ -573,6 +601,7 @@ impl Replay {
         rpc: &Rpc,
         id: &str,
         chain: &Chain,
+        head: Option<u64>,
         s: &mut Session,
     ) -> Result<u64, Error> {
         let mut seen = HashSet::new();
@@ -580,7 +609,7 @@ impl Replay {
             let branch = chain.branch(index);
             s.projection.enter_branch(branch);
             let mut after = 0;
-            let mut through = chain.cut(index);
+            let mut through = chain.cut(index).or(head);
             loop {
                 let (page, next) = step(forward(rpc, id, branch, after, through)).await?;
                 through = Some(page.through);
