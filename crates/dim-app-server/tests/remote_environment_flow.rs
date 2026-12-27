@@ -1050,3 +1050,146 @@ async fn real_unix_stdio_endpoint_isolates_protocol_fds_and_cleans_up_on_eof_and
         let _ = std::fs::remove_dir_all(&root_b);
     }
 }
+
+#[tokio::test]
+async fn files_only_target_becomes_ready_and_tracks_scale_to_zero_transitions() {
+    let work_dir = scratch_dir("files-only");
+    std::fs::write(work_dir.join("hello.txt"), "files-only-content").unwrap();
+
+    let kernel = kernel_root("files-only-kernel");
+    let envs_view = kernel.plugin(ExecutionEnvironmentsPlugin::standalone());
+    wait_fiber_active(&envs_view).await;
+    let envs = kernel
+        .get::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments registered");
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sub = kernel
+        .on::<dim_app_server::environment::EnvironmentAvailabilityChanged>(move |event, _| {
+            let _ = events_tx.send((*event).clone());
+            async { Ok(None) }
+        })
+        .expect("subscribe availability");
+
+    let target = MountTarget::remote("files-box").unwrap();
+    let files_view = kernel.plugin(FileStoragePlugin::for_target(
+        vec![work_dir.clone()],
+        target.clone(),
+    ));
+    wait_fiber_active(&files_view).await;
+    let manifest_view = kernel.plugin(EnvManifestPlugin::new(
+        target.clone(),
+        EnvironmentManifest {
+            target: target.as_str().to_owned(),
+            os: Os::CURRENT,
+            arch: std::env::consts::ARCH.to_owned(),
+            home: work_dir.to_string_lossy().into_owned(),
+            roots: vec![work_dir.to_string_lossy().into_owned()],
+            services: vec![SERVICE_FS_HOST.into()],
+        },
+    ));
+    wait_fiber_active(&manifest_view).await;
+
+    let snap = envs
+        .wait_target(&target, &[SERVICE_FS_HOST], WAIT_TIMEOUT)
+        .await
+        .expect("files-only target becomes ready without hostPlatform");
+    assert!(snap.online);
+    assert_eq!(snap.services, vec![SERVICE_FS_HOST.to_owned()]);
+    assert!(envs.is_online(&target));
+    assert_eq!(
+        envs.available_services(&target),
+        vec![SERVICE_FS_HOST.to_owned()]
+    );
+
+    let first_event = tokio::time::timeout(WAIT_TIMEOUT, events_rx.recv())
+        .await
+        .expect("availability event timeout")
+        .expect("availability event");
+    assert_eq!(first_event.target, target);
+    assert!(first_event.online);
+    assert_eq!(first_event.services, vec![SERVICE_FS_HOST.to_owned()]);
+
+    let read_reply: ReadReply = envs
+        .call(
+            &target,
+            SERVICE_FS_HOST,
+            "read",
+            (json!({ "path": work_dir.join("hello.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("fsHost read succeeds on files-only target");
+    assert_eq!(
+        String::from_utf8(read_reply.data.unwrap().decode().unwrap()).unwrap(),
+        "files-only-content"
+    );
+
+    let platform_err = envs
+        .call::<Value>(&target, SERVICE_HOST_PLATFORM, "info", ())
+        .await
+        .expect_err("hostPlatform call fails cleanly on files-only target");
+    assert!(matches!(
+        platform_err,
+        EnvironmentError::ServiceUnavailable { ref service, .. } if service == SERVICE_HOST_PLATFORM
+    ));
+
+    let platform_view = kernel.plugin(HostPlatformPlugin::standalone(
+        target.clone(),
+        Some(work_dir.clone()),
+    ));
+    wait_fiber_active(&platform_view).await;
+
+    let full_snap = envs
+        .wait_target(
+            &target,
+            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+        .expect("hostPlatform attaches to live files-only target");
+    assert_eq!(
+        full_snap.services,
+        vec![SERVICE_FS_HOST.to_owned(), SERVICE_HOST_PLATFORM.to_owned()]
+    );
+    let wake_event = tokio::time::timeout(WAIT_TIMEOUT, events_rx.recv())
+        .await
+        .expect("wake availability event timeout")
+        .expect("wake availability event");
+    assert_eq!(wake_event.target, target);
+    assert!(wake_event.online);
+    assert_eq!(
+        wake_event.services,
+        vec![SERVICE_FS_HOST.to_owned(), SERVICE_HOST_PLATFORM.to_owned()]
+    );
+
+    platform_view.dispose().await.unwrap();
+    let scaled_down = tokio::time::timeout(WAIT_TIMEOUT, events_rx.recv())
+        .await
+        .expect("scale-down availability event timeout")
+        .expect("scale-down availability event");
+    assert_eq!(scaled_down.target, target);
+    assert!(scaled_down.online);
+    assert_eq!(scaled_down.services, vec![SERVICE_FS_HOST.to_owned()]);
+    assert!(envs.is_online(&target));
+
+    let read_after_scale_down: ReadReply = envs
+        .call(
+            &target,
+            SERVICE_FS_HOST,
+            "read",
+            (json!({ "path": work_dir.join("hello.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("fsHost read still succeeds after hostPlatform scales down");
+    assert_eq!(
+        String::from_utf8(read_after_scale_down.data.unwrap().decode().unwrap()).unwrap(),
+        "files-only-content"
+    );
+
+    drop(sub);
+    manifest_view.dispose().await.unwrap();
+    files_view.dispose().await.unwrap();
+    envs_view.dispose().await.unwrap();
+    let _ = kernel.dispose_self();
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

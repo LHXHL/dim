@@ -3359,10 +3359,10 @@ impl Connection {
         };
         let _session_use = held;
         if !owned_envs.is_empty()
-            && let Some(e2b) = rpc.ctx.get::<crate::environment::e2b::E2bEnvironments>()
+            && let Some(registry) = rpc.ctx.get::<crate::environment::ExecutionEnvironments>()
         {
             for target in owned_envs {
-                e2b.bind_owner_session(&target, session.id().to_owned());
+                registry.bind_owner_session(&target, session.id().to_owned());
             }
         }
         if let Some(claim) = &launch {
@@ -3422,6 +3422,7 @@ impl Connection {
 }
 
 struct PlannedProvisionEnv {
+    provider: String,
     target: dim_agent_capabilities::environment::MountTarget,
     cwd: Option<String>,
 }
@@ -3434,7 +3435,7 @@ struct CreateEnvsPlan {
     worktree_requested: bool,
     owned: Vec<dim_agent_capabilities::environment::MountTarget>,
     provisions: Vec<PlannedProvisionEnv>,
-    e2b: Option<Arc<crate::environment::e2b::E2bEnvironments>>,
+    environments: Option<Arc<crate::environment::ExecutionEnvironments>>,
 }
 
 impl CreateEnvsPlan {
@@ -3493,7 +3494,7 @@ async fn plan_create_environments(
             worktree_requested: params.worktree.is_some(),
             owned: Vec::new(),
             provisions: Vec::new(),
-            e2b: None,
+            environments: None,
         });
     };
     if specs.is_empty() {
@@ -3514,7 +3515,7 @@ async fn plan_create_environments(
                 entry.cwd.as_deref(),
                 entry.owner,
                 entry.on_demand,
-                entry.provision,
+                entry.provision.as_ref(),
             ),
         };
         let target = dim_agent_capabilities::environment::MountTarget::parse(raw_target)
@@ -3525,14 +3526,13 @@ async fn plan_create_environments(
             ));
         }
         if on_demand
-            && rpc
-                .ctx
-                .get::<crate::environment::e2b::E2bEnvironments>()
-                .is_some_and(|e2b| e2b.manages(&target))
+            && let Some(provider) = registry
+                .as_ref()
+                .and_then(|registry| registry.forbids_on_demand(&target))
         {
-            return Err(RpcError::invalid(
-                "E2B sandbox environments cannot be marked as on-demand",
-            ));
+            return Err(RpcError::invalid(format!(
+                "environments managed by provider `{provider}` cannot be marked as on-demand"
+            )));
         }
         if !seen.insert(target.clone()) {
             return Err(RpcError::invalid(format!(
@@ -3546,11 +3546,12 @@ async fn plan_create_environments(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
-        if let Some(EnvProvisionProvider::E2b) = provision {
+        if let Some(provider) = provision {
             if target.is_local() {
                 return Err(RpcError::invalid("local environment cannot be provisioned"));
             }
             provisions.push(PlannedProvisionEnv {
+                provider: provider.as_str().to_owned(),
                 target,
                 cwd: explicit_cwd,
             });
@@ -3619,20 +3620,29 @@ async fn plan_create_environments(
         }
         None => first_target.expect("envs is non-empty"),
     };
-    let e2b = if provisions.is_empty() {
+    let environments = if provisions.is_empty() {
         None
     } else {
-        Some(
-            rpc.ctx
-                .get::<crate::environment::e2b::E2bEnvironments>()
-                .ok_or_else(|| {
-                    RpcError::app(
-                        -32000,
-                        "environments_unavailable",
-                        "E2B sandbox environments unavailable",
-                    )
-                })?,
-        )
+        let environments = registry.ok_or_else(|| {
+            RpcError::app(
+                -32000,
+                "environments_unavailable",
+                "Execution environments unavailable",
+            )
+        })?;
+        for entry in &provisions {
+            if !environments.has_provider(&entry.provider) {
+                return Err(RpcError::app(
+                    -32000,
+                    "environments_unavailable",
+                    format!(
+                        "Execution environment provider `{}` is unavailable",
+                        entry.provider
+                    ),
+                ));
+            }
+        }
+        Some(environments)
     };
     Ok(CreateEnvsPlan {
         envs,
@@ -3642,7 +3652,7 @@ async fn plan_create_environments(
         worktree_requested: params.worktree.is_some(),
         owned,
         provisions,
-        e2b,
+        environments,
     })
 }
 
@@ -3655,11 +3665,11 @@ async fn provision_create_environments(
         Option<dim_agent_runtime::SessionEnvironmentsConfig>,
         BTreeSet<String>,
         Vec<dim_agent_capabilities::environment::MountTarget>,
-        Option<crate::environment::e2b::ProvisionedE2bGuard>,
+        Option<crate::environment::ProvisionedTargetGuard>,
     ),
     RpcError,
 > {
-    let Some(default_target) = plan.default_target else {
+    let Some(mut default_target) = plan.default_target else {
         return Ok((
             plan.primary_cwd_fallback.expect("cwd validated"),
             None,
@@ -3671,30 +3681,47 @@ async fn provision_create_environments(
     let guard = if plan.provisions.is_empty() {
         None
     } else {
-        let e2b = plan.e2b.expect("e2b manager validated");
-        let mut guard = crate::environment::e2b::ProvisionedE2bGuard::new(e2b);
+        let environments = plan.environments.expect("execution environments validated");
+        let mut guard = crate::environment::ProvisionedTargetGuard::new(environments);
+        let mut default_remapped = false;
         for entry in plan.provisions {
-            let connected = tokio::select! {
-                biased;
-                _ = unloading.cancelled() => {
+            let requested_target = entry.target;
+            let reply = match guard
+                .provision(
+                    &entry.provider,
+                    Some(requested_target.clone()),
+                    entry.cwd.clone(),
+                    None,
+                    unloading,
+                )
+                .await
+            {
+                Ok(reply) => reply,
+                Err(crate::environment::ExecutionProviderError::Cancelled { .. })
+                    if unloading.is_cancelled() =>
+                {
                     guard.rollback().await;
                     return Err(RpcError::reloading());
                 }
-                result = guard.connect(
-                    entry.target.as_str().to_owned(),
-                    entry.cwd.clone(),
-                    None,
-                ) => result,
-            };
-            let reply = match connected {
-                Ok(reply) => reply,
                 Err(error) => {
                     guard.rollback().await;
-                    return Err(crate::environment::e2b::map_rpc_error(error));
+                    return Err(crate::environment::map_provider_rpc_error(error));
                 }
             };
-            let actual_target = reply.status.target;
-            let cwd = entry.cwd.unwrap_or(reply.status.remote_root);
+            let actual_target = reply.target;
+            if plan.envs.contains_key(actual_target.as_str())
+                || plan.on_demand_envs.contains(actual_target.as_str())
+            {
+                guard.rollback().await;
+                return Err(RpcError::invalid(format!(
+                    "provisioned environment target `{actual_target}` collides with an existing session environment"
+                )));
+            }
+            if !default_remapped && default_target == requested_target {
+                default_target = actual_target.clone();
+                default_remapped = true;
+            }
+            let cwd = entry.cwd.unwrap_or(reply.remote_root);
             plan.envs.insert(
                 actual_target.as_str().to_owned(),
                 dim_agent_runtime::SessionEnvEntry { cwd },
@@ -5293,19 +5320,20 @@ impl RpcService {
                     })
                     .map(|_| Reply::empty());
                 if result.is_ok()
-                    && let Some(e2b) = self.ctx.get::<crate::environment::e2b::E2bEnvironments>()
+                    && let Some(registry) =
+                        self.ctx.get::<crate::environment::ExecutionEnvironments>()
                 {
-                    e2b.disconnect_owned_by(&params.session_id).await;
+                    registry.teardown_owned_by(&params.session_id).await;
                 }
                 result
             }
             Call::Delete(params) if params.require_inactive => {
                 match self.index.delete_if_inactive(&params.session_id).await {
                     Ok(DeleteOutcome::Removed(deleted)) => {
-                        if let Some(e2b) =
-                            self.ctx.get::<crate::environment::e2b::E2bEnvironments>()
+                        if let Some(registry) =
+                            self.ctx.get::<crate::environment::ExecutionEnvironments>()
                         {
-                            e2b.disconnect_owned_by(&params.session_id).await;
+                            registry.teardown_owned_by(&params.session_id).await;
                         }
                         Ok(Reply::Deleted(DeleteResult { deleted }))
                     }
@@ -5329,9 +5357,10 @@ impl RpcService {
                         RpcError::from(error)
                     });
                 if result.is_ok()
-                    && let Some(e2b) = self.ctx.get::<crate::environment::e2b::E2bEnvironments>()
+                    && let Some(registry) =
+                        self.ctx.get::<crate::environment::ExecutionEnvironments>()
                 {
-                    e2b.disconnect_owned_by(&params.session_id).await;
+                    registry.teardown_owned_by(&params.session_id).await;
                 }
                 result
             }

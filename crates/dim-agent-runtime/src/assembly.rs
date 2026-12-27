@@ -1445,6 +1445,8 @@ impl DynPlugin for SessionScopePlugin {
                     ctx.clone(),
                     Some(SESSION_GROUP),
                     self.extension_groups.clone(),
+                    owner.assembly.startup_timeout,
+                    owner.closing.clone(),
                 )),
             )?;
             ctx.provide_at(

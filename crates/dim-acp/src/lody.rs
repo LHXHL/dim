@@ -1,12 +1,13 @@
+use crate::config::Config;
 use crate::projection::tool_id;
-use agent_client_protocol::Error;
+use agent_client_protocol::{Error, v1::schema as acp};
 use dim_agent_types::{
     CollaborationDelivery, CollaborationOutcome, PreferenceUpdate, SessionConfigExpectation,
 };
 use dim_client::wire::{Event, EventContent};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Default)]
 pub(crate) struct Controls {
@@ -118,12 +119,51 @@ pub(crate) fn unsupported(field: &str) -> Error {
         .data(json!({"code":"unsupported_control","field":field}))
 }
 
-pub(crate) fn capabilities(fork: bool) -> Value {
-    let mut value = json!({"sessionHistory":{"version":2},"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelCapabilities<'a> {
+    version: u32,
+    models: BTreeMap<&'a str, ModelEfforts<'a>>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelEfforts<'a> {
+    effort_values: &'a [String],
+}
+
+pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option<Value> {
+    if agent.is_some_and(|agent| agent.starts_with("external:")) {
+        return None;
+    }
+    let models: BTreeMap<_, _> = config
+        .declared_efforts()
+        .map(|(id, effort_values)| (id, ModelEfforts { effort_values }))
+        .collect();
+    if models.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "modelCapabilities": ModelCapabilities { version: 1, models }
+    }))
+}
+
+pub(crate) fn capabilities(fork: bool, history_version_two: bool) -> Value {
+    let mut value = json!({"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+    if history_version_two {
+        value["sessionHistory"] = json!({"version":2});
+    }
     if fork {
         value["forkAtTurn"] = json!({"version":1});
     }
     value
+}
+
+pub(crate) fn elicitation_meta(custom_answer_for: Option<&str>) -> acp::Meta {
+    let elicitation = match custom_answer_for {
+        Some(question) => json!({"version":1,"customAnswerFor":question}),
+        None => json!({"version":1}),
+    };
+    acp::Meta::from_iter([("lody".to_owned(), json!({"elicitation": elicitation}))])
 }
 
 struct Run {

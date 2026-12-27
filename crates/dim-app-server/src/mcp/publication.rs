@@ -46,12 +46,14 @@ pub struct McpOwner {
     elicitation: Option<Arc<super::McpElicitation>>,
 }
 impl McpOwner {
-    pub fn new(ctx: Ctx, loader: Loader) -> Self {
+    pub fn new(ctx: Ctx, loader: Loader, startup_timeout: std::time::Duration) -> Self {
         let loader = Arc::new(SessionLoader::new(
             loader,
             ctx.clone(),
             None,
             [GROUP.to_owned()].into(),
+            startup_timeout,
+            ctx.cancellation_token(),
         ));
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1139,7 +1141,7 @@ mod tests {
                 .reconcile(vec![assembly.clone()], None)
                 .await
                 .unwrap();
-            let owner = McpOwner::new(root.clone(), loader.clone());
+            let owner = McpOwner::new(root.clone(), loader.clone(), Duration::from_secs(5));
             root.provide_as::<dim_agent_runtime::PartRegistry>(Arc::new(
                 dim_agent_runtime::PartRegistry::default(),
             ))
@@ -1366,7 +1368,11 @@ mod tests {
         let other = fixture
             .service
             .server(
-                McpOwner::new(fixture.root.clone(), fixture.loader.clone()),
+                McpOwner::new(
+                    fixture.root.clone(),
+                    fixture.loader.clone(),
+                    Duration::from_secs(5),
+                ),
                 Some(0),
                 "docs".into(),
                 cancel,
@@ -1400,7 +1406,11 @@ mod tests {
         let fixture = Fixture::new().await;
         fixture.faults.fail.store(true, Ordering::SeqCst);
         let first = fixture.acquire().await;
-        let other_owner = McpOwner::new(fixture.root.clone(), fixture.loader.clone());
+        let other_owner = McpOwner::new(
+            fixture.root.clone(),
+            fixture.loader.clone(),
+            Duration::from_secs(5),
+        );
         let other = fixture
             .service
             .server(other_owner, None, "docs".into(), &fixture.stop)

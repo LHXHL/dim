@@ -2,14 +2,21 @@ pub mod read;
 
 use crate::{
     approval::{AdmitError, AdmitRequest, Approval},
-    environment::{SessionEnvError, SessionEnvironments},
+    environment::{
+        EnvService, EnvironmentWakeError, EnvironmentWakeReply, EnvironmentWakeRequest,
+        SessionEnvError, SessionEnvironments,
+    },
     host::*,
     tool_binding::ToolBinding,
     tool_registry::{
         AdoptionId, ReleaseClaims, ResolveWrite, RunCall, ToolCallPublication, ToolConcurrency,
         ToolError, ToolRegistry,
     },
-    workspace_tools::files::{env_not_allowed_result, env_not_started_result, env_offline_result},
+    workspace_tools::files::{
+        env_not_allowed_result, env_not_started_result, env_offline_result,
+        env_service_not_started_result, env_service_unavailable_result, env_wake_failed_result,
+        env_wake_timeout_result,
+    },
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
@@ -829,7 +836,27 @@ impl Drop for ClaimGuard<'_> {
 struct BoundEnv {
     environments: Arc<SessionEnvironments>,
     resolved: crate::environment::ResolvedSessionEnv,
+    service: EnvService,
     mount: crate::environment::EnvMountIdentity,
+}
+
+fn absent_service_result(
+    ctx: &Ctx,
+    target: &crate::environment::MountTarget,
+    service: EnvService,
+    on_demand: bool,
+) -> ToolResult {
+    if crate::environment::env_online(ctx, target) {
+        if on_demand {
+            env_service_not_started_result(target, service)
+        } else {
+            env_service_unavailable_result(target, service)
+        }
+    } else if on_demand {
+        env_not_started_result(target)
+    } else {
+        env_offline_result(target)
+    }
 }
 
 impl BoundEnv {
@@ -853,12 +880,13 @@ impl BoundEnv {
             }
         };
         if !self.resolved.target.is_local() && !self.mount.matches(ctx, &self.resolved.target) {
-            if !crate::environment::env_online(ctx, &self.resolved.target) {
-                return Err(AdmissionFailure::Rejected(Box::new(if current.on_demand {
-                    env_not_started_result(&self.resolved.target)
-                } else {
-                    env_offline_result(&self.resolved.target)
-                })));
+            if !crate::environment::env_service_online(ctx, &self.resolved.target, self.service) {
+                return Err(AdmissionFailure::Rejected(Box::new(absent_service_result(
+                    ctx,
+                    &self.resolved.target,
+                    self.service,
+                    current.on_demand,
+                ))));
             }
             return Err(AdmissionFailure::Failed(HostError::failed(format!(
                 "Execution environment `{}` was replaced while approval was pending; resend the tool call.",
@@ -907,11 +935,12 @@ impl From<HostError> for AdmissionFailure {
     }
 }
 
-fn is_env_routed_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read" | "write" | "edit" | "glob" | "grep" | "exec" | "execute"
-    )
+fn required_env_service(name: &str) -> Option<EnvService> {
+    match name {
+        "read" | "write" | "edit" | "glob" | "grep" => Some(EnvService::FsHost),
+        "exec" | "execute" => Some(EnvService::HostPlatform),
+        _ => None,
+    }
 }
 
 #[expect(
@@ -940,7 +969,7 @@ async fn admit(
             }
         })?;
     let mut call = call;
-    let bound_env = if is_env_routed_tool(&call.name)
+    let bound_env = if let Some(service) = required_env_service(&call.name)
         && let Some(environments) = ctx.get_at(environments_key)
     {
         let requested = match call.input.get("env") {
@@ -953,22 +982,94 @@ async fn admit(
             }
         };
         match environments.get().resolve(requested) {
-            Ok(resolved) => {
+            Ok(mut resolved) => {
                 let mount = if resolved.target.is_local() {
                     crate::environment::EnvMountIdentity::Local
-                } else {
-                    match crate::environment::env_mount_identity(ctx, &resolved.target) {
-                        Some(identity) => identity,
-                        None => {
+                } else if let Some(identity) =
+                    crate::environment::env_service_mount_identity(ctx, &resolved.target, service)
+                {
+                    identity
+                } else if resolved.on_demand {
+                    let wake_request = EnvironmentWakeRequest {
+                        target: resolved.target.as_str().to_owned(),
+                        service,
+                        timeout_ms: None,
+                    };
+                    match crate::environment::wake_env_service(ctx, &wake_request, &cancel).await {
+                        Ok(EnvironmentWakeReply::Ready) => {
+                            if cancel.is_cancelled() {
+                                return Err(AdmissionFailure::Failed(HostError::Cancelled(
+                                    "Tool execution cancelled.".into(),
+                                )));
+                            }
+                            resolved = match environments
+                                .get()
+                                .resolve(Some(resolved.target.as_str()))
+                            {
+                                Ok(current) if current.cwd == resolved.cwd => current,
+                                Err(SessionEnvError::NotAllowed { target }) => {
+                                    return Err(AdmissionFailure::Rejected(Box::new(
+                                        env_not_allowed_result(&target),
+                                    )));
+                                }
+                                _ => {
+                                    return Err(AdmissionFailure::Failed(HostError::failed(
+                                        format!(
+                                            "Execution environment `{}` changed while starting; resend the tool call.",
+                                            resolved.target
+                                        ),
+                                    )));
+                                }
+                            };
+                            match crate::environment::env_service_mount_identity(
+                                ctx,
+                                &resolved.target,
+                                service,
+                            ) {
+                                Some(identity) => identity,
+                                None => {
+                                    return Err(AdmissionFailure::Rejected(Box::new(
+                                        absent_service_result(
+                                            ctx,
+                                            &resolved.target,
+                                            service,
+                                            resolved.on_demand,
+                                        ),
+                                    )));
+                                }
+                            }
+                        }
+                        Ok(EnvironmentWakeReply::NotRegistered) => {
                             return Err(AdmissionFailure::Rejected(Box::new(
-                                if resolved.on_demand {
-                                    env_not_started_result(&resolved.target)
-                                } else {
-                                    env_offline_result(&resolved.target)
-                                },
+                                absent_service_result(ctx, &resolved.target, service, true),
+                            )));
+                        }
+                        Err(EnvironmentWakeError::Cancelled { .. }) => {
+                            return Err(AdmissionFailure::Failed(HostError::Cancelled(
+                                "Tool execution cancelled.".into(),
+                            )));
+                        }
+                        Err(EnvironmentWakeError::Timeout { .. }) => {
+                            return Err(AdmissionFailure::Rejected(Box::new(
+                                env_wake_timeout_result(&resolved.target, service),
+                            )));
+                        }
+                        Err(
+                            EnvironmentWakeError::Failed { message, .. }
+                            | EnvironmentWakeError::Invalid { message },
+                        ) => {
+                            return Err(AdmissionFailure::Rejected(Box::new(
+                                env_wake_failed_result(&resolved.target, service, &message),
                             )));
                         }
                     }
+                } else {
+                    return Err(AdmissionFailure::Rejected(Box::new(absent_service_result(
+                        ctx,
+                        &resolved.target,
+                        service,
+                        false,
+                    ))));
                 };
                 call.input.insert(
                     "env".into(),
@@ -977,6 +1078,7 @@ async fn admit(
                 Some(BoundEnv {
                     environments,
                     resolved,
+                    service,
                     mount,
                 })
             }

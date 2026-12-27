@@ -29,7 +29,10 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -285,10 +288,19 @@ fn tool_batch(text: String) -> Option<Vec<ToolCall>> {
 }
 
 #[derive(Default)]
-struct TestRules(Mutex<Vec<CommandRule>>);
+struct TestRules {
+    rules: Mutex<Vec<CommandRule>>,
+    reads: AtomicUsize,
+}
+impl TestRules {
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
 impl ReadCommandRules for TestRules {
     fn rules(&self, _: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
-        let rules = self.0.lock().unwrap().clone();
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let rules = self.rules.lock().unwrap().clone();
         Box::pin(async move { Ok(rules) })
     }
 }
@@ -734,6 +746,7 @@ struct Env {
     mounted: Vec<String>,
     probe: Arc<ToolsProbe>,
     codemode: Arc<CodeModeControl>,
+    rules: Arc<TestRules>,
 }
 impl Env {
     async fn new() -> Self {
@@ -989,6 +1002,7 @@ impl Env {
             mounted: vec!["read".into(), "exec".into()],
             probe,
             codemode,
+            rules,
         }
     }
 
@@ -6178,4 +6192,337 @@ async fn a_new_consumed_operator_input_discards_a_running_hooks_output() {
         "the consumed operator input must invalidate old output"
     );
     env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tightened_preset_denies_a_call_whose_pre_tool_use_hook_stayed_silent() {
+    let env = Env::new().await;
+    let started = env.path("pre-tool-started");
+    let release = env.path("pre-tool-release");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf started > {}; while [ ! -f {} ]; do sleep 0.02; done; exit 0",
+                started.display(),
+                release.display(),
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    let ran = env.path("pre-tool-ran");
+    session
+        .submit(
+            format!(
+                "tool:exec {{\"command\":\"printf ran > {}\"}}",
+                ran.display()
+            ),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_file(&started, "the PreToolUse hook did not start").await;
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
+        .unwrap()
+        .update(
+            0,
+            PermissionPolicy {
+                preset: PermissionPreset::ReadOnly,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::write(&release, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+        .await
+        .expect("the turn settled")
+        .unwrap();
+    let result = last_result(&session).await;
+    assert!(
+        !ran.exists(),
+        "the tightened preset did not reach the call: {}",
+        result_text(&result)
+    );
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        result_text(&result),
+        "Tool `exec` is not allowed by the read-only preset (starting processes)"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_without_a_hook_that_runs_is_judged_once() {
+    let env = Env::new().await;
+    let session = env.session().await;
+
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        env.rules.reads() - baseline,
+        1,
+        "an allowed call without hooks was judged again"
+    );
+
+    let unmatched = env.path("unmatched-hook");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [{
+            "matcher": "Read",
+            "hooks": [{
+                "type": "command",
+                "command": format!("printf ran > {}", unmatched.display()),
+            }],
+        }],
+    })));
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        env.rules.reads() - baseline,
+        1,
+        "a hook that does not match the tool was treated as a wait"
+    );
+    assert!(
+        !unmatched.exists(),
+        "a hook that does not match the tool ran"
+    );
+
+    let silent = env.path("silent-hook");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!("printf ran > {}; exit 0", silent.display()),
+        }))],
+    })));
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert!(silent.exists(), "the matching hook did not run");
+    assert_eq!(
+        env.rules.reads() - baseline,
+        2,
+        "a hook that ran without an opinion did not judge the call again"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_async_only_pre_tool_use_hook_is_not_a_wait() {
+    let env = Env::new().await;
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "async": true,
+            "command": "exit 0",
+        }))],
+    })));
+    let session = env.session().await;
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        env.rules.reads() - baseline,
+        1,
+        "an async-only hook was treated as a wait"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_allow_after_its_hook_is_removed_is_ignored() {
+    struct Case {
+        label: &'static str,
+        hooks: usize,
+        kept: usize,
+        deny: bool,
+        approval: bool,
+    }
+    let cases = [
+        Case {
+            label: "removed-allow",
+            hooks: 1,
+            kept: 0,
+            deny: false,
+            approval: true,
+        },
+        Case {
+            label: "kept-allow",
+            hooks: 1,
+            kept: 1,
+            deny: false,
+            approval: false,
+        },
+        Case {
+            label: "one-of-two-kept",
+            hooks: 2,
+            kept: 1,
+            deny: false,
+            approval: false,
+        },
+        Case {
+            label: "removed-deny",
+            hooks: 1,
+            kept: 0,
+            deny: true,
+            approval: false,
+        },
+    ];
+    for case in cases {
+        let env = Env::new().await;
+        let ran = env.path(&format!("{}-ran", case.label));
+        let mut handlers = Vec::new();
+        let mut started = Vec::new();
+        let mut releases = Vec::new();
+        for index in 0..case.hooks {
+            let start = env.path(&format!("{}-started-{index}", case.label));
+            let release = env.path(&format!("{}-release-{index}", case.label));
+            let answer = if case.deny {
+                "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"still denied\"}}"
+            } else {
+                "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}"
+            };
+            handlers.push(serde_json::json!({
+                "type": "command",
+                "command": format!(
+                    "printf started > {}; while [ ! -f {} ]; do sleep 0.02; done; printf '%s' '{}'",
+                    start.display(),
+                    release.display(),
+                    answer,
+                ),
+            }));
+            started.push(start);
+            releases.push(release);
+        }
+        let all = handlers.iter().cloned().map(command).collect::<Vec<_>>();
+        let kept = handlers
+            .iter()
+            .take(case.kept)
+            .cloned()
+            .map(command)
+            .collect::<Vec<_>>();
+        env.sources
+            .set(document(serde_json::json!({ "PreToolUse": all })));
+        let session = env.session().await;
+        session
+            .submit(
+                format!(
+                    "tool:exec {{\"command\":\"printf ran >> {}\"}}",
+                    ran.display()
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        for start in &started {
+            wait_file(start, "the PreToolUse hook did not start").await;
+        }
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
+            .unwrap()
+            .update(
+                0,
+                PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        env.sources
+            .set(document(serde_json::json!({ "PreToolUse": kept })));
+        for release in &releases {
+            std::fs::write(release, "").unwrap();
+        }
+        let approval = tokio::select! {
+            _ = session.idle("main") => None,
+            approval = wait_event(&session, |kind| match kind {
+                EventKind::ApprovalRequest(data) => Some(data.approval_id.clone()),
+                _ => None,
+            }) => Some(approval),
+        };
+        match (case.approval, approval) {
+            (true, None) => panic!(
+                "{}: the call ran without approval; ran={}",
+                case.label,
+                ran.exists()
+            ),
+            (true, Some(approval)) => {
+                assert!(
+                    !ran.exists(),
+                    "{}: the call ran before approval",
+                    case.label
+                );
+                answer(&session, &approval, ApprovalDecision::Allow).await;
+                tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+                    .await
+                    .expect("the approved turn settled")
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&ran).unwrap(),
+                    "ran",
+                    "{}",
+                    case.label
+                );
+                assert_eq!(approval_request_count(&session).await, 1, "{}", case.label);
+            }
+            (false, Some(_)) => panic!("{}: the call asked for approval", case.label),
+            (false, None) => {
+                assert_eq!(approval_request_count(&session).await, 0, "{}", case.label);
+                if case.deny {
+                    assert!(!ran.exists(), "{}: the denied call ran", case.label);
+                    let result = last_result(&session).await;
+                    assert_eq!(result.is_error, Some(true), "{}", case.label);
+                    assert!(
+                        result_text(&result).contains("still denied"),
+                        "{}: {}",
+                        case.label,
+                        result_text(&result)
+                    );
+                } else {
+                    assert_eq!(
+                        std::fs::read_to_string(&ran).unwrap(),
+                        "ran",
+                        "{}",
+                        case.label
+                    );
+                }
+            }
+        }
+        env.close().await;
+    }
 }

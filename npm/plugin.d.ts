@@ -549,4 +549,5 @@ export type HookSourceSnapshot = {
 
 export type EnvironmentManifest = import('./branch-services.js').EnvironmentManifest;
 export type EnvManifestService = import('./branch-services.js').EnvManifestService;
+export type EnvironmentWake = import('./branch-services.js').EnvironmentWake;
 export type ExternalTurnSink = import('./branch-services.js').ExternalTurnSink;

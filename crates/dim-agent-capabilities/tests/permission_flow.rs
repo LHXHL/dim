@@ -12,6 +12,7 @@ use dim_agent_capabilities::{
     prompt_sources,
     session_grants::{ReadSessionGrants, SessionGrantsHost},
     tool_registry::definition,
+    workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -104,18 +105,28 @@ impl ToolDriver for RiskTools {
     }
 }
 
-struct TestRules(Mutex<Option<Vec<CommandRule>>>);
+struct TestRules {
+    rules: Mutex<Option<Vec<CommandRule>>>,
+    reads: AtomicUsize,
+}
 impl TestRules {
     fn new(rules: Vec<CommandRule>) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Some(rules))))
+        Arc::new(Self {
+            rules: Mutex::new(Some(rules)),
+            reads: AtomicUsize::new(0),
+        })
     }
     fn set(&self, rules: Option<Vec<CommandRule>>) {
-        *self.0.lock().unwrap() = rules;
+        *self.rules.lock().unwrap() = rules;
+    }
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
     }
 }
 impl ReadCommandRules for TestRules {
     fn rules(&self, _: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
-        let rules = self.0.lock().unwrap().clone();
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let rules = self.rules.lock().unwrap().clone();
         Box::pin(async move { rules.ok_or_else(|| HostError::failed("invalid rules file")) })
     }
 }
@@ -361,6 +372,16 @@ async fn granted_agent_with(
     platform: HostPlatform,
     associations: Option<file_access::WorktreeAssociations>,
 ) -> MinimalHost {
+    granted_agent_with_advisors(tools, grants, files, platform, associations, Vec::new()).await
+}
+async fn granted_agent_with_advisors(
+    tools: Arc<RiskTools>,
+    grants: Arc<dyn ReadSessionGrants>,
+    files: Arc<TestFiles>,
+    platform: HostPlatform,
+    associations: Option<file_access::WorktreeAssociations>,
+    advisors: Vec<(&'static str, Advisor)>,
+) -> MinimalHost {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
@@ -381,6 +402,26 @@ async fn granted_agent_with(
     prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
     if let Some(associations) = associations {
         builder.process_value(Arc::new(associations));
+    }
+    if !advisors.is_empty() {
+        let entries: Vec<(String, Advisor)> = advisors
+            .into_iter()
+            .map(|(name, advise)| (name.to_owned(), advise))
+            .collect();
+        builder.require_feature(
+            Feature::new("TestAdvice").branch("TestAdvice", move |names| {
+                let permission = names.key::<Permission>()?;
+                Ok(Box::new(AdviceOwner {
+                    injects: vec![permission.erase()],
+                    mounted: Mutex::new(Some(vec![AdvicePart {
+                        permission: permission.clone(),
+                        entries: entries.clone(),
+                        registered: Arc::new(Mutex::new(Vec::new())),
+                    }])),
+                    views: Arc::new(Mutex::new(Vec::new())),
+                }))
+            }),
+        );
     }
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     file_access::install(&mut builder);
@@ -459,6 +500,14 @@ async fn approval_requests(session: &Session) -> usize {
         .iter()
         .filter(|event| matches!(event.kind, EventKind::ApprovalRequest(_)))
         .count()
+}
+async fn any_approval_request(session: &Session) {
+    loop {
+        if approval_requests(session).await > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 fn text(result: &ToolResult) -> &str {
     match &result.content {
@@ -1945,6 +1994,8 @@ enum Advice {
     None,
     Error,
     Pause,
+    PauseAllow,
+    AllowAfterYield,
     Hold,
 }
 
@@ -1979,8 +2030,18 @@ impl TestAdvisor {
             let _dropped = DropPermit(dropped);
             match answer {
                 Advice::Pause => {
+                    tokio::task::yield_now().await;
                     release.notified().await;
                     Ok(AdviceReply::None)
+                }
+                Advice::PauseAllow => {
+                    tokio::task::yield_now().await;
+                    release.notified().await;
+                    Ok(AdviceReply::Allow)
+                }
+                Advice::AllowAfterYield => {
+                    tokio::task::yield_now().await;
+                    Ok(AdviceReply::Allow)
                 }
                 Advice::Hold => {
                     std::future::pending::<()>().await;
@@ -2022,6 +2083,16 @@ impl Advised {
             .expect("an advisor part");
         view.dispose().await.unwrap();
     }
+    async fn unload_at(&self, index: usize) {
+        let view = self
+            .views
+            .lock()
+            .unwrap()
+            .get(index)
+            .cloned()
+            .expect("an advisor part");
+        view.dispose().await.unwrap();
+    }
 }
 
 struct AdvicePart {
@@ -2053,7 +2124,7 @@ impl DynPlugin for AdvicePart {
 }
 
 struct AdviceOwner {
-    mounted: Mutex<Option<AdvicePart>>,
+    mounted: Mutex<Option<Vec<AdvicePart>>>,
     injects: Vec<TypeKey>,
     views: Arc<Mutex<Vec<rutis::host::FiberView>>>,
 }
@@ -2066,14 +2137,16 @@ impl DynPlugin for AdviceOwner {
     }
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let part = self
+            let parts = self
                 .mounted
                 .lock()
                 .unwrap()
                 .take()
-                .expect("the owner mounts its part once");
-            let view = dim_agent_runtime::mount_active(ctx, part).await?;
-            self.views.lock().unwrap().push(view);
+                .expect("the owner mounts its parts once");
+            for part in parts {
+                let view = dim_agent_runtime::mount_active(ctx, part).await?;
+                self.views.lock().unwrap().push(view);
+            }
             Ok(Effect::Done)
         })
     }
@@ -2083,6 +2156,13 @@ async fn advised_agent(
     tools: Arc<RiskTools>,
     rules: Arc<PermissionRules>,
     advisors: Vec<(&'static str, Advisor)>,
+) -> (MinimalHost, Advised) {
+    advised_agent_parts(tools, rules, vec![advisors]).await
+}
+async fn advised_agent_parts(
+    tools: Arc<RiskTools>,
+    rules: Arc<PermissionRules>,
+    parts: Vec<Vec<(&'static str, Advisor)>>,
 ) -> (MinimalHost, Advised) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
@@ -2095,21 +2175,30 @@ async fn advised_agent(
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
     let mounted = Advised::default();
-    let entries: Vec<(String, Advisor)> = advisors
+    let entries: Vec<Vec<(String, Advisor)>> = parts
         .into_iter()
-        .map(|(name, advise)| (name.to_owned(), advise))
+        .map(|part| {
+            part.into_iter()
+                .map(|(name, advise)| (name.to_owned(), advise))
+                .collect()
+        })
         .collect();
     let registered = mounted.registered.clone();
     let views = mounted.views.clone();
     builder.require_feature(
         Feature::new("TestAdvice").branch("TestAdvice", move |names| {
-            Ok(Box::new(AdviceOwner {
-                injects: vec![names.key::<Permission>()?.erase()],
-                mounted: Mutex::new(Some(AdvicePart {
-                    permission: names.key()?,
+            let permission = names.key::<Permission>()?;
+            let parts = entries
+                .iter()
+                .map(|entries| AdvicePart {
+                    permission: permission.clone(),
                     entries: entries.clone(),
                     registered: registered.clone(),
-                })),
+                })
+                .collect();
+            Ok(Box::new(AdviceOwner {
+                injects: vec![permission.erase()],
+                mounted: Mutex::new(Some(parts)),
                 views: views.clone(),
             }))
         }),
@@ -3626,6 +3715,885 @@ async fn approval_denial_reason_persists_and_reaches_model_tool_result() {
     })
     .await
     .expect("approval denial reason flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tightened_policy_decides_a_call_whose_advisor_stayed_silent() {
+    enum Tighten {
+        None,
+        Policy(PermissionPolicy),
+        Rules(Vec<CommandRule>),
+    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for (case, initial, tighten, command, denial) in [
+            (
+                "preset",
+                preset(PermissionPreset::FullAccess),
+                Tighten::Policy(preset(PermissionPreset::ReadOnly)),
+                "ls",
+                Some("Tool `exec` is not allowed by the read-only preset (starting processes)"),
+            ),
+            (
+                "disallowed tool",
+                PermissionPolicy {
+                    preset: PermissionPreset::ReadOnly,
+                    allowed_tools: vec!["exec".into()],
+                    ..Default::default()
+                },
+                Tighten::Policy(PermissionPolicy {
+                    preset: PermissionPreset::ReadOnly,
+                    disallowed_tools: vec!["exec".into()],
+                    ..Default::default()
+                }),
+                "ls",
+                Some("Tool `exec` is disallowed by the permission policy"),
+            ),
+            (
+                "command rule",
+                preset(PermissionPreset::FullAccess),
+                Tighten::Rules(vec![rule(
+                    "git push",
+                    CommandMatch::Exact,
+                    CommandRuleDecision::Deny,
+                )]),
+                "git push",
+                Some("Command denied by command rule `git push` (exact)"),
+            ),
+            (
+                "no tightening",
+                preset(PermissionPreset::FullAccess),
+                Tighten::None,
+                "ls",
+                None,
+            ),
+        ] {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (hooks, handles) = advisor("hooks", Advice::Pause, asked.clone());
+            let rules = TestRules::new(Vec::new());
+            let (agent, _mounted) = advised_agent(
+                Arc::new(RiskTools::default()),
+                Arc::new(PermissionRules::new(rules.clone())),
+                vec![("hooks", hooks)],
+            )
+            .await;
+            let session = agent
+                .create_session(config(initial), Default::default())
+                .await
+                .unwrap();
+            let permission = session
+                .line("main")
+                .and_then(|owner| owner.service::<Permission>())
+                .unwrap();
+            let approval = session
+                .line("main")
+                .and_then(|owner| owner.service::<Approval>())
+                .unwrap();
+            let command = command.to_owned();
+            let admitted = tokio::spawn({
+                let approval = approval.clone();
+                async move {
+                    approval
+                        .admit(
+                            AdmitRequest {
+                                risk: Some("execute_process".into()),
+                                env: None,
+                                ..exec_call(&command)
+                            },
+                            cancelled_fn(&CancellationToken::new()),
+                        )
+                        .await
+                }
+            });
+            entered(&handles).await;
+            match tighten {
+                Tighten::None => {}
+                Tighten::Policy(policy) => {
+                    permission.update(0, policy).await.unwrap();
+                }
+                Tighten::Rules(updated) => rules.set(Some(updated)),
+            }
+            handles.release.notify_one();
+            let outcome = tokio::time::timeout(Duration::from_secs(10), admitted)
+                .await
+                .expect("the waiting admission settled")
+                .unwrap();
+            match denial {
+                Some(reason) => {
+                    let error = outcome
+                        .expect_err("a policy tightened during the advice did not reach the call");
+                    assert_eq!(error.to_string(), reason, "{case}");
+                }
+                None => {
+                    outcome.expect("an unchanged policy denied the call");
+                }
+            }
+            assert_eq!(approval_requests(&session).await, 0, "{case}");
+            assert_eq!(*asked.lock().unwrap(), ["hooks"], "{case}");
+            session.close().await.unwrap();
+            agent.close().await.unwrap();
+        }
+    })
+    .await
+    .expect("tightened policy flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tightened_policy_turns_a_waiting_call_into_a_question_the_user_answers() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let tools = Arc::new(RiskTools::default());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (hooks, handles) = advisor("hooks", Advice::Pause, asked.clone());
+        let (agent, _mounted) = advised_agent(
+            tools.clone(),
+            Arc::new(PermissionRules::empty()),
+            vec![("hooks", hooks)],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::FullAccess)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
+        submit_exec(&session, "ls").await;
+        entered(&handles).await;
+        permission
+            .update(0, preset(PermissionPreset::WorkspaceWrite))
+            .await
+            .unwrap();
+        handles.release.notify_one();
+        let id = tokio::select! {
+            settled = session.idle("main") => {
+                panic!("the call was admitted without asking the user: {settled:?}");
+            }
+            id = approval_request(&session, "ls") => id,
+        };
+        assert_eq!(
+            tools.calls.load(Ordering::SeqCst),
+            0,
+            "the call ran before the user answered the question"
+        );
+        approval
+            .decide(DecideRequest::new(id, ApprovalDecision::Allow))
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(text(&last_result(&session, "main").await), "exec ran");
+        assert_eq!(approval_requests(&session).await, 1);
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("tightened question flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_allow_is_judged_again_by_a_tightened_preset() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (hooks, handles) = advisor("hooks", Advice::PauseAllow, asked.clone());
+        let (agent, _mounted) = advised_agent(
+            Arc::new(RiskTools::default()),
+            Arc::new(PermissionRules::empty()),
+            vec![("hooks", hooks)],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::FullAccess)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
+        let admitted = tokio::spawn({
+            let approval = approval.clone();
+            async move {
+                approval
+                    .admit(
+                        AdmitRequest {
+                            risk: Some("execute_process".into()),
+                            env: None,
+                            ..exec_call("ls")
+                        },
+                        cancelled_fn(&CancellationToken::new()),
+                    )
+                    .await
+            }
+        });
+        entered(&handles).await;
+        permission
+            .update(0, preset(PermissionPreset::ReadOnly))
+            .await
+            .unwrap();
+        handles.release.notify_one();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), admitted)
+            .await
+            .expect("the waiting admission settled")
+            .unwrap();
+        let error = outcome.expect_err("a hook allow outlived a tightened preset");
+        assert_eq!(
+            error.to_string(),
+            "Tool `exec` is not allowed by the read-only preset (starting processes)"
+        );
+        assert_eq!(approval_requests(&session).await, 0);
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("hook allow recheck flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_advisor_that_answers_immediately_does_not_force_a_second_judgment() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (label, answer, reads) in [("immediate", Advice::None, 1), ("waited", Advice::Pause, 2)]
+        {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (hooks, handles) = advisor("hooks", answer, asked.clone());
+            let rules = TestRules::new(Vec::new());
+            let (agent, _mounted) = advised_agent(
+                Arc::new(RiskTools::default()),
+                Arc::new(PermissionRules::new(rules.clone())),
+                vec![("hooks", hooks)],
+            )
+            .await;
+            let session = agent
+                .create_session(
+                    config(preset(PermissionPreset::FullAccess)),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            let approval = session
+                .line("main")
+                .and_then(|owner| owner.service::<Approval>())
+                .unwrap();
+            let admitted = tokio::spawn({
+                let approval = approval.clone();
+                async move {
+                    approval
+                        .admit(
+                            AdmitRequest {
+                                risk: Some("execute_process".into()),
+                                env: None,
+                                ..exec_call("ls")
+                            },
+                            cancelled_fn(&CancellationToken::new()),
+                        )
+                        .await
+                }
+            });
+            entered(&handles).await;
+            handles.release.notify_one();
+            admitted.await.unwrap().unwrap();
+            assert_eq!(rules.reads(), reads, "{label}");
+            assert_eq!(approval_requests(&session).await, 0, "{label}");
+            session.close().await.unwrap();
+            agent.close().await.unwrap();
+        }
+    })
+    .await
+    .expect("advisor immediacy flow completed");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_file_grant_turns_a_waiting_hook_into_a_question() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = temporary_directory("revoked-grant");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let grants = TestGrants::new(vec![grant(&outside, GrantKind::File, GrantMode::Read)]);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (hooks, handles) = advisor("hooks", Advice::Pause, asked.clone());
+        let agent = granted_agent_with_advisors(
+            Arc::new(RiskTools::default()),
+            grants.clone(),
+            TestFiles::new(),
+            testing::current(ShellStatus::Unavailable {
+                code: "PERMISSION_TEST",
+                reason: "The permission flow starts no process".into(),
+            }),
+            None,
+            vec![("hooks", hooks)],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config_in(&work, preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
+        let mut input = JsonObject::new();
+        input.insert("path".into(), outside.to_string_lossy().into_owned().into());
+        let call = ApprovalCallData {
+            name: "read".into(),
+            input,
+        };
+        let source = BranchSource::Tool {
+            turn_id: "turn".into(),
+            request_id: "request".into(),
+            call_id: "call".into(),
+        };
+        let admitted = tokio::spawn({
+            let permission = permission.clone();
+            let call = call.clone();
+            let source = source.clone();
+            async move {
+                permission
+                    .admit_decision(
+                        AdmitDecisionRequest {
+                            call,
+                            risk: Some("read_filesystem".into()),
+                            source,
+                        },
+                        cancelled_fn(&CancellationToken::new()),
+                    )
+                    .await
+            }
+        });
+        entered(&handles).await;
+        grants.set(Some(Vec::new()));
+        handles.release.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(10), admitted)
+            .await
+            .expect("the waiting admission settled")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                &reply.decision,
+                Decision::Ask { reason }
+                    if reason.contains("outside the session workspace requires approval")
+            ),
+            "{:?}",
+            reply.decision
+        );
+        assert!(!reply.advisor_approval);
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    })
+    .await
+    .expect("revoked grant flow completed");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_resource_grant_does_not_ask_again_after_a_hook_allow() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = temporary_directory("revoked-resource-grant");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let grants = TestGrants::new(vec![grant(&outside, GrantKind::File, GrantMode::Read)]);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (hooks, handles) = advisor("hooks", Advice::PauseAllow, asked.clone());
+        let agent = granted_agent_with_advisors(
+            Arc::new(RiskTools::default()),
+            grants.clone(),
+            TestFiles::new(),
+            testing::current(ShellStatus::Unavailable {
+                code: "PERMISSION_TEST",
+                reason: "The permission flow starts no process".into(),
+            }),
+            None,
+            vec![("hooks", hooks)],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config_in(&work, preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
+        let mut input = JsonObject::new();
+        input.insert("path".into(), outside.to_string_lossy().into_owned().into());
+        input.insert("kind".into(), "file".into());
+        input.insert("mode".into(), "read".into());
+        input.insert("reason".into(), "needs the file".into());
+        let admitted = tokio::spawn({
+            let approval = approval.clone();
+            async move {
+                approval
+                    .admit(
+                        AdmitRequest::new(
+                            ApprovalCallData {
+                                name: REQUEST_RESOURCE_ACCESS_TOOL.into(),
+                                input,
+                            },
+                            BranchSource::Tool {
+                                turn_id: "turn".into(),
+                                request_id: "request".into(),
+                                call_id: "call".into(),
+                            },
+                            None,
+                        ),
+                        cancelled_fn(&CancellationToken::new()),
+                    )
+                    .await
+            }
+        });
+        entered(&handles).await;
+        grants.set(Some(Vec::new()));
+        handles.release.notify_one();
+        let outcome = tokio::select! {
+            outcome = admitted => Some(outcome),
+            _ = any_approval_request(&session) => None,
+        };
+        outcome
+            .expect("a revoked resource grant asked the user again")
+            .expect("the admission task failed")
+            .expect("a revoked resource grant denied the call");
+        assert_eq!(approval_requests(&session).await, 0);
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    })
+    .await
+    .expect("revoked resource grant flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_advisor_after_a_tightened_policy_denies_the_waiting_call() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (hooks, handles) = advisor("hooks", Advice::Hold, asked.clone());
+        let (agent, mounted) = advised_agent(
+            Arc::new(RiskTools::default()),
+            Arc::new(PermissionRules::empty()),
+            vec![("hooks", hooks)],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::FullAccess)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
+        let admitted = tokio::spawn({
+            let approval = approval.clone();
+            async move {
+                approval
+                    .admit(
+                        AdmitRequest {
+                            risk: Some("execute_process".into()),
+                            env: None,
+                            ..exec_call("ls")
+                        },
+                        cancelled_fn(&CancellationToken::new()),
+                    )
+                    .await
+            }
+        });
+        entered(&handles).await;
+        permission
+            .update(0, preset(PermissionPreset::ReadOnly))
+            .await
+            .unwrap();
+        mounted.unload().await;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), admitted)
+            .await
+            .expect("the waiting admission settled")
+            .unwrap();
+        let error = outcome.expect_err("a withdrawn advisor kept the pre-wait allow");
+        assert_eq!(
+            error.to_string(),
+            "Tool `exec` is not allowed by the read-only preset (starting processes)"
+        );
+        assert_eq!(approval_requests(&session).await, 0);
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("withdrawn advisor flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_advisor_cannot_answer_after_its_removal() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (paused, paused_handles) = advisor("a-pause", Advice::Pause, Arc::default());
+        let (allowing, _) = advisor("b-allow", Advice::AllowAfterYield, Arc::default());
+        let (agent, mounted) = advised_agent_parts(
+            Arc::new(RiskTools::default()),
+            Arc::new(PermissionRules::empty()),
+            vec![vec![("a-pause", paused)], vec![("b-allow", allowing)]],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
+        let admitted = tokio::spawn({
+            let permission = permission.clone();
+            async move {
+                permission
+                    .admit_decision(
+                        AdmitDecisionRequest {
+                            call: exec_call("ls").call,
+                            risk: Some("execute_process".into()),
+                            source: BranchSource::Tool {
+                                turn_id: "turn".into(),
+                                request_id: "request".into(),
+                                call_id: "call".into(),
+                            },
+                        },
+                        cancelled_fn(&CancellationToken::new()),
+                    )
+                    .await
+            }
+        });
+        entered(&paused_handles).await;
+        mounted.unload_at(1).await;
+        paused_handles.release.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(10), admitted)
+            .await
+            .expect("the waiting admission settled")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&reply.decision, Decision::Ask { .. }),
+            "a withdrawn advisor answered after its removal: {:?}",
+            reply.decision
+        );
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("withdrawn answer flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_advisor_is_never_asked_for_allow_ask_or_deny() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut failures = Vec::new();
+        for (label, stale) in [
+            ("allow", Advice::Allow),
+            ("ask", Advice::Ask("stale ask")),
+            ("deny", Advice::Deny("stale deny")),
+        ] {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (paused, paused_handles) = advisor("a-pause", Advice::Pause, asked.clone());
+            let (stale, _) = advisor("b-stale", stale, asked.clone());
+            let (agent, mounted) = advised_agent_parts(
+                Arc::new(RiskTools::default()),
+                Arc::new(PermissionRules::empty()),
+                vec![vec![("a-pause", paused)], vec![("b-stale", stale)]],
+            )
+            .await;
+            let session = agent
+                .create_session(
+                    config(preset(PermissionPreset::FullAccess)),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            let permission = session
+                .line("main")
+                .and_then(|owner| owner.service::<Permission>())
+                .unwrap();
+            let admitted = tokio::spawn({
+                let permission = permission.clone();
+                async move {
+                    permission
+                        .admit_decision(
+                            AdmitDecisionRequest {
+                                call: exec_call("ls").call,
+                                risk: Some("execute_process".into()),
+                                source: BranchSource::Tool {
+                                    turn_id: "turn".into(),
+                                    request_id: "request".into(),
+                                    call_id: "call".into(),
+                                },
+                            },
+                            cancelled_fn(&CancellationToken::new()),
+                        )
+                        .await
+                }
+            });
+            entered(&paused_handles).await;
+            let tightened = if label == "ask" {
+                PermissionPreset::ReadOnly
+            } else {
+                PermissionPreset::WorkspaceWrite
+            };
+            permission.update(0, preset(tightened)).await.unwrap();
+            mounted.unload_at(1).await;
+            paused_handles.release.notify_one();
+            let reply = tokio::time::timeout(Duration::from_secs(10), admitted)
+                .await
+                .expect("the waiting admission settled")
+                .unwrap()
+                .unwrap();
+            let asked = asked.lock().unwrap().clone();
+            let decision_ok = if label == "ask" {
+                matches!(
+                    &reply.decision,
+                    Decision::Deny { reason }
+                        if reason
+                            == "Tool `exec` is not allowed by the read-only preset (starting processes)"
+                )
+            } else {
+                matches!(
+                    &reply.decision,
+                    Decision::Ask { reason }
+                        if reason
+                            == "Tool `exec` requires approval for starting processes under the workspace-write preset"
+                )
+            };
+            if asked != ["a-pause"] || !decision_ok || reply.advisor_approval {
+                failures.push(format!(
+                    "{label}: asked={asked:?} decision={:?} advisor_approval={}",
+                    reply.decision, reply.advisor_approval
+                ));
+            }
+            session.close().await.unwrap();
+            agent.close().await.unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    })
+    .await
+    .expect("withdrawn immediate advisor flow completed");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reply_ready_with_its_withdrawal_is_discarded() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut failures = Vec::new();
+        for (label, answer) in [
+            ("allow", AdviceReply::Allow),
+            (
+                "deny",
+                AdviceReply::Deny {
+                    reason: "stale deny".into(),
+                },
+            ),
+        ] {
+            let entered = Arc::new(tokio::sync::Semaphore::new(0));
+            let armed = Arc::new(AtomicBool::new(false));
+            let advise: Advisor = {
+                let entered = entered.clone();
+                let armed = armed.clone();
+                Arc::new(move |_request| {
+                    let entered = entered.clone();
+                    let armed = armed.clone();
+                    let answer = answer.clone();
+                    Box::pin(std::future::poll_fn(move |_| {
+                        if armed.load(Ordering::Acquire) {
+                            std::task::Poll::Ready(Ok(answer.clone()))
+                        } else {
+                            entered.add_permits(1);
+                            std::task::Poll::Pending
+                        }
+                    }))
+                })
+            };
+            let (agent, mounted) = advised_agent(
+                Arc::new(RiskTools::default()),
+                Arc::new(PermissionRules::empty()),
+                vec![("b-race", advise)],
+            )
+            .await;
+            let session = agent
+                .create_session(
+                    config(preset(PermissionPreset::FullAccess)),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            let permission = session
+                .line("main")
+                .and_then(|owner| owner.service::<Permission>())
+                .unwrap();
+            let admitted = tokio::spawn({
+                let permission = permission.clone();
+                async move {
+                    permission
+                        .admit_decision(
+                            AdmitDecisionRequest {
+                                call: exec_call("ls").call,
+                                risk: Some("execute_process".into()),
+                                source: BranchSource::Tool {
+                                    turn_id: "turn".into(),
+                                    request_id: "request".into(),
+                                    call_id: "call".into(),
+                                },
+                            },
+                            cancelled_fn(&CancellationToken::new()),
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(10), entered.acquire())
+                .await
+                .expect("the advisor did not run")
+                .unwrap()
+                .forget();
+            permission
+                .update(0, preset(PermissionPreset::WorkspaceWrite))
+                .await
+                .unwrap();
+            armed.store(true, Ordering::Release);
+            mounted.unload().await;
+            let reply = tokio::time::timeout(Duration::from_secs(10), admitted)
+                .await
+                .expect("the racing admission settled")
+                .unwrap()
+                .unwrap();
+            let decision_ok = matches!(
+                &reply.decision,
+                Decision::Ask { reason }
+                    if reason
+                        == "Tool `exec` requires approval for starting processes under the workspace-write preset"
+            );
+            if !decision_ok || reply.advisor_approval {
+                failures.push(format!(
+                    "{label}: decision={:?} advisor_approval={}",
+                    reply.decision, reply.advisor_approval
+                ));
+            }
+            session.close().await.unwrap();
+            agent.close().await.unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    })
+    .await
+    .expect("reply withdrawal race flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_advisor_after_no_wait_is_judged_again() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let instant: Advisor = {
+            let entered = entered.clone();
+            let asked = asked.clone();
+            Arc::new(move |_request| {
+                asked.lock().unwrap().push("a-instant");
+                entered.add_permits(1);
+                released.lock().unwrap().recv().unwrap();
+                Box::pin(async { Ok(AdviceReply::None) })
+            })
+        };
+        let (late, _) = advisor("b-none", Advice::None, asked.clone());
+        let (agent, mounted) = advised_agent_parts(
+            Arc::new(RiskTools::default()),
+            Arc::new(PermissionRules::empty()),
+            vec![vec![("a-instant", instant)], vec![("b-none", late)]],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::FullAccess)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
+        let admitted = tokio::spawn({
+            let permission = permission.clone();
+            async move {
+                permission
+                    .admit_decision(
+                        AdmitDecisionRequest {
+                            call: exec_call("ls").call,
+                            risk: Some("execute_process".into()),
+                            source: BranchSource::Tool {
+                                turn_id: "turn".into(),
+                                request_id: "request".into(),
+                                call_id: "call".into(),
+                            },
+                        },
+                        cancelled_fn(&CancellationToken::new()),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.acquire())
+            .await
+            .expect("the instant advisor did not run")
+            .unwrap()
+            .forget();
+        permission
+            .update(0, preset(PermissionPreset::ReadOnly))
+            .await
+            .unwrap();
+        mounted.unload_at(1).await;
+        release.send(()).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), admitted)
+            .await
+            .expect("the admission settled")
+            .unwrap()
+            .unwrap();
+        let asked = asked.lock().unwrap().clone();
+        let decision_ok = matches!(
+            &reply.decision,
+            Decision::Deny { reason }
+                if reason == "Tool `exec` is not allowed by the read-only preset (starting processes)"
+        );
+        assert!(
+            asked == ["a-instant"] && decision_ok,
+            "asked={asked:?} decision={:?}",
+            reply.decision
+        );
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("no-wait withdrawal flow completed");
 }
 
 #[cfg(unix)]

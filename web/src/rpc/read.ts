@@ -1034,11 +1034,18 @@ export function readSessionEnvironments(value: unknown): SessionEnvironmentsRepl
         return root
       }),
     }
+    const services = entry.services === undefined
+      ? []
+      : arr(entry.services, `${at}.envs[${index}].services`).map((service) => {
+        if (typeof service !== "string") fail(`${at}.envs[${index}].services`, "strings")
+        return service
+      })
     return {
       target: str(entry, "target", `${at}.envs[${index}]`),
       cwd: str(entry, "cwd", `${at}.envs[${index}]`),
       online: bool(entry, "online", `${at}.envs[${index}]`),
       onDemand: entry.onDemand === undefined ? false : bool(entry, "onDemand", `${at}.envs[${index}]`),
+      services,
       ...(manifest === undefined ? {} : { manifest }),
     }
   })

@@ -1,8 +1,9 @@
 use crate::{
     context::block as context_block,
     environment::{
-        MountTarget, REMOTE_DESCRIBE_TIMEOUT, RemoteFsClient, RemoteHostInfo, RemotePlatformClient,
-        RemoteShellStatus, SessionEnvSnapshot, SessionEnvironments, describe_env, env_online,
+        EnvService, MountTarget, REMOTE_DESCRIBE_TIMEOUT, RemoteFsClient, RemoteHostInfo,
+        RemotePlatformClient, RemoteShellStatus, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
+        SessionEnvSnapshot, SessionEnvironments, describe_env, env_service_online,
         resolve_managed_session_environments, resolve_remote_path, resolve_session_environments,
     },
     host::{
@@ -401,6 +402,7 @@ async fn render_session_environments(
     }
 
     let mut sections = Vec::new();
+    let mut has_partial = false;
     for (target, entry) in &snapshot.envs {
         let is_default = target == &snapshot.default_env;
         let mut fields = vec![xml_tag("cwd", &entry.cwd)];
@@ -437,9 +439,12 @@ async fn render_session_environments(
                 }
             }
             MountTarget::Remote(_) => {
-                let online = env_online(ctx, target);
-                if online {
-                    if let Ok(remote) = RemotePlatformClient::resolve(ctx, target)
+                let has_fs = env_service_online(ctx, target, EnvService::FsHost);
+                let has_platform = env_service_online(ctx, target, EnvService::HostPlatform);
+                let on_demand = snapshot.on_demand_envs.contains(target);
+                if has_fs || has_platform {
+                    if has_platform
+                        && let Ok(remote) = RemotePlatformClient::resolve(ctx, target)
                         && let Ok(Ok(RemoteHostInfo {
                             os,
                             arch,
@@ -461,8 +466,25 @@ async fn render_session_environments(
                         fields.push(xml_tag("platform", manifest.os.node_platform()));
                         fields.push(xml_tag("arch", &manifest.arch));
                     }
-                    "online"
-                } else if snapshot.on_demand_envs.contains(target) {
+                    if has_fs && has_platform {
+                        "online"
+                    } else {
+                        has_partial = true;
+                        let absent = if on_demand { "not_started" } else { "offline" };
+                        let services = if has_fs {
+                            SERVICE_FS_HOST
+                        } else {
+                            SERVICE_HOST_PLATFORM
+                        };
+                        fields.push(xml_tag("services", services));
+                        fields.push(xml_tag("files", if has_fs { "online" } else { absent }));
+                        fields.push(xml_tag(
+                            "execution",
+                            if has_platform { "online" } else { absent },
+                        ));
+                        "partial"
+                    }
+                } else if on_demand {
                     "not_started"
                 } else {
                     "offline"
@@ -512,6 +534,12 @@ async fn render_session_environments(
                 "Environment `{target}` starts on demand; a `not_started` status is its normal idle state, not a failure, and does not need the user to reconnect anything. Start it per the host's instructions and then use it directly. Do not fall back to another environment."
             ));
         }
+    }
+    if has_partial {
+        rules.push(
+            "When an environment's status is `partial`, only services marked `online` are currently mounted (`files`: read/write/edit/glob/grep; `execution`: exec/execute)."
+                .into(),
+        );
     }
     rules.push(
         "Tool outputs and attachments annotated with `Env: <id>` or `env: <id>` exist on that environment; pass `env: \"<id>\"` when reading or inspecting them."
