@@ -546,3 +546,220 @@ async fn old_branch_deletion_wakes_stop_before_withdraw_reply() {
     assert_eq!(h.answer(4).await["result"]["messageId"], "after");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn interrupted_submission_checks_the_receipt_before_answering() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "interrupted").await;
+    let submit = c.call("session.submit").await;
+    c.reject(&submit, "operation_interrupted");
+    tokio::select! {
+        frame=h.frame()=>panic!("answered before confirming submission: {frame}"),
+        ()=c.directory("main")=>{}
+    }
+    let lookup = c.call("session.input_lookup").await;
+    assert_eq!(
+        lookup["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.ok(
+        &lookup,
+        json!({"status":"accepted","event":input(&submit,"written",9)}),
+    );
+    c.answer(
+        "session.history",
+        page(10, json!([terminal("written", 10, "applied")])),
+    )
+    .await;
+    assert_eq!(h.answer(3).await["result"]["messageId"], "written");
+    h.prompt(4, "blocked").await;
+    let blocked = c.call("session.submit").await;
+    c.reject(&blocked, "input_blocked");
+    assert_eq!(
+        h.answer(4).await["error"]["data"]["nativeAppError"],
+        "input_blocked"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn new_session_rechecks_an_uncertain_key_before_retrying() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "uncertain").await;
+    let submit = c.call("session.submit").await;
+    c.reject(&submit, "submission_unknown");
+    c.directory("main").await;
+    c.answer("session.input_lookup", json!({"status":"unknown"}))
+        .await;
+    assert_eq!(
+        h.answer(3).await["error"]["data"]["code"],
+        "submission_unknown"
+    );
+    h.prompt(4, "uncertain").await;
+    c.directory("main").await;
+    let lookup = c.call("session.input_lookup").await;
+    assert_eq!(
+        lookup["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.ok(
+        &lookup,
+        json!({"status":"accepted","event":input(&submit,"released",9)}),
+    );
+    c.answer(
+        "session.history",
+        page(10, json!([terminal("released", 10, "applied")])),
+    )
+    .await;
+    assert_eq!(h.answer(4).await["result"]["messageId"], "released");
+    h.prompt(5, "fresh").await;
+    let fresh = c.call("session.submit").await;
+    c.reject(&fresh, "session_invalid_input");
+    assert_eq!(
+        h.answer(5).await["error"]["data"]["nativeAppError"],
+        "session_invalid_input"
+    );
+    h.finish().await;
+}
+
+fn compacting(seq: u64) -> Value {
+    json!({"id":"compact","sequence":seq,"create_at":1,"type":"context","name":"compaction-start",
+        "data":{"trigger":"manual","strategy":"summary","through":seq-1,"command":seq-1}})
+}
+
+fn compacted(seq: u64, start: u64, status: &str) -> Value {
+    let (kind, data) = match status {
+        "completed" => ("display", json!({"start":start,"strategy":"summary"})),
+        "failed" => (
+            "context",
+            json!({"start":start,"through":start-1,"status":"failed","error":"compaction failed"}),
+        ),
+        "cancelled" => (
+            "context",
+            json!({"start":start,"through":start-1,"status":"cancelled","reason":"stopped"}),
+        ),
+        _ => unreachable!(),
+    };
+    json!({"id":"settled","sequence":seq,"create_at":1,"type":kind,"name":"compaction","data":data})
+}
+
+#[tokio::test]
+async fn overlapping_work_reports_the_strongest_reason_once_then_resets() {
+    for (turn_result, compact_result, compact_first, expected) in [
+        ("failed", "completed", false, "error"),
+        ("failed", "cancelled", false, "error"),
+        ("cancelled", "completed", false, "cancelled"),
+        ("cancelled", "failed", true, "error"),
+        ("done", "cancelled", true, "cancelled"),
+    ] {
+        let (mut h, c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        c.event("main", compacting(10));
+        let mut end = turn("a", if compact_first { 12 } else { 11 }, Some(turn_result));
+        if turn_result == "failed" {
+            end["data"] = json!({"turn_id":"a","status":"failed","error":"turn failed"});
+        }
+        if compact_first {
+            c.event("main", compacted(11, 10, compact_result));
+            c.event("main", end);
+        } else {
+            c.event("main", end);
+            c.event("main", compacted(12, 10, compact_result));
+        }
+        let idle = h.state("idle").await;
+        assert_eq!(idle["stopReason"], expected, "{idle}");
+        if expected == "error" {
+            assert_eq!(
+                idle["error"]["message"],
+                if turn_result == "failed" {
+                    "turn failed"
+                } else {
+                    "compaction failed"
+                }
+            );
+        }
+        c.event("main", turn("b", 13, None));
+        c.event("main", turn("b", 14, Some("done")));
+        h.state("running").await;
+        assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
+    for (instance, outcome) in [
+        ("fixture", Some("failed")),
+        ("replacement", None),
+        ("fixture", None),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(9));
+        h.state("running").await;
+        let ongoing = instance == "fixture" && outcome.is_none();
+        if !ongoing {
+            h.cancel().await;
+            c.answer("session.stop", json!({})).await;
+            h.request(3, "session/list", json!({})).await;
+            c.answer("session.list", json!([])).await;
+            h.answer(3).await;
+        }
+        c.frames.send(json!(instance)).unwrap();
+        c.answer(
+            "session.attach",
+            json!({"sequence":20,"model":{"providerId":"test","modelId":"model"}}),
+        )
+        .await;
+        c.directory("main").await;
+        c.answer("session.history", page(20, json!([]))).await;
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":20,"turn":null,"output":null}),
+        )
+        .await;
+        let history = tokio::select! {
+            frame=h.frame()=>panic!("recovered without checking the omitted compaction: {frame}"),
+            history=c.call("session.history")=>history,
+        };
+        assert_eq!(history["params"]["after"], 9);
+        assert_eq!(history["params"]["through"], 20);
+        let events: Vec<_> = outcome
+            .map(|status| compacted(10, 9, status))
+            .into_iter()
+            .collect();
+        c.ok(&history, page(20, json!(events)));
+        if ongoing {
+            loop {
+                let frame = h.frame().await;
+                let update = &frame["params"]["update"]["sessionUpdate"];
+                assert_ne!(update, "state_update", "{frame}");
+                if update == "config_option_update" {
+                    break;
+                }
+            }
+            c.event("main", compacted(21, 9, "cancelled"));
+        }
+        let idle = h.state("idle").await;
+        assert_eq!(
+            idle["stopReason"],
+            if outcome.is_some() {
+                "error"
+            } else {
+                "cancelled"
+            }
+        );
+        h.request(
+            4,
+            "session/prompt",
+            json!({"sessionId":"session","prompt":[{"type":"text","text":"next"}]}),
+        )
+        .await;
+        let next = c.call("session.submit").await;
+        c.event("main", input(&next, "next", 22));
+        c.event("main", terminal("next", 23, "applied"));
+        c.ok(&next, json!({"event":input(&next,"next",22)}));
+        assert_eq!(h.answer(4).await["result"]["messageId"], "next");
+        h.finish().await;
+    }
+}
