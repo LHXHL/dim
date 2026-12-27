@@ -3618,6 +3618,27 @@ export interface CallChannel {
   closed(request: ClosedRequest): Promise<void>
 }
 
+export type EnvService = "fsHost" | "hostPlatform"
+
+export type EnvironmentWakeRequest = {
+  target: string
+  service: EnvService
+  timeoutMs?: number | bigint | null
+}
+
+export type EnvironmentWakeReply = { status: "ready" } | { status: "not_registered" }
+
+export type EnvironmentWakeError =
+  | { code: "invalid"; message: string }
+  | { code: "timeout"; target: string; service: EnvService }
+  | { code: "cancelled"; target: string; service: EnvService }
+  | { code: "failed"; target: string; service: EnvService; message: string }
+
+export interface EnvironmentWake {
+  /** @throws {EnvironmentWakeErrorThrown} */
+  wake(request: EnvironmentWakeRequest, cancelled: () => void | Promise<void>): Promise<EnvironmentWakeReply>
+}
+
 export type ProgressKind = "text" | "thinking" | "tool_output"
 
 export type EmitProgressRequest = {
@@ -4604,6 +4625,9 @@ export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled"
 /** What a method returning `Err(DecisionError)` throws. */
 export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "closed", DecisionError>
 
+/** What a method returning `Err(EnvironmentWakeError)` throws. */
+export type EnvironmentWakeErrorThrown = RustError<"EnvironmentWakeError", "invalid" | "timeout" | "cancelled" | "failed", EnvironmentWakeError>
+
 /** What a method returning `Err(Error)` throws. */
 export type ErrorThrown = RustError<"Error", string, undefined>
 
@@ -4840,6 +4864,7 @@ export interface Services {
   collaborationMembers: CollaborationMembers
   collaborationMember: PeerMemberService
   callChannel: CallChannel
+  environmentWake: EnvironmentWake
   externalTurnSink: ExternalTurnSink
   hooksService: HooksService
   mcpService: McpService

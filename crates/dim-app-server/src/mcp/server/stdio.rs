@@ -586,7 +586,13 @@ impl Config {
             let offline_flag = target_disconnected.clone();
             if let Ok(subscription) = root.on::<EnvironmentAvailabilityChanged>(
                 move |event: Arc<EnvironmentAvailabilityChanged>, _| {
-                    if event.target == watched_target && !event.online {
+                    if event.target == watched_target
+                        && (!event.online
+                            || !event
+                                .services
+                                .iter()
+                                .any(|service| service == SERVICE_HOST_PLATFORM))
+                    {
                         offline_flag.store(true, Ordering::SeqCst);
                         stop_on_offline.cancel();
                     }

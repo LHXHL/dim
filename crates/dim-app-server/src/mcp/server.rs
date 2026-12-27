@@ -6,7 +6,8 @@ use super::config::{BearerAuth, McpServerSettings, McpStdioTarget, RemoteTranspo
 use super::elicitation::{CallOrigin, McpElicitation};
 use crate::environment::ExecutionEnvironments;
 use dim_agent_capabilities::environment::{
-    MountTarget, RemotePlatformClient, SERVICE_HOST_PLATFORM, SessionEnvError, SessionEnvironments,
+    EnvService, MountTarget, RemotePlatformClient, SERVICE_HOST_PLATFORM, SessionEnvError,
+    SessionEnvironments,
 };
 use dim_agent_capabilities::host_platform::HostPlatform;
 use dim_agent_runtime::{SessionConfig, StateCell};
@@ -190,6 +191,11 @@ pub(super) fn resolve_stdio_target(
     let root = ctx.root_ctx();
     let (dispatch, manifest_cwd) = match root.get::<ExecutionEnvironments>() {
         Some(registry) => {
+            if !registry.has_service_ready(&mount_target, EnvService::HostPlatform) {
+                return Err(McpServerError::TargetOffline {
+                    target: mount_target.as_str().to_owned(),
+                });
+            }
             let Some(manifest) = registry.readiness(&mount_target) else {
                 return Err(McpServerError::TargetOffline {
                     target: mount_target.as_str().to_owned(),

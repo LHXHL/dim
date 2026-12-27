@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dim_agent_capabilities::environment::{
     MountTarget, MountTargetError, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
@@ -13,19 +14,28 @@ use dim_agent_capabilities::methods::{
 use dim_agent_runtime::Names;
 use flate2::read::GzDecoder;
 use rutis::Ctx;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, FiberView, Key, TypeKey};
+use rutis::host::{
+    BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberView, Key, TypeKey,
+};
+use rutis_bridge::session::SessionOptions;
+use rutis_bridge::{Close, Session};
 use rutis_link_e2b::{
-    E2bError, E2bFileUpload, E2bLinkConfig, E2bLinkHandle, E2bLinkPlugin, E2bProcessSpec,
-    E2bSandboxSpec,
+    E2bChannelHandle, E2bClient, E2bError, E2bFileUpload, E2bLinkConfig, E2bProcessSpec,
+    E2bSandboxSpec, SandboxInstance, channel_from_process,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use url::Url;
 use uuid::Uuid;
 
-use crate::environment::{EnvironmentError, EnvironmentSnapshot, ExecutionEnvironments};
+use crate::environment::{
+    EnvironmentError, EnvironmentSnapshot, ExecutionBackend, ExecutionEnvironments,
+    ExecutionProviderError, ExecutionProviderTargetStatus, ExecutionProvisionRequest,
+    ExecutionProvisionedTarget,
+};
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
 use crate::sandbox_settings::{
@@ -38,6 +48,11 @@ const MIN_SANDBOX_TIMEOUT_SECONDS: u64 = 10;
 const MAX_SANDBOX_TIMEOUT_SECONDS: u64 = 86400;
 const MAX_READY_TIMEOUT_SECONDS: u64 = 3600;
 const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const SANDBOX_DELETE_TIMEOUT: Duration = Duration::from_secs(15);
+const STAGE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+static UPLOAD_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+type DeleteOutcome = Result<(), ExecutionProviderError>;
 const ENDPOINT_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ENDPOINT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024;
@@ -166,16 +181,26 @@ impl SandboxOwner {
 
 struct ActiveE2bEnvironment {
     view: FiberView,
-    handle: E2bLinkHandle,
+    handle: ManagedE2bHandle,
     template: String,
     remote_root: String,
     owner: SandboxOwner,
+}
+
+enum ClaimRemoval {
+    Closing,
+    NotOwned,
+    Cleaning {
+        done: watch::Receiver<bool>,
+        delete_outcome: Option<watch::Receiver<Option<DeleteOutcome>>>,
+    },
 }
 
 enum TargetSlot {
     Connecting {
         attempt: u64,
         view: Option<FiberView>,
+        delete_outcome: Option<watch::Receiver<Option<DeleteOutcome>>>,
         owner: SandboxOwner,
     },
     Connected(ActiveE2bEnvironment),
@@ -188,7 +213,6 @@ enum TargetSlot {
 struct E2bManagerState {
     closing: bool,
     next_attempt: u64,
-    next_claim: u64,
     slots: BTreeMap<MountTarget, TargetSlot>,
 }
 
@@ -203,18 +227,25 @@ struct ConnectGuard {
 }
 
 impl ConnectGuard {
-    fn mount_plugin(&mut self, root: &Ctx, plugin: E2bLinkPlugin) -> Option<FiberView> {
+    fn mount_plugin(
+        &mut self,
+        root: &Ctx,
+        plugin: ManagedE2bLinkPlugin,
+        delete_outcome: watch::Receiver<Option<DeleteOutcome>>,
+    ) -> Option<FiberView> {
         let mut state = self.state.lock().unwrap();
         if !state.closing
             && let Some(TargetSlot::Connecting {
                 attempt,
                 view: slot_view,
+                delete_outcome: slot_outcome,
                 ..
             }) = state.slots.get_mut(&self.target)
             && *attempt == self.attempt
         {
             let view = root.plugin(plugin);
             *slot_view = Some(view.clone());
+            *slot_outcome = Some(delete_outcome);
             return Some(view);
         }
         self.committed = true;
@@ -338,80 +369,9 @@ async fn dispose_target(
     let _ = done_tx.send(true);
 }
 
-pub(crate) fn generated_e2b_target_name() -> String {
+fn generated_e2b_target_name() -> String {
     let suffix = Uuid::new_v4().simple().to_string();
     format!("e2b-{}", &suffix[..8])
-}
-
-pub(crate) struct ProvisionedE2bGuard {
-    e2b: Arc<E2bEnvironments>,
-    claim_id: u64,
-    targets: Vec<MountTarget>,
-}
-
-impl ProvisionedE2bGuard {
-    pub(crate) fn new(e2b: Arc<E2bEnvironments>) -> Self {
-        let claim_id = e2b.allocate_claim_id();
-        Self {
-            e2b,
-            claim_id,
-            targets: Vec::new(),
-        }
-    }
-
-    pub(crate) async fn connect(
-        &mut self,
-        name: String,
-        remote_root: Option<String>,
-        pending_session: Option<String>,
-    ) -> Result<E2bConnectReply, E2bEnvironmentError> {
-        let reply = self
-            .e2b
-            .connect_with_owner(
-                E2bConnectRequest {
-                    name,
-                    template: None,
-                    timeout_seconds: None,
-                    remote_root,
-                    endpoint_binary: None,
-                    remote_binary_path: None,
-                    ready_timeout_seconds: None,
-                    owner_session: None,
-                },
-                SandboxOwner::PendingSession {
-                    claim_id: self.claim_id,
-                    session_id: pending_session,
-                },
-            )
-            .await?;
-        self.targets.push(reply.status.target.clone());
-        Ok(reply)
-    }
-
-    pub(crate) fn claims_intact(&self) -> bool {
-        self.e2b.claims_intact(self.claim_id, &self.targets)
-    }
-
-    pub(crate) fn commit_owner(mut self, session_id: &str) -> bool {
-        let targets = std::mem::take(&mut self.targets);
-        self.e2b
-            .commit_claim_owner(self.claim_id, &targets, session_id)
-    }
-
-    pub(crate) async fn rollback(mut self) {
-        let targets = std::mem::take(&mut self.targets);
-        for target in targets {
-            self.e2b.disconnect_claim(self.claim_id, &target).await;
-        }
-    }
-}
-
-impl Drop for ProvisionedE2bGuard {
-    fn drop(&mut self) {
-        for target in std::mem::take(&mut self.targets) {
-            self.e2b.schedule_disconnect_claim(self.claim_id, &target);
-        }
-    }
 }
 
 pub struct E2bEnvironments {
@@ -562,7 +522,6 @@ impl E2bEnvironments {
         );
         let mut link_config = E2bLinkConfig::new(resolved.endpoints, resolved.api_key, process);
         link_config.uploads = uploads;
-        link_config.kill_on_close = true;
         link_config.sandbox = E2bSandboxSpec {
             template: template.clone(),
             timeout,
@@ -571,7 +530,7 @@ impl E2bEnvironments {
             ..E2bSandboxSpec::default()
         };
 
-        let (plugin, handle) = match E2bLinkPlugin::new(link_config) {
+        let (plugin, handle) = match ManagedE2bLinkPlugin::new(target.clone(), link_config) {
             Ok(pair) => pair,
             Err(error) => {
                 guard.abort().await;
@@ -587,7 +546,7 @@ impl E2bEnvironments {
                 EnvironmentError::Timeout { target },
             ));
         }
-        let Some(view) = guard.mount_plugin(&self.root, plugin) else {
+        let Some(view) = guard.mount_plugin(&self.root, plugin, handle.delete_outcome()) else {
             return Err(E2bEnvironmentError::Runtime(
                 "e2b connect was cancelled".into(),
             ));
@@ -658,12 +617,6 @@ impl E2bEnvironments {
         })
     }
 
-    fn allocate_claim_id(&self) -> u64 {
-        let mut state = self.state.lock().unwrap();
-        state.next_claim += 1;
-        state.next_claim
-    }
-
     fn claims_intact(&self, claim_id: u64, targets: &[MountTarget]) -> bool {
         let state = self.state.lock().unwrap();
         !state.closing
@@ -678,9 +631,9 @@ impl E2bEnvironments {
         state: &mut E2bManagerState,
         claim_id: u64,
         target: &MountTarget,
-    ) -> Option<watch::Receiver<bool>> {
+    ) -> ClaimRemoval {
         if state.closing {
-            return None;
+            return ClaimRemoval::Closing;
         }
         let owns_slot = match state.slots.get(target) {
             Some(TargetSlot::Connected(entry)) => entry.owner.matches_claim(claim_id),
@@ -688,30 +641,38 @@ impl E2bEnvironments {
             _ => false,
         };
         if !owns_slot {
-            return None;
+            return ClaimRemoval::NotOwned;
         }
         match state.slots.remove(target) {
-            Some(TargetSlot::Connected(entry)) => Some(spawn_cleaning(
-                state,
-                &self.state,
-                target.clone(),
-                entry.view,
-                &self.environments,
-                &self.cleanup_tasks,
-                &self.runtime,
-            )),
+            Some(TargetSlot::Connected(entry)) => ClaimRemoval::Cleaning {
+                done: spawn_cleaning(
+                    state,
+                    &self.state,
+                    target.clone(),
+                    entry.view,
+                    &self.environments,
+                    &self.cleanup_tasks,
+                    &self.runtime,
+                ),
+                delete_outcome: Some(entry.handle.delete_outcome()),
+            },
             Some(TargetSlot::Connecting {
-                view: Some(view), ..
-            }) => Some(spawn_cleaning(
-                state,
-                &self.state,
-                target.clone(),
-                view,
-                &self.environments,
-                &self.cleanup_tasks,
-                &self.runtime,
-            )),
-            _ => None,
+                view: Some(view),
+                delete_outcome,
+                ..
+            }) => ClaimRemoval::Cleaning {
+                done: spawn_cleaning(
+                    state,
+                    &self.state,
+                    target.clone(),
+                    view,
+                    &self.environments,
+                    &self.cleanup_tasks,
+                    &self.runtime,
+                ),
+                delete_outcome,
+            },
+            _ => ClaimRemoval::NotOwned,
         }
     }
 
@@ -738,13 +699,33 @@ impl E2bEnvironments {
         true
     }
 
-    async fn disconnect_claim(&self, claim_id: u64, target: &MountTarget) {
-        let cleanup_done = {
+    async fn disconnect_claim(
+        &self,
+        claim_id: u64,
+        target: &MountTarget,
+    ) -> Result<(), ExecutionProviderError> {
+        let removal = {
             let mut state = self.state.lock().unwrap();
             self.remove_claimed_slot(&mut state, claim_id, target)
         };
-        if let Some(mut done) = cleanup_done {
-            let _ = done.wait_for(|finished| *finished).await;
+        match removal {
+            ClaimRemoval::Closing => Err(ExecutionProviderError::ProviderFailed {
+                code: "e2b_rollback_failed",
+                message: format!(
+                    "e2b environment manager closed before rollback of `{target}` was confirmed"
+                ),
+            }),
+            ClaimRemoval::NotOwned => Ok(()),
+            ClaimRemoval::Cleaning {
+                mut done,
+                delete_outcome,
+            } => {
+                let _ = done.wait_for(|finished| *finished).await;
+                if let Some(outcome_rx) = delete_outcome {
+                    read_delete_outcome(&outcome_rx, target)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -781,6 +762,7 @@ impl E2bEnvironments {
                             TargetSlot::Connecting {
                                 attempt,
                                 view: None,
+                                delete_outcome: None,
                                 owner: owner.clone(),
                             },
                         );
@@ -824,7 +806,16 @@ impl E2bEnvironments {
     }
 
     pub async fn disconnect(&self, target: &MountTarget) -> Result<bool, E2bEnvironmentError> {
-        let (cleanup_done, disconnected) = {
+        self.disconnect_inner(target)
+            .await
+            .map(|(disconnected, _)| disconnected)
+    }
+
+    async fn disconnect_inner(
+        &self,
+        target: &MountTarget,
+    ) -> Result<(bool, Option<watch::Receiver<Option<DeleteOutcome>>>), E2bEnvironmentError> {
+        let (cleanup_done, disconnected, delete_outcome) = {
             let mut state = self.state.lock().unwrap();
             let pending = match state.slots.get(target) {
                 Some(TargetSlot::Connected(entry)) => entry.owner.is_pending(),
@@ -848,9 +839,12 @@ impl E2bEnvironments {
                         &self.runtime,
                     )),
                     true,
+                    Some(entry.handle.delete_outcome()),
                 ),
                 Some(TargetSlot::Connecting {
-                    view: Some(view), ..
+                    view: Some(view),
+                    delete_outcome,
+                    ..
                 }) => (
                     Some(spawn_cleaning(
                         &mut state,
@@ -862,22 +856,23 @@ impl E2bEnvironments {
                         &self.runtime,
                     )),
                     true,
+                    delete_outcome,
                 ),
-                Some(TargetSlot::Connecting { view: None, .. }) => return Ok(true),
+                Some(TargetSlot::Connecting { view: None, .. }) => return Ok((true, None)),
                 Some(TargetSlot::Cleaning { done }) => {
                     let wait = done.clone();
                     state
                         .slots
                         .insert(target.clone(), TargetSlot::Cleaning { done });
-                    (Some(wait), false)
+                    (Some(wait), false, None)
                 }
-                None => return Ok(false),
+                None => return Ok((false, None)),
             }
         };
         if let Some(mut done) = cleanup_done {
             let _ = done.wait_for(|finished| *finished).await;
         }
-        Ok(disconnected)
+        Ok((disconnected, delete_outcome))
     }
 
     pub fn bind_owner_session(&self, target: &MountTarget, session_id: String) -> bool {
@@ -1027,7 +1022,13 @@ impl E2bEnvironments {
     }
 
     pub async fn status(&self) -> Vec<E2bEnvironmentStatus> {
-        let entries: Vec<(MountTarget, E2bLinkHandle, String, String, Option<String>)> = {
+        let entries: Vec<(
+            MountTarget,
+            ManagedE2bHandle,
+            String,
+            String,
+            Option<String>,
+        )> = {
             let state = self.state.lock().unwrap();
             state
                 .slots
@@ -1103,6 +1104,696 @@ impl E2bEnvironments {
     }
 }
 
+impl ExecutionBackend for E2bEnvironments {
+    fn name(&self) -> &str {
+        crate::protocol::EnvProvisionProvider::E2B
+    }
+
+    fn supports_on_demand(&self) -> bool {
+        false
+    }
+
+    fn default_target_name(&self) -> String {
+        generated_e2b_target_name()
+    }
+
+    fn provision<'a>(
+        &'a self,
+        request: ExecutionProvisionRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'a, Result<ExecutionProvisionedTarget, ExecutionProviderError>> {
+        Box::pin(async move {
+            let name = match request.target {
+                Some(target) => {
+                    if target.is_local() {
+                        return Err(ExecutionProviderError::InvalidArgument(
+                            "local environment cannot be provisioned".into(),
+                        ));
+                    }
+                    target.as_str().to_owned()
+                }
+                None => generated_e2b_target_name(),
+            };
+            let owner = match request.claim_id {
+                Some(claim_id) => SandboxOwner::PendingSession {
+                    claim_id,
+                    session_id: request.owner_session,
+                },
+                None => match request
+                    .owner_session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(session_id) => SandboxOwner::Session(session_id.to_owned()),
+                    None => SandboxOwner::Standalone,
+                },
+            };
+            let cancel_target = MountTarget::remote(name.clone()).unwrap_or(MountTarget::Local);
+            let connect_request = E2bConnectRequest {
+                name,
+                template: None,
+                timeout_seconds: None,
+                remote_root: request.remote_root,
+                endpoint_binary: None,
+                remote_binary_path: None,
+                ready_timeout_seconds: None,
+                owner_session: None,
+            };
+            let reply = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(ExecutionProviderError::Cancelled {
+                        target: cancel_target,
+                    });
+                }
+                result = self.connect_with_owner(connect_request, owner) => {
+                    result.map_err(map_provider_error)?
+                }
+            };
+            Ok(ExecutionProvisionedTarget {
+                target: reply.status.target,
+                remote_root: reply.status.remote_root,
+                environment: reply.environment,
+            })
+        })
+    }
+
+    fn status(&self) -> BoxFuture<'_, Vec<ExecutionProviderTargetStatus>> {
+        Box::pin(async move {
+            self.status()
+                .await
+                .into_iter()
+                .map(|entry| ExecutionProviderTargetStatus {
+                    provider: crate::protocol::EnvProvisionProvider::E2B.to_owned(),
+                    target: entry.target,
+                    remote_root: Some(entry.remote_root),
+                    owner_session: entry.owner_session,
+                })
+                .collect()
+        })
+    }
+
+    fn teardown<'a>(
+        &'a self,
+        target: &'a MountTarget,
+    ) -> BoxFuture<'a, Result<bool, ExecutionProviderError>> {
+        Box::pin(async move {
+            let (disconnected, delete_outcome) = self
+                .disconnect_inner(target)
+                .await
+                .map_err(map_provider_error)?;
+            if let Some(outcome_rx) = delete_outcome {
+                read_delete_outcome(&outcome_rx, target)?;
+            }
+            Ok(disconnected)
+        })
+    }
+
+    fn manages(&self, target: &MountTarget) -> bool {
+        E2bEnvironments::manages(self, target)
+    }
+
+    fn bind_owner_session(&self, target: &MountTarget, session_id: String) -> bool {
+        E2bEnvironments::bind_owner_session(self, target, session_id)
+    }
+
+    fn teardown_if_owned_by<'a>(
+        &'a self,
+        target: &'a MountTarget,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ExecutionProviderError>> {
+        Box::pin(async move {
+            self.disconnect_if_owned_by(target, session_id)
+                .await
+                .map_err(map_provider_error)
+        })
+    }
+
+    fn teardown_owned_by<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.disconnect_owned_by(session_id).await;
+        })
+    }
+
+    fn claims_intact(&self, claim_id: u64, targets: &[MountTarget]) -> bool {
+        E2bEnvironments::claims_intact(self, claim_id, targets)
+    }
+
+    fn commit_claim_owner(&self, claim_id: u64, targets: &[MountTarget], session_id: &str) -> bool {
+        E2bEnvironments::commit_claim_owner(self, claim_id, targets, session_id)
+    }
+
+    fn rollback_claim<'a>(
+        &'a self,
+        claim_id: u64,
+        target: &'a MountTarget,
+    ) -> BoxFuture<'a, Result<(), ExecutionProviderError>> {
+        Box::pin(async move { self.disconnect_claim(claim_id, target).await })
+    }
+
+    fn schedule_rollback_claim(&self, claim_id: u64, target: &MountTarget) {
+        self.schedule_disconnect_claim(claim_id, target);
+    }
+}
+
+fn read_delete_outcome(
+    outcome_rx: &watch::Receiver<Option<DeleteOutcome>>,
+    target: &MountTarget,
+) -> Result<(), ExecutionProviderError> {
+    match outcome_rx.borrow().clone() {
+        Some(result) => result,
+        None => Err(ExecutionProviderError::ProviderFailed {
+            code: "e2b_rollback_failed",
+            message: format!("E2B sandbox deletion for `{target}` did not report an outcome"),
+        }),
+    }
+}
+
+async fn confirm_sandbox_deleted(
+    client: &E2bClient,
+    sandbox_id: &str,
+    target: &MountTarget,
+) -> Result<(), ExecutionProviderError> {
+    tokio::time::timeout(SANDBOX_DELETE_TIMEOUT, client.kill_sandbox(sandbox_id))
+        .await
+        .map_err(|_| ExecutionProviderError::Timeout {
+            target: target.clone(),
+        })?
+        .map(|_| ())
+        .map_err(|error| ExecutionProviderError::ProviderFailed {
+            code: "e2b_rollback_failed",
+            message: format!("failed to confirm E2B sandbox `{sandbox_id}` deletion: {error}"),
+        })
+}
+
+#[derive(Clone)]
+struct ManagedE2bActive {
+    client: Arc<E2bClient>,
+    target: MountTarget,
+    sandbox_id: String,
+    channel: E2bChannelHandle,
+    renew_cancel: CancellationToken,
+    renew_tasks: TaskTracker,
+    cleaned_up: Arc<AtomicBool>,
+    delete_outcome_tx: Arc<watch::Sender<Option<DeleteOutcome>>>,
+}
+
+impl ManagedE2bActive {
+    async fn close_and_delete(&self) {
+        if self.cleaned_up.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.renew_cancel.cancel();
+        self.renew_tasks.close();
+        self.channel.close(Close::Done);
+        self.channel.wait_closed().await;
+        self.renew_tasks.wait().await;
+        let outcome = confirm_sandbox_deleted(&self.client, &self.sandbox_id, &self.target).await;
+        let _ = self.delete_outcome_tx.send(Some(outcome));
+    }
+}
+
+#[derive(Clone)]
+struct ManagedE2bHandle {
+    state: Arc<tokio::sync::Mutex<Option<ManagedE2bActive>>>,
+    delete_outcome: watch::Receiver<Option<DeleteOutcome>>,
+}
+
+impl ManagedE2bHandle {
+    async fn sandbox_id(&self) -> Option<String> {
+        self.state
+            .lock()
+            .await
+            .as_ref()
+            .map(|active| active.sandbox_id.clone())
+    }
+
+    async fn pid(&self) -> Option<u32> {
+        self.state
+            .lock()
+            .await
+            .as_ref()
+            .map(|active| active.channel.pid())
+    }
+
+    async fn set_timeout(&self, timeout: Duration) -> Result<(), E2bError> {
+        let active = self
+            .state
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| E2bError::Transport("e2b link is not active".into()))?;
+        active.client.set_timeout(&active.sandbox_id, timeout).await
+    }
+
+    fn delete_outcome(&self) -> watch::Receiver<Option<DeleteOutcome>> {
+        self.delete_outcome.clone()
+    }
+}
+
+struct ManagedE2bLinkPlugin {
+    target: MountTarget,
+    config: E2bLinkConfig,
+    state: Arc<tokio::sync::Mutex<Option<ManagedE2bActive>>>,
+    delete_outcome_tx: Arc<watch::Sender<Option<DeleteOutcome>>>,
+}
+
+impl ManagedE2bLinkPlugin {
+    fn new(
+        target: MountTarget,
+        config: E2bLinkConfig,
+    ) -> Result<(Self, ManagedE2bHandle), E2bError> {
+        config.validate()?;
+        let state = Arc::new(tokio::sync::Mutex::new(None));
+        let (delete_outcome_tx, delete_outcome) = watch::channel(None);
+        Ok((
+            Self {
+                target,
+                config,
+                state: state.clone(),
+                delete_outcome_tx: Arc::new(delete_outcome_tx),
+            },
+            ManagedE2bHandle {
+                state,
+                delete_outcome,
+            },
+        ))
+    }
+}
+
+impl DynPlugin for ManagedE2bLinkPlugin {
+    fn name(&self) -> &str {
+        "E2bLink"
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let runtime = tokio::runtime::Handle::current();
+            let client = match E2bClient::new(
+                self.config.endpoints.clone(),
+                self.config.api_key.clone(),
+                self.config.limits.request_timeout,
+            ) {
+                Ok(client) => Arc::new(client),
+                Err(error) => {
+                    let _ = self.delete_outcome_tx.send(Some(Ok(())));
+                    return Err(rutis::Error::from(ErrorKind::PluginFailed(Box::new(error))));
+                }
+            };
+            let mut sandbox = match create_sandbox_retaining_id(&self.config, &client).await {
+                Ok(sandbox) => sandbox,
+                Err(error) => {
+                    let _ = self.delete_outcome_tx.send(Some(Ok(())));
+                    return Err(rutis::Error::from(ErrorKind::PluginFailed(Box::new(error))));
+                }
+            };
+            if self.config.endpoints.sandbox_url.is_none() {
+                match self
+                    .config
+                    .endpoints
+                    .resolve_envd_url(&sandbox.sandbox_id, sandbox.domain.as_deref())
+                {
+                    Ok(envd_url) => sandbox.envd_url = envd_url,
+                    Err(error) => {
+                        let outcome =
+                            confirm_sandbox_deleted(&client, &sandbox.sandbox_id, &self.target)
+                                .await;
+                        let cleanup_error = outcome.as_ref().err().cloned();
+                        let _ = self.delete_outcome_tx.send(Some(outcome));
+                        return Err(plugin_failed_with_cleanup(error, cleanup_error));
+                    }
+                }
+            }
+
+            let renew_cancel = CancellationToken::new();
+            let renew_drop_guard = renew_cancel.clone().drop_guard();
+            let renew_tasks = TaskTracker::new();
+            if let Some(interval) = self.config.sandbox.renew_interval {
+                let renew_client = client.clone();
+                let sandbox_id = sandbox.sandbox_id.clone();
+                let renew_timeout = self.config.sandbox.renew_timeout;
+                let cancel = renew_cancel.clone();
+                renew_tasks.spawn_on(
+                    async move {
+                        let Some(first_tick) = tokio::time::Instant::now().checked_add(interval)
+                        else {
+                            return;
+                        };
+                        let mut ticker = tokio::time::interval_at(first_tick, interval);
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                _ = ticker.tick() => {
+                                    if let Err(error) = renew_client
+                                        .set_timeout(&sandbox_id, renew_timeout)
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            sandbox_id = %sandbox_id,
+                                            %error,
+                                            "failed to renew e2b sandbox timeout"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    &runtime,
+                );
+            }
+            renew_tasks.close();
+
+            let stream = match prepare_and_start_e2b(&client, &sandbox, &self.config).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    renew_cancel.cancel();
+                    renew_tasks.wait().await;
+                    let outcome =
+                        confirm_sandbox_deleted(&client, &sandbox.sandbox_id, &self.target).await;
+                    let cleanup_error = outcome.as_ref().err().cloned();
+                    let _ = self.delete_outcome_tx.send(Some(outcome));
+                    return Err(plugin_failed_with_cleanup(error, cleanup_error));
+                }
+            };
+
+            let (channel, channel_handle) = channel_from_process(
+                (*client).clone(),
+                sandbox.clone(),
+                stream,
+                self.config.limits.clone(),
+                self.config.stderr_sink.clone(),
+                &runtime,
+            );
+            let active = ManagedE2bActive {
+                client,
+                target: self.target.clone(),
+                sandbox_id: sandbox.sandbox_id,
+                channel: channel_handle,
+                renew_cancel,
+                renew_tasks,
+                cleaned_up: Arc::new(AtomicBool::new(false)),
+                delete_outcome_tx: self.delete_outcome_tx.clone(),
+            };
+            renew_drop_guard.disarm();
+
+            let options = SessionOptions {
+                outbound_limit: self.config.limits.outbound_limit,
+                ..SessionOptions::from_environment()
+            };
+            let session = ctx.plugin(Session::new(channel).options(options));
+            if let Err(error) = wait_session_active(&session).await {
+                let _ = session.dispose().await;
+                active.close_and_delete().await;
+                return Err(error);
+            }
+
+            *self.state.lock().await = Some(active.clone());
+            let state = self.state.clone();
+            let cleanup_active = active.clone();
+            if let Err(error) = ctx.effect(move || async move {
+                *state.lock().await = None;
+                cleanup_active.close_and_delete().await;
+                Ok(())
+            }) {
+                *self.state.lock().await = None;
+                let _ = session.dispose().await;
+                active.close_and_delete().await;
+                return Err(error);
+            }
+            Ok(Effect::Done)
+        })
+    }
+}
+
+async fn create_sandbox_retaining_id(
+    config: &E2bLinkConfig,
+    client: &E2bClient,
+) -> Result<SandboxInstance, E2bError> {
+    if config.endpoints.sandbox_url.is_some() {
+        return client.create_sandbox(&config.sandbox).await;
+    }
+    let mut deferred_endpoints = config.endpoints.clone();
+    deferred_endpoints.sandbox_url = Some(config.endpoints.api_url.clone());
+    let create_client = E2bClient::new(
+        deferred_endpoints,
+        config.api_key.clone(),
+        config.limits.request_timeout,
+    )?;
+    create_client.create_sandbox(&config.sandbox).await
+}
+
+fn plugin_failed_with_cleanup(
+    error: E2bError,
+    cleanup_error: Option<ExecutionProviderError>,
+) -> rutis::Error {
+    match cleanup_error {
+        Some(cleanup_error) => rutis::Error::from(ErrorKind::PluginFailed(Box::new(
+            std::io::Error::other(format!("{error}; sandbox cleanup failed: {cleanup_error}")),
+        ))),
+        None => rutis::Error::from(ErrorKind::PluginFailed(Box::new(error))),
+    }
+}
+
+async fn prepare_and_start_e2b(
+    client: &E2bClient,
+    sandbox: &SandboxInstance,
+    config: &E2bLinkConfig,
+) -> Result<rutis_link_e2b::ProcessStream, E2bError> {
+    let mut executable_paths = Vec::new();
+    let chunk_limit = config.limits.upload_chunk_bytes.max(1);
+    for upload in &config.uploads {
+        upload_e2b_payload(
+            client,
+            sandbox,
+            &upload.remote_path,
+            &upload.bytes,
+            chunk_limit,
+            config.process.user.as_deref(),
+            config.limits.request_timeout,
+        )
+        .await?;
+        if upload.executable {
+            executable_paths.push(upload.remote_path.clone());
+        }
+    }
+    if !executable_paths.is_empty() {
+        let mut args = Vec::with_capacity(executable_paths.len() + 2);
+        args.push("+x".to_owned());
+        args.push("--".to_owned());
+        args.extend(executable_paths);
+        let mut chmod_spec = E2bProcessSpec::new("chmod", args);
+        chmod_spec.user = config.process.user.clone();
+        let output = client
+            .run_command(sandbox, &chmod_spec, config.limits.request_timeout)
+            .await?;
+        if output.exit_code != 0 {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(E2bError::ProcessExited {
+                exit_code: output.exit_code,
+                status: output.status,
+                error: Some(format!("chmod +x failed: {}", stderr.trim())),
+            });
+        }
+    }
+    let max_frame_bytes = config
+        .limits
+        .max_message
+        .saturating_mul(2)
+        .saturating_add(64 * 1024);
+    client
+        .start_process(
+            sandbox,
+            &config.process,
+            true,
+            config.limits.keepalive_interval_secs,
+            config.limits.start_timeout,
+            max_frame_bytes,
+        )
+        .await
+}
+
+fn e2b_upload_stage_dir(remote_path: &str) -> String {
+    let parent = match remote_path.rfind('/') {
+        Some(0) => "/",
+        Some(pos) => &remote_path[..pos],
+        None => ".",
+    };
+    let seq = UPLOAD_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let prefix = parent.trim_end_matches('/');
+    if prefix.is_empty() {
+        format!("/.rutis-upload-{pid}-{nanos}-{seq}")
+    } else {
+        format!("{prefix}/.rutis-upload-{pid}-{nanos}-{seq}")
+    }
+}
+
+async fn remove_e2b_stage_dir(
+    client: &E2bClient,
+    sandbox: &SandboxInstance,
+    stage_dir: &str,
+    user: Option<&str>,
+) {
+    let mut rm_spec = E2bProcessSpec::new("rm", ["-rf", "--", stage_dir]);
+    rm_spec.user = user.map(ToOwned::to_owned);
+    let _ = tokio::time::timeout(
+        STAGE_CLEANUP_TIMEOUT,
+        client.run_command(sandbox, &rm_spec, STAGE_CLEANUP_TIMEOUT),
+    )
+    .await;
+}
+
+async fn upload_e2b_payload(
+    client: &E2bClient,
+    sandbox: &SandboxInstance,
+    remote_path: &str,
+    bytes: &[u8],
+    chunk_limit: usize,
+    user: Option<&str>,
+    timeout: Duration,
+) -> Result<(), E2bError> {
+    if bytes.len() <= chunk_limit {
+        return client.upload_file(sandbox, remote_path, bytes, user).await;
+    }
+    let stage_dir = e2b_upload_stage_dir(remote_path);
+    let mut mkdir_spec = E2bProcessSpec::new("mkdir", ["-p", "--", &stage_dir]);
+    mkdir_spec.user = user.map(ToOwned::to_owned);
+    let mkdir_output = client.run_command(sandbox, &mkdir_spec, timeout).await?;
+    if mkdir_output.exit_code != 0 {
+        let stderr = String::from_utf8_lossy(&mkdir_output.stderr);
+        return Err(E2bError::ProcessExited {
+            exit_code: mkdir_output.exit_code,
+            status: mkdir_output.status,
+            error: Some(format!(
+                "failed to create upload staging directory: {}",
+                stderr.trim()
+            )),
+        });
+    }
+    let mut parts = Vec::new();
+    for (idx, chunk) in bytes.chunks(chunk_limit).enumerate() {
+        let part_path = format!("{stage_dir}/part-{idx:06}");
+        if let Err(error) = client.upload_file(sandbox, &part_path, chunk, user).await {
+            remove_e2b_stage_dir(client, sandbox, &stage_dir, user).await;
+            return Err(error);
+        }
+        parts.push(part_path);
+    }
+    let assemble_script = concat!(
+        "out=$1; stage=$2; shift 2; ",
+        "cat -- \"$@\" > \"$stage/assembled\" && ",
+        "mv -f -- \"$stage/assembled\" \"$out\"; ",
+        "status=$?; rm -rf -- \"$stage\"; exit \"$status\""
+    );
+    let mut args = vec![
+        "-c".to_owned(),
+        assemble_script.to_owned(),
+        "sh".to_owned(),
+        remote_path.to_owned(),
+        stage_dir.clone(),
+    ];
+    args.extend(parts);
+    let mut spec = E2bProcessSpec::new("/bin/sh", args);
+    spec.user = user.map(ToOwned::to_owned);
+    let output = match client.run_command(sandbox, &spec, timeout).await {
+        Ok(output) => output,
+        Err(error) => {
+            remove_e2b_stage_dir(client, sandbox, &stage_dir, user).await;
+            return Err(error);
+        }
+    };
+    if output.exit_code != 0 {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(E2bError::ProcessExited {
+            exit_code: output.exit_code,
+            status: output.status,
+            error: Some(format!(
+                "failed to assemble uploaded file: {}",
+                stderr.trim()
+            )),
+        });
+    }
+    Ok(())
+}
+
+async fn wait_session_active(view: &FiberView) -> rutis::Result<()> {
+    let mut states = view.watch();
+    loop {
+        let snapshot = states.borrow_and_update().clone();
+        match snapshot.state {
+            FiberState::Active => return Ok(()),
+            FiberState::Failed => {
+                let message = snapshot
+                    .error
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "session failed".to_owned());
+                return Err(rutis::Error::from(ErrorKind::PluginFailed(Box::new(
+                    std::io::Error::other(message),
+                ))));
+            }
+            FiberState::Disposed => {
+                return Err(rutis::Error::from(ErrorKind::PluginFailed(Box::new(
+                    std::io::Error::other("session disposed"),
+                ))));
+            }
+            _ => {
+                if states.changed().await.is_err() {
+                    return Err(rutis::Error::from(ErrorKind::PluginFailed(Box::new(
+                        std::io::Error::other("session watch closed"),
+                    ))));
+                }
+            }
+        }
+    }
+}
+
+fn map_provider_error(error: E2bEnvironmentError) -> ExecutionProviderError {
+    match error {
+        E2bEnvironmentError::InvalidTarget(_) | E2bEnvironmentError::InvalidArgument(_) => {
+            ExecutionProviderError::InvalidArgument(error.to_string())
+        }
+        E2bEnvironmentError::AlreadyConnected { .. } => ExecutionProviderError::ProviderFailed {
+            code: "e2b_already_connected",
+            message: error.to_string(),
+        },
+        E2bEnvironmentError::ProvisioningInProgress { .. } => {
+            ExecutionProviderError::ProviderFailed {
+                code: "e2b_provisioning_in_progress",
+                message: error.to_string(),
+            }
+        }
+        E2bEnvironmentError::Settings(_) => ExecutionProviderError::ProviderFailed {
+            code: "e2b_settings_invalid",
+            message: error.to_string(),
+        },
+        E2bEnvironmentError::EndpointBinary { .. } => ExecutionProviderError::ProviderFailed {
+            code: "e2b_binary_unreadable",
+            message: error.to_string(),
+        },
+        E2bEnvironmentError::EndpointPrepare(_) => ExecutionProviderError::ProviderFailed {
+            code: "e2b_endpoint_prepare_failed",
+            message: error.to_string(),
+        },
+        E2bEnvironmentError::Link(_) => ExecutionProviderError::ProviderFailed {
+            code: "e2b_link_failed",
+            message: error.to_string(),
+        },
+        E2bEnvironmentError::Environment(_) | E2bEnvironmentError::Runtime(_) => {
+            ExecutionProviderError::ProviderFailed {
+                code: "e2b_environment_failed",
+                message: error.to_string(),
+            }
+        }
+    }
+}
+
 pub struct E2bEnvironmentsPlugin {
     settings: Key<SandboxSettings>,
     environments: Key<ExecutionEnvironments>,
@@ -1143,7 +1834,7 @@ impl DynPlugin for E2bEnvironmentsPlugin {
             let manager = Arc::new(E2bEnvironments::new(
                 ctx.root_ctx(),
                 settings,
-                environments,
+                environments.clone(),
                 cache_root,
             ));
 
@@ -1152,6 +1843,7 @@ impl DynPlugin for E2bEnvironmentsPlugin {
                 cleanup_owner.disconnect_all().await;
                 Ok(())
             })?;
+            environments.register_provider(ctx, manager.clone())?;
             ctx.provide_as::<E2bEnvironments>(manager.clone())?;
 
             ManagementMethods::register_handler(

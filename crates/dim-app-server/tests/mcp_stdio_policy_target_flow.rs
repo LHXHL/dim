@@ -15,7 +15,7 @@ use axum::{
 };
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::environment::{
-    EnvironmentManifest, MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
+    EnvService, EnvironmentManifest, MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
 };
 use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_capabilities::host::{
@@ -2002,7 +2002,7 @@ async fn unready_remote_target_waits_for_readiness_and_retires_on_loss() {
     let temp_pid = temp_info["pid"].as_i64().unwrap() as i32;
     assert!(process_alive(temp_pid));
 
-    fs_view.dispose().await.unwrap();
+    platform_view.dispose().await.unwrap();
     wait_process_dead(saved_pid).await;
     wait_process_dead(temp_pid).await;
     let state_after_loss = client
@@ -2014,6 +2014,24 @@ async fn unready_remote_target_waits_for_readiness_and_retires_on_loss() {
             .unwrap_or_default()
             .contains("offline"),
         "{state_after_loss}"
+    );
+    let envs = server
+        .service::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments");
+    assert!(
+        envs.has_service_ready(&pending_target, EnvService::FsHost),
+        "fsHost stays ready when only hostPlatform is lost"
+    );
+    assert!(
+        !envs.has_service_ready(&pending_target, EnvService::HostPlatform),
+        "hostPlatform must be unready after disposal"
+    );
+    let probe_files_only = client
+        .rpc("mcp.test", json!({"source": "user", "id": "pending-mcp"}))
+        .await;
+    assert_eq!(
+        probe_files_only["error"]["data"]["appError"], "mcp_target_offline",
+        "{probe_files_only}"
     );
 
     let _ = client
@@ -2036,7 +2054,7 @@ async fn unready_remote_target_waits_for_readiness_and_retires_on_loss() {
         .ok("session.close", json!({"sessionId": session_id}))
         .await;
     manifest_view.dispose().await.unwrap();
-    platform_view.dispose().await.unwrap();
+    fs_view.dispose().await.unwrap();
     ep_backing.dispose().await.unwrap();
     task_backing.await.unwrap();
     server.shutdown();
@@ -2166,7 +2184,7 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
     wait_fiber_active(&platform_view).await;
     let manifest_view = server.root().plugin(Box::new(ProvideDispatchPlugin {
         key: host_key(&race_target.manifest_name()),
-        service: manifest,
+        service: manifest.clone(),
     }) as Box<dyn DynPlugin>);
     wait_fiber_active(&manifest_view).await;
 
@@ -2208,12 +2226,12 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
         .await
         .expect("mcp.test should enter info for ~ cwd");
 
-    fs_view.dispose().await.unwrap();
+    manifest_view.dispose().await.unwrap();
     let offline_deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
     while envs.is_online(&race_target) {
         assert!(
             tokio::time::Instant::now() < offline_deadline,
-            "target did not transition offline after fsHost removal"
+            "target did not transition offline after manifest removal"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -2236,11 +2254,11 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
 
     platform_view.dispose().await.unwrap();
 
-    let fs_view_v2 = server.root().plugin(Box::new(ProvideDispatchPlugin {
-        key: host_key(&race_target.service_name(SERVICE_FS_HOST)),
-        service: Arc::new(StubFsHost),
+    let manifest_view_v2 = server.root().plugin(Box::new(ProvideDispatchPlugin {
+        key: host_key(&race_target.manifest_name()),
+        service: manifest,
     }) as Box<dyn DynPlugin>);
-    wait_fiber_active(&fs_view_v2).await;
+    wait_fiber_active(&manifest_view_v2).await;
 
     let info_entered_v2 = Arc::new(Notify::new());
     let info_wait_v2 = info_entered_v2.notified();
@@ -2328,8 +2346,8 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
     assert!(!marker.exists());
 
     platform_new.dispose().await.unwrap();
-    manifest_view.dispose().await.unwrap();
-    fs_view_v2.dispose().await.unwrap();
+    manifest_view_v2.dispose().await.unwrap();
+    fs_view.dispose().await.unwrap();
     ep_backing.dispose().await.unwrap();
     task_backing.await.unwrap();
     server.shutdown();

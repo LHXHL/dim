@@ -406,6 +406,7 @@ export type SessionEnvView = {
   cwd: string
   online: boolean
   onDemand: boolean
+  services: string[]
   manifest?: EnvironmentManifest
 }
 

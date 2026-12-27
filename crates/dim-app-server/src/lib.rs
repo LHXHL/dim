@@ -2242,6 +2242,8 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
     register::<environment::ExecutionEnvironments>(catalog, None);
+    register::<environment::EnvironmentWake>(catalog, None);
+    catalog.register_shared(dim_agent_capabilities::environment::SERVICE_ENVIRONMENT_WAKE);
     register::<external_agents::ExternalTurnRegistry>(catalog, None);
     register::<external_agents::ExternalTurnSink>(catalog, None);
     catalog.register_shared(dim_agent_capabilities::external_agent::SERVICE_EXTERNAL_TURN_SINK);
@@ -2339,6 +2341,7 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
         }
         return Ok(ShutdownReason::Forced);
     }
+    let environments = root.get::<environment::ExecutionEnvironments>();
     let mut errors = vec![];
     if let Some(providers) = root.get_at(&managed_provider::owner_key()) {
         providers.quiesce().await;
@@ -2358,6 +2361,18 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
     }
     if let Err(error) = root.shutdown().await {
         errors.push(error.into());
+    }
+    if let Some(environments) = environments {
+        let unresolved = environments.unresolved_rollbacks();
+        if !unresolved.is_empty() {
+            errors.push(AgentError::fault(
+                "execution_environments.shutdown",
+                format!(
+                    "unresolved execution environment rollbacks remaining at shutdown: {}",
+                    unresolved.join(", ")
+                ),
+            ));
+        }
     }
     let cleanup = AgentError::aggregate(errors);
     let result = if let Some(fault) = crate::control::take_fault(&control) {
