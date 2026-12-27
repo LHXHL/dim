@@ -1,4 +1,5 @@
 use dim_agent_capabilities::methods::{RpcError, params};
+use dim_agent_capabilities::{SessionMetadata, Title, TitleSource};
 use dim_agent_runtime::{ModelId, PermissionPolicy};
 pub use dim_agent_types::portable::{
     MAX_PORTABLE_ARCHIVE_BYTES, PORTABLE_ARCHIVE_VERSION, PortableSessionArchive,
@@ -67,34 +68,6 @@ impl<'de> Deserialize<'de> for RequestId {
 
 pub(crate) fn agent_unknown() -> RpcError {
     RpcError::app(-32000, "agent_unknown", "Agent is closed or does not exist")
-}
-impl From<crate::agents::AgentOpError> for RpcError {
-    fn from(error: crate::agents::AgentOpError) -> Self {
-        match error {
-            crate::agents::AgentOpError::Unknown(_) => agent_unknown(),
-            crate::agents::AgentOpError::Default => Self::app(
-                -32000,
-                "agent_default",
-                "The default Agent cannot be modified or deleted",
-            ),
-            crate::agents::AgentOpError::DriverManaged => Self::app(
-                -32000,
-                "agent_driver_managed",
-                "External driver agents are managed by their plugin",
-            ),
-            crate::agents::AgentOpError::InUse(_) => Self::app(
-                -32000,
-                "agent_in_use",
-                "Agent is still referenced by one or more sessions",
-            ),
-            crate::agents::AgentOpError::InvalidProfile(message) => Self::invalid(message),
-            crate::agents::AgentOpError::Build(_) => {
-                Self::app(-32000, "agent_build_failed", "Agent initialization failed")
-            }
-            crate::agents::AgentOpError::Unload(_) => Self::wire(-32000, "Agent unload failed"),
-            crate::agents::AgentOpError::Settle(_) => Self::wire(-32000, "Agent settlement failed"),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -307,9 +280,10 @@ pub const UI_HOST_METHODS: [&str; 6] = [
     "ui.replace",
 ];
 
+pub(crate) const SEARCH_PROJECT: &str = "workspace.files.search_project";
 pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "report.prepare",
-    crate::workspace_files::SEARCH_PROJECT,
+    SEARCH_PROJECT,
     "report.plan",
     "report.generate",
     "report.cancel",
@@ -611,6 +585,11 @@ pub struct StopExec {
     pub session_id: String,
     pub branch_id: String,
     pub task_id: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProviderTarget {
+    pub provider_id: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1944,6 +1923,28 @@ impl SessionOrigin {
         }
     }
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleFields {
+    pub title: Option<String>,
+    pub title_source: Option<TitleSource>,
+    pub title_revision: u64,
+}
+impl From<SessionMetadata> for TitleFields {
+    fn from(metadata: SessionMetadata) -> Self {
+        let (title, title_source) = match metadata.title {
+            Some(Title { text, source }) => (Some(text), Some(source)),
+            None => (None, None),
+        };
+        Self {
+            title,
+            title_source,
+            title_revision: metadata.revision,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -1963,7 +1964,7 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<u64>,
     #[serde(flatten)]
-    pub title: Option<crate::storage::TitleFields>,
+    pub title: Option<TitleFields>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

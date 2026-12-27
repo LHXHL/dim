@@ -1,6 +1,6 @@
 use crate::agents::AgentIndex;
 use crate::methods::ManagementMethods;
-use crate::protocol::{PROTOCOL_VERSION, WorkspaceSummaries, Workspaces};
+use crate::protocol::{PROTOCOL_VERSION, SEARCH_PROJECT, WorkspaceSummaries, Workspaces};
 use crate::settings::{self, Settings};
 use dim_agent_capabilities::{
     file_storage::FileStorage,
@@ -24,7 +24,6 @@ mod completion;
 const NAMESPACE: &str = "workspace.files";
 const DIRECTORIES: &str = "workspace.files.directories";
 const SEARCH_METHOD: &str = "workspace.files.search";
-pub(crate) const SEARCH_PROJECT: &str = "workspace.files.search_project";
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,8 +1,7 @@
 use super::ManagedProviders;
 use crate::{
     methods::ManagementMethods,
-    protocol::{Empty, optional_non_null},
-    provider::management::ProviderTarget,
+    protocol::{Empty, ProviderTarget, optional_non_null},
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,

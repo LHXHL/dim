@@ -375,7 +375,7 @@ fn summary_record(
             origin: None,
             parent_session_id: None,
             archived_at: None,
-            title: Some(crate::storage::TitleFields::default()),
+            title: Some(TitleFields::default()),
         },
         cutoff,
     ))

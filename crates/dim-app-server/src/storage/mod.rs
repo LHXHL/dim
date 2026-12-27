@@ -51,7 +51,7 @@ pub use identities::initialize_session_output_id_index;
 pub use members::initialize_session_member_index;
 #[cfg(feature = "testing")]
 pub use metadata::testing;
-pub use metadata::{MetadataError, SessionMetadata, Title, TitleFields, TitleSource};
+pub use metadata::{MetadataError, SessionMetadata, Title, TitleSource};
 #[cfg(feature = "testing")]
 pub use migrate::migrate_store_prepare_with_fault;
 pub use migrate::{MigratedStore, OfflineMigration, migrate_store};

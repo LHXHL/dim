@@ -365,6 +365,34 @@ pub enum AgentOpError {
     #[error("agent unload failed: {0}")]
     Unload(Arc<ErrorKind>),
 }
+impl From<AgentOpError> for RpcError {
+    fn from(error: AgentOpError) -> Self {
+        match error {
+            AgentOpError::Unknown(_) => crate::protocol::agent_unknown(),
+            AgentOpError::Default => Self::app(
+                -32000,
+                "agent_default",
+                "The default Agent cannot be modified or deleted",
+            ),
+            AgentOpError::DriverManaged => Self::app(
+                -32000,
+                "agent_driver_managed",
+                "External driver agents are managed by their plugin",
+            ),
+            AgentOpError::InUse(_) => Self::app(
+                -32000,
+                "agent_in_use",
+                "Agent is still referenced by one or more sessions",
+            ),
+            AgentOpError::InvalidProfile(message) => Self::invalid(message),
+            AgentOpError::Build(_) => {
+                Self::app(-32000, "agent_build_failed", "Agent initialization failed")
+            }
+            AgentOpError::Unload(_) => Self::wire(-32000, "Agent unload failed"),
+            AgentOpError::Settle(_) => Self::wire(-32000, "Agent settlement failed"),
+        }
+    }
+}
 
 #[derive(Default)]
 struct SessionSlot {
@@ -2554,7 +2582,7 @@ impl AgentIndex {
     pub(crate) async fn session_title(
         &self,
         session_id: &str,
-    ) -> Option<crate::storage::TitleFields> {
+    ) -> Option<crate::protocol::TitleFields> {
         self.session_store
             .as_ref()?
             .metadata(session_id)
