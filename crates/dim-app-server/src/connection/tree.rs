@@ -74,7 +74,7 @@ async fn submission_receipt(
                     }),
                     select: QuerySelect::Events,
                     group_by: vec![],
-                    pick: Some(QueryPick::Last),
+                    pick: Some(QueryPick::First),
                     order_by: vec![],
                 },
                 page: Some(QueryPage {

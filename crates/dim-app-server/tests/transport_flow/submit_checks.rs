@@ -1556,7 +1556,12 @@ async fn across_branch_states(config: ServerConfig) {
     session.idle(&child).await.unwrap();
     switch_default(&mut client, id, &child).await;
     let mut messages = Vec::new();
-    for text in ["tool:hold {}", "withdraw", "held until end"] {
+    for text in [
+        "tool:hold {}",
+        "withdraw",
+        "released at close",
+        "held until end",
+    ] {
         let request = across_branches(id, &child, text);
         let inserted = client.rpc("session.submit", request.clone()).await;
         assert_ok(&inserted);
@@ -1600,6 +1605,43 @@ async fn across_branch_states(config: ServerConfig) {
         }
     })
     .await;
+    let (released, original) = messages.remove(2);
+    let input_id = original["id"].as_str().unwrap();
+    let key = released["submissionId"].as_str().unwrap();
+    let events = {
+        use dim_agent_capabilities::timeline_tree::{TreeTestExt, session_tree};
+        let head = session.sequence(&child).unwrap();
+        session_tree(&session)
+            .unwrap()
+            .line_page(child.clone(), 0, head as usize, head)
+            .await
+            .unwrap()
+    };
+    let dispositions: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::InputApplied(data) if data.input_id == input_id => Some("applied"),
+            EventKind::InputConsumed(data) if data.input_id == input_id => Some("consumed"),
+            EventKind::InputDeleted(data) if data.input_id == input_id => Some("deleted"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dispositions, ["applied", "deleted"]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(&event.kind,
+                EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(key)
+            ))
+            .count(),
+        1
+    );
+    check_receipt(&mut client, &released, &original, "released").await;
+    let mut retry = released.clone();
+    retry["branchId"] = json!("main");
+    let recovered = client.rpc("session.submit", retry.clone()).await;
+    assert_eq!(recovered["result"]["event"], original, "{recovered}");
+    assert_eq!(submission_inputs(&session, "main", key).await, 0);
     let legacy = client
         .rpc(
             "session.input_lookup",
@@ -1621,8 +1663,15 @@ async fn across_branch_states(config: ServerConfig) {
     server.shutdown();
     server.join().await.unwrap();
     if persistent {
-        let (server, _) = launch_with_agent(Arc::new(tools), config).await;
+        let (server, agent) = launch_with_agent(Arc::new(tools), config).await;
         let mut client = Client::new_version(&server, false, 3).await;
+        let recovered = client.rpc("session.submit", retry).await;
+        assert_eq!(recovered["result"]["event"], original, "{recovered}");
+        check_receipt(&mut client, &released, &original, "released").await;
+        assert_eq!(
+            submission_inputs(&agent.get_session(id).unwrap(), "main", key).await,
+            0
+        );
         for ((request, event), state) in messages.iter().zip(["released", "deleted", "deleted"]) {
             let mut retry = request.clone();
             retry["branchId"] = json!("main");
