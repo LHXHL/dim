@@ -2079,12 +2079,16 @@ impl Gateway {
         };
         session.stopping = true;
         let conversation = session.projection.branch.clone();
-        let (submission, input) = match &mut session.prompt {
+        let (submission, input, consumed) = match &mut session.prompt {
             Some(prompt) => {
                 prompt.cancelling = true;
-                (Some(prompt.submission.clone()), prompt.input.clone())
+                (
+                    Some(prompt.submission.clone()),
+                    prompt.input.clone(),
+                    prompt.turn.is_some(),
+                )
             }
-            None => (None, None),
+            None => (None, None, false),
         };
         let rpc = self.rpc.clone();
         self.spawn(async move {
@@ -2100,7 +2104,7 @@ impl Gateway {
                     if value["status"] == "deleted" {
                         return Ok(value);
                     }
-                    if !rpc.supports("session.turn.get.replacedBy") {
+                    if consumed || !rpc.supports("session.turn.get.replacedBy") {
                         break;
                     }
                     let read: TurnRead = rpc
@@ -2109,6 +2113,9 @@ impl Gateway {
                             json!({"sessionId":id,"branchId":conversation,"inputId":input}),
                         )
                         .await?;
+                    if read.turn.is_some_and(|turn| turn.ended) {
+                        return Ok(value);
+                    }
                     if !read.input_deleted {
                         break;
                     }
@@ -3743,7 +3750,7 @@ impl Gateway {
                     finish = prompt.accepted(notice.event.id.clone(), &mut session.projection);
                 }
                 EventContent::InputConsumed(data)
-                    if prompt.input.as_deref() == Some(&data.input_id) =>
+                    if prompt.turn.is_none() && prompt.input.as_deref() == Some(&data.input_id) =>
                 {
                     prompt.turn.clone_from(&session.projection.turn)
                 }
