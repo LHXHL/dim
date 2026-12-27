@@ -1,6 +1,7 @@
 use crate::outbox::{Outbox, Reply as Responder};
 use crate::{
     config::Config,
+    goal,
     projection::Projection,
     rpc::{self, Native, Rpc},
 };
@@ -121,6 +122,10 @@ pub(crate) enum Work {
         id: String,
         result: Result<Value, Error>,
     },
+    Goal {
+        id: String,
+        result: Result<dim_agent_types::GoalRead, Error>,
+    },
     RateLimits {
         reply: Option<Responder>,
         result: Result<crate::lody::Snapshot, Error>,
@@ -182,6 +187,7 @@ pub(crate) struct SegmentHistory {
 }
 
 pub(crate) struct Prepared {
+    goal: Option<dim_agent_types::GoalRead>,
     branch: String,
     grantable: bool,
     history: Vec<SegmentHistory>,
@@ -505,6 +511,7 @@ struct RateLimits {
     again: bool,
 }
 struct Session {
+    goal: goal::State,
     cwd: String,
     grantable: bool,
     projection: Projection,
@@ -955,6 +962,7 @@ impl Gateway {
         self.next_preparation += 1;
         let preparation = self.next_preparation;
         let rpc = self.rpc.clone();
+        let goals = self.goals();
         let expected_cwd = (!matches!(waiter.kind, Preparation::New)).then(|| cwd.clone());
         let mcp = self.mcp.clone();
         let previous = match self.sessions.remove(&id) {
@@ -983,7 +991,7 @@ impl Gateway {
                     expected_config.as_ref(),
                     route_admission,
                     None,
-                    false,
+                    goals,
                 )
                 .await?;
                 mcp.ensure(&id).await?;
@@ -1364,6 +1372,11 @@ impl Gateway {
                                 })
                                 .flatten()
                                 .map(crate::protocol::lody);
+                            let goal = session.goal.read.as_ref().map(crate::lody::goal_update);
+                            if let Some(update) = goal {
+                                let message = crate::projection::notification(&id, update);
+                                self.outbox.notify(&self.cx, "session/update", message)?;
+                            }
                             self.commands(&id)?;
                             return reply.respond(
                                 acp::ResumeSessionResponse::new()
@@ -2146,6 +2159,14 @@ impl Gateway {
             }
         }
         match work {
+            Work::Goal { id, result } => {
+                if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
+                    session.goal.reading = false;
+                    if let Ok(read) = result {
+                        self.goal_read(&id, Some(read))?;
+                    }
+                }
+            }
             Work::Providers {
                 reply,
                 mutating,
@@ -2319,8 +2340,15 @@ impl Gateway {
                             matches!(waiter.kind, Preparation::Load)
                                 && !waiter.reply.cancellation().is_cancelled()
                         });
-                        let provider_moved = loading.previous.as_mut().is_some_and(|previous| {
-                            replace_config(previous, prepared.config.clone())
+                        let provider_moved = loading.previous.as_ref().is_some_and(|previous| {
+                            provider_changed(
+                                previous
+                                    .config
+                                    .model
+                                    .as_ref()
+                                    .map(|m| m.provider_id.as_str()),
+                                &prepared.config,
+                            )
                         });
                         let branch = prepared.branch.clone();
                         let before = delivered(loading.previous.as_deref(), &prepared, replay);
@@ -2328,6 +2356,7 @@ impl Gateway {
                         let chain_through = prepared.cursor_through();
                         let chain = (branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
                         let mut session = Session {
+                            goal: goal::State::default(),
                             cwd: loading.cwd.clone(),
                             grantable: prepared.grantable,
                             projection: Projection::new(
@@ -2461,6 +2490,7 @@ impl Gateway {
                             self.rate_limits_refresh(&id);
                         }
                         self.commands(&id)?;
+                        self.goal_read(&id, prepared.goal)?;
                         if prepared.title_revision > 0 {
                             self.title(
                                 &id,
@@ -2989,6 +3019,7 @@ impl Gateway {
                         prompt_turn,
                     }) => {
                         let moved = session.projection.branch != prepared.branch;
+                        session.goal = goal::State::default();
                         session.grantable = prepared.grantable;
                         let previous_through = session.projection.through;
                         let before = delivered(Some(&**session), &prepared, false);
@@ -3165,6 +3196,7 @@ impl Gateway {
                                 prompt.reply.respond(cancelled_prompt(true))?;
                             }
                         }
+                        self.goal_read(&id, prepared.goal)?;
                         self.title(&id, title, title_revision, title_source).await?;
                         self.commands(&id)?;
                         if let Some(Slot::Ready(session)) = self.sessions.get(&id) {
@@ -3588,6 +3620,7 @@ impl Gateway {
         if sessions.is_empty() {
             self.recovering = false;
         }
+        let goals = self.goals();
         for (id, cwd, conversation, submission, accepted_input, turn_id) in sessions {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
@@ -3622,7 +3655,7 @@ impl Gateway {
                         }
                     }
                     let prepared =
-                        read_history(&rpc, &id, Some(cwd), None, None, Some(deadline), true).await?;
+                        read_history(&rpc, &id, Some(cwd), None, None, Some(deadline), goals).await?;
                     let input_id = input
                         .as_ref()
                         .map(|event| event.id.clone())
@@ -3716,6 +3749,11 @@ impl Gateway {
                 self.rate_limits_refresh(&notice.session_id);
             }
             return Ok(());
+        }
+        if goal::marked(&notice.event.content)
+            || matches!(notice.event.content, EventContent::InputDeleted(_))
+        {
+            session.goal.dirty = notice.event.sequence;
         }
         let mut finish = None;
         if let Some(prompt) = &mut session.prompt {
@@ -3818,6 +3856,7 @@ impl Gateway {
             )
             .await?;
         }
+        self.goal_read(&notice.session_id, None)?;
         if let Some((reply, result)) = completed {
             reply.respond_with_result(result)?;
         }
@@ -3918,6 +3957,44 @@ impl Gateway {
                     )),
                 ),
             )?;
+        }
+        Ok(())
+    }
+
+    fn goals(&self) -> bool {
+        self.declarations.lody && self.rpc.supports("session.goal")
+    }
+
+    fn goal_read(
+        &mut self,
+        id: &str,
+        read: Option<dim_agent_types::GoalRead>,
+    ) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        if let Some(read) = read
+            && read.branch_id == session.projection.branch
+            && session.goal.adopt(read)
+        {
+            let update = crate::lody::goal_update(session.goal.read.as_ref().unwrap());
+            self.outbox.notify(
+                &self.cx,
+                "session/update",
+                crate::projection::notification(id, update),
+            )?;
+        }
+        if session.goal.stale() && !session.goal.reading {
+            session.goal.reading = true;
+            let rpc = self.rpc.clone();
+            let branch = session.projection.branch.clone();
+            let id = id.to_owned();
+            self.spawn(async move {
+                Work::Goal {
+                    result: read_goal(&rpc, &id, &branch).await,
+                    id,
+                }
+            });
         }
         Ok(())
     }
@@ -4376,6 +4453,23 @@ async fn read_chain_page(
     }
 }
 
+async fn read_goal(rpc: &Rpc, id: &str, branch: &str) -> Result<dim_agent_types::GoalRead, Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Query<'a> {
+        session_id: &'a str,
+        branch_id: &'a str,
+    }
+    rpc.typed(
+        "session.goal.get",
+        encode_native(Query {
+            session_id: id,
+            branch_id: branch,
+        })?,
+    )
+    .await
+}
+
 async fn read_history(
     rpc: &Rpc,
     id: &str,
@@ -4383,7 +4477,7 @@ async fn read_history(
     expected_config: Option<&SessionConfigExpectation>,
     route_admission: Option<OwnedRwLockReadGuard<()>>,
     ancestor_deadline: Option<tokio::time::Instant>,
-    recover: bool,
+    goals: bool,
 ) -> Result<Prepared, Error> {
     if expected_cwd.is_some() && !rpc.supports("session.attach.expectedCwd") {
         return Err(
@@ -4553,7 +4647,11 @@ async fn read_history(
     }
     let mut segments = Vec::new();
     let mut before_cursor = chain.encode(current, child_low);
-    if conversation != ROOT_BRANCH_ID && !recover && before.is_none() && child_low.is_none() {
+    if conversation != ROOT_BRANCH_ID
+        && ancestor_deadline.is_none()
+        && before.is_none()
+        && child_low.is_none()
+    {
         let mut cursor = chain.encode(current, None);
         let mut rows = count_row_identities(&history);
         let mut pages = 0;
@@ -4701,7 +4799,13 @@ async fn read_history(
         .turn
         .filter(|turn| !turn.ended)
         .map(|turn| turn.turn_id);
+    let goal = if goals && config.methods.contains("session.goal.get") {
+        read_goal(rpc, id, &conversation).await.ok()
+    } else {
+        None
+    };
     Ok(Prepared {
+        goal,
         branch: conversation,
         grantable,
         history: segments,

@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod content;
 mod gateway;
+mod goal;
 mod interaction;
 mod lody;
 mod mcp;

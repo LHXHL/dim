@@ -470,3 +470,36 @@ impl Subagents {
         output
     }
 }
+
+pub(crate) fn goal(read: &dim_agent_types::GoalRead) -> Value {
+    use dim_agent_types::GoalViewStatus::*;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Snapshot<'a> {
+        objective: &'a str,
+        status: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_reason: Option<&'a str>,
+    }
+    let snapshot = read.goal.as_ref().map(|view| {
+        let (status, last_reason) = match &view.status {
+            Active => ("active", Option::None),
+            Completed => ("complete", Option::None),
+            Blocked => ("blocked", Option::None),
+            Paused(reason) => ("paused", Some(reason.as_str())),
+            None => ("paused", Option::None),
+        };
+        Snapshot {
+            objective: &view.objective,
+            status,
+            last_reason,
+        }
+    });
+    json!({(crate::protocol::GOAL):snapshot})
+}
+
+pub(crate) fn goal_update(read: &dim_agent_types::GoalRead) -> acp::SessionUpdate {
+    acp::SessionUpdate::SessionInfoUpdate(
+        acp::SessionInfoUpdate::new().meta(crate::protocol::lody(goal(read))),
+    )
+}
