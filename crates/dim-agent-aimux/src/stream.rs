@@ -954,9 +954,30 @@ fn generic_rejection(data: &Value) -> Option<&Value> {
         .all(|code| match code {
             Value::Null => true,
             Value::String(text) => generic_code(text),
-            _ => code.as_u64() == Some(400),
+            _ => matches!(code.as_u64(), Some(400 | 1210)),
         })
         .then_some(error)
+}
+
+fn rejection_message(error: &Value) -> Option<&str> {
+    error
+        .get("message")
+        .or_else(|| error.pointer("/validationException/message"))
+        .or_else(|| error.pointer("/ValidationException/message"))
+        .and_then(Value::as_str)
+}
+
+fn carries_provider_code(error: &Value, code: &str) -> bool {
+    if matches!(code, "validationException" | "ValidationException") && error.get(code).is_some() {
+        return true;
+    }
+    ["type", "code", "status"]
+        .into_iter()
+        .any(|key| match error.get(key) {
+            Some(Value::String(text)) => text == code,
+            Some(Value::Number(number)) => number.to_string() == code,
+            _ => false,
+        })
 }
 
 fn reports_overflow(detail: &aimux_provider::ApiCallError) -> bool {
@@ -989,22 +1010,25 @@ fn reports_overflow(detail: &aimux_provider::ApiCallError) -> bool {
     let Some(error) = data.and_then(generic_rejection) else {
         return false;
     };
-    let matches = |error: &Value| {
-        error
-            .get("message")
-            .or_else(|| error.pointer("/validationException/message"))
-            .or_else(|| error.pointer("/ValidationException/message"))
-            .and_then(Value::as_str)
-            .is_some_and(overflow_message)
-    };
+    let message = rejection_message(error);
+    if detail.origin == ApiCallErrorOrigin::StreamEvent
+        && (message != Some(detail.message.as_str())
+            || detail
+                .provider_code
+                .as_deref()
+                .is_some_and(|code| !code.trim().is_empty() && !carries_provider_code(error, code)))
+    {
+        return false;
+    }
+    let direct = message.is_some_and(overflow_message);
     if let Some(raw) = error.pointer("/metadata/raw").and_then(Value::as_str) {
         return serde_json::from_str::<Value>(raw)
             .ok()
             .as_ref()
             .and_then(generic_rejection)
-            .is_some_and(|inner| matches(inner) || matches(error));
+            .is_some_and(|inner| direct || rejection_message(inner).is_some_and(overflow_message));
     }
-    matches(error)
+    direct
 }
 
 fn overflow_message(message: &str) -> bool {

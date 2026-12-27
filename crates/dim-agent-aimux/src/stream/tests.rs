@@ -1726,6 +1726,18 @@ fn call_failure(
         serde_json::json!({}),
     )
     .with_origin(origin);
+    if origin == ApiCallErrorOrigin::StreamEvent
+        && let Some(message) = [
+            "/error/message",
+            "/response/error/message",
+            "/validationException/message",
+            "/message",
+        ]
+        .into_iter()
+        .find_map(|path| data.pointer(path)?.as_str())
+    {
+        detail.message = message.to_owned();
+    }
     detail.status_code = status;
     detail.data = Some(data);
     detail.provider_code = provider_code.map(str::to_owned);
@@ -1755,11 +1767,18 @@ fn provider_messages_identify_context_overflows_without_specific_codes() {
         json!({"error":{"type":"invalid_request_error","message":"Invalid request: Your request exceeded model token limit: 262144 (requested: 409396)"}}),
         json!({"error":{"code":"invalid_parameter_error","type":"invalid_request_error","param":null,
             "message":"<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 202745]"}}),
-        json!({"error":{"code":"1210","message":"API 调用参数有误，请检查文档。Requested token count exceeds the model's maximum context length of 25480 tokens. You requested a total of 25515 tokens: 22515 tokens from the input messages and 3000 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit."}}),
         json!({"message":"Input is too long for requested model."}),
     ] {
         let (_, facts) = classified(call_failure(Http, Some(400), body.clone(), None));
         assert_eq!(facts.kind, ContextTooLong, "{body}");
+    }
+    for code in [json!("1210"), json!(1210)] {
+        let body = json!({"error":{"code":code,"message":"API 调用参数有误，请检查文档。Requested token count exceeds the model's maximum context length of 25480 tokens. You requested a total of 25515 tokens: 22515 tokens from the input messages and 3000 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit."}});
+        for (origin, provider_code) in [(Http, None), (Event, Some("1210"))] {
+            let (_, facts) =
+                classified(call_failure(origin, Some(400), body.clone(), provider_code));
+            assert_eq!(facts.kind, ContextTooLong, "{origin:?}: {body}");
+        }
     }
     let bedrock = json!({"validationException":{
         "message":"The model returned the following errors: Input is too long for requested model."
@@ -1877,6 +1896,7 @@ fn quoted_messages_and_unrelated_limits_remain_invalid_requests() {
     let raw = json!({"error":{"type":"invalid_request_error","message":message}});
     for body in [
         json!({"error":{"code":"1210","message":"API 调用参数有误，请检查文档。"}}),
+        json!({"error":{"code":1210,"message":"API 调用参数有误，请检查文档。"}}),
         json!({"error":{"code":"string_above_max_length","message":"Invalid 'metadata': string too long. Expected a string with maximum length 64."}}),
         json!({"error":{"message":"too many tokens"}}),
         json!({"error":{"message":"token limit exceeded"}}),

@@ -593,6 +593,7 @@ async fn provider_messages_recover_once() {
                 "message":"<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 983616]"}}),
         ),
     ] {
+        assert_recovery(format, stream(std::slice::from_ref(&body))).await;
         assert_recovery(
             format,
             (StatusCode::BAD_REQUEST, Json(body)).into_response(),
@@ -637,21 +638,46 @@ async fn assert_invalid_request(format: &str, response: Response) {
     assert_eq!(last_turn_end(&events)["data"]["status"], "failed");
 }
 
-#[tokio::test]
-async fn anthropic_stream_errors_take_precedence_over_attached_data() {
-    for error in [
+fn anthropic_message_start() -> Value {
+    json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"fixture","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}})
+}
+
+fn anthropic_errors_with_conflicting_data() -> [Value; 4] {
+    [
         json!({"type":"invalid_request_error","message":"quota exceeded","code":"insufficient_quota"}),
         json!({"type":"invalid_request_error","message":"quota exceeded"}),
         json!({"type":"invalid_request_error","message":"prompt is too long","code":"insufficient_quota"}),
         json!({"type":"invalid_request_error","message":"prompt is too long","statusCode":500}),
-    ] {
-        let mut frame = json!({"type":"error","error":error});
-        frame["error"]["data"] = json!({"message":"prompt is too long"});
+    ].map(|mut error| {
+        error["data"] = json!({"message":"prompt is too long"});
+        json!({"type":"error","error":error})
+    })
+}
+
+#[tokio::test]
+async fn anthropic_first_event_requires_the_original_message_and_type() {
+    for frame in anthropic_errors_with_conflicting_data() {
         assert_invalid_request(MESSAGES, stream(&[frame])).await;
     }
     let frame = json!({"type":"error","error":{"type":"invalid_request_error",
+        "message":"quota exceeded","data":{"type":"invalid_request_error","message":"prompt is too long"}}});
+    assert_invalid_request(MESSAGES, stream(&[frame])).await;
+
+    let mut frame = json!({"type":"error","error":{"type":"invalid_request_error",
+        "message":"prompt is too long"}});
+    assert_recovery(MESSAGES, stream(std::slice::from_ref(&frame))).await;
+    frame["error"]["data"] = json!({"message":"other"});
+    assert_invalid_request(MESSAGES, stream(&[frame])).await;
+}
+
+#[tokio::test]
+async fn anthropic_stream_errors_take_precedence_over_attached_data() {
+    for frame in anthropic_errors_with_conflicting_data() {
+        assert_invalid_request(MESSAGES, stream(&[anthropic_message_start(), frame])).await;
+    }
+    let frame = json!({"type":"error","error":{"type":"invalid_request_error",
         "message":"prompt is too long","data":{"message":"other"}}});
-    assert_recovery(MESSAGES, stream(&[frame])).await;
+    assert_recovery(MESSAGES, stream(&[anthropic_message_start(), frame])).await;
 }
 
 #[tokio::test]
@@ -748,7 +774,7 @@ async fn usage_alone_prevents_replaying_a_full_window() {
 #[tokio::test]
 async fn anthropic_keeps_the_reply_when_the_window_fills() {
     assert_window_stop(MESSAGES, &[
-        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"fixture","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}),
+        anthropic_message_start(),
         json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}),
         json!({"type":"content_block_stop","index":0}),
