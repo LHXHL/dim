@@ -73,6 +73,9 @@ fn terminal(id: &str, seq: u64, name: &str) -> Value {
     json!({"id":format!("event-{seq}"),"sequence":seq,"create_at":1,"type":"input","name":name,"data":{"input_id":id}})
 }
 async fn open(restored: bool) -> (Harness, Controls) {
+    open_session(restored, "session").await
+}
+async fn open_session(restored: bool, id: &str) -> (Harness, Controls) {
     let (mut h, mut c) = start_with(Daemon::Script, true, 64 * 1024, String::new()).await;
     let init = h
         .initialize(
@@ -82,20 +85,15 @@ async fn open(restored: bool) -> (Harness, Controls) {
         .await;
     assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
     if restored {
-        h.request(
-            2,
-            "_test/attach",
-            json!({"sessionId":"session","cwd":"/tmp"}),
-        )
-        .await;
+        h.request(2, "_test/attach", json!({"sessionId":id,"cwd":"/tmp"}))
+            .await;
     } else {
         h.request(2, "session/new", json!({"cwd":"/tmp"})).await;
-        c.answer("session.create", json!({"sessionId":"session"}))
-            .await;
+        c.answer("session.create", json!({"sessionId":id})).await;
     }
     c.attach("main").await;
     let opened = h.reply(2).await;
-    assert_eq!(opened["result"]["sessionId"], "session", "{opened}");
+    assert_eq!(opened["result"]["sessionId"], id, "{opened}");
     (h, c)
 }
 impl Harness {
@@ -2297,6 +2295,100 @@ async fn closing_filters_new_work_until_the_native_result() {
             assert_eq!(frame["id"], 4, "{frame}");
             assert_eq!(frame["result"], json!({}));
         }
+        h.finish().await;
+    }
+}
+
+async fn pause_after_lookup(
+    h: &mut Harness,
+    c: &mut Controls,
+    id: &str,
+) -> (Value, oneshot::Sender<()>) {
+    let (paused, release) = dim_acp::lookup_gate::install(id.to_owned());
+    h.request(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"idempotencyKey":"new","prompt":[{"type":"text","text":"hello"}]}),
+    )
+    .await;
+    let lookup = c.call("session.input_lookup").await;
+    c.ok(&lookup, json!({"status":"unknown"}));
+    timeout_at(c.deadline, paused).await.unwrap().unwrap();
+    (lookup, release)
+}
+
+async fn recheck(
+    h: &mut Harness,
+    c: &mut Controls,
+    lookup: Value,
+    release: oneshot::Sender<()>,
+) -> Value {
+    h.barrier(c, 5).await;
+    release.send(()).unwrap();
+    let check = tokio::select! {
+        call = c.call("session.input_lookup") => call,
+        reply = h.answer(3) => panic!("answered before checking the key again: {reply}"),
+    };
+    assert_eq!(check["params"], lookup["params"]);
+    check
+}
+
+#[tokio::test]
+async fn cancellation_rechecks_a_missing_key_unless_the_session_is_already_closed() {
+    for action in ["session/close", "session/cancel", "external"] {
+        let id = "preparing";
+        let (mut h, mut c) = open_session(false, id).await;
+        let (lookup, release) = pause_after_lookup(&mut h, &mut c, id).await;
+        let params = json!({"sessionId":id});
+        let closed = json!({"jsonrpc":"2.0","method":"session.closed","params":params});
+        if action == "external" {
+            c.frames.send(closed).unwrap();
+            let reply = h.answer(3).await;
+            assert_eq!(reply["error"]["code"], -32001);
+            assert_eq!(reply["error"]["data"]["code"], "daemon_unavailable");
+            release.send(()).unwrap();
+        } else {
+            if action == "session/close" {
+                h.request(4, action, params).await;
+            } else {
+                send(
+                    &mut h.writer,
+                    json!({"jsonrpc":"2.0","method":action,"params":params}),
+                )
+                .await;
+            }
+            let check = recheck(&mut h, &mut c, lookup, release).await;
+            c.ok(&check, json!({"status":"unknown"}));
+            assert_eq!(h.answer(3).await["error"]["code"], -32800);
+            if action == "session/close" {
+                c.answer("session.close", json!({})).await;
+                c.frames.send(closed).unwrap();
+                assert_eq!(h.answer(4).await["result"], json!({}));
+            }
+        }
+        h.barrier(&mut c, 6).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn cancellation_rechecks_a_key_claimed_by_another_client() {
+    for state in ["queued", "released"] {
+        let id = "shared";
+        let (mut h, mut c) = open_session(false, id).await;
+        let (lookup, release) = pause_after_lookup(&mut h, &mut c, id).await;
+        h.cancel_request(3).await;
+        let check = recheck(&mut h, &mut c, lookup, release).await;
+        c.ok(&check, accepted("main", input(&check, "other", 9), state));
+        if state == "queued" {
+            let withdraw = c.call("session.input.withdraw").await;
+            assert_eq!(withdraw["params"]["inputId"], "other");
+            c.ok(&withdraw, json!({"status":"deleted"}));
+            assert_eq!(h.answer(3).await["error"]["code"], -32800);
+        } else {
+            assert_eq!(h.answer(3).await["result"]["messageId"], "other");
+        }
+        h.barrier(&mut c, 6).await;
         h.finish().await;
     }
 }

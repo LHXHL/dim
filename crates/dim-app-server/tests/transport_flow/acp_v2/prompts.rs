@@ -694,7 +694,7 @@ async fn external_close_preserves_the_pending_delete() {
     f.peer.ok("session/list", json!({})).await;
     let rows = f.store.rows(&f.id);
     assert!(rows.iter().all(|(_, count)| *count == 0), "{rows:?}");
-    assert!(prompt["error"].is_object());
+    assert_eq!(prompt["error"]["data"]["code"], "daemon_unavailable");
     f.finish().await;
 }
 
@@ -785,4 +785,63 @@ async fn close_during_manual_compaction_reports_a_single_cancelled_end() {
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
+}
+
+async fn pause_shared_prompt(f: &mut Fixture) -> (Peer, u64, oneshot::Sender<()>) {
+    let mut other = Peer::connect(f.server()).await;
+    other.initialize().await;
+    other
+        .ok("_test/attach", json!({"sessionId":f.id,"cwd":f.store.0}))
+        .await;
+    let (paused, release) = dim_acp::lookup_gate::install(f.id.clone());
+    let pending = f.send("shared").await;
+    settled("empty lookup", paused).await.unwrap();
+    (other, pending, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_after_another_client_released_the_key_returns_its_id() {
+    let mut f = Fixture::start().await;
+    f.model.1.store(false, Ordering::SeqCst);
+    let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
+    let inserted = other.ok("session/prompt", prompt(&f.id, "shared")).await;
+    other.ended(1).await;
+    f.peer.ended(1).await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    release.send(()).unwrap();
+    let reply = f.peer.reply(pending).await;
+    let retry = f.send("shared").await;
+    let id = f.peer.accepted(retry).await;
+    assert_eq!(f.inputs("main", 1).await, [id.clone()]);
+    assert_eq!(id, inserted["messageId"]);
+    other.finish().await;
+    f.finish().await;
+    assert_eq!(reply["result"]["messageId"], id, "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_after_another_client_queued_the_key_withdraws_it_for_both() {
+    let mut f = Fixture::start().await;
+    let first = f.hold().await;
+    let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
+    let second = other.send("session/prompt", prompt(&f.id, "shared")).await;
+    f.inputs("main", 2).await;
+    f.peer
+        .notify("$/cancel_request", json!({"requestId":pending}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    release.send(()).unwrap();
+    assert_eq!(f.peer.reply(pending).await["error"]["code"], -32800);
+    first.send(Ok(())).unwrap();
+    let reply = other.reply(second).await;
+    assert_eq!(reply["error"]["code"], -32800, "{reply}");
+    f.session().idle("main").await.unwrap();
+    f.peer.ended(1).await;
+    other.ended(1).await;
+    assert!(f.calls.try_recv().is_err());
+    other.finish().await;
+    f.finish().await;
 }
