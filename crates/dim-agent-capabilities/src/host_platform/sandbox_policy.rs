@@ -166,10 +166,19 @@ pub(super) async fn resolve_sandbox_grants(
     grants: &[SandboxGrant],
     allow_missing: bool,
 ) -> ResolvedGrants {
+    let session_temp_roots = super::temp_scope::session_temp_root_paths();
+    let is_session_temp = |candidate: &Path| {
+        session_temp_roots
+            .iter()
+            .any(|root| path_starts_with(candidate, root))
+    };
     let mut resolved = ResolvedGrants::default();
     for grant in grants {
         let path = PathBuf::from(&grant.path);
         if !path.is_absolute() {
+            continue;
+        }
+        if is_session_temp(&path) {
             continue;
         }
         if grant.mode == GrantMode::Write
@@ -180,6 +189,9 @@ pub(super) async fn resolve_sandbox_grants(
         let Ok(canonical) = crate::workspace_tools::files::canonical_prefix(path.clone()) else {
             continue;
         };
+        if is_session_temp(&canonical) {
+            continue;
+        }
         if grant.mode == GrantMode::Write
             && super::is_platform_protected_product_home_grant_write(platform, &canonical)
         {
@@ -337,6 +349,17 @@ pub(super) async fn compact_sensitive_denylist(
     let homes = collect_candidate_homes(platform, env);
     let mut candidate_dirs: Vec<PathBuf> = product_homes.to_vec();
     let mut candidate_files = Vec::new();
+    let session_temp_roots = super::temp_scope::session_temp_root_paths();
+    for root in &session_temp_roots {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if root.starts_with(Path::new("/tmp")) {
+            continue;
+        }
+        candidate_dirs.push(root.clone());
+        if let Some(lock_path) = super::temp_scope::root_lock_path(root) {
+            candidate_files.push(lock_path);
+        }
+    }
 
     let xdg_config = super::env_var(env, "XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
@@ -402,6 +425,11 @@ pub(super) async fn compact_sensitive_denylist(
     };
     let is_product_home =
         |candidate: &Path| product_homes.iter().any(|home| path_eq(home, candidate));
+    let is_session_temp_root = |candidate: &Path| {
+        session_temp_roots
+            .iter()
+            .any(|root| path_eq(root, candidate))
+    };
 
     let mut dirs: Vec<PathBuf> = Vec::new();
     for path in candidate_dirs {
@@ -414,7 +442,10 @@ pub(super) async fn compact_sensitive_denylist(
             .or_else(|| crate::workspace_tools::files::canonical_prefix(path.clone()).ok())
             .map(|resolved| normalize_policy_path(&resolved));
         for target in std::iter::once(normalize_policy_path(&path)).chain(canonical) {
-            if !is_product_home(&target) && is_workspace_exact(&target) {
+            if !is_product_home(&target)
+                && !is_session_temp_root(&target)
+                && is_workspace_exact(&target)
+            {
                 continue;
             }
             if !dirs.iter().any(|existing| path_eq(existing, &target)) {

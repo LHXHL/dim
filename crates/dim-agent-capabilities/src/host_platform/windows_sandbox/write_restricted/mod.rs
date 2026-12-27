@@ -80,7 +80,10 @@ fn prepare_launch(plan: &WindowsSandboxPlan) -> io::Result<PreparedWriteRestrict
         capability_sids.push(sid);
     }
 
-    let temp_sid_str = cap::random_capability_sid();
+    let temp_sid_str = plan
+        .temp_capability_sid
+        .clone()
+        .unwrap_or_else(cap::random_capability_sid);
     let temp_sid = token::LocalSid::from_string(&temp_sid_str)?;
     acl::ensure_allow_write_ace(&plan.temp_dir, temp_sid.as_ptr(), true)?;
     capability_sids.push(temp_sid);

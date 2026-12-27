@@ -125,6 +125,7 @@ async fn spawn_child_home(
                 stderr: dim_agent_capabilities::host_platform::StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             dim_agent_capabilities::host::cancelled_on(&cancel),
         )

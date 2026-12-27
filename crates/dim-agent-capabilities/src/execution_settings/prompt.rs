@@ -97,18 +97,18 @@ fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset,
                 "off by user setting; retrying does not help"
             },
             if os == Os::Linux {
-                "/tmp and $TMPDIR are private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+                "/tmp is private to each command or persistent shell and deleted when it ends; $TMPDIR is private to this session, shared across commands and persistent shells, and deleted when the session ends."
             } else if os == Os::Windows {
-                "%TEMP% is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+                "%TEMP% is private to this session, shared across commands and persistent shells, and deleted when the session ends."
             } else {
-                "/tmp is shared with the host; $TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+                "/tmp is shared with the host; $TMPDIR is private to this session, shared across commands and persistent shells, and deleted when the session ends."
             },
         ),
         LaunchBoundary::WriteOnlyWorkspace => (
             "the workspace, its active worktrees, %TEMP% and granted write paths",
             "everything the host user can read; this legacy Windows write-only sandbox does not mask credential stores or restrict reads",
             "on; kernel network-off isolation requires Windows 11 container isolation and is unsupported on this legacy Windows sandbox",
-            "%TEMP% is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace.",
+            "%TEMP% is private to this session for writes, shared across commands and persistent shells, and deleted when the session ends.",
         ),
         LaunchBoundary::StrictWorkspace => (
             if os == Os::Windows {
@@ -123,9 +123,9 @@ fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset,
                 "off by user setting; retrying does not help"
             },
             if os == Os::Windows {
-                "%TEMP% is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+                "%TEMP% is private to this session, shared across commands and persistent shells, and deleted when the session ends."
             } else {
-                "$TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+                "$TMPDIR is private to this session, shared across commands and persistent shells, and deleted when the session ends."
             },
         ),
     };
@@ -716,7 +716,9 @@ mod tests {
             "{linux_ws}"
         );
         assert!(
-            linux_ws.contains("/tmp and $TMPDIR are private to each command or persistent shell"),
+            linux_ws.contains(
+                "/tmp is private to each command or persistent shell and deleted when it ends; $TMPDIR is private to this session, shared across commands and persistent shells, and deleted when the session ends."
+            ),
             "{linux_ws}"
         );
 
@@ -734,13 +736,26 @@ mod tests {
         );
         assert!(
             macos_ws.contains(
-                "/tmp is shared with the host; $TMPDIR is private to each command or persistent shell"
+                "/tmp is shared with the host; $TMPDIR is private to this session, shared across commands and persistent shells, and deleted when the session ends."
             ),
             "{macos_ws}"
         );
         assert!(
-            !macos_ws.contains("/tmp and $TMPDIR are private"),
+            !macos_ws.contains("/tmp is private to each command"),
             "{macos_ws}"
+        );
+
+        let windows_ws = body(
+            &switches(false),
+            LaunchBoundary::Workspace,
+            PermissionPreset::WorkspaceWrite,
+            Os::Windows,
+        );
+        assert!(
+            windows_ws.contains(
+                "%TEMP% is private to this session, shared across commands and persistent shells, and deleted when the session ends."
+            ),
+            "{windows_ws}"
         );
 
         let strict_linux = body(
@@ -750,6 +765,39 @@ mod tests {
             Os::Linux,
         );
         assert!(!strict_linux.contains("/tmp"), "{strict_linux}");
+        assert!(
+            strict_linux.contains(
+                "$TMPDIR is private to this session, shared across commands and persistent shells, and deleted when the session ends."
+            ),
+            "{strict_linux}"
+        );
+
+        let strict_macos = body(
+            &switches(false),
+            LaunchBoundary::StrictWorkspace,
+            PermissionPreset::WorkspaceWrite,
+            Os::Macos,
+        );
+        assert!(!strict_macos.contains("/tmp"), "{strict_macos}");
+        assert!(
+            strict_macos.contains(
+                "$TMPDIR is private to this session, shared across commands and persistent shells, and deleted when the session ends."
+            ),
+            "{strict_macos}"
+        );
+
+        let strict_windows = body(
+            &switches(false),
+            LaunchBoundary::StrictWorkspace,
+            PermissionPreset::WorkspaceWrite,
+            Os::Windows,
+        );
+        assert!(
+            strict_windows.contains(
+                "%TEMP% is private to this session, shared across commands and persistent shells, and deleted when the session ends."
+            ),
+            "{strict_windows}"
+        );
 
         let windows_write_only = body(
             &switches(false),
@@ -760,6 +808,12 @@ mod tests {
         assert!(
             windows_write_only.contains(
                 "Writable: the workspace, its active worktrees, %TEMP% and granted write paths."
+            ),
+            "{windows_write_only}"
+        );
+        assert!(
+            windows_write_only.contains(
+                "%TEMP% is private to this session for writes, shared across commands and persistent shells, and deleted when the session ends."
             ),
             "{windows_write_only}"
         );

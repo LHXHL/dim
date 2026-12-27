@@ -174,6 +174,14 @@ fn install_with_prompt_capability_and_branch(
                     Ok(Box::new(ApprovalPlugin::new(names)?))
                 }),
         )
+        .require_feature(Feature::new("HostPlatformSession").session(
+            "HostPlatformSession",
+            |names| {
+                Ok(Box::new(crate::host_platform::SessionTempScopePlugin::new(
+                    names,
+                )?))
+            },
+        ))
         .require_feature(
             Feature::new("ToolExecution")
                 .session("ToolMethods", |names| {

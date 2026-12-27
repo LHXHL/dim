@@ -29,6 +29,7 @@ export const flows = [
     'host_platform_windows_flow::write_restricted_revokes_via_host_platform_and_prunes_deleted_root',
     'host_platform_windows_flow::write_restricted_refuses_network_off_and_reports_truthful_prompt_boundary',
     'host_platform_windows_flow::write_restricted_cancellation_terminates_descendant_tree_via_job_object',
+    'host_platform_windows_flow::write_restricted_shares_session_temp_across_commands_and_isolates_sessions',
     'workspace_files::atomic_mutations_preserve_native_security',
     'workspace_files::bounded_windows_path_spellings_resolve_in_every_file_tool',
     'workspace_files::bounded_windows_refuses_outside_and_escaping_junctions_uniformly',

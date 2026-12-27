@@ -393,6 +393,7 @@ impl ShellInput {
             stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
+            temp_scope: None,
         };
         let (send, reply) = oneshot::channel();
         let (stop, ended) = (CancellationToken::new(), CancellationToken::new());

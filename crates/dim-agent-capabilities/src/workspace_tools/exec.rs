@@ -2036,6 +2036,7 @@ pub(super) async fn execute(
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: Some(tools.session_id.clone()),
             },
             never_cancelled(),
         )
@@ -2651,6 +2652,7 @@ async fn execute_remote(
             stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
+            temp_scope: None,
         })
         .await
     {

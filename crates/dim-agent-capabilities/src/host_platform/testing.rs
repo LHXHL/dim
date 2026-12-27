@@ -112,7 +112,7 @@ pub async fn spawn_isolated_pty(
     size: PtySize,
 ) -> Result<PtyProcessTree, ProcessSpecError> {
     let prepared = platform
-        .prepare_isolated_process(spec, workspaces, output_dir, grants)
+        .prepare_isolated_process(spec, workspaces, output_dir, grants, None)
         .await?;
     platform
         .spawn_prepared_pty(prepared, size)

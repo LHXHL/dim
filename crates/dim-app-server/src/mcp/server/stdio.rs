@@ -690,6 +690,7 @@ impl Config {
                 .map(|(key, value)| (key.clone(), Some(value.clone())))
                 .collect(),
             remove_env_prefixes: Vec::new(),
+            temp_scope: None,
         };
         let spawn_cancel = cancel.child_token();
         let spawn_result = tokio::select! {
