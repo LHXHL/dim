@@ -928,10 +928,10 @@ impl Connection {
                                                 "session.submit",
                                                 "session.submit.webSearch",
                                                 "session.submit.requireDefault",
+                                                "session.input.acrossBranches",
                                                 "session.stop",
                                                 "session.keys",
                                                 "session.input_lookup",
-                                                "session.input_lookup.ended",
                                                 "session.create",
                                                 "session.delete",
                                                 "session.archive",
@@ -1841,6 +1841,9 @@ impl Connection {
                     ));
                 }
                 (Some(&p.session_id), Some(&p.branch_id))
+            }
+            Call::InputLookup(p) if p.across_branches && p.branch_id.is_none() => {
+                (Some(&p.session_id), None)
             }
             Call::InputLookup(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::History(p) | Call::HistoryDisplay(p, ..) => {

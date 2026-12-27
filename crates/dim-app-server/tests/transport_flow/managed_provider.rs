@@ -3353,3 +3353,62 @@ async fn a_bound_submission_joined_before_a_default_move_is_refused() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn across_branches_recovers_a_receipt_when_the_selected_model_is_gone() {
+    let directory = private_temp_dir("dm-model-");
+    let home = directory.path().canonicalize().unwrap();
+    let (fixture, row) = fixture_row(true);
+    let (server, agent) = launch_with_agent(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            managed_provider: Some(row),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let provider = json!({"providerId":"managed-fixture"});
+    assert_ok(&client.rpc("provider.refresh", provider.clone()).await);
+    let created = client.rpc("session.create", json!({
+        "cwd":home,"tools":["branch"],"model":{"provider":"managed-fixture","modelId":"fixture-model"}
+    })).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
+    let mut request = json!({
+        "sessionId":id,"branchId":"main","submissionId":uuid::Uuid::new_v4().to_string(),
+        "mode":"queue","text":"original","requireDefault":true,"acrossBranches":true
+    });
+    let original = client.rpc("session.submit", request.clone()).await;
+    assert_ok(&original);
+    session.idle("main").await.unwrap();
+    let child = managed_child(&mut client, id, "next").await;
+    managed_default(&mut client, id, &child).await;
+    session.idle(&child).await.unwrap();
+    let mut bound = bound_client(&server).await;
+    *fixture.limited.lock().unwrap() = Limited::Delisted;
+    let removed = client.rpc("provider.refresh", provider).await;
+    assert_ok(&removed);
+    assert_eq!(removed["result"]["models"], json!([]));
+    request["branchId"] = json!(child);
+    request["authorization"] = json!({"providerId":"managed-fixture","claims":{}});
+    let recovered = bound.rpc("session.submit", request.clone()).await;
+    assert_ok(&recovered);
+    assert_eq!(
+        recovered["result"]["event"]["id"],
+        original["result"]["event"]["id"]
+    );
+    assert_eq!(recovered["result"]["branchId"], "main");
+    assert_eq!(recovered["result"]["inserted"], false);
+    request["submissionId"] = json!(uuid::Uuid::new_v4().to_string());
+    let refused = bound.rpc("session.submit", request).await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "execution_authorization_unavailable",
+        "{refused}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
