@@ -460,7 +460,6 @@ impl InputQueue {
         user: &mut Option<UserInput>,
         references: &mut Vec<InputReference>,
         resolve_references: bool,
-        skip_skills_check: bool,
     ) -> Result<Vec<SubmitWarning>> {
         let check = SubmitCheckRequest {
             entry,
@@ -474,7 +473,14 @@ impl InputQueue {
             .check_with_references(
                 check,
                 resolve_references,
-                skip_skills_check,
+                || {
+                    resolve_references
+                        || self.ctx.get_at(&self.skills_config).is_none()
+                        || crate::skills::expands_promoted_skills(
+                            self.ctx.get_at(&self.prompt).as_deref(),
+                            self.ctx.get_at(&self.registry).as_deref(),
+                        )
+                },
                 cancelled_on(&self.lifecycle),
             )
             .await
@@ -552,7 +558,6 @@ impl InputQueue {
                 &mut updated_user,
                 &mut updated_references,
                 true,
-                false,
             )
             .await?;
 
@@ -692,16 +697,11 @@ impl InputQueue {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-            let mut skip_skills_check = false;
             if origin == SteerOrigin::Promoted
                 && self.ctx.get_at(&self.skills_config).is_some()
                 && let Some(user) = steer.user.as_ref()
             {
                 crate::skills::reject_promoted_skills(&self.ctx, &self.skills_branch, user)?;
-                skip_skills_check = !crate::skills::expands_promoted_skills(
-                    self.ctx.get_at(&self.prompt).as_deref(),
-                    self.ctx.get_at(&self.registry).as_deref(),
-                );
             }
             warnings = self
                 .run_submit_checks(
@@ -710,7 +710,6 @@ impl InputQueue {
                     &mut steer.user,
                     &mut steer.references,
                     origin == SteerOrigin::Client,
-                    skip_skills_check,
                 )
                 .await?;
         }
@@ -1114,7 +1113,7 @@ impl SubmitChecks {
         &self,
         request: SubmitCheckRequest,
         resolve_references: bool,
-        skip_skills_check: bool,
+        keep_skills: impl Fn() -> bool,
         cancelled: CancelledFn,
     ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
         if self.closed.is_cancelled() {
@@ -1137,9 +1136,6 @@ impl SubmitChecks {
             let mut blocks = Vec::new();
             let mut warnings = Vec::new();
             for registration in self.checks.all() {
-                if skip_skills_check && registration.name == crate::skills::SUBMIT_CHECK {
-                    continue;
-                }
                 if self.closed.is_cancelled() {
                     return Err(SubmitCheckError::Closed {
                         message: "submit checks are closed".into(),
@@ -1160,6 +1156,9 @@ impl SubmitChecks {
                         blocks: added,
                         warnings: raised,
                     }) => {
+                        if registration.name == crate::skills::SUBMIT_CHECK && !keep_skills() {
+                            continue;
+                        }
                         for block in added {
                             if !markup::runtime_context(1, &block)
                                 || markup::runtime_element(1, &block) == Some("dim-thread")
@@ -1347,7 +1346,7 @@ impl SubmitChecks {
         request: SubmitCheckRequest,
         cancelled: CancelledFn,
     ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
-        self.check_with_references(request, true, false, cancelled)
+        self.check_with_references(request, true, || true, cancelled)
             .await
     }
 }
