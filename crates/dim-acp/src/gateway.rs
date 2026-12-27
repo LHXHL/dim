@@ -78,6 +78,7 @@ pub(crate) enum Work {
         reply: Responder,
         result: Result<Value, Error>,
     },
+    CloseDeadline(String, tokio::time::Instant),
     Closed {
         id: String,
         result: Result<Value, Error>,
@@ -649,6 +650,7 @@ enum CloseStage {
     Acknowledged,
 }
 struct Closing {
+    deadline: tokio::time::Instant,
     method: &'static str,
     replies: Vec<Responder>,
     stage: CloseStage,
@@ -2090,9 +2092,17 @@ impl Gateway {
                         pending.interrupt();
                     }
                     if self.sessions.contains_key(&id) || self.resumes.contains_key(&id) {
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                        let session = id.clone();
+                        self.spawn(async move {
+                            tokio::time::sleep_until(deadline).await;
+                            Work::CloseDeadline(session, deadline)
+                        });
                         self.closing.insert(
                             id.clone(),
                             Closing {
+                                deadline,
                                 method,
                                 replies: vec![reply],
                                 stage: CloseStage::Waiting,
@@ -3372,6 +3382,19 @@ impl Gateway {
                     self.goal_read(&id, None)?;
                 }
                 self.remove(&id);
+            }
+            Work::CloseDeadline(id, deadline) => {
+                if self
+                    .closing
+                    .get(&id)
+                    .is_some_and(|c| c.stage == CloseStage::Waiting && c.deadline == deadline)
+                {
+                    if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+                        s.v2.close_timeout(&id)?;
+                    }
+                    self.finish_close(&id, Err(Error::new(-32001, "Session close timed out")))?;
+                    self.drive_v2(id)?;
+                }
             }
             Work::Closed { id, result } => {
                 if let Some(close) = self.closing.get_mut(&id) {

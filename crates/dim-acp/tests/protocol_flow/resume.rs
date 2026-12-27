@@ -1804,3 +1804,106 @@ async fn buffered_images_share_the_live_notice_budget_without_losing_the_trigger
     assert_eq!(h.frame().await["id"], 5);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn shared_close_waits_for_the_receipt_and_tracks_edits() {
+    for inserted_here in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        h.prompt(3, "mine").await;
+        c.unseen().await;
+        let submit = c.call("session.submit").await;
+        let e = input(&submit, "own", 9);
+        c.event("main", e.clone());
+        c.event("main", replaced("own", "edit", 10));
+        c.event("main", message("edit", 11));
+        c.event("main", terminal("edit", 12, "applied"));
+        c.event("main", turn("mine", 13, None));
+        c.event("main", terminal("edit", 14, "consumed"));
+        assert_eq!(h.answer(3).await["result"]["messageId"], "edit");
+        h.state("running").await;
+        h.request(4, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 5).await;
+        let mut result = inserted(&submit, e);
+        result["inserted"] = json!(inserted_here);
+        c.ok(&submit, result);
+        c.directory("main").await;
+        c.clients(2).await;
+        if inserted_here {
+            c.answer("session.turn.get",json!({"branchId":"main","through":14,"turn":{"turnId":"mine","sequence":13,"ended":false}})).await;
+            c.answer(
+                "session.history",
+                page(14, json!([terminal("edit", 14, "consumed")])),
+            )
+            .await;
+            c.answer("session.stop", json!({})).await;
+        }
+        assert_eq!(c.next_method().await, "session.detach");
+        h.state("idle").await;
+        assert_eq!(h.answer(4).await["result"], json!({}));
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_missing_submit_receipt_bounds_close_and_allows_retry() {
+    for released in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        h.unkeyed(3, "missing").await;
+        let submit = c.call("session.submit").await;
+        if released {
+            c.event("main", input(&submit, "own", 9));
+            c.event("main", terminal("own", 10, "applied"));
+            assert_eq!(h.answer(3).await["result"]["messageId"], "own");
+        }
+        h.request(4, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 5).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        h.deadline = Instant::now() + Duration::from_secs(3);
+        if !released {
+            assert_eq!(h.answer(3).await["error"]["code"], -32001);
+        }
+        assert_eq!(h.answer(4).await["error"]["code"], -32001);
+        h.unkeyed(6, "alive").await;
+        let next = c.call("session.submit").await;
+        c.ok(
+            &next,
+            receipt("main", input(&next, "alive", 11), "released"),
+        );
+        assert_eq!(h.answer(6).await["result"]["messageId"], "alive");
+        h.request(7, "session/close", json!({"sessionId":"session"}))
+            .await;
+        c.close_alone().await;
+        assert_eq!(h.answer(7).await["result"], json!({}));
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_keyed_lookup_after_submit_cannot_prove_shared_ownership() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "same").await;
+    c.unseen().await;
+    let submit = c.call("session.submit").await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 5).await;
+    c.reject(&submit, "operation_interrupted");
+    c.answer(
+        "session.input_lookup",
+        accepted("main", input(&submit, "some", 9), "released"),
+    )
+    .await;
+    assert_eq!(h.answer(3).await["result"]["messageId"], "some");
+    assert_eq!(h.answer(4).await["error"]["code"], -32001);
+    h.request(6, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    c.clients(2).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert_eq!(h.answer(6).await["result"], json!({}));
+    h.finish().await;
+}

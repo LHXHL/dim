@@ -264,6 +264,7 @@ impl Gateway {
         };
         let rpc = self.rpc.clone();
         let method = self.closing[&id].method;
+        let deadline = self.closing[&id].deadline;
         let approvals = s.approvals.clone();
         let mcp = self.mcp.clone();
         let methods = s.config.methods.clone();
@@ -283,13 +284,12 @@ impl Gateway {
                     rpc.call(method, args.clone()).await.map(Some)
                 }
             };
-            let result =
-                match tokio::time::timeout(std::time::Duration::from_secs(30), shutdown).await {
-                    Err(_) => Err(Error::new(-32001, "Session close timed out")),
-                    Ok(Err(e)) => Err(e),
-                    Ok(Ok(Some(value))) => Ok(value),
-                    Ok(Ok(None)) => rpc.call("session.detach", args).await,
-                };
+            let result = match tokio::time::timeout_at(deadline, shutdown).await {
+                Err(_) => Err(Error::new(-32001, "Session close timed out")),
+                Ok(Err(e)) => Err(e),
+                Ok(Ok(Some(value))) => Ok(value),
+                Ok(Ok(None)) => rpc.call("session.detach", args).await,
+            };
             Work::Closed { id, result }
         });
         Ok(())

@@ -14,6 +14,7 @@ pub(super) struct State {
     pub(super) switching: Option<resume::Switch>,
     pub(super) root_through: u64,
     pub(super) submitted: HashSet<String>,
+    awaiting_receipt: HashMap<Uuid, (bool, String)>,
     commands: std::collections::VecDeque<Local>,
     pending: Vec<Pending>,
     done: HashMap<v2::IdempotencyKey, String>,
@@ -149,6 +150,7 @@ pub(crate) enum Action {
 }
 pub(crate) enum Delivery {
     Found(Receipt),
+    Submitted(Receipt),
     Rejected(Error),
     Redirect(String),
     Command(String, String),
@@ -187,6 +189,7 @@ impl State {
     }
     fn lost(&mut self) {
         self.switching = None;
+        self.awaiting_receipt.clear();
         for local in self.commands.drain(..) {
             local.cancel.cancel();
         }
@@ -248,6 +251,18 @@ impl State {
     }
 
     pub(super) fn event(&mut self, notice: &EventNotice, current: &str) -> Result<(), Error> {
+        if let EventContent::InputDeleted(d) = &notice.event.content
+            && let Some(next) = &d.replaced_by
+        {
+            if self.submitted.remove(&d.input_id) {
+                self.submitted.insert(next.clone());
+            }
+            for (_, id) in self.awaiting_receipt.values_mut() {
+                if *id == d.input_id {
+                    id.clone_from(next);
+                }
+            }
+        }
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -259,6 +274,9 @@ impl State {
                             && p.sid(&notice.session_id) == *sid
                     })
                 {
+                    let p = &self.pending[i];
+                    self.awaiting_receipt
+                        .insert(p.token, (p.key.is_some(), notice.event.id.clone()));
                     self.bind(
                         i,
                         notice.branch_id.clone(),
@@ -345,6 +363,20 @@ impl State {
                 rpc::unavailable()
             };
             self.finish(0, Err(error))?;
+        }
+        Ok(())
+    }
+    pub(super) fn close_timeout(&mut self, id: &str) -> Result<(), Error> {
+        for (_, (keyed, input)) in self.awaiting_receipt.drain() {
+            if !keyed {
+                self.submitted.insert(input);
+            }
+        }
+        for i in (0..self.pending.len()).rev() {
+            let p = &self.pending[i];
+            if p.operation().is_some() {
+                self.finish(i, Err(submission_unknown(id, &p.sid(id))))?;
+            }
         }
         Ok(())
     }
@@ -587,6 +619,7 @@ impl Gateway {
             if s.removing
                 && !self.resumes.contains_key(&id)
                 && self.closing[&id].stage == CloseStage::Waiting
+                && v.awaiting_receipt.is_empty()
                 && v.pending.iter().all(|p| p.operation().is_none())
             {
                 if let Some(error) = v
@@ -801,13 +834,29 @@ impl Gateway {
                 }
             }
             Action::Delivered(op, result) => {
-                if let Ok(Delivery::Found(receipt)) = &result
-                    && receipt.inserted
-                {
-                    v.submitted.insert(receipt.input().to_owned());
+                let pending = v.pending.iter().position(|p| p.operation() == Some(op));
+                let early = v.awaiting_receipt.remove(&op);
+                let sending = pending
+                    .map(|i| &v.pending[i])
+                    .filter(|p| p.written() && matches!(p.stage, Stage::Sending(_)));
+                let keyed = early
+                    .as_ref()
+                    .map(|(keyed, _)| *keyed)
+                    .or_else(|| sending.map(|p| p.key.is_some()));
+                if let Some(keyed) = keyed {
+                    match &result {
+                        Ok(Delivery::Submitted(r) | Delivery::Found(r)) if r.inserted || !keyed => {
+                            let input = early.map_or_else(|| r.input().to_owned(), |(_, id)| id);
+                            v.submitted.insert(input);
+                        }
+                        Ok(Delivery::Found(_) | Delivery::Missing) | Err(_) if s.removing => {
+                            v.close_error = Some(busy());
+                        }
+                        _ => {}
+                    }
                 }
-                let Some(i) = v.pending.iter().position(|p| p.operation() == Some(op)) else {
-                    return Ok(());
+                let Some(i) = pending else {
+                    return self.drive_v2(id);
                 };
                 let p = &mut v.pending[i];
                 p.sent = p.written();
@@ -868,7 +917,7 @@ impl Gateway {
                         p.stage = Stage::Queued;
                     }
                     Ok(Delivery::DeletedSlot) => v.finish(i, Err(Error::request_cancelled()))?,
-                    Ok(Delivery::Found(r)) => {
+                    Ok(Delivery::Found(r) | Delivery::Submitted(r)) => {
                         let mid = r.input().to_owned();
                         match r.state {
                             Some(Disposition::Deleted)
