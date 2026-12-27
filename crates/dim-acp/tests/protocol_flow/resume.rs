@@ -590,3 +590,76 @@ async fn active_cleanup_overflow_releases_the_buffer_and_the_triggering_notice_o
     assert_eq!(h.frame().await["id"], 5);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn close_aborts_replay_before_a_pipelined_resume() {
+    let (mut h, mut c) = initialized().await;
+    let first = begin(&mut h, &mut c, 2).await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.request(4, "session/resume", replay()).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert_eq!(h.frame().await["error"]["code"], -32800);
+    assert_eq!(h.frame().await["id"], 3);
+    c.ok(&first, page(1, json!([])));
+    c.answer("session.attach", json!({"sequence":1})).await;
+    c.directory("main").await;
+    c.answer("session.history", page(1, json!([]))).await;
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    h.state("idle").await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
+fn tasks(branch: &str, through: u64) -> Value {
+    json!({"branchId":branch,"through":through,"tasks":[{"eventId":"e","sequence":1,"startedAt":1,
+        "taskId":"task","turnId":"t","requestId":"r","callId":"c","description":"blocked"}]})
+}
+
+#[tokio::test]
+async fn failed_background_stop_keeps_the_session_attached_for_retry() {
+    let (mut h, mut c) = initialized_with(Daemon::CloseCommands).await;
+    let first = begin(&mut h, &mut c, 2).await;
+    c.ok(&first, page(8, json!([])));
+    c.answer("session.exec.pending", tasks("main", 8)).await;
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    update(&mut h, "tool_call_update").await;
+    h.state("idle").await;
+    h.answer(2).await;
+    for id in [3, 4] {
+        h.request(id, "session/close", json!({"sessionId":"session"}))
+            .await;
+        c.answer(
+            "session.list",
+            json!([{"sessionId":"session","attachedClients":1}]),
+        )
+        .await;
+        c.directory("main").await;
+        c.answer("session.stop", json!({})).await;
+        c.answer("session.idle", json!({})).await;
+        c.answer("session.exec.pending", tasks("main", 10)).await;
+        let stop = c.call("session.exec.stop").await;
+        assert_eq!(
+            stop["params"],
+            json!({"sessionId":"session","branchId":"main","taskId":"task"})
+        );
+        if id == 3 {
+            c.reject(&stop, "exec_task_running");
+            assert_eq!(h.frame().await["error"]["code"], -32001);
+            c.event("main", message("attached", 11));
+            c.event("main", terminal("attached", 12, "applied"));
+            assert_eq!(
+                update(&mut h, "user_message").await["messageId"],
+                "attached"
+            );
+        } else {
+            c.reject(&stop, "exec_task_unknown");
+            c.answer("session.idle", json!({})).await;
+            assert_eq!(c.next_method().await, "session.detach");
+            assert_eq!(h.frame().await["result"], json!({}));
+        }
+    }
+    h.finish().await;
+}

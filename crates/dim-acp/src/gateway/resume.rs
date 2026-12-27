@@ -27,6 +27,12 @@ impl Pending {
         self.token == token && matches!(self.phase, Phase::Preparing(_))
     }
 
+    pub(super) fn interrupt(&self) {
+        if matches!(self.phase, Phase::Preparing(_)) {
+            self.stop.cancel();
+        }
+    }
+
     pub(super) fn cancelled(&self) -> bool {
         self.reply.cancellation().is_cancelled()
     }
@@ -79,7 +85,7 @@ async fn step<T>(future: impl Future<Output = Result<T, Error>>) -> Result<T, Er
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Read<'a> {
+pub(super) struct Read<'a> {
     session_id: &'a str,
     branch_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,26 +94,62 @@ struct Read<'a> {
     after: Option<Value>,
 }
 
-impl Read<'_> {
-    async fn pending(&mut self, rpc: &Rpc, s: &mut Session) -> Result<Vec<Update>, Error> {
+impl<'a> Read<'a> {
+    pub(super) fn new(session_id: &'a str, branch_id: &'a str) -> Self {
+        Self {
+            session_id,
+            branch_id,
+            through: None,
+            after: None,
+        }
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        branch: String,
+        through: u64,
+        next: Option<Value>,
+    ) -> Result<bool, Error> {
+        if branch != self.branch_id
+            || self.through.is_some_and(|cut| cut != through)
+            || next.is_some() && next == self.after
+        {
+            return Err(Error::internal_error());
+        }
+        self.through = Some(through);
+        self.after = next;
+        Ok(self.after.is_some())
+    }
+
+    pub(super) async fn tasks(
+        &mut self,
+        rpc: &Rpc,
+    ) -> Result<Vec<dim_agent_types::PendingExec>, Error> {
         let mut tasks = Vec::new();
+        loop {
+            let page: PendingTasks =
+                step(rpc.typed("session.exec.pending", encode_native(&*self)?)).await?;
+            tasks.extend(page.tasks);
+            if !self.advance(page.branch_id, page.through, page.next)? {
+                return Ok(tasks);
+            }
+        }
+    }
+
+    async fn pending(&mut self, rpc: &Rpc, s: &mut Session) -> Result<Vec<Update>, Error> {
+        let tasks = if s.config.methods.contains("session.exec.pending") {
+            Some(self.tasks(rpc).await?)
+        } else {
+            None
+        };
         let mut inputs = Vec::new();
-        for method in [
-            "session.exec.pending",
-            "session.input.pending",
-            "session.question.pending",
-        ] {
+        for method in ["session.input.pending", "session.question.pending"] {
             if !s.config.methods.contains(method) {
                 continue;
             }
             loop {
                 let value = step(rpc.call(method, encode_native(&*self)?)).await?;
                 let (branch, through, next) = match method {
-                    "session.exec.pending" => {
-                        let page: PendingTasks = decode_native(value)?;
-                        tasks.extend(page.tasks);
-                        (page.branch_id, page.through, page.next)
-                    }
                     "session.input.pending" => {
                         let page: PendingInputs = decode_native(value)?;
                         inputs.extend(page.inputs);
@@ -138,19 +180,12 @@ impl Read<'_> {
                         (page.branch_id, page.through, page.next)
                     }
                 };
-                if branch != self.branch_id
-                    || Some(through) != self.through
-                    || next.is_some() && next == self.after
-                {
-                    return Err(Error::internal_error());
-                }
-                self.after = next;
-                if self.after.is_none() {
+                if !self.advance(branch, through, next)? {
                     break;
                 }
             }
         }
-        let updates = if s.config.methods.contains("session.exec.pending") {
+        let updates = if let Some(tasks) = tasks {
             s.sync_v2(&tasks, &inputs, s.projection.turn.clone(), false)
         } else {
             s.v2.sync_inputs(&inputs, &s.config);
@@ -209,7 +244,7 @@ impl Read<'_> {
     }
 }
 
-async fn directory(rpc: &Rpc, id: &str) -> Result<BranchDirectory, Error> {
+pub(super) async fn directory(rpc: &Rpc, id: &str) -> Result<BranchDirectory, Error> {
     step(rpc.typed(
         "session.branches",
         encode_native(SessionId { session_id: id })?,
@@ -308,12 +343,7 @@ async fn prepare(
         chain: None,
         before: None,
     });
-    let mut read = Read {
-        session_id: id,
-        branch_id: branch,
-        through: None,
-        after: None,
-    };
+    let mut read = Read::new(id, branch);
     if let Some(replay) = replay {
         let chain = Chain::new(Some(&tree), branch);
         if !chain.reaches_root {
@@ -475,14 +505,23 @@ impl Gateway {
         {
             return reply.respond_with_error(Error::invalid_params());
         }
+        if let Some(close) = self.closing.get_mut(&id) {
+            if close.method == "session.delete" {
+                return reply.respond_with_error(self.missing(id));
+            }
+            if close.queued.is_some() {
+                return reply.respond_with_error(Error::invalid_request());
+            }
+            close.queued = Some((args, reply));
+            return Ok(());
+        }
         if let Some(pending) = self.resumes.get(&id) {
             return reply.respond_with_error(match pending.phase {
                 Phase::Preparing(_) => Error::invalid_request(),
                 Phase::Cleaning(_) => busy(),
             });
         }
-        if self.closing.contains_key(&id)
-            || matches!(self.sessions.get(&id), Some(Slot::Loading(_)))
+        if matches!(self.sessions.get(&id), Some(Slot::Loading(_)))
             || !self.sessions.contains_key(&id)
                 && self.sessions.len() + self.resumes.len() + self.creating >= 128
         {
@@ -557,7 +596,30 @@ impl Gateway {
         pending.stop.cancel();
         pending.reply.respond_with_error(error)?;
         if !self.sessions.contains_key(id) {
-            return Ok(());
+            if self
+                .closing
+                .get(id)
+                .is_some_and(|c| c.method == "session.delete")
+            {
+                let id = id.to_owned();
+                let rpc = self.rpc.clone();
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Delete<'a> {
+                    session_id: &'a str,
+                    require_inactive: bool,
+                }
+                let args = encode_native(Delete {
+                    session_id: &id,
+                    require_inactive: true,
+                })?;
+                self.spawn(async move {
+                    let result = rpc.call("session.delete", args).await;
+                    Work::Closed { id, result }
+                });
+                return Ok(());
+            }
+            return self.finish_close(id, Ok(()));
         }
         for (method, params) in pending.held {
             self.deliver_notice(method, params).await?;
@@ -585,7 +647,7 @@ impl Gateway {
         pending.stop.cancel();
         let result = if !self.rpc.ready() {
             Err(rpc::unavailable())
-        } else if pending.cancelled() {
+        } else if pending.cancelled() || self.closing.contains_key(&id) {
             Err(Error::request_cancelled())
         } else if pending.replay
             && pending.held.iter().any(|(method, params)| {
@@ -618,7 +680,8 @@ impl Gateway {
                     }
                     self.release_interactions(&id);
                     self.mcp.forget(&id);
-                    return pending.reply.respond_with_error(self.missing(id));
+                    pending.reply.respond_with_error(self.missing(id.clone()))?;
+                    return self.finish_close(&id, Ok(()));
                 }
                 let rpc = self.rpc.clone();
                 let release = staged.release(&id);

@@ -12,6 +12,7 @@ pub(super) struct State {
     commands: std::collections::VecDeque<Local>,
     pending: Vec<Pending>,
     keys: HashMap<v2::IdempotencyKey, KeyState>,
+    submitted: HashSet<String>,
     stop: Stop,
 }
 enum KeyState {
@@ -122,9 +123,9 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Target<'a> {
-    session_id: &'a str,
-    branch_id: &'a str,
+pub(super) struct Target<'a> {
+    pub(super) session_id: &'a str,
+    pub(super) branch_id: &'a str,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -452,6 +453,7 @@ impl State {
                         .iter_mut()
                         .find(|p| p.submission == *sid && matches!(p.stage, Stage::Sending(_)))
                 {
+                    self.submitted.insert(event.id.clone());
                     p.input = Some((branch.into(), event.id.clone()));
                     p.stage = Stage::Held;
                 }
@@ -760,6 +762,9 @@ impl Gateway {
         {
             return Ok(());
         }
+        if s.removing && (self.resumes.contains_key(&id) || !v.commands.is_empty()) {
+            return Ok(());
+        }
         match v.stop {
             Stop::Withdraw if s.removing => {
                 if let Some(error) = v.pending.iter().find_map(|p| match &p.withdrawal {
@@ -772,12 +777,25 @@ impl Gateway {
                 v.stop = Stop::Sent;
                 let method = self.closing[&id].method;
                 let approvals = s.approvals.clone();
-                let detach = self.mcp.release(&id);
+                let mcp = self.mcp.clone();
+                let methods = s.config.methods.clone();
+                let submitted = v.submitted.clone();
                 let args = encode_native(SessionId { session_id: &id })?;
                 self.spawn(async move {
-                    approvals.close();
-                    tokio::join!(approvals.wait(), detach);
-                    let result = rpc.call(method, args).await;
+                    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        approvals.close();
+                        approvals.wait().await;
+                        let method = if method == "session.close" {
+                            close::stop(&rpc, &id, &methods, &submitted).await?;
+                            "session.detach"
+                        } else {
+                            method
+                        };
+                        mcp.release(&id).await;
+                        rpc.call(method, args).await
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(Error::new(-32001, "Session close timed out")));
                     Work::Closed { id, result }
                 });
                 return Ok(());
@@ -985,6 +1003,14 @@ impl Gateway {
                     && let Stage::Reading(check) = v.pending[i].stage
                 {
                     let p = &mut v.pending[i];
+                    if p.input.is_none()
+                        && matches!(check, Check::Confirm | Check::Recover(_))
+                        && let Ok(
+                            Receipt::Pending(_, _, _, input, _) | Receipt::Applied(_, input, _),
+                        ) = &result
+                    {
+                        v.submitted.insert(input.clone());
+                    }
                     match result {
                         Ok(Receipt::Free(n, sid, default)) => {
                             if check != Check::Confirm
@@ -1087,7 +1113,10 @@ impl Gateway {
                                 p.stage = Stage::Checking(Check::Existing);
                             }
                         }
-                        Ok(r) => v.bind(i, branch, r.event.id)?,
+                        Ok(r) => {
+                            v.submitted.insert(r.event.id.clone());
+                            v.bind(i, branch, r.event.id)?;
+                        }
                         Err(e) if !sent || submission_rejected(&e) => v.finish(i, Err(e), false)?,
                         Err(e)
                             if e.data

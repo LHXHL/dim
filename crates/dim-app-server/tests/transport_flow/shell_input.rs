@@ -1069,14 +1069,14 @@ impl rutis::host::DynPlugin for CloseGatePlugin {
     }
 }
 
-struct Shell {
-    server: RunningServer,
-    client: Client,
-    sid: String,
+pub(super) struct Shell {
+    pub(super) server: RunningServer,
+    pub(super) client: Client,
+    pub(super) sid: String,
     probe: Probe,
     close_gate: Arc<CloseGate>,
     home: PathBuf,
-    work: PathBuf,
+    pub(super) work: PathBuf,
 }
 impl Shell {
     async fn launch() -> Self {
@@ -1190,7 +1190,7 @@ impl Shell {
             work,
         }
     }
-    async fn launch_with_model(
+    pub(super) async fn launch_with_model(
         session: Value,
         model: Arc<dyn dim_agent_capabilities::host::ModelDriver>,
     ) -> Self {
@@ -1420,7 +1420,7 @@ impl Shell {
             .await;
         page["result"]["through"].as_u64().unwrap()
     }
-    async fn shutdown(self) {
+    pub(super) async fn shutdown(self) {
         drop(self.client);
         self.server.shutdown();
         self.server.join().await.unwrap();

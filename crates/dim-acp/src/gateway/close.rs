@@ -1,0 +1,264 @@
+use super::*;
+use prompts::{SessionId, Target};
+use resume::Read;
+
+async fn shared(rpc: &Rpc, id: &str) -> Result<bool, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Record {
+        session_id: String,
+        attached_clients: usize,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Filter<'a> {
+        archived: &'static str,
+        #[serde(flatten)]
+        catalog: Option<Catalog<'a>>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Catalog<'a> {
+        session_ids: [&'a str; 1],
+        with_internal: bool,
+        with_acp_sessions: bool,
+        with_automation_sessions: bool,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        sessions: Vec<Record>,
+    }
+    let catalog = rpc.supports("session.catalog.sessionIds");
+    let args = encode_native(Filter {
+        archived: "include",
+        catalog: catalog.then_some(Catalog {
+            session_ids: [id],
+            with_internal: true,
+            with_acp_sessions: true,
+            with_automation_sessions: true,
+        }),
+    })?;
+    let rows = if catalog {
+        rpc.typed::<Page>("session.catalog", args).await?.sessions
+    } else if rpc.supports("session.summaries") {
+        rpc.typed("session.summaries", args).await?
+    } else {
+        #[derive(Serialize)]
+        struct List {}
+        rpc.typed("session.list", encode_native(List {})?).await?
+    };
+    rows.into_iter()
+        .find(|r| r.session_id == id && r.attached_clients > 0)
+        .map(|row| row.attached_clients > 1)
+        .ok_or_else(|| Error::new(-32001, "Session attachment count unavailable"))
+}
+
+async fn consumed(
+    rpc: &Rpc,
+    target: &Target<'_>,
+    submitted: &HashSet<String>,
+) -> Result<bool, Error> {
+    let state: TurnRead = rpc
+        .typed("session.turn.get", encode_native(target)?)
+        .await?;
+    if state.branch_id != target.branch_id {
+        return Err(Error::internal_error());
+    }
+    let Some(turn) = state.turn.filter(|turn| !turn.ended) else {
+        return Ok(false);
+    };
+    let mut after = turn.sequence;
+    while after < state.through {
+        let (page, next) = prompts::forward(
+            rpc,
+            target.session_id,
+            target.branch_id,
+            after,
+            Some(state.through),
+        )
+        .await?;
+        for raw in page.events {
+            if let EventContent::InputConsumed(input) = decode_native::<Event>(raw)?.content
+                && submitted.contains(&input.input_id)
+            {
+                return Ok(true);
+            }
+        }
+        let Some(cursor) = next else { break };
+        after = cursor;
+    }
+    Ok(false)
+}
+
+fn settled<T>(result: Result<T, Error>) -> Result<(), Error> {
+    match result {
+        Err(e) if e.code == Error::method_not_found().code => Ok(()),
+        Err(e)
+            if !matches!(
+                e.data.as_ref().and_then(|d| d["nativeAppError"].as_str()),
+                Some("branch_ended" | "exec_task_unknown" | "team_member_not_found")
+            ) =>
+        {
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn members(rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Cancel<'a> {
+        #[serde(flatten)]
+        target: &'a Target<'a>,
+        member_session_id: String,
+    }
+    let mut read = Read::new(target.session_id, target.branch_id);
+    let mut members = HashSet::new();
+    loop {
+        let page: PendingDelegations = rpc
+            .typed("session.collaboration.pending", encode_native(&read)?)
+            .await?;
+        for request in page.requests {
+            if let Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) =
+                request.delivery
+            {
+                members.insert(session_id);
+            }
+        }
+        if !read.advance(page.branch_id, page.through, page.next)? {
+            break;
+        }
+    }
+    for member_session_id in members {
+        let args = encode_native(Cancel {
+            target,
+            member_session_id,
+        })?;
+        settled(rpc.call("session.collaboration.cancel", args).await)?;
+    }
+    Ok(())
+}
+
+async fn commands(rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stop<'a> {
+        #[serde(flatten)]
+        target: &'a Target<'a>,
+        task_id: String,
+    }
+    for task in Read::new(target.session_id, target.branch_id)
+        .tasks(rpc)
+        .await?
+    {
+        let args = encode_native(Stop {
+            target,
+            task_id: task.task_id,
+        })?;
+        settled(rpc.call("session.exec.stop", args).await)?;
+    }
+    Ok(())
+}
+
+async fn shells(rpc: &Rpc, session_id: &str) -> Result<(), Error> {
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Run {
+        run_id: String,
+    }
+    #[derive(Deserialize)]
+    struct Runs {
+        runs: Vec<Run>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stop<'a> {
+        session_id: &'a str,
+        #[serde(flatten)]
+        run: Run,
+    }
+    let list: Runs = rpc
+        .typed("shell.list", encode_native(SessionId { session_id })?)
+        .await?;
+    for run in list.runs {
+        rpc.call("shell.stop", encode_native(Stop { session_id, run })?)
+            .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn stop(
+    rpc: &Rpc,
+    id: &str,
+    methods: &HashSet<String>,
+    submitted: &HashSet<String>,
+) -> Result<(), Error> {
+    let shared = shared(rpc, id).await?;
+    if shared && submitted.is_empty() {
+        return Ok(());
+    }
+    let tree = resume::directory(rpc, id).await?;
+    let open: Vec<_> = tree
+        .branches
+        .iter()
+        .filter(|b| b.state == "open")
+        .map(|b| Target {
+            session_id: id,
+            branch_id: &b.branch_id,
+        })
+        .collect();
+    if !shared && methods.contains("session.goal.get") && methods.contains("session.goal.pause") {
+        for target in &open {
+            settled(
+                async {
+                    let goal = read_goal(rpc, id, target.branch_id, 0).await?;
+                    if goal
+                        .goal
+                        .is_some_and(|g| g.status == dim_agent_types::GoalViewStatus::Active)
+                    {
+                        change_goal(rpc, id, target.branch_id, ActionName::Pause, None).await?;
+                    }
+                    Ok(())
+                }
+                .await,
+            )?;
+        }
+    }
+    for target in &open {
+        settled(
+            async {
+                if !shared || consumed(rpc, target, submitted).await? {
+                    rpc.call("session.stop", encode_native(target)?).await?;
+                }
+                Ok(())
+            }
+            .await,
+        )?;
+    }
+    if shared {
+        return Ok(());
+    }
+    for target in &open {
+        settled(rpc.call("session.idle", encode_native(target)?).await)?;
+    }
+    if methods.contains("session.collaboration.pending")
+        && methods.contains("session.collaboration.cancel")
+    {
+        for target in &open {
+            settled(members(rpc, target).await)?;
+        }
+    }
+    if methods.contains("session.exec.pending") && rpc.supports("session.exec.stop") {
+        for target in &open {
+            settled(commands(rpc, target).await)?;
+        }
+    }
+    if methods.contains("shell.list") && methods.contains("shell.stop") {
+        shells(rpc, id).await?;
+    }
+    for target in &open {
+        settled(rpc.call("session.idle", encode_native(target)?).await)?;
+    }
+    Ok(())
+}

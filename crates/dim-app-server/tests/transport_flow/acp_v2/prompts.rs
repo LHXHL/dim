@@ -309,7 +309,7 @@ async fn session_cancel_does_not_cover_a_following_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn close_withdraws_before_unloading() {
+async fn close_withdraws_before_pipelined_resume() {
     let mut f = Fixture::start().await;
     let mut first = f.hold().await;
     let old = f.send("again").await;
@@ -318,10 +318,23 @@ async fn close_withdraws_before_unloading() {
         .peer
         .send("session/close", json!({"sessionId":f.id}))
         .await;
+    let request = f.replay_request();
+    let reopen = f.peer.send("session/resume", request).await;
     assert_eq!(f.peer.reply(old).await["error"]["code"], -32800);
     assert_eq!(f.peer.reply(close).await["result"], json!({}));
+    assert!(
+        f.peer
+            .updates
+            .iter()
+            .any(|u| u["stopReason"] == "cancelled")
+    );
+    f.peer.updates.clear();
     settled("first model cancelled", first.closed()).await;
-    f.restart().await;
+    assert!(f.peer.reply(reopen).await["result"].is_object());
+    let replay = history(&f.peer.updates);
+    assert!(replay.iter().any(|u| u["messageId"] == ids[0]));
+    assert!(!replay.iter().any(|u| u["messageId"] == ids[1]));
+    f.peer.updates.clear();
     let events = branch_events(&f.session(), "main", ..).await.unwrap();
     assert!(
         events
@@ -884,4 +897,121 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
         assert_eq!(inputs.len(), if moved { 1 } else { 2 });
         f.finish().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
+    use super::super::shell_input::Shell;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let model = Arc::new(Model(tx, AtomicBool::new(false)));
+    let mut shell = Shell::launch_with_model(
+        json!({
+            "tools":["exec"],"permissionPolicy":{"preset":"full-access"}
+        }),
+        model.clone(),
+    )
+    .await;
+    let session = shell
+        .server
+        .agent()
+        .unwrap()
+        .get_session(&shell.sid)
+        .unwrap();
+    let id = json!({"sessionId":shell.sid});
+    let target = json!({"sessionId":shell.sid,"branchId":"main"});
+    let replay = json!({"sessionId":shell.sid,"cwd":shell.work,"replayFrom":{"type":"start"}});
+    let native = &mut shell.client;
+    assert_ok(&native.rpc("session.attach", id.clone()).await);
+    let text = format!(
+        "tool:exec {}",
+        json!({
+            "command":r#"printf kept > "$TMPDIR/kept" && printf '%s' "$TMPDIR" > saved && mkfifo gate && cat gate"#,
+            "runInBackground":true,"timeoutMs":-1
+        })
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId":shell.sid,"branchId":"main","text":text}),
+            )
+            .await,
+    );
+    session.idle("main").await.unwrap();
+    let task =
+        native.rpc("session.exec.pending", target.clone()).await["result"]["tasks"][0]["taskId"]
+            .clone();
+    assert!(task.is_string());
+    let marker = settled("the command wrote its marker", async {
+        loop {
+            if let Ok(path) = std::fs::read_to_string(shell.work.join("saved"))
+                && !path.is_empty()
+            {
+                break std::path::PathBuf::from(path).join("kept");
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let mut peer = Peer::connect(&shell.server).await;
+    peer.initialize().await;
+    model.1.store(true, Ordering::SeqCst);
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId":shell.sid,"branchId":"main","text":"native"}),
+            )
+            .await,
+    );
+    let call = settled("native model call", calls.recv()).await.unwrap();
+    peer.ok("session/resume", replay.clone()).await;
+    assert!(
+        history(&peer.updates)
+            .iter()
+            .any(|u| u["content"][0]["text"] == "native")
+    );
+    peer.ok("session/close", id.clone()).await;
+    assert_eq!(
+        native.rpc("session.exec.pending", target.clone()).await["result"]["tasks"][0]["taskId"],
+        task
+    );
+    call.send(Ok(())).unwrap();
+    session.idle("main").await.unwrap();
+    peer.ok("session/resume", replay.clone()).await;
+    peer.updates.clear();
+    peer.ok("session/prompt", prompt(&shell.sid, "mine")).await;
+    let mut mine = settled("ACP model call", calls.recv()).await.unwrap();
+    peer.ok("session/close", id.clone()).await;
+    settled("ACP turn stopped", mine.closed()).await;
+    assert!(peer.updates.iter().any(|u| u["stopReason"] == "cancelled"));
+    assert_eq!(
+        native.rpc("session.exec.pending", target.clone()).await["result"]["tasks"][0]["taskId"],
+        task
+    );
+    assert_ok(&native.rpc("session.detach", id.clone()).await);
+    model.1.store(false, Ordering::SeqCst);
+    peer.ok("session/resume", replay.clone()).await;
+    peer.updates.clear();
+    peer.ok("session/close", id.clone()).await;
+    assert!(peer.updates.iter().any(|u| u["status"] == "cancelled"));
+    assert!(
+        peer.updates
+            .iter()
+            .any(|u| u["state"] == "idle" && u["background"] == json!([]))
+    );
+    assert_eq!(
+        native.rpc("session.exec.pending", target).await["result"]["tasks"],
+        json!([])
+    );
+    peer.updates.clear();
+    peer.ok("session/resume", replay).await;
+    assert!(
+        history(&peer.updates)
+            .iter()
+            .any(|u| u["content"][0]["text"] == "mine")
+    );
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "kept");
+    peer.finish().await;
+    shell.shutdown().await;
 }

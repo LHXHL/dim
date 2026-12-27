@@ -199,7 +199,7 @@ async fn default_switch_retries_only_once_and_close_failure_unblocks_prompts() {
     assert_eq!(h.answer(3).await["error"]["code"], -32001);
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
-    let close = c.call("session.close").await;
+    let close = c.call("session.list").await;
     c.reject(&close, "busy");
     assert_eq!(h.answer(4).await["error"]["code"], -32001);
     h.prompt(5, "after").await;
@@ -916,10 +916,16 @@ async fn close_attempts_every_withdrawal_before_reporting_failure() {
     assert_eq!(h.answer(4).await["result"]["messageId"], "b");
     h.request(6, "session/close", json!({"sessionId":"session"}))
         .await;
-    c.answer("session.close", json!({})).await;
-    c.frames
-        .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
-        .unwrap();
+    c.answer(
+        "session.list",
+        json!([{"sessionId":"session","attachedClients":1}]),
+    )
+    .await;
+    c.directory("main").await;
+    for method in ["session.stop", "session.idle", "session.idle"] {
+        c.answer(method, json!({})).await;
+    }
+    assert_eq!(c.next_method().await, "session.detach");
     assert_eq!(h.answer(6).await["result"], json!({}));
     h.finish().await;
 }

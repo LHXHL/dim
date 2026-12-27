@@ -1,3 +1,4 @@
+mod close;
 mod prompts;
 mod resume;
 use crate::outbox::{Outbox, Reply as Responder};
@@ -618,6 +619,7 @@ struct Closing {
     method: &'static str,
     replies: Vec<Responder>,
     acknowledged: bool,
+    queued: Option<(v2::ResumeSessionRequest, Responder)>,
 }
 
 pub(crate) struct Gateway {
@@ -2037,12 +2039,18 @@ impl Gateway {
                         session.removing = true;
                         session.v2.cancel();
                         self.release_interactions(&id);
+                    }
+                    if let Some(pending) = self.resumes.get(&id) {
+                        pending.interrupt();
+                    }
+                    if self.sessions.contains_key(&id) || self.resumes.contains_key(&id) {
                         self.closing.insert(
                             id.clone(),
                             Closing {
                                 method,
                                 replies: vec![reply],
                                 acknowledged: false,
+                                queued: None,
                             },
                         );
                         return self.drive_v2(id);
@@ -2252,9 +2260,6 @@ impl Gateway {
                             args["agentId"] = json!(agent);
                         }
                         let method = if rpc.supports("session.summaries") {
-                            if v2 {
-                                args["includeClosed"] = json!(true);
-                            }
                             "session.summaries"
                         } else {
                             "session.list"
@@ -2654,7 +2659,7 @@ impl Gateway {
                 if let Some(pending) = self.resumes.get(&id)
                     && pending.preparing(token)
                 {
-                    let result = if pending.cancelled() {
+                    let result = if pending.cancelled() || self.closing.contains_key(&id) {
                         Err(Error::request_cancelled())
                     } else if self.outbox.replay_fits(size) {
                         self.outbox
@@ -3293,6 +3298,10 @@ impl Gateway {
             Work::Closed { id, result } => {
                 if let Some(close) = self.closing.get_mut(&id) {
                     close.acknowledged = true;
+                    if close.method == "session.close" && result.is_ok() {
+                        self.sessions.remove(&id);
+                        self.release_interactions(&id);
+                    }
                     if result.is_err() || !self.sessions.contains_key(&id) {
                         self.finish_close(&id, result.map(|_| ()))?;
                     }
@@ -3930,6 +3939,9 @@ impl Gateway {
                     Ok(()) => reply.respond(v2::DeleteSessionResponse::new())?,
                 }
             }
+            if let Some((args, reply)) = close.queued {
+                return self.resume_v2(args, reply);
+            }
         }
         Ok(())
     }
@@ -3964,6 +3976,7 @@ impl Gateway {
             let closed: Closed = decode_native(params)?;
             if let Some(pending) = self.resumes.remove(&closed.session_id) {
                 pending.abort(self.missing(closed.session_id.clone()))?;
+                self.finish_close(&closed.session_id, Ok(()))?;
             }
             self.release_interactions(&closed.session_id);
             self.mcp.forget(&closed.session_id);
@@ -4233,7 +4246,11 @@ impl Gateway {
     fn lost(&mut self) -> Result<(), Error> {
         self.abort_resumes()?;
         for (_, closing) in self.closing.drain() {
-            for reply in closing.replies {
+            for reply in closing
+                .replies
+                .into_iter()
+                .chain(closing.queued.map(|(_, reply)| reply))
+            {
                 reply.respond_with_error(rpc::unavailable())?;
             }
         }

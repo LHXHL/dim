@@ -495,7 +495,6 @@ async fn closing_a_running_session_stops_the_request_and_releases_the_attachment
     peer.initialize().await;
     let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
     let id = opened["sessionId"].as_str().unwrap();
-    let session = server.agent().unwrap().get_session(id).unwrap();
     assert!(server.uses(id) > 0);
     assert_ok(
         &native
@@ -519,9 +518,7 @@ async fn closing_a_running_session_stops_the_request_and_releases_the_attachment
         peer.ok("session/close", json!({"sessionId":id})).await,
         json!({})
     );
-    settled("native session shutdown", session.closed())
-        .await
-        .unwrap();
+    assert!(peer.updates.iter().any(|u| u["stopReason"] == "cancelled"));
     let mut remaining = Vec::new();
     settled(
         "inference connection closed",
@@ -534,7 +531,7 @@ async fn closing_a_running_session_stops_the_request_and_releases_the_attachment
         json!([])
     );
     assert_eq!(server.uses(id), 0);
-    assert!(server.agent().unwrap().get_session(id).is_none());
+    assert!(server.agent().unwrap().get_session(id).is_some());
     peer.updates.clear();
     assert_eq!(
         peer.ok("session/list", json!({})).await["sessions"][0]["sessionId"],
@@ -545,13 +542,41 @@ async fn closing_a_running_session_stops_the_request_and_releases_the_attachment
         "updates after close: {:?}",
         peer.updates
     );
+    let resume = json!({"sessionId":id,"cwd":home.path(),"replayFrom":{"type":"start"}});
+    peer.ok("session/resume", resume.clone()).await;
+    assert!(
+        peer.updates
+            .iter()
+            .any(|u| u["content"][0]["text"] == "hold this request")
+    );
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    peer.finish().await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    peer.ok("session/resume", resume.clone()).await;
+    assert_eq!(
+        peer.updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "replay_complete")
+            .count(),
+        1
+    );
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    assert_ok(&native.rpc("session.close", json!({"sessionId":id})).await);
+    assert_eq!(
+        peer.ok("session/list", json!({})).await["sessions"],
+        json!([])
+    );
+    peer.updates.clear();
+    peer.error("session/resume", resume, -32002).await;
+    assert!(peer.updates.is_empty());
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_after_native_close_reply_before_subscription_end_answers_once() {
+async fn shutdown_while_waiting_for_detach_answers_once() {
     let home = temp_dir("dim-acp-v2-stop-");
     let server = start_configured(home.path(), false, ServerConfig::default()).await;
     let mut native = Client::new_version(&server, false, 3).await;
@@ -574,7 +599,7 @@ async fn shutdown_after_native_close_reply_before_subscription_end_answers_once(
                 request = requests.next_line() => {
                     let Some(line) = request.unwrap() else { break };
                     let frame: Value = serde_json::from_str(&line).unwrap();
-                    if frame["method"]=="session.close" {
+                    if frame["method"]=="session.detach" {
                         close_id = Some(frame["id"].clone());
                     }
                     write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
@@ -582,12 +607,13 @@ async fn shutdown_after_native_close_reply_before_subscription_end_answers_once(
                 response = responses.next_line() => {
                     let Some(line) = response.unwrap() else { break };
                     let frame: Value = serde_json::from_str(&line).unwrap();
-                    assert_ne!(frame["method"],"session.closed","the subscription must remain held");
-                    replies.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                    assert_ne!(frame["method"],"session.closed","detach must not close the native session");
                     if close_id.as_ref()==frame.get("id") && close_id.is_some() {
                         assert_ok(&frame);
                         observed.take().unwrap().send(()).unwrap();
+                        continue;
                     }
+                    replies.write_all(format!("{line}\n").as_bytes()).await.unwrap();
                 }
             }
         }
@@ -607,18 +633,14 @@ async fn shutdown_after_native_close_reply_before_subscription_end_answers_once(
     .unwrap();
     let mut peer = Peer::mount(client, None).await;
     peer.initialize().await;
-    let hold = server.hold_next_follow().unwrap();
     let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
-    settled("held subscription", hold.waiting.notified()).await;
     let request = peer
         .send("session/close", json!({"sessionId":opened["sessionId"]}))
         .await;
-    settled("native close response", received).await.unwrap();
+    settled("native detach response", received).await.unwrap();
     let list = peer.ok("session/list", json!({})).await;
     assert_eq!(list["sessions"][0]["sessionId"], opened["sessionId"]);
     server.shutdown();
-    settled("subscription retirement", hold.cancelled.notified()).await;
-    hold.release.notify_one();
     settled("native EOF", forward).await.unwrap();
     let reply = peer.reply(request).await;
     assert_eq!(reply["error"]["code"], -32001, "{reply}");
