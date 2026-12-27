@@ -992,6 +992,7 @@ pub struct CompactionInput {
     pub delta_tokens: Option<f64>,
     pub provider_budget: Option<ProviderOutputBudgetFacts>,
     pub prior: Option<StrategyDiagnostics>,
+    pub replan_chunk_tokens: Arc<std::sync::OnceLock<f64>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionCut {
