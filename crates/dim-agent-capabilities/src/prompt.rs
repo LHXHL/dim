@@ -284,11 +284,7 @@ enum InstructionStampCheck {
 }
 
 impl Prompt {
-    fn canonical_skill_target(
-        &self,
-        target: &mut PromptSourceTarget,
-        entry: Option<&mut PromptEntry>,
-    ) -> Result<()> {
+    fn canonical_skill_target(&self, target: &mut PromptSourceTarget) -> Result<()> {
         if self.ctx.get_at(&self.skills_config).is_none()
             || !matches!(target.source.as_str(), LIST | INSTRUCTIONS_SOURCE)
         {
@@ -309,9 +305,6 @@ impl Prompt {
         target.scope = PromptScope::Branch {
             timeline: ROOT_BRANCH_ID.into(),
         };
-        if let Some(entry) = entry {
-            entry.scope = target.scope.clone();
-        }
         Ok(())
     }
 
@@ -1559,26 +1552,19 @@ impl Prompt {
     async fn configure_inner(
         self: Arc<Self>,
         mut request: PromptConfigure,
-        normalize_skills: bool,
     ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
         self.ensure_open()?;
         let mut targets = Vec::with_capacity(request.sources.len() + request.reload.len());
-        for source in &mut request.sources {
+        for source in &request.sources {
             let PromptSourceAdoption { target, entry, .. } = source;
             if let Some(entry) = entry.as_ref() {
                 validate_entry(target, entry).map_err(PromptConfigureError::from)?;
             }
-            if normalize_skills {
-                self.canonical_skill_target(target, entry.as_mut())
-                    .map_err(PromptConfigureError::from)?;
-            }
             targets.push(target.clone());
         }
         for target in &mut request.reload {
-            if normalize_skills {
-                self.canonical_skill_target(target, None)
-                    .map_err(PromptConfigureError::from)?;
-            }
+            self.canonical_skill_target(target)
+                .map_err(PromptConfigureError::from)?;
         }
         targets.extend(request.reload);
         let update = ConfigureUpdate {
@@ -2131,8 +2117,7 @@ impl From<AgentError> for PromptConfigureError {
 
 #[rutis::service]
 impl Prompt {
-    pub fn adopted_version(&self, mut target: PromptSourceTarget) -> Option<u64> {
-        self.canonical_skill_target(&mut target, None).ok()?;
+    pub fn adopted_version(&self, target: PromptSourceTarget) -> Option<u64> {
         self.state
             .lock()
             .unwrap()
@@ -2145,7 +2130,14 @@ impl Prompt {
         &self,
         request: PromptConfigure,
     ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
-        configure_with(self, request, true).await
+        let this = self
+            .this
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| PromptConfigureError::Closed {
+                message: "Prompt is closed".into(),
+            })?;
+        this.configure_inner(request).await
     }
 }
 

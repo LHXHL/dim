@@ -899,7 +899,7 @@ async fn clear_stale_instructions(
     };
     tokio::select! {
         _ = cancel.cancelled() => Err(AgentError::Cancelled("skill instructions opening".into())),
-        result = crate::prompt::configure_with(prompt, request, false) => match result {
+        result = prompt.configure(request) => match result {
             Ok(ConfigureOutcome::Adopted | ConfigureOutcome::Unchanged) => Ok(()),
             Ok(ConfigureOutcome::Superseded) => {
                 Err(AgentError::Cancelled("stale skill instructions superseded".into()))
