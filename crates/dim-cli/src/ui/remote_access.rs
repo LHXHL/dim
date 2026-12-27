@@ -7,7 +7,7 @@ use super::{
     theme::Palette,
 };
 use crate::{
-    devices::{display_ip, link_label},
+    devices::{display_host, link_label},
     sharing::{self, Status},
 };
 use serde::Deserialize;
@@ -406,7 +406,7 @@ impl RemoteAccess {
                     items.extend(
                         link.routes
                             .iter()
-                            .filter_map(|r| display_ip(r))
+                            .filter_map(|r| display_host(&r.address))
                             .map(info_row),
                     );
                 }
@@ -422,16 +422,18 @@ impl RemoteAccess {
                         .iter()
                         .map(|d| Item::new(&d.id, crate::sanitize::safe_line(&d.label), "›")),
                 );
-                if self.devices.is_empty() && self.account_pending.is_none() && self.error.is_none()
-                {
-                    notes.push(
-                        if self.account.as_ref().is_some_and(|a| !a.available) {
-                            t("Account sharing is unavailable in this build.")
-                        } else {
-                            t("No authorized devices")
-                        }
-                        .into(),
-                    );
+                if self.account_pending.is_none() && self.error.is_none() {
+                    notes.push(t("Lists Dim-account authorizations only; LAN and Tailscale pairings stay under their own method.").into());
+                    if self.devices.is_empty() {
+                        notes.push(
+                            if self.account.as_ref().is_some_and(|a| !a.available) {
+                                t("Account sharing is unavailable in this build.")
+                            } else {
+                                t("No authorized devices")
+                            }
+                            .into(),
+                        );
+                    }
                 }
                 "Authorized devices"
             }
@@ -913,8 +915,14 @@ impl RemoteAccess {
                 .flat_map(|s| &s.types)
                 .filter(|l| l.id == id)
                 .flat_map(|l| &l.routes)
-                .filter_map(|r| display_ip(r))
-                .flat_map(|ip| wrap(ip, cols))
+                .filter_map(|r| {
+                    let host = display_host(&r.address)?;
+                    Some(match r.interface.as_deref() {
+                        Some(name) if !name.is_empty() => format!("{name}  {host}"),
+                        _ => host.to_owned(),
+                    })
+                })
+                .flat_map(|line| wrap(&line, cols))
                 .collect::<Vec<_>>()
         };
         let (title, mut body, hint) = match &self.page {

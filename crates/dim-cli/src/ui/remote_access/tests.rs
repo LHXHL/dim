@@ -13,7 +13,16 @@ fn status() -> Status {
         types: vec![crate::sharing::LinkStatus {
             id: "lan".into(),
             state: "ready".into(),
-            routes: vec!["192.168.1.42:7443".into(), "192.168.2.42:7443".into()],
+            routes: vec![
+                crate::sharing::LinkRoute {
+                    address: "192.168.1.42:7443".into(),
+                    interface: Some("eth0".into()),
+                },
+                crate::sharing::LinkRoute {
+                    address: "192.168.2.42:7443".into(),
+                    interface: Some("docker0".into()),
+                },
+            ],
             error: None,
         }],
         error: None,
@@ -119,13 +128,28 @@ fn the_addresses_page_lists_every_address_on_its_own_row() {
     assert!(!drawn.contains(":7443"), "{drawn}");
     assert!(drawn.contains("192.168.1.42"), "{drawn}");
     assert!(drawn.contains("192.168.2.42"), "{drawn}");
+    assert!(drawn.contains("eth0"), "{drawn}");
+    assert!(drawn.contains("docker0"), "{drawn}");
+}
+
+#[test]
+fn the_authorized_devices_page_states_that_it_lists_account_authorizations_only() {
+    let mut panel = RemoteAccess::fixture(status());
+    panel.route(Page::Devices, None);
+    let screen = drawn(&panel, 80);
+    assert!(screen.contains("Dim-account"), "{screen}");
+    assert!(screen.contains("LAN and Tailscale"), "{screen}");
+    assert!(screen.contains("No authorized devices"), "{screen}");
 }
 
 #[test]
 fn a_narrow_panel_keeps_the_ipv6_address_readable() {
     let endpoint = "[fd7a:115c:a1e0:ab12:4843:cd96:6260:1]:7443";
     let mut status = status();
-    status.types[0].routes = vec![endpoint.into()];
+    status.types[0].routes = vec![crate::sharing::LinkRoute {
+        address: endpoint.into(),
+        interface: None,
+    }];
     let mut panel = RemoteAccess::fixture(status);
     panel.page = Page::Addresses("lan");
     let drawn = drawn(&panel, 40);

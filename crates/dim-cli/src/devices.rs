@@ -157,6 +157,21 @@ pub(crate) fn display_ip(endpoint: &str) -> Option<&str> {
     ip.parse::<std::net::IpAddr>().ok().map(|_| host)
 }
 
+pub(crate) fn display_host(endpoint: &str) -> Option<&str> {
+    if let Some(ip) = display_ip(endpoint) {
+        return Some(ip);
+    }
+    if endpoint.chars().any(char::is_control) {
+        return None;
+    }
+    let host = endpoint.trim_end_matches('.');
+    (!host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+    .then_some(host)
+}
+
 #[derive(Deserialize)]
 pub(crate) struct DeviceRoute {
     #[serde(rename = "type")]

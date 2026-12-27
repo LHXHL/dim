@@ -390,7 +390,7 @@ func (l *tailnetSharingListener) refresh(s settings) linkTypeStatus {
 		done := make(chan struct{})
 		l.stop = func() { cancel(); <-done }
 		l.generation, l.config = generation, s.Tailnet
-		starting := linkTypeStatus{ID: l.host.id, State: "starting", Routes: []string{}}.withConfig(s.Tailnet)
+		starting := linkTypeStatus{ID: l.host.id, State: "starting", Routes: []routeStatus{}}.withConfig(s.Tailnet)
 		l.status.Store(&starting)
 		go func() {
 			defer close(done)
@@ -415,7 +415,7 @@ func (l *tailnetSharingListener) serve(ctx context.Context, st settings) {
 	var boundAddress string
 	for ctx.Err() == nil {
 		link, name, err := st.Tailnet.listener(ctx, l.host.dir)
-		status := linkTypeStatus{ID: l.host.id, State: "unavailable", Routes: []string{}}.withConfig(st.Tailnet)
+		status := linkTypeStatus{ID: l.host.id, State: "unavailable", Routes: []routeStatus{}}.withConfig(st.Tailnet)
 		if listener != nil && err == nil && link.Listen != boundAddress {
 			listener.close()
 			listener = nil
@@ -439,7 +439,7 @@ func (l *tailnetSharingListener) serve(ctx context.Context, st settings) {
 			status.State = snapshot.State
 			status.Error = snapshot.Reason
 			if snapshot.State == "ready" {
-				status.Routes = []string{name}
+				status.Routes = []routeStatus{{Address: name}}
 			}
 		}
 		if listener != nil {
@@ -453,7 +453,7 @@ func (l *tailnetSharingListener) serve(ctx context.Context, st settings) {
 			listener.close()
 			listener = nil
 			status.State = "unavailable"
-			status.Routes = []string{}
+			status.Routes = []routeStatus{}
 			status.Error = "tailnet listener stopped"
 			l.publish(status)
 		case <-time.After(10 * time.Second):
