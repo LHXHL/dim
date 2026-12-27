@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "resume/questions.rs"]
+mod questions;
+
 fn replay() -> Value {
     json!({"sessionId":"session","cwd":"/tmp","replayFrom":{"type":"start"}})
 }

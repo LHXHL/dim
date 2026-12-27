@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_types::PendingQuestionBatch;
 use dim_client::wire::BranchDirectory;
 use std::time::Duration;
 use v2::SessionUpdate as Update;
@@ -103,10 +104,7 @@ impl prompts::State {
                 switch.stale = true;
                 return Ok(true);
             }
-            (Some("step"), Some("tool-call" | "tool-result")) => {
-                switch.stale = true;
-                return Ok(false);
-            }
+            (Some("step"), Some("tool-call" | "tool-result")) => return Ok(false),
             _ => {}
         }
         if !switch.held.push(method, params)? {
@@ -136,6 +134,7 @@ pub(crate) struct Ready {
 pub(crate) struct Snapshot {
     session: Box<Session>,
     updates: Vec<Update>,
+    questions: Vec<PendingQuestionBatch>,
     default: Option<String>,
 }
 
@@ -153,15 +152,25 @@ fn default_changed(method: &str, params: &Value) -> bool {
 }
 
 impl Session {
-    fn adopt(&mut self, session: Session) {
+    fn adopt(&mut self, session: Session, questions: Vec<PendingQuestionBatch>) {
         self.v2.activity = session.v2.activity;
         self.v2.root_through = self.v2.root_through.max(session.v2.root_through);
         self.projection = session.projection;
         self.config = session.config;
         self.model_through = session.model_through;
-        if self.config.methods.contains("session.question.pending") {
-            self.question_through = session.question_through;
-            self.questions = session.questions;
+        self.question_through.extend(session.question_through);
+        self.merge_questions(questions);
+    }
+
+    fn merge_questions(&mut self, batches: Vec<PendingQuestionBatch>) {
+        for batch in batches {
+            let calls: Vec<_> = batch.calls.iter().map(ToolCallView::from).collect();
+            self.questions.asked(
+                &self.projection.branch,
+                &batch.event_id,
+                &batch.request_id,
+                &calls,
+            );
         }
     }
 }
@@ -225,13 +234,18 @@ impl<'a> Read<'a> {
         }
     }
 
-    async fn pending(&mut self, rpc: &Rpc, s: &mut Session) -> Result<Vec<Update>, Error> {
+    async fn pending(
+        &mut self,
+        rpc: &Rpc,
+        s: &mut Session,
+    ) -> Result<(Vec<Update>, Vec<PendingQuestionBatch>), Error> {
         let tasks = if s.config.methods.contains("session.exec.pending") {
             Some(self.tasks(rpc).await?)
         } else {
             None
         };
         let mut inputs = Vec::new();
+        let mut questions = Vec::new();
         for method in ["session.input.pending", "session.question.pending"] {
             if !s.config.methods.contains(method) {
                 continue;
@@ -248,24 +262,7 @@ impl<'a> Read<'a> {
                         let page: PendingQuestions = decode_native(value)?;
                         s.question_through
                             .insert(page.branch_id.clone(), page.through);
-                        for batch in page.batches {
-                            let calls: Vec<_> = batch
-                                .calls
-                                .into_iter()
-                                .map(|call| ToolCallView {
-                                    id: call.id,
-                                    name: call.name,
-                                    input: call.input,
-                                    mcp: None,
-                                })
-                                .collect();
-                            s.questions.asked(
-                                &page.branch_id,
-                                &batch.event_id,
-                                &batch.request_id,
-                                &calls,
-                            );
-                        }
+                        questions.extend(page.batches);
                         (page.branch_id, page.through, page.next)
                     }
                 };
@@ -283,10 +280,13 @@ impl<'a> Read<'a> {
         for input in inputs {
             s.projection.pending_input(input);
         }
-        Ok(updates
-            .into_iter()
-            .filter(|u| !matches!(u, Update::StateUpdate(_)))
-            .collect())
+        Ok((
+            updates
+                .into_iter()
+                .filter(|u| !matches!(u, Update::StateUpdate(_)))
+                .collect(),
+            questions,
+        ))
     }
 
     async fn current(&mut self, rpc: &Rpc, s: &mut Session) -> Result<(), Error> {
@@ -573,7 +573,7 @@ async fn snapshot(
             session.config.model = model;
         }
     }
-    let updates = read.pending(rpc, &mut session).await?;
+    let (updates, questions) = read.pending(rpc, &mut session).await?;
     let verified = directory(rpc, id).await?;
     if let Some(root) = verified
         .branches
@@ -585,6 +585,7 @@ async fn snapshot(
     Ok(Snapshot {
         session,
         updates,
+        questions,
         default: verified.default_branch_id,
     })
 }
@@ -753,12 +754,15 @@ impl Gateway {
             let moved = s.projection.branch != snapshot.session.projection.branch;
             if moved || switch.refresh {
                 let Snapshot {
-                    session, updates, ..
+                    session,
+                    updates,
+                    questions,
+                    ..
                 } = snapshot;
                 let configured = s.config.v2_options() != session.config.v2_options();
                 let before = s.snapshot(None);
                 let old = if moved { s.switch_v2() } else { None };
-                s.adopt(*session);
+                s.adopt(*session, questions);
                 let current = s.snapshot(None);
                 let current = if old.is_some() {
                     (s.active_v2() || !updates.is_empty()).then_some(current)
@@ -1023,9 +1027,13 @@ impl Gateway {
         let retired = self.mcp.replace(&id, staged);
         self.tasks.spawn(retired);
         let Ready {
-            snapshot: Snapshot {
-                session, updates, ..
-            },
+            snapshot:
+                Snapshot {
+                    mut session,
+                    updates,
+                    questions,
+                    ..
+                },
             attached,
         } = *ready;
         let mut moved_idle = None;
@@ -1033,9 +1041,10 @@ impl Gateway {
             if previous.projection.branch != session.projection.branch {
                 moved_idle = previous.switch_v2();
             }
-            previous.adopt(*session);
+            previous.adopt(*session, questions);
             previous.title_revision = None;
         } else {
+            session.merge_questions(questions);
             self.sessions.insert(id.clone(), Slot::Ready(session));
         }
         if pending.replay {

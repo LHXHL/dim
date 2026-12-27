@@ -43,6 +43,7 @@ enum Daemon {
     V2Auth,
     V2Close,
     CloseCommands,
+    Questions,
     Script,
     HoldFirstDetach,
     NoEndedLookup,
@@ -115,6 +116,7 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::CloseCommands
+            | Daemon::Questions
             | Daemon::HoldFirstDetach
             | Daemon::V2Auth
             | Daemon::Answer
@@ -126,10 +128,13 @@ async fn greeted(
             features.extend(["session.branches", "session.turn.get"]);
             features.retain(|name| *name != "session.input_lookup.ended");
         }
-        Daemon::Script | Daemon::HoldFirstDetach | Daemon::CloseCommands => {
+        Daemon::Script | Daemon::HoldFirstDetach | Daemon::CloseCommands | Daemon::Questions => {
             features.retain(|name| name.starts_with("session."));
             features.push("mcp.temporary.capabilities");
             features.extend(["session.methods", "session.turn.get.inputId"]);
+            if daemon == Daemon::Questions {
+                features.push("_test.questionForms");
+            }
             if daemon == Daemon::CloseCommands {
                 features.extend([
                     "session.exec.stop",
@@ -196,7 +201,7 @@ async fn start_with(
         let (mut read, mut write) = greeted(daemon, "fixture", &listener, deadline).await;
         if matches!(
             daemon,
-            Daemon::Script | Daemon::HoldFirstDetach | Daemon::CloseCommands
+            Daemon::Script | Daemon::HoldFirstDetach | Daemon::CloseCommands | Daemon::Questions
         ) {
             let mut hold_detach = daemon == Daemon::HoldFirstDetach;
             let mut lines = read.lines();
@@ -211,6 +216,10 @@ async fn start_with(
                         } else if frame["method"]=="session.methods" && daemon == Daemon::CloseCommands {
                             let methods = ["session.exec.pending","session.goal.get","session.goal.pause","shell.list","shell.stop"]
                                 .map(|name|json!({"name":name,"mutating":name.ends_with("pause")||name.ends_with("stop")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::Questions {
+                            let methods = ["session.question.pending", "session.question.respond"]
+                                .map(|name|json!({"name":name,"mutating":name.ends_with("respond")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true}]}})).await;

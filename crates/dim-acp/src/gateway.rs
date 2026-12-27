@@ -1243,6 +1243,10 @@ impl Gateway {
         if request.method == "initialize" {
             let terminal = if v2 {
                 let init = read!(v2::InitializeRequest);
+                #[cfg(feature = "testing")]
+                {
+                    self.form = self.rpc.supports("_test.questionForms");
+                }
                 if ![
                     "session.create",
                     "session.history",
@@ -3611,6 +3615,8 @@ impl Gateway {
                 let buffered = std::mem::take(session.recovery.as_mut().unwrap());
                 let goal = match result {
                     Ok(Recovery::Moved(branch, attached)) => {
+                        session.questions = dim_client::question::Pending::default();
+                        session.question_through.clear();
                         session.grantable =
                             attached.origin.as_deref().is_some_and(|o| o != "internal")
                                 && attached.parent_session_id.is_none();
@@ -4547,6 +4553,8 @@ impl Gateway {
                     .get(&notice.branch_id)
                     .copied()
                     .unwrap_or(0)
+                || self.protocol == ProtocolVersion::V2
+                    && matches!(&notice.event.content, EventContent::ToolResult(_))
             {
                 fold_questions(&mut session.questions, &notice.branch_id, &notice.event)
             } else {
