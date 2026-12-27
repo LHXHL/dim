@@ -168,6 +168,44 @@ impl PermissionRules {
         Self(read)
     }
 
+    pub fn from_settings(settings: Arc<crate::settings::Settings>, source: String) -> Self {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Document {
+            #[serde(default)]
+            command_rules: Vec<CommandRule>,
+        }
+        struct SettingsRules {
+            settings: Arc<crate::settings::Settings>,
+            source: String,
+        }
+        impl ReadCommandRules for SettingsRules {
+            fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
+                Box::pin(async move {
+                    match crate::settings::read_private(
+                        &self.settings,
+                        &self.source,
+                        crate::settings::SettingsScope::User,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok(snapshot) => {
+                            let document: Document = serde_json::from_value(snapshot.document)
+                                .map_err(|error| HostError::failed(error.to_string()))?;
+                            Ok(document.command_rules)
+                        }
+                        Err(crate::settings::SettingsError::Cancelled) => {
+                            Err(HostError::Cancelled("command rules read cancelled".into()))
+                        }
+                        Err(error) => Err(HostError::failed(error.to_string())),
+                    }
+                })
+            }
+        }
+        Self(Arc::new(SettingsRules { settings, source }))
+    }
+
     pub fn empty() -> Self {
         struct Empty;
         impl ReadCommandRules for Empty {
@@ -673,7 +711,9 @@ impl Permission {
             .get("path")
             .and_then(|path| path.as_str())
             .filter(|path| !path.is_empty());
-        let target = if remote_env.is_some() {
+        let target = if remote_env.is_some()
+            || path.is_some_and(|raw| raw.starts_with(crate::host::BLOB_REF_PREFIX))
+        {
             None
         } else {
             self.resolve_target(
@@ -966,91 +1006,140 @@ impl Permission {
                     ));
                 }
             } else if let Some(facts) = &read_facts {
-                let (workspace, target) = match &target {
-                    Some(Ok((workspace, target))) => (workspace, target),
-                    Some(Err(reason)) => {
-                        return Ok((
-                            Decision::Deny {
-                                reason: reason.clone(),
-                            },
-                            file_grant,
-                        ));
-                    }
-                    None => {
-                        return Ok((
-                            Decision::Deny {
-                                reason: "A file read without a resolved target cannot be allowed"
-                                    .into(),
-                            },
-                            file_grant,
-                        ));
-                    }
-                };
-                let facts = tokio::select! {
-                    result = facts.0.facts(
-                        &self.session_id,
-                        access,
-                        target,
-                        GrantMode::Read,
-                        cancel.clone(),
-                    ) =>
-                        result,
-                    _ = cancel.cancelled() => {
+                if raw_path.starts_with(crate::host::BLOB_REF_PREFIX) {
+                    let blob_path = std::path::Path::new(raw_path);
+                    let facts = tokio::select! {
+                        result = facts.0.facts(
+                            &self.session_id,
+                            access,
+                            blob_path,
+                            GrantMode::Read,
+                            cancel.clone(),
+                        ) =>
+                            result,
+                        _ = cancel.cancelled() => {
                             return Err(DecisionError::Cancelled {
                                 reason: CANCELLED.into(),
                             });
                         }
-                };
-                let facts = match facts {
-                    Ok(facts) => facts,
-                    Err(HostError::Cancelled(reason)) => {
-                        return Err(DecisionError::Cancelled { reason });
+                    };
+                    let facts = match facts {
+                        Ok(facts) => facts,
+                        Err(HostError::Cancelled(reason)) => {
+                            return Err(DecisionError::Cancelled { reason });
+                        }
+                        Err(error) => {
+                            return Ok((
+                                Decision::Deny {
+                                    reason: format!("File access facts could not be read: {error}"),
+                                },
+                                file_grant,
+                            ));
+                        }
+                    };
+                    if self.state.get().version != dispatched.version {
+                        return Box::pin(self.judge_call_with_grant(call, risk, cancel, pinned))
+                            .await;
                     }
-                    Err(error) => {
+                    if !facts.owned {
                         return Ok((
                             Decision::Deny {
-                                reason: format!("File access facts could not be read: {error}"),
+                                reason: format!(
+                                    "Reading unowned blob reference is not allowed: {raw_path}"
+                                ),
                             },
                             file_grant,
                         ));
                     }
-                };
-                if self.state.get().version != dispatched.version {
-                    return Box::pin(self.judge_call_with_grant(call, risk, cancel, pinned)).await;
-                }
-                if !facts.owned
-                    && !facts.grant
-                    && let Some(platform) = self.ctx.get_at(&self.platform)
-                    && crate::host_platform::is_protected_product_home_path(&platform, target)
-                    && !self
-                        .in_managed_worktree(&platform, workspace, target, cancel)
-                        .await?
-                {
-                    return Ok((
-                        Decision::Ask {
-                            reason: format!(
-                                "Reading Dim's product home directory requires approval: {}",
-                                target.display()
-                            ),
-                        },
-                        file_grant,
-                    ));
-                }
-                if !(facts.workspace || facts.system || facts.owned || facts.grant) {
-                    return Ok((
-                        Decision::Ask {
-                            reason: format!(
-                                "Reading outside the session workspace requires approval: {}{}",
-                                target.display(),
-                                facts
-                                    .discovery_error
-                                    .as_ref()
-                                    .map(|error| format!(" (worktree discovery: {error})"))
-                                    .unwrap_or_default()
-                            ),
-                        },
-                        file_grant,
-                    ));
+                } else {
+                    let (workspace, target) = match &target {
+                        Some(Ok((workspace, target))) => (workspace, target),
+                        Some(Err(reason)) => {
+                            return Ok((
+                                Decision::Deny {
+                                    reason: reason.clone(),
+                                },
+                                file_grant,
+                            ));
+                        }
+                        None => {
+                            return Ok((
+                                Decision::Deny {
+                                    reason:
+                                        "A file read without a resolved target cannot be allowed"
+                                            .into(),
+                                },
+                                file_grant,
+                            ));
+                        }
+                    };
+                    let facts = tokio::select! {
+                        result = facts.0.facts(
+                            &self.session_id,
+                            access,
+                            target,
+                            GrantMode::Read,
+                            cancel.clone(),
+                        ) =>
+                            result,
+                        _ = cancel.cancelled() => {
+                                return Err(DecisionError::Cancelled {
+                                    reason: CANCELLED.into(),
+                                });
+                            }
+                    };
+                    let facts = match facts {
+                        Ok(facts) => facts,
+                        Err(HostError::Cancelled(reason)) => {
+                            return Err(DecisionError::Cancelled { reason });
+                        }
+                        Err(error) => {
+                            return Ok((
+                                Decision::Deny {
+                                    reason: format!("File access facts could not be read: {error}"),
+                                },
+                                file_grant,
+                            ));
+                        }
+                    };
+                    if self.state.get().version != dispatched.version {
+                        return Box::pin(self.judge_call_with_grant(call, risk, cancel, pinned))
+                            .await;
+                    }
+                    if !facts.owned
+                        && !facts.grant
+                        && let Some(platform) = self.ctx.get_at(&self.platform)
+                        && crate::host_platform::is_protected_product_home_path(&platform, target)
+                        && !self
+                            .in_managed_worktree(&platform, workspace, target, cancel)
+                            .await?
+                    {
+                        return Ok((
+                            Decision::Ask {
+                                reason: format!(
+                                    "Reading Dim's product home directory requires approval: {}",
+                                    target.display()
+                                ),
+                            },
+                            file_grant,
+                        ));
+                    }
+                    if !(facts.workspace || facts.system || facts.owned || facts.grant) {
+                        return Ok((
+                            Decision::Ask {
+                                reason: format!(
+                                    "Reading outside the session workspace requires approval: {}{}",
+                                    target.display(),
+                                    facts
+                                        .discovery_error
+                                        .as_ref()
+                                        .map(|error| format!(" (worktree discovery: {error})"))
+                                        .unwrap_or_default()
+                                ),
+                            },
+                            file_grant,
+                        ));
+                    }
                 }
             }
         }

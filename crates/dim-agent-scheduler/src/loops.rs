@@ -5,15 +5,15 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
+    CallRequest, Sessions, SessionsError,
+    file_storage::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange},
+};
+use dim_agent_capabilities::{
     input_queue::{PendingReply, PendingRequest},
     session_broadcast::{SessionNotice, notify},
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, InputBlock, InputMessageData, InputMode, UserInput, markup::escaped,
-};
-use dim_app_server::{
-    CallRequest, Sessions, SessionsError,
-    plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange},
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -409,9 +409,11 @@ impl Loops {
     }
 
     pub async fn start(&self, request: StartRequest) -> Result<Loop, SchedulerError> {
-        dim_app_server::ProcessActivity::keep_typed(&self.shared.activity, &self.shared.ctx, || {
-            self.start_inner(request)
-        })
+        dim_agent_capabilities::ProcessActivity::keep_typed(
+            &self.shared.activity,
+            &self.shared.ctx,
+            || self.start_inner(request),
+        )
         .await
         .map_err(crate::methods::admission_error)?
     }
@@ -479,7 +481,7 @@ impl Loops {
         loop_id: &str,
         delay_seconds: i64,
     ) -> Result<Loop, SchedulerError> {
-        dim_app_server::ProcessActivity::keep_typed(
+        dim_agent_capabilities::ProcessActivity::keep_typed(
             &self.shared.activity,
             &self.shared.ctx,
             || async {
@@ -508,7 +510,7 @@ impl Loops {
         session_id: &str,
         loop_id: &str,
     ) -> Result<(Loop, bool), SchedulerError> {
-        dim_app_server::ProcessActivity::keep_typed(
+        dim_agent_capabilities::ProcessActivity::keep_typed(
             &self.shared.activity,
             &self.shared.ctx,
             || async {
@@ -773,9 +775,11 @@ impl Loops {
         if !self.any_live() {
             return Ok(());
         }
-        dim_app_server::ProcessActivity::keep_typed(&self.shared.activity, &self.shared.ctx, || {
-            self.evaluate_inner()
-        })
+        dim_agent_capabilities::ProcessActivity::keep_typed(
+            &self.shared.activity,
+            &self.shared.ctx,
+            || self.evaluate_inner(),
+        )
         .await
         .unwrap_or(Ok(()))
     }
@@ -928,9 +932,11 @@ impl Loops {
         if !self.any_live() {
             return Ok(Lookup::Settled);
         }
-        dim_app_server::ProcessActivity::keep_typed(&self.shared.activity, &self.shared.ctx, || {
-            self.settle_delivering_inner()
-        })
+        dim_agent_capabilities::ProcessActivity::keep_typed(
+            &self.shared.activity,
+            &self.shared.ctx,
+            || self.settle_delivering_inner(),
+        )
         .await
         .unwrap_or(Ok(Lookup::NextTick))
     }

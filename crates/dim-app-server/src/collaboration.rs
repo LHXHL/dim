@@ -18,7 +18,7 @@ use crate::collaboration_model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
 use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
-    context_block,
+    context::block as context_block,
     host::{HostError, HostFuture, ModelPortError, ToolExecutionContext},
     methods::RpcError,
     narrative::{self, Person, Query},
@@ -511,14 +511,16 @@ impl Collaboration {
         let policy = match &self.settings {
             _ if startup => ModelPolicy::Inherit {},
             Some(settings) => {
-                crate::settings::read_typed::<ModelPolicy>(
+                let snapshot = crate::settings::read_private(
                     settings,
+                    "collaboration",
                     SettingsScope::User,
                     &self.stop,
                 )
                 .await
-                .map_err(|error| member_create_failed(error.to_string()))?
-                .document
+                .map_err(|error| member_create_failed(error.to_string()))?;
+                serde_json::from_value::<ModelPolicy>(snapshot.document)
+                    .map_err(|error| member_create_failed(error.to_string()))?
             }
             None => ModelPolicy::Agent {},
         };
@@ -529,7 +531,7 @@ impl Collaboration {
             _ => None,
         };
         let member_environments =
-            crate::session_environments::resolve_member_environments(&self.index, leader_id)
+            crate::environment::session::resolve_member_environments(&self.index, leader_id)
                 .await
                 .map_err(member_create_failed)?;
         let (host, owned) = match target {

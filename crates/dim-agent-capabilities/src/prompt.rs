@@ -3,8 +3,8 @@ mod recovery;
 pub mod testing;
 
 use crate::{
-    context_block,
-    context_preparation::{ConfigurationPublisher, ToolSetAdoption},
+    context::block as context_block,
+    context::preparation::{ConfigurationPublisher, ToolSetAdoption},
     host_config::{HostAdoption, InstructionGate, InstructionSource, InstructionTokens, TurnPin},
     prompt_guide::{GuideComposeRequest, GuideEntries},
     prompt_sources::{

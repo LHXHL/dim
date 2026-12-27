@@ -12,8 +12,7 @@ use dim_agent_capabilities::{
     },
     model_provider::ModelProviderPlugin,
     permission::{Permission, PermissionRules},
-    skill_settings::SkillSettingsHost,
-    skills::{MemorySkillSettings, SkillsCatalogPlugin},
+    skills::SkillsCatalogPlugin,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -67,9 +66,6 @@ async fn product(dirs: &Dirs) -> Product {
     builder.plugin(|names| Ok(Box::new(SkillsCatalogPlugin::new(names)?)));
     let agent = MinimalHost::start_with(&builder, |root, _| {
         root.provide_as::<HostPlatform>(Arc::new(platform))?;
-        root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
-            MemorySkillSettings::default(),
-        ))))?;
         Ok(())
     })
     .await

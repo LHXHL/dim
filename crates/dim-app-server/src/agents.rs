@@ -59,6 +59,8 @@ pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 mod sessions;
 #[cfg(feature = "testing")]
 pub use sessions::SessionsTestBackend;
+#[cfg(feature = "testing")]
+pub use sessions::sessions_from_test_backend;
 pub use sessions::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionRef, SessionRequest,
@@ -220,7 +222,7 @@ pub(crate) fn local_project_cwd(config: &SessionConfig) -> Option<String> {
 
 fn effective_attach_cwd<'a>(
     config: &'a SessionConfig,
-    inherited: Option<&'a Result<crate::session_environments::InheritedEnvironments, String>>,
+    inherited: Option<&'a Result<crate::environment::session::InheritedEnvironments, String>>,
 ) -> Result<&'a str, &'a str> {
     match inherited {
         Some(Ok(inherited)) => Ok(inherited.cwd()),
@@ -342,16 +344,7 @@ impl Event for UnloadedSessionDeleted {
     const NAME: &'static str = "agent/unloaded-session-deleted";
     type Value = ();
 }
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionDeleted {
-    pub agent_id: String,
-    pub session_id: String,
-}
-impl Event for SessionDeleted {
-    const NAME: &'static str = "agent/session-deleted";
-    type Value = ();
-}
+pub use dim_agent_capabilities::SessionDeleted;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentOpError {
@@ -1026,8 +1019,10 @@ impl Plugin for AgentDirectoryPlugin {
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
         }))?;
-        ctx.provide_as::<Sessions>(Arc::new(Sessions::new(ctx.clone())))?;
-        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions::new(ctx.clone())))?;
+        ctx.provide_as::<Sessions>(Arc::new(sessions::make_sessions_service(ctx.clone())))?;
+        ctx.provide_as::<SessionPermissions>(Arc::new(sessions::make_permissions_service(
+            ctx.clone(),
+        )))?;
         Ok(())
     }
 }
@@ -2186,7 +2181,7 @@ impl AgentIndex {
             Some(session) => {
                 let member = self.member_environment(id, session.config()).await?;
                 let inherited = member.as_ref().map(|member| {
-                    crate::session_environments::inherited_from_state(
+                    crate::environment::session::inherited_from_state(
                         session.config(),
                         &member.state,
                     )
@@ -2220,7 +2215,7 @@ impl AgentIndex {
                     self.seed_member_instructions(id, &member.leader).await?;
                 }
                 let inherited = member.as_ref().map(|member| {
-                    crate::session_environments::inherited_from_state(&config, &member.state)
+                    crate::environment::session::inherited_from_state(&config, &member.state)
                 });
                 if let Some(expected) = expected_cwd {
                     check_expected_cwd(effective_attach_cwd(&config, inherited.as_ref()), expected)
@@ -4488,7 +4483,7 @@ impl DynPlugin for AgentsPlugin {
                 "SessionEnvironments",
                 move |mount| {
                     Ok(Some(
-                        Box::new(crate::session_environments::SessionEnvironmentsPlugin::new(
+                        Box::new(crate::environment::session::SessionEnvironmentsPlugin::new(
                             mount.names,
                             with_store,
                         )?) as Box<dyn DynPlugin>,

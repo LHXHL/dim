@@ -35,7 +35,7 @@ pub(super) async fn collect() -> Result<Table> {
     let dir = app_server::scratch("catalog")?;
     let probe = Probe::default();
     let server = app_server::serve_product(&dir, |builder| {
-        dim_app_server::session_typescript::share_names(builder.catalog_mut());
+        dim_app_server::plugin_manager::session_typescript::share_names(builder.catalog_mut());
         dim_app_server::register_faces(builder);
         let probe = probe.clone();
         builder.require_feature(

@@ -1,13 +1,13 @@
 use super::*;
 use dim_agent_capabilities::{
     agent_loop::AgentLoop,
-    context_model::{ProductContextModel, output_allowance},
-    history::{context_messages, project_context_history},
-    prompt_settings::{PromptSettings, PromptSettingsRead},
-    summary_strategy::{
+    context::model::{ProductContextModel, output_allowance},
+    context::summary_strategy::{
         LengthSentence, ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin,
         SummaryReasoning, TargetRule,
     },
+    history::{context_messages, project_context_history},
+    prompt_settings::{PromptSettings, PromptSettingsRead},
 };
 use dim_agent_runtime::testing::chain_events;
 use serde_json::Value;
@@ -270,7 +270,7 @@ fn honest_prompt_tokens(request: &ModelRequest) -> f64 {
 #[test]
 fn product_contributions_preserve_the_complete_request_counting_contract() {
     let mut request = ModelRequest::new("fixture", "model", Vec::new());
-    let model = dim_agent_capabilities::context_model::window_facts(4_000, 100., &request);
+    let model = dim_agent_capabilities::context::model::window_facts(4_000, 100., &request);
     let counter = model.contribution_counter().unwrap();
     assert_eq!(counter.algorithm(), "dim/window-facts/v1");
     assert_eq!(
@@ -1484,7 +1484,7 @@ async fn summary_reasoning_maps_off_and_falls_back_to_inherit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowing_capacity() {
     use dim_agent_capabilities::{
-        context_preparation::ContextPreparation, prompt::Prompt, prompt_state::PromptSnapshot,
+        context::preparation::ContextPreparation, prompt::Prompt, prompt_state::PromptSnapshot,
     };
 
     for startup in [false, true] {
@@ -2743,7 +2743,7 @@ fn replay_request(
 fn a_response_record_counts_as_the_larger_of_content_and_record() {
     let record = replay_record(2_000);
     let request = replay_request("deepseek-flash", true, record.clone());
-    let model = dim_agent_capabilities::context_model::window_facts(4_000, 100., &request);
+    let model = dim_agent_capabilities::context::model::window_facts(4_000, 100., &request);
     let counter = model.contribution_counter().unwrap();
     let content = MessageContent::Parts(vec![MessagePart::Text {
         provider_metadata: None,
@@ -2804,7 +2804,7 @@ fn a_response_record_counts_only_on_the_route_that_replays_it() {
     let record_tokens = serde_json::to_vec(&record).unwrap().len() as f64 / 4.;
     let official_request = replay_request("deepseek-flash", true, record.clone());
     let official =
-        dim_agent_capabilities::context_model::window_facts(4_000, 100., &official_request);
+        dim_agent_capabilities::context::model::window_facts(4_000, 100., &official_request);
     assert!(
         record_tokens > official.threshold_tokens(),
         "the record alone crosses the trigger, so counting it is observable"
@@ -2816,7 +2816,7 @@ fn a_response_record_counts_only_on_the_route_that_replays_it() {
 
     for (model_id, provider_web_search) in [("deepseek-flash", false), ("other-model", true)] {
         let request = replay_request(model_id, provider_web_search, record.clone());
-        let model = dim_agent_capabilities::context_model::window_facts(4_000, 100., &request);
+        let model = dim_agent_capabilities::context::model::window_facts(4_000, 100., &request);
         assert!(
             model.count_tokens(&request) <= model.threshold_tokens(),
             "{model_id} with provider web search {provider_web_search} will not replay the record"
@@ -3054,7 +3054,7 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
     let live_usage = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
@@ -3081,7 +3081,7 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
     let after_reconfigure = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
@@ -3147,7 +3147,7 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
     let post_compaction_usage = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
@@ -3339,7 +3339,7 @@ async fn reduced_image_retries_do_not_replace_the_full_image_baseline() {
     let after_full_image = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()

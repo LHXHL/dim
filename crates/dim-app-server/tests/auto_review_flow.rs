@@ -541,7 +541,7 @@ async fn start_host_with_switches(
     builder.require_feature(
         Feature::new("ContextMethods").session("ContextMethods", |names| {
             Ok(Box::new(
-                dim_agent_capabilities::context_methods::ContextMethodsPlugin::new(names)?,
+                dim_agent_capabilities::context::methods::ContextMethodsPlugin::new(names)?,
             ))
         }),
     );
@@ -1993,7 +1993,7 @@ async fn auto_review_checks_network_mode_sandbox_readiness() {
                 "ContextMethods",
                 |names| {
                     Ok(Box::new(
-                        dim_agent_capabilities::context_methods::ContextMethodsPlugin::new(names)?,
+                        dim_agent_capabilities::context::methods::ContextMethodsPlugin::new(names)?,
                     ))
                 },
             ));

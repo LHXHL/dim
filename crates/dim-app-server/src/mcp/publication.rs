@@ -1,12 +1,17 @@
 use super::config::{
     self, McpPluginServers, McpProjectEnablement, McpSecrets, McpServerSettings, McpSettings,
+    McpStdioTarget,
 };
 use super::{
     McpAuth, McpConnection, McpError, McpSource, Result, daemon_environment,
-    server::{McpRuntime, McpServer, McpServerError, McpServerPlugin, McpServerState},
+    server::{
+        McpRuntime, McpServer, McpServerError, McpServerPlugin, McpServerState, McpStdioPolicy,
+        ResolvedStdioTarget, SessionEnvLookup, resolve_stdio_target,
+    },
     source_revision, sources_in_precedence,
 };
 use crate::settings::{Settings, SettingsScope};
+use dim_agent_capabilities::environment::MountTarget;
 use dim_agent_capabilities::host::CredentialVariablesHost;
 use dim_agent_runtime::{
     Modules, Names, SessionInstance, SessionInstanceDefinition, SessionInstanceError,
@@ -37,6 +42,7 @@ pub struct McpOwner {
     scope: rutis::host::InstanceId,
     closed: CancellationToken,
     session: Option<Arc<SessionScope>>,
+    environments: Option<SessionEnvLookup>,
     elicitation: Option<Arc<super::McpElicitation>>,
 }
 impl McpOwner {
@@ -56,6 +62,7 @@ impl McpOwner {
             ctx,
             loader,
             session: None,
+            environments: None,
             elicitation: None,
         }
     }
@@ -64,6 +71,7 @@ impl McpOwner {
         loader: Arc<SessionLoader>,
         instance: rutis::host::InstanceId,
         session: Arc<SessionScope>,
+        environments: SessionEnvLookup,
         elicitation: Option<Arc<super::McpElicitation>>,
     ) -> Self {
         Self {
@@ -73,6 +81,7 @@ impl McpOwner {
             ctx,
             loader,
             session: Some(session),
+            environments: Some(environments),
             elicitation,
         }
     }
@@ -158,6 +167,7 @@ struct RuntimePlugins {
 }
 
 pub struct Publication {
+    policy: McpStdioPolicy,
     definitions: std::sync::Mutex<HashMap<(rutis::host::InstanceId, String), Arc<McpServerPlugin>>>,
     runtime_plugins: Arc<std::sync::Mutex<RuntimePlugins>>,
     commands: mpsc::Sender<Command>,
@@ -165,6 +175,9 @@ pub struct Publication {
     applications: StateCell<BTreeMap<McpSource, McpApplication>>,
 }
 impl Publication {
+    pub(super) fn policy(&self) -> McpStdioPolicy {
+        self.policy
+    }
     pub(super) fn register_runtime(
         &self,
         caller: &Ctx,
@@ -314,6 +327,7 @@ impl Publication {
 pub struct McpPublication {
     settings: Key<Settings>,
     credentials: Key<CredentialVariablesHost>,
+    policy: McpStdioPolicy,
 }
 struct Worker {
     port: Arc<Publication>,
@@ -327,13 +341,27 @@ impl McpPublication {
         Ok(Self {
             settings: names.key()?,
             credentials: names.key()?,
+            policy: McpStdioPolicy::default(),
         })
+    }
+    pub fn with_policy(mut self, policy: McpStdioPolicy) -> Self {
+        self.policy = policy;
+        self
     }
     pub fn register(
         builtins: &mut Modules,
         catalog: &ServiceCatalog,
     ) -> dim_agent_runtime::Result<String> {
-        register_part(builtins, catalog, |names| Ok(Box::new(Self::new(names)?)))
+        Self::register_with_policy(builtins, catalog, McpStdioPolicy::default())
+    }
+    pub fn register_with_policy(
+        builtins: &mut Modules,
+        catalog: &ServiceCatalog,
+        policy: McpStdioPolicy,
+    ) -> dim_agent_runtime::Result<String> {
+        register_part(builtins, catalog, move |names| {
+            Ok(Box::new(Self::new(names)?.with_policy(policy)))
+        })
     }
     pub fn standalone_template(builtins: &mut Modules) -> serde_json::Value {
         builtins
@@ -439,6 +467,7 @@ impl DynPlugin for McpPublication {
             let (commands, receiver) = mpsc::channel(64);
             let (released, releases) = watch::channel(());
             let port = Arc::new(Publication {
+                policy: self.policy,
                 definitions: Default::default(),
                 runtime_plugins: Arc::default(),
                 commands,
@@ -477,6 +506,7 @@ struct Generation {
     source: McpSource,
     id: String,
     configuration: McpServerSettings,
+    resolved_target: Option<ResolvedStdioTarget>,
     owner: McpOwner,
     instance: SessionInstance,
     service: Arc<McpServer>,
@@ -525,8 +555,9 @@ impl Projection {
         let enablement = if projects.is_empty() {
             Ok(McpProjectEnablement::default())
         } else {
-            crate::settings::read_typed::<McpProjectEnablement>(
+            crate::mcp::config::read_doc::<McpProjectEnablement>(
                 settings,
+                McpProjectEnablement::NAMESPACE,
                 SettingsScope::User,
                 cancel,
             )
@@ -538,9 +569,14 @@ impl Projection {
         let secrets = if projects.is_empty() {
             Ok(McpSecrets::default())
         } else {
-            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
-                .await
-                .map(|snapshot| snapshot.document)
+            crate::mcp::config::read_doc::<McpSecrets>(
+                settings,
+                McpSecrets::NAMESPACE,
+                SettingsScope::User,
+                cancel,
+            )
+            .await
+            .map(|snapshot| snapshot.document)
         };
         let secrets_unreadable = secrets.is_err();
         let secrets = secrets.unwrap_or_default();
@@ -560,11 +596,17 @@ impl Projection {
                 continue;
             }
             let read = match source.scope() {
-                Some(scope) => crate::settings::read_typed::<McpSettings>(settings, scope, cancel)
-                    .await
-                    .map(|snapshot| (snapshot.revision, snapshot.document.into_parts().0)),
-                None => crate::settings::read_typed::<McpPluginServers>(
+                Some(scope) => crate::mcp::config::read_doc::<McpSettings>(
                     settings,
+                    McpSettings::NAMESPACE,
+                    scope,
+                    cancel,
+                )
+                .await
+                .map(|snapshot| (snapshot.revision, snapshot.document.into_parts().0)),
+                None => crate::mcp::config::read_doc::<McpPluginServers>(
+                    settings,
+                    McpPluginServers::NAMESPACE,
                     SettingsScope::User,
                     cancel,
                 )
@@ -680,7 +722,20 @@ impl Projection {
                 if withdrawn {
                     g.withdrawn.store(true, Ordering::SeqCst);
                 }
-                g.owner.closed.is_cancelled() || g.lease.strong_count() == 0 || withdrawn
+                let target_revoked = g.configuration.stdio_target().is_some_and(|target| {
+                    resolve_stdio_target(
+                        &g.owner.ctx,
+                        self.port.policy,
+                        g.owner.environments.as_ref(),
+                        target,
+                    )
+                    .ok()
+                        != g.resolved_target
+                });
+                g.owner.closed.is_cancelled()
+                    || g.lease.strong_count() == 0
+                    || withdrawn
+                    || target_revoked
             })
             .map(|(reference, _)| reference.clone())
             .collect();
@@ -696,10 +751,19 @@ impl Projection {
         self.publish();
     }
     fn publish(&self) {
+        let policy = self.port.policy;
         let applications: BTreeMap<_, _> = self
             .sources
             .iter()
             .map(|(source, intent)| {
+                let local_stdio_disabled = policy.disable_local_stdio
+                    && intent.current.values().any(|configuration| {
+                        enabled(configuration)
+                            && matches!(
+                                configuration.stdio_target(),
+                                Some(None | Some(McpStdioTarget::Mount(MountTarget::Local)))
+                            )
+                    });
                 let inactive = intent.current.iter().any(|(id, configuration)| {
                     enabled(configuration)
                         && !unresolved_url(configuration)
@@ -712,6 +776,8 @@ impl Projection {
                 let error = intent
                     .error
                     .or(intent.degraded)
+                    .or(local_stdio_disabled
+                        .then_some("host-local stdio MCP servers are disabled by server policy"))
                     .or(inactive.then_some("MCP configuration is not active"));
                 (
                     *source,
@@ -792,11 +858,21 @@ impl Projection {
         if !enabled(&configuration) {
             return Err(McpError::Disabled);
         }
+        let resolved_target = match configuration.stdio_target() {
+            Some(target) => Some(resolve_stdio_target(
+                &owner.ctx,
+                self.port.policy,
+                owner.environments.as_ref(),
+                target,
+            )?),
+            None => None,
+        };
         if let Some(generation) = self.generations.values_mut().find(|g| {
             g.owner.id == owner.id
                 && g.source == source
                 && g.id == id
                 && g.configuration == configuration
+                && g.resolved_target == resolved_target
                 && !matches!(g.service.state(), McpServerState::Closed)
         }) {
             if let Some(lease) = generation.lease.upgrade() {
@@ -809,6 +885,8 @@ impl Projection {
         let reference = format!("mcp:{}", uuid::Uuid::new_v4());
         let key = Key::<McpServer>::dynamic(reference.clone()).instance(owner.scope);
         let plugin = McpServerPlugin::new(&id, configuration.clone(), key.clone())?
+            .with_policy(self.port.policy)
+            .with_environments(owner.environments.clone())
             .with_elicitation(owner.elicitation.clone());
         let definition = (owner.scope, reference.clone());
         self.port
@@ -875,6 +953,7 @@ impl Projection {
             source,
             id,
             configuration,
+            resolved_target,
             owner,
             instance,
             service: service.unwrap(),

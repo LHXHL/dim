@@ -1,7 +1,10 @@
 use crate::{
     methods::{ManagementMethods, SelectionScope},
     protocol::canonical_cwd,
-    settings::{BusinessDocument, Settings, SettingsError, SettingsScope, SettingsSnapshot},
+    settings::{
+        Settings, SettingsError, SettingsFaceError, SettingsScope, SettingsSnapshot,
+        SourceDeclaration,
+    },
 };
 use dim_agent_capabilities::{
     file_storage::{FileError, FileStorage, ReadRequest},
@@ -25,13 +28,73 @@ use tokio_util::sync::CancellationToken;
 const PROJECT_FILE: &str = ".dimcode/hooks.json";
 const PROJECT_FILE_LIMIT_BYTES: u64 = 1024 * 1024;
 
-impl BusinessDocument for HooksDocument {
-    const NAMESPACE: &'static str = "hooks";
-    const USER_FILE: &'static str = "hooks.json";
+const HOOKS_SOURCE: &str = "hooks";
+const HOOKS_PROJECTS_SOURCE: &str = "hooks-projects";
+const HOOKS_PLUGINS_SOURCE: &str = "hooks-plugins";
 
-    fn validate(&self) -> crate::settings::Result<()> {
-        Ok(())
+fn check_hooks_document(value: &serde_json::Value) -> Result<(), &'static str> {
+    serde_json::from_value::<HooksDocument>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "invalid hook document")
+}
+
+fn hooks_declaration() -> SourceDeclaration {
+    SourceDeclaration {
+        source: HOOKS_SOURCE.into(),
+        user_file: "hooks.json".into(),
+        project_file: None,
+        schema: serde_json::json!({ "type": "object" }),
+        user_only: Vec::new(),
     }
+}
+
+async fn read_doc<D: serde::de::DeserializeOwned>(
+    settings: &Settings,
+    source: &str,
+    cancel: &CancellationToken,
+) -> std::result::Result<SettingsSnapshot<D>, SettingsFaceError> {
+    let snapshot =
+        crate::settings::read_private(settings, source, SettingsScope::User, cancel).await?;
+    let document = serde_json::from_value(snapshot.document).map_err(|error| {
+        SettingsFaceError::InvalidDocument {
+            message: error.to_string(),
+        }
+    })?;
+    Ok(SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
+}
+
+async fn replace_doc<D: serde::Serialize + serde::de::DeserializeOwned>(
+    settings: &Settings,
+    source: &str,
+    expected_revision: &str,
+    document: D,
+    cancel: &CancellationToken,
+) -> std::result::Result<SettingsSnapshot<D>, SettingsFaceError> {
+    let value =
+        serde_json::to_value(document).map_err(|error| SettingsFaceError::InvalidDocument {
+            message: error.to_string(),
+        })?;
+    let snapshot = crate::settings::replace_private(
+        settings,
+        source,
+        SettingsScope::User,
+        expected_revision,
+        value,
+        cancel,
+    )
+    .await?;
+    let document = serde_json::from_value(snapshot.document).map_err(|error| {
+        SettingsFaceError::InvalidDocument {
+            message: error.to_string(),
+        }
+    })?;
+    Ok(SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    })
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -42,10 +105,7 @@ pub struct HooksProjects {
     #[serde(flatten)]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
-impl BusinessDocument for HooksProjects {
-    const NAMESPACE: &'static str = "hooks-projects";
-    const USER_FILE: &'static str = "hooks-projects.json";
-
+impl HooksProjects {
     fn validate(&self) -> crate::settings::Result<()> {
         if self.extra.contains_key("enabled")
             || self
@@ -56,6 +116,29 @@ impl BusinessDocument for HooksProjects {
             return Err(SettingsError::Invalid("invalid hook project enablement"));
         }
         Ok(())
+    }
+}
+
+fn check_hooks_projects(value: &serde_json::Value) -> Result<(), &'static str> {
+    let document: HooksProjects =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid hook project enablement")?;
+    document
+        .validate()
+        .map_err(|error| error.reason().unwrap_or("invalid hook project enablement"))
+}
+
+fn hooks_projects_declaration() -> SourceDeclaration {
+    SourceDeclaration {
+        source: HOOKS_PROJECTS_SOURCE.into(),
+        user_file: "hooks-projects.json".into(),
+        project_file: None,
+        schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "enabled": { "type": "array", "default": [] }
+            }
+        }),
+        user_only: Vec::new(),
     }
 }
 
@@ -73,10 +156,7 @@ pub struct HooksPluginDocument {
     pub dir: PathBuf,
     pub hooks: BTreeMap<String, Vec<HookGroup>>,
 }
-impl BusinessDocument for HooksPlugins {
-    const NAMESPACE: &'static str = "hooks-plugins";
-    const USER_FILE: &'static str = "hooks-plugins.json";
-
+impl HooksPlugins {
     fn validate(&self) -> crate::settings::Result<()> {
         if self.extra.contains_key("plugins")
             || self
@@ -87,6 +167,29 @@ impl BusinessDocument for HooksPlugins {
             return Err(SettingsError::Invalid("invalid hook plugin registration"));
         }
         Ok(())
+    }
+}
+
+fn check_hooks_plugins(value: &serde_json::Value) -> Result<(), &'static str> {
+    let document: HooksPlugins =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid hook plugin registration")?;
+    document
+        .validate()
+        .map_err(|error| error.reason().unwrap_or("invalid hook plugin registration"))
+}
+
+fn hooks_plugins_declaration() -> SourceDeclaration {
+    SourceDeclaration {
+        source: HOOKS_PLUGINS_SOURCE.into(),
+        user_file: "hooks-plugins.json".into(),
+        project_file: None,
+        schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "plugins": { "type": "object", "default": {} }
+            }
+        }),
+        user_only: Vec::new(),
     }
 }
 
@@ -210,27 +313,16 @@ impl ReadHookSources for SettingsHookSources {
     ) -> dim_agent_capabilities::host::HostFuture<'_, HookSourcesSnapshot> {
         let cwd = cwd.to_path_buf();
         Box::pin(async move {
-            let user = crate::settings::read_typed::<HooksDocument>(
-                &self.settings,
-                SettingsScope::User,
-                &cancel,
-            )
-            .await
-            .map_err(host_error)?;
-            let projects = crate::settings::read_typed::<HooksProjects>(
-                &self.settings,
-                SettingsScope::User,
-                &cancel,
-            )
-            .await
-            .map_err(host_error)?;
-            let plugins = crate::settings::read_typed::<HooksPlugins>(
-                &self.settings,
-                SettingsScope::User,
-                &cancel,
-            )
-            .await
-            .map_err(host_error)?;
+            let user = read_doc::<HooksDocument>(&self.settings, HOOKS_SOURCE, &cancel)
+                .await
+                .map_err(host_face_error)?;
+            let projects =
+                read_doc::<HooksProjects>(&self.settings, HOOKS_PROJECTS_SOURCE, &cancel)
+                    .await
+                    .map_err(host_face_error)?;
+            let plugins = read_doc::<HooksPlugins>(&self.settings, HOOKS_PLUGINS_SOURCE, &cancel)
+                .await
+                .map_err(host_face_error)?;
             let mut sources = vec![user_source(&user.revision, user.document)];
             if let Some(root) = self
                 .settings
@@ -333,6 +425,14 @@ impl SettingsHookSources {
     }
 }
 
+fn host_face_error(error: SettingsFaceError) -> dim_agent_capabilities::host::HostError {
+    match error {
+        SettingsFaceError::Cancelled => {
+            dim_agent_capabilities::host::HostError::Cancelled("hook sources read cancelled".into())
+        }
+        error => host_error_message(error.to_string()),
+    }
+}
 fn host_error(error: SettingsError) -> dim_agent_capabilities::host::HostError {
     match error {
         SettingsError::Cancelled => {
@@ -507,6 +607,29 @@ impl HooksFaceError {
     }
 }
 
+impl From<SettingsFaceError> for HooksFaceError {
+    fn from(error: SettingsFaceError) -> Self {
+        let message = error.to_string();
+        match error {
+            SettingsFaceError::UnknownSource => Self::UnknownSource { message },
+            SettingsFaceError::Invalid => Self::Invalid { message },
+            SettingsFaceError::InvalidScope { .. } => Self::InvalidScope { message },
+            SettingsFaceError::InvalidDocument { .. } => Self::InvalidDocument {
+                message,
+                reason: None,
+            },
+            SettingsFaceError::UserOnly { .. } => Self::UserOnly { message },
+            SettingsFaceError::Conflict => Self::Conflict { message },
+            SettingsFaceError::Unsynced { .. } => Self::Unsynced { message },
+            SettingsFaceError::Closed => Self::Closed { message },
+            SettingsFaceError::Cancelled => Self::Cancelled { message },
+            SettingsFaceError::Storage { .. } | SettingsFaceError::Rejected { .. } => {
+                Self::Storage { message }
+            }
+        }
+    }
+}
+
 impl From<SettingsError> for HooksFaceError {
     fn from(error: SettingsError) -> Self {
         let message = error.to_string();
@@ -628,7 +751,7 @@ impl HooksService {
             }
             Err(error) => {
                 let _ = self.set_plugin(plugin.clone(), None, &cancel).await;
-                Err(error)
+                Err(HooksFaceError::from(error))
             }
         };
         let mut refused = self.refused.lock().unwrap();
@@ -642,7 +765,7 @@ impl HooksService {
             ),
             Ok(()) => refused.remove(&plugin),
         };
-        Ok(result?)
+        result
     }
 
     pub async fn withdraw(
@@ -652,7 +775,7 @@ impl HooksService {
         let cancel = CancellationToken::new();
         let _cancelled = cancel.clone().drop_guard();
         self.refused.lock().unwrap().remove(&request.plugin);
-        Ok(self.set_plugin(request.plugin, None, &cancel).await?)
+        self.set_plugin(request.plugin, None, &cancel).await
     }
 
     pub fn register_runtime(
@@ -681,16 +804,14 @@ impl HooksService {
     pub async fn plugins(&self) -> std::result::Result<Vec<String>, HooksFaceError> {
         let cancel = CancellationToken::new();
         let _cancelled = cancel.clone().drop_guard();
-        Ok(crate::settings::read_typed::<HooksPlugins>(
-            &self.settings,
-            SettingsScope::User,
-            &cancel,
+        Ok(
+            read_doc::<HooksPlugins>(&self.settings, HOOKS_PLUGINS_SOURCE, &cancel)
+                .await?
+                .document
+                .plugins
+                .into_keys()
+                .collect(),
         )
-        .await?
-        .document
-        .plugins
-        .into_keys()
-        .collect())
     }
 
     pub fn refusal(&self, request: HooksPluginRequest) -> Option<HookRefusal> {
@@ -713,14 +834,10 @@ impl HooksService {
         plugin: String,
         registration: Option<HooksPluginDocument>,
         cancel: &CancellationToken,
-    ) -> crate::settings::Result<()> {
+    ) -> std::result::Result<(), HooksFaceError> {
         loop {
-            let current = crate::settings::read_typed::<HooksPlugins>(
-                &self.settings,
-                SettingsScope::User,
-                cancel,
-            )
-            .await?;
+            let current =
+                read_doc::<HooksPlugins>(&self.settings, HOOKS_PLUGINS_SOURCE, cancel).await?;
             let mut document = current.document;
             if document.plugins.get(&plugin) == registration.as_ref() {
                 return Ok(());
@@ -735,9 +852,9 @@ impl HooksService {
                     document.plugins.remove(&plugin);
                 }
             }
-            match crate::settings::replace_typed(
+            match replace_doc(
                 &self.settings,
-                SettingsScope::User,
+                HOOKS_PLUGINS_SOURCE,
                 &current.revision,
                 document,
                 cancel,
@@ -745,8 +862,8 @@ impl HooksService {
             .await
             {
                 Ok(_) => return Ok(()),
-                Err(SettingsError::Conflict) => continue,
-                Err(error) => return Err(error),
+                Err(SettingsFaceError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -784,9 +901,24 @@ impl DynPlugin for HooksSettingsPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
             let methods = ctx.require_at(&self.methods)?;
-            crate::settings::register_typed::<HooksDocument>(&settings, ctx)?;
-            crate::settings::register_typed::<HooksProjects>(&settings, ctx)?;
-            crate::settings::register_typed::<HooksPlugins>(&settings, ctx)?;
+            crate::settings::register_private_checked(
+                &settings,
+                ctx,
+                hooks_declaration(),
+                check_hooks_document,
+            )?;
+            crate::settings::register_private_checked(
+                &settings,
+                ctx,
+                hooks_projects_declaration(),
+                check_hooks_projects,
+            )?;
+            crate::settings::register_private_checked(
+                &settings,
+                ctx,
+                hooks_plugins_declaration(),
+                check_hooks_plugins,
+            )?;
             let reader = Arc::new(SettingsHookSources {
                 settings: settings.clone(),
                 files: files.clone(),
@@ -821,27 +953,24 @@ impl DynPlugin for HooksSettingsPlugin {
                         match method.as_str() {
                             "hooks.catalog" => {
                                 let p: SelectionScope = params(value)?;
-                                let user = crate::settings::read_typed::<HooksDocument>(
+                                let user =
+                                    read_doc::<HooksDocument>(&settings, HOOKS_SOURCE, &stopping)
+                                        .await
+                                        .map_err(face_error)?;
+                                let projects = read_doc::<HooksProjects>(
                                     &settings,
-                                    SettingsScope::User,
+                                    HOOKS_PROJECTS_SOURCE,
                                     &stopping,
                                 )
                                 .await
-                                .map_err(error)?;
-                                let projects = crate::settings::read_typed::<HooksProjects>(
+                                .map_err(face_error)?;
+                                let plugins = read_doc::<HooksPlugins>(
                                     &settings,
-                                    SettingsScope::User,
+                                    HOOKS_PLUGINS_SOURCE,
                                     &stopping,
                                 )
                                 .await
-                                .map_err(error)?;
-                                let plugins = crate::settings::read_typed::<HooksPlugins>(
-                                    &settings,
-                                    SettingsScope::User,
-                                    &stopping,
-                                )
-                                .await
-                                .map_err(error)?;
+                                .map_err(face_error)?;
                                 let snapshot = match p.cwd {
                                     Some(cwd) => {
                                         let cwd = canonical_cwd(&cwd).await?;
@@ -898,15 +1027,15 @@ impl DynPlugin for HooksSettingsPlugin {
                             }
                             "hooks.save" => {
                                 let p: SaveHooks = params(value)?;
-                                let snapshot = crate::settings::replace_typed(
+                                let snapshot = replace_doc(
                                     &settings,
-                                    SettingsScope::User,
+                                    HOOKS_SOURCE,
                                     &p.expected_revision,
                                     p.document,
                                     &stopping,
                                 )
                                 .await
-                                .map_err(error)?;
+                                .map_err(face_error)?;
                                 reply(Revision {
                                     revision: snapshot.revision,
                                 })
@@ -932,13 +1061,13 @@ impl DynPlugin for HooksSettingsPlugin {
                                     .ok_or_else(|| {
                                         error(SettingsError::Invalid("unauthorized project"))
                                     })?;
-                                let snapshot = crate::settings::read_typed::<HooksProjects>(
+                                let snapshot = read_doc::<HooksProjects>(
                                     &settings,
-                                    SettingsScope::User,
+                                    HOOKS_PROJECTS_SOURCE,
                                     &stopping,
                                 )
                                 .await
-                                .map_err(error)?;
+                                .map_err(face_error)?;
                                 if snapshot.revision != p.expected_revision {
                                     return Err(error(SettingsError::Conflict));
                                 }
@@ -953,15 +1082,15 @@ impl DynPlugin for HooksSettingsPlugin {
                                         revision: snapshot.revision,
                                     });
                                 }
-                                let snapshot = crate::settings::replace_typed(
+                                let snapshot = replace_doc(
                                     &settings,
-                                    SettingsScope::User,
+                                    HOOKS_PROJECTS_SOURCE,
                                     &snapshot.revision,
                                     document,
                                     &stopping,
                                 )
                                 .await
-                                .map_err(error)?;
+                                .map_err(face_error)?;
                                 reply(Revision {
                                     revision: snapshot.revision,
                                 })

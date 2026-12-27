@@ -152,6 +152,24 @@ impl ReadFileAccessFacts for Facts {
         let path = path.to_path_buf();
         let session_id = session_id.to_owned();
         Box::pin(async move {
+            if path
+                .to_str()
+                .is_some_and(|raw| raw.starts_with(crate::host::BLOB_REF_PREFIX))
+            {
+                let owned = self
+                    .files
+                    .0
+                    .owns(session_id, path)
+                    .await
+                    .map_err(|error| HostError::failed(error.to_string()))?;
+                return Ok(FileFacts {
+                    workspace: false,
+                    system: false,
+                    owned,
+                    grant: false,
+                    discovery_error: None,
+                });
+            }
             let cwd = self.local_workspace();
             let resolved = crate::file_storage::workspace::workspace_resolve(
                 &self.storage,

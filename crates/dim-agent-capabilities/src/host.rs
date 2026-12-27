@@ -1137,6 +1137,14 @@ pub trait ResolveContextModel: Send + Sync + 'static {
 }
 pub struct ContextModelHost(pub Option<Arc<dyn ResolveContextModel>>);
 
+pub const BLOB_REF_PREFIX: &str = "blob:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBlobRange {
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredSessionFile {
@@ -1163,6 +1171,47 @@ pub struct SessionFileError {
     pub message: String,
 }
 pub trait SessionFilesService: Send + Sync + 'static {
+    fn uses_blob_store(&self) -> bool {
+        false
+    }
+
+    fn reserve_output(
+        &self,
+        session_id: String,
+        name: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, SessionFileError>> + Send + '_>> {
+        let _ = (session_id, name);
+        Box::pin(async { Ok(None) })
+    }
+
+    fn store_output(
+        &self,
+        session_id: String,
+        name: String,
+        source: PathBuf,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, SessionFileError>> + Send + '_>> {
+        let _ = (session_id, name, source, cancel);
+        Box::pin(async { Ok(None) })
+    }
+
+    fn read_output_range(
+        &self,
+        session_id: String,
+        output_ref: String,
+        offset: u64,
+        length: u64,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<OutputBlobRange, SessionFileError>> + Send + '_>> {
+        let _ = (session_id, output_ref, offset, length, cancel);
+        Box::pin(async {
+            Err(SessionFileError {
+                code: SessionFileErrorCode::Missing,
+                message: "Output blob reading is unavailable".into(),
+            })
+        })
+    }
+
     fn import(
         &self,
         session_id: String,

@@ -722,7 +722,7 @@ impl DynPlugin for RewriteBaseline {
 async fn compaction_restores_counts_and_uses_the_committed_context_baseline() {
     let context_input = || InputMessageData {
         user: InputMessageData::text("x".repeat(1_200), None).user,
-        blocks: vec![dim_agent_capabilities::context_block::raw(
+        blocks: vec![dim_agent_capabilities::context::block::raw(
             "<dim-state source=\"host/selection\">selected text</dim-state>".into(),
             Some("selection".into()),
         )],
@@ -1111,7 +1111,7 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
     let usage = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
@@ -1151,7 +1151,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             .await
             .unwrap();
         session.idle("main").await.unwrap();
-        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
+        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>())
             .unwrap()
             .usage()
             .await
@@ -1163,7 +1163,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             .await
             .unwrap();
         session.idle("main").await.unwrap();
-        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
+        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>())
             .unwrap()
             .usage()
             .await
@@ -1235,7 +1235,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             budgets[1].estimated_input_tokens,
             123. + budgets[1].delta_tokens.unwrap()
         );
-        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
+        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>())
             .unwrap()
             .usage()
             .await
@@ -1275,7 +1275,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         changed.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
         let agent = MinimalHost::start(&changed).await.unwrap();
         let session = agent.restore_session(id, Default::default()).await.unwrap();
-        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
+        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>())
             .unwrap()
             .usage()
             .await

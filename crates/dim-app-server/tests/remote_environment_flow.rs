@@ -8,13 +8,11 @@ use dim_agent_capabilities::environment::{
 };
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin, ReadReply};
 use dim_agent_capabilities::host_platform::{HostPlatformPlugin, Os};
-use dim_app_server::endpoint::{
-    EndpointConfig, EndpointError, mount_endpoint_plugins, run_cli, serve_channel,
-};
 use dim_app_server::environment::{
     EnvironmentError, ExecutionEnvironments, ExecutionEnvironmentsPlugin,
 };
 use dim_app_server::{ServerConfig, serve};
+use dim_endpoint::{EndpointConfig, EndpointError, mount_endpoint_plugins, run_cli, serve_channel};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, FiberView};
 use rutis_bridge::channel::PeerId;

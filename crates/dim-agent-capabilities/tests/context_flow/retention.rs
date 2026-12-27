@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_capabilities::context_block;
+use dim_agent_capabilities::context::block as context_block;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::testing::chain_events;
 

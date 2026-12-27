@@ -7,11 +7,11 @@ use axum::{
 };
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    context_model::ProductContextModel,
+    context::model::ProductContextModel,
+    context::summary_strategy::ProductSummaryStrategyConfig,
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
     prompt_state::PromptSnapshot,
-    summary_strategy::ProductSummaryStrategyConfig,
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;

@@ -9,9 +9,11 @@ use crate::{
     text::{digest, preview, stamp},
 };
 use dim_agent_capabilities::host::{SessionFiles, StoredSessionFile};
+use dim_agent_capabilities::{
+    CallRequest, SessionRequest, Sessions, SessionsError, SessionsErrorKind,
+};
 use dim_agent_runtime::InputWrite;
 use dim_agent_types::{AgentEvent, InputBlock, InputMessageData, InputMode, markup::escaped};
-use dim_app_server::{CallRequest, SessionRequest, Sessions, SessionsError, SessionsErrorKind};
 use futures_util::{StreamExt, stream};
 use jiff::Timestamp;
 use rutis::Ctx;
@@ -155,29 +157,33 @@ pub(crate) async fn publish(
     let activity = shared.activity.clone();
     let keep_ctx = shared.state.admission_ctx(&shared.ctx);
     tokio::spawn(async move {
-        dim_app_server::ProcessActivity::keep_typed(&activity, &keep_ctx, move || async move {
-            let declaration = shared
-                .state
-                .catalog()
-                .held_by(&request.source, owner)
-                .ok_or_else(|| {
-                    EventHubError::unknown_source(format!(
-                        "the calling row holds no source {}",
-                        request.source
-                    ))
-                })?;
-            let declared_mode = declaration
-                .types
-                .get(&request.r#type)
-                .map(|declared| declared.mode)
-                .ok_or_else(|| {
-                    EventHubError::unknown_type(format!(
-                        "source {} declares no type {}",
-                        request.source, request.r#type
-                    ))
-                })?;
-            publish_to_completion(shared, request, declaration, declared_mode).await
-        })
+        dim_agent_capabilities::ProcessActivity::keep_typed(
+            &activity,
+            &keep_ctx,
+            move || async move {
+                let declaration = shared
+                    .state
+                    .catalog()
+                    .held_by(&request.source, owner)
+                    .ok_or_else(|| {
+                        EventHubError::unknown_source(format!(
+                            "the calling row holds no source {}",
+                            request.source
+                        ))
+                    })?;
+                let declared_mode = declaration
+                    .types
+                    .get(&request.r#type)
+                    .map(|declared| declared.mode)
+                    .ok_or_else(|| {
+                        EventHubError::unknown_type(format!(
+                            "source {} declares no type {}",
+                            request.source, request.r#type
+                        ))
+                    })?;
+                publish_to_completion(shared, request, declaration, declared_mode).await
+            },
+        )
         .await
         .map_err(crate::hub::admission_error)?
     })
@@ -662,28 +668,33 @@ async fn reconcile_closed(shared: &Shared, deliveries: &[Delivery]) {
 }
 
 pub(crate) async fn reconcile(shared: Arc<Shared>) {
-    let _ = dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
-        let mut sessions: Vec<String> = Vec::new();
-        for subscription in shared.store.read() {
-            if !sessions.contains(&subscription.target.session_id) {
-                sessions.push(subscription.target.session_id);
-            }
-        }
-        stream::iter(sessions)
-            .map(|session_id| {
-                let shared = shared.clone();
-                async move {
-                    if !shared.stop.is_cancelled()
-                        && session_exists(&shared, &session_id).await == SessionPresence::Missing
-                    {
-                        shared.remove_session(&session_id).await;
-                    }
+    let _ = dim_agent_capabilities::ProcessActivity::keep_typed(
+        &shared.activity,
+        &shared.ctx,
+        || async {
+            let mut sessions: Vec<String> = Vec::new();
+            for subscription in shared.store.read() {
+                if !sessions.contains(&subscription.target.session_id) {
+                    sessions.push(subscription.target.session_id);
                 }
-            })
-            .buffered(MAX_DELIVERIES_IN_FLIGHT)
-            .collect::<Vec<()>>()
-            .await;
-    })
+            }
+            stream::iter(sessions)
+                .map(|session_id| {
+                    let shared = shared.clone();
+                    async move {
+                        if !shared.stop.is_cancelled()
+                            && session_exists(&shared, &session_id).await
+                                == SessionPresence::Missing
+                        {
+                            shared.remove_session(&session_id).await;
+                        }
+                    }
+                })
+                .buffered(MAX_DELIVERIES_IN_FLIGHT)
+                .collect::<Vec<()>>()
+                .await;
+        },
+    )
     .await;
 }
 

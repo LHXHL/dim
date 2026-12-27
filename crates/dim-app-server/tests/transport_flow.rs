@@ -16,7 +16,7 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature};
 use dim_agent_types::{EventKind, ToolCall, ToolDefinition, ToolResult};
-use dim_app_server::session_typescript::{PythonConfig, SessionTypeScriptConfig};
+use dim_app_server::plugin_manager::session_typescript::{PythonConfig, SessionTypeScriptConfig};
 use dim_app_server::{RunningServer, ServerConfig, ShutdownReason, serve};
 use futures_util::{SinkExt, StreamExt};
 use rutis::Plugin;

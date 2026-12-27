@@ -386,11 +386,11 @@ fn render_skill_metadata(skills: &BTreeMap<String, Arc<SkillDefinition>>) -> Str
     let list = skills
         .values()
         .map(|skill| {
-            let name = crate::context_block::text(&skill.name);
+            let name = crate::context::block::text(&skill.name);
             if described.contains(skill.name.as_str()) {
                 format!(
                     "- {name}: {}",
-                    crate::context_block::text(&skill.description)
+                    crate::context::block::text(&skill.description)
                 )
             } else {
                 format!("- {name}")

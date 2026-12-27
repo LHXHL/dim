@@ -1514,7 +1514,7 @@ async fn gemini_emits_stored_boolean_subschemas_as_object_schemas() {
 
 #[test]
 fn the_thinking_budget_keeps_the_answer_room_of_the_allowance() {
-    use dim_agent_capabilities::context_model::{answer_tokens, thinking_tokens};
+    use dim_agent_capabilities::context::model::{answer_tokens, thinking_tokens};
     for (allowance, answer, thinking) in [
         (1_u64, 1_u64, 0_u64),
         (2_000, 1_000, 1_000),

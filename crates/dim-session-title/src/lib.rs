@@ -1,7 +1,9 @@
 use dim_agent_capabilities::{
+    MetadataError, Title, TitleReply, TitleRequest, TitleSource,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
     provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
+    settings::{ReadUser, Settings, SettingsScope, SourceDeclaration},
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
@@ -13,14 +15,12 @@ use dim_agent_types::{
     ContentBlock, EventKind, InputBlock, Message, ModelId, ModelRequest, ROOT_BRANCH_ID, Role,
     SystemPrompt, UserInput, markup::runtime_context,
 };
-use dim_app_server::{
-    account::{DimAccount, TitleReply, TitleRequest},
-    settings::{Settings, SettingsScope, SourceDeclaration},
-    storage::{MetadataError, SessionStore, Title, TitleSource},
-};
 use regex::Regex;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis_bridge::session::{
+    Error as BridgeError, HostDispatch, Value as RpcValue, decode_value, host_key, settle,
+};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ pub fn install(builder: &mut AgentBuilder) {
     builder.plugin(|names| Ok(Box::new(SessionTitlePlugin::new(names)?)));
 }
 
-pub use dim_app_server::account::{
+pub use dim_agent_capabilities::{
     TitleReply as GenerateTitleReply, TitleRequest as GenerateTitleRequest, TitleUnavailableReason,
 };
 
@@ -113,10 +113,52 @@ impl DynPlugin for SessionTitlePlugin {
     }
 }
 
+#[derive(Clone)]
+struct TitleStore(Arc<dyn HostDispatch>);
+
+impl TitleStore {
+    async fn metadata(
+        &self,
+        session_id: &str,
+    ) -> Result<dim_agent_capabilities::SessionMetadata, MetadataError> {
+        let reply = self
+            .0
+            .invoke("metadata", json!([session_id]).into())
+            .map_err(map_metadata_error)?;
+        let value = settle(reply).await.map_err(map_metadata_error)?;
+        decode_value(value).map_err(map_metadata_error)
+    }
+
+    async fn set_title(
+        &self,
+        session_id: &str,
+        expected_revision: u64,
+        title: Option<Title>,
+    ) -> Result<u64, MetadataError> {
+        let reply = self
+            .0
+            .invoke(
+                "setTitle",
+                json!([session_id, expected_revision, title]).into(),
+            )
+            .map_err(map_metadata_error)?;
+        let value = settle(reply).await.map_err(map_metadata_error)?;
+        decode_value(value).map_err(map_metadata_error)
+    }
+}
+
+fn map_metadata_error(error: BridgeError) -> MetadataError {
+    match error.code() {
+        Some("conflict") => MetadataError::Conflict,
+        Some("not_found") => MetadataError::NotFound,
+        _ => MetadataError::Storage(error.to_string()),
+    }
+}
+
 struct SessionTitle {
     settings: Key<Settings>,
     tree: Key<TimelineTree>,
-    store: Key<SessionStore>,
+    store: Key<dyn HostDispatch>,
     scope: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     methods: Key<SessionMethods>,
@@ -126,7 +168,7 @@ impl SessionTitle {
         Ok(Self {
             settings: names.key()?,
             tree: names.key()?,
-            store: names.key()?,
+            store: names.named("store")?,
             scope: names.key()?,
             lifecycle: names.key()?,
             methods: names.key()?,
@@ -164,7 +206,7 @@ impl DynPlugin for SessionTitle {
                 id: scope.session_id().clone(),
                 settings: ctx.require_at(&self.settings)?,
                 tree: ctx.require_at(&self.tree)?,
-                store: ctx.require_at(&self.store)?,
+                store: TitleStore(ctx.require_at(&self.store)?),
                 state: Mutex::new(State::default()),
                 stop: CancellationToken::new(),
                 tasks: TaskTracker::new(),
@@ -266,7 +308,7 @@ struct Owner {
     id: String,
     settings: Arc<Settings>,
     tree: Arc<TimelineTree>,
-    store: Arc<SessionStore>,
+    store: TitleStore,
     state: Mutex<State>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -279,7 +321,7 @@ impl Owner {
         let snapshot = self
             .settings
             .read_user(
-                dim_app_server::settings::ReadUser {
+                ReadUser {
                     source: SOURCE.into(),
                     scope: SettingsScope::User,
                 },
@@ -601,13 +643,28 @@ impl Owner {
         }
         if explicit.is_none()
             && let Some(model) = &adopted
-            && let Some(account) = self.ctx.get::<DimAccount>()
+            && let Some(generator) = self.ctx.get_at::<dyn HostDispatch>(&host_key("dimAccount"))
         {
             let request = TitleRequest {
                 provider_id: model.provider_id.clone(),
                 text: text.into(),
             };
-            let reply = account.title(request, cancelled_on(&cancel)).await;
+            let payload = serde_json::to_value(&request).map_err(|_| ())?;
+            let cancelled = {
+                let cancel = cancel.clone();
+                RpcValue::callback(move |_| {
+                    let cancel = cancel.clone();
+                    Ok(RpcValue::cancellable_future(async move {
+                        cancel.cancelled().await;
+                        Ok(RpcValue::Undefined)
+                    }))
+                })
+            };
+            let reply =
+                match generator.invoke("title", RpcValue::List(vec![payload.into(), cancelled])) {
+                    Ok(value) => settle(value).await.and_then(decode_value::<TitleReply>),
+                    Err(error) => Err(error),
+                };
             if cancel.is_cancelled() {
                 return Err(());
             }

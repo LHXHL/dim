@@ -2,11 +2,11 @@ use super::context_reads::CountContextReads;
 use super::*;
 use dim_agent_capabilities::{
     agent_loop::AgentLoop,
-    context_model::{ProductContextModel, window_facts_for_route},
-    context_preparation::ContextPreparation,
+    context::model::{ProductContextModel, window_facts_for_route},
+    context::preparation::ContextPreparation,
+    context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
     defaults,
     history::HistoryRenderer,
-    summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
 };
 use std::sync::{
     Mutex,
@@ -211,7 +211,7 @@ async fn route_session(
     session_with(driver, model, None, Arc::new(ProductContextModel)).await
 }
 
-async fn usage(session: &Session) -> dim_agent_capabilities::context_preparation::ContextUsage {
+async fn usage(session: &Session) -> dim_agent_capabilities::context::preparation::ContextUsage {
     session
         .line("main")
         .unwrap()

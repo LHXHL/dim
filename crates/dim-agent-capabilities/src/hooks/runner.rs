@@ -1,7 +1,7 @@
 use crate::{
     approval::{Approval, DecideRequest},
     branch_input::append_own,
-    context_block::{element, raw},
+    context::block::{element, raw},
     hooks::{
         HookEvent, HookHandler, HookSourceId, HookSourcesHost, HookSourcesSnapshot, OnFailure,
         handlers,
@@ -503,7 +503,7 @@ fn exit_two(event: HookEvent, stderr: &[u8]) -> HookResult {
 }
 
 fn escaped(parts: &[String]) -> String {
-    crate::context_block::text(&parts.join("\n"))
+    crate::context::block::text(&parts.join("\n"))
 }
 
 fn capped(text: &str) -> Option<String> {

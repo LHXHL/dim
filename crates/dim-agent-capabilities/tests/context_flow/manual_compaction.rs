@@ -482,7 +482,7 @@ async fn steers_wait_for_compaction_and_explicit_interrupts_still_cancel() {
         let report = session
             .input(
                 InputMessageData {
-                    blocks: vec![dim_agent_capabilities::context_block::raw(
+                    blocks: vec![dim_agent_capabilities::context::block::raw(
                         "<dim-branch-message from=\"child\" to=\"main\" final=\"true\">\nBRANCH-FINAL-MARKER\n</dim-branch-message>".into(),
                         None,
                     )],

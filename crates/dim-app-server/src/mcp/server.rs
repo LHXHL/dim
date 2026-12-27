@@ -2,10 +2,14 @@ mod sse;
 mod stdio;
 
 use super::auth::{Credential, McpAuth, Refusal, credential_key};
-use super::config::{BearerAuth, McpServerSettings, RemoteTransport};
+use super::config::{BearerAuth, McpServerSettings, McpStdioTarget, RemoteTransport};
 use super::elicitation::{CallOrigin, McpElicitation};
+use crate::environment::ExecutionEnvironments;
+use dim_agent_capabilities::environment::{
+    MountTarget, RemotePlatformClient, SERVICE_HOST_PLATFORM, SessionEnvError, SessionEnvironments,
+};
 use dim_agent_capabilities::host_platform::HostPlatform;
-use dim_agent_runtime::StateCell;
+use dim_agent_runtime::{SessionConfig, StateCell};
 use dim_agent_types::{
     ImageSource, ImageSourceType, JsonObject, JsonSchema, ToolContent, ToolContentBlock, ToolResult,
 };
@@ -38,6 +42,7 @@ use rmcp::{
 };
 use rutis::host::{CtxHost, Key};
 use rutis::{Ctx, Plugin};
+use rutis_bridge::session::{HostDispatch, host_key};
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{
@@ -57,6 +62,166 @@ pub(super) fn bounded_diagnostic(mut message: String) -> String {
     message
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct McpStdioPolicy {
+    pub disable_local_stdio: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct SessionEnvLookup {
+    ctx: Ctx,
+    key: Option<Key<SessionEnvironments>>,
+    fallback: Arc<SessionEnvironments>,
+}
+
+impl SessionEnvLookup {
+    pub(super) fn new(
+        ctx: Ctx,
+        key: Option<Key<SessionEnvironments>>,
+        config: &SessionConfig,
+    ) -> Self {
+        Self {
+            ctx,
+            key,
+            fallback: Arc::new(SessionEnvironments::from_config(config)),
+        }
+    }
+
+    pub(super) fn get(&self) -> Arc<SessionEnvironments> {
+        self.key
+            .as_ref()
+            .and_then(|key| self.ctx.get_at(key))
+            .unwrap_or_else(|| self.fallback.clone())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ResolvedStdioTarget {
+    pub(super) target: MountTarget,
+    pub(super) cwd: Option<String>,
+    pub(super) remote_dispatch: Option<Arc<dyn HostDispatch>>,
+}
+
+impl PartialEq for ResolvedStdioTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.cwd == other.cwd
+            && match (&self.remote_dispatch, &other.remote_dispatch) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ResolvedStdioTarget {}
+
+pub(super) fn resolve_stdio_target(
+    ctx: &Ctx,
+    policy: McpStdioPolicy,
+    environments: Option<&SessionEnvLookup>,
+    target: Option<&McpStdioTarget>,
+) -> Result<ResolvedStdioTarget> {
+    let (mount_target, session_cwd) = match (target, environments) {
+        (Some(McpStdioTarget::SessionDefault), None) => {
+            return Err(McpServerError::Configuration(
+                "MCP target `session_default` requires a session",
+            ));
+        }
+        (Some(McpStdioTarget::SessionDefault), Some(envs)) => {
+            match envs.get().get().resolve(None) {
+                Ok(resolved) => (resolved.target, Some(resolved.cwd)),
+                Err(SessionEnvError::NotAllowed { target }) => {
+                    return Err(McpServerError::TargetNotAllowed { target });
+                }
+                Err(SessionEnvError::Offline { target }) => {
+                    return Err(McpServerError::TargetOffline { target });
+                }
+                Err(error) => return Err(McpServerError::StartFailed(error.to_string())),
+            }
+        }
+        (None | Some(McpStdioTarget::Mount(MountTarget::Local)), Some(envs)) => {
+            if policy.disable_local_stdio {
+                return Err(McpServerError::LocalStdioDisabled);
+            }
+            match envs.get().get().resolve(Some(MountTarget::Local.as_str())) {
+                Ok(resolved) => (MountTarget::Local, Some(resolved.cwd)),
+                Err(SessionEnvError::NotAllowed { target }) => {
+                    return Err(McpServerError::TargetNotAllowed { target });
+                }
+                Err(SessionEnvError::Offline { target }) => {
+                    return Err(McpServerError::TargetOffline { target });
+                }
+                Err(error) => return Err(McpServerError::StartFailed(error.to_string())),
+            }
+        }
+        (None | Some(McpStdioTarget::Mount(MountTarget::Local)), None) => {
+            if policy.disable_local_stdio {
+                return Err(McpServerError::LocalStdioDisabled);
+            }
+            (MountTarget::Local, None)
+        }
+        (Some(McpStdioTarget::Mount(remote @ MountTarget::Remote(_))), Some(envs)) => {
+            match envs.get().get().resolve(Some(remote.as_str())) {
+                Ok(resolved) => (resolved.target, Some(resolved.cwd)),
+                Err(SessionEnvError::NotAllowed { target }) => {
+                    return Err(McpServerError::TargetNotAllowed { target });
+                }
+                Err(SessionEnvError::Offline { target }) => {
+                    return Err(McpServerError::TargetOffline { target });
+                }
+                Err(error) => return Err(McpServerError::StartFailed(error.to_string())),
+            }
+        }
+        (Some(McpStdioTarget::Mount(remote @ MountTarget::Remote(_))), None) => {
+            (remote.clone(), None)
+        }
+    };
+    if mount_target.is_local() && policy.disable_local_stdio {
+        return Err(McpServerError::LocalStdioDisabled);
+    }
+    if mount_target.is_local() {
+        return Ok(ResolvedStdioTarget {
+            target: MountTarget::Local,
+            cwd: session_cwd,
+            remote_dispatch: None,
+        });
+    }
+    let root = ctx.root_ctx();
+    let (dispatch, manifest_cwd) = match root.get::<ExecutionEnvironments>() {
+        Some(registry) => {
+            let Some(manifest) = registry.readiness(&mount_target) else {
+                return Err(McpServerError::TargetOffline {
+                    target: mount_target.as_str().to_owned(),
+                });
+            };
+            let dispatch = registry.resolve(&mount_target, SERVICE_HOST_PLATFORM);
+            let manifest_cwd = manifest
+                .roots
+                .into_iter()
+                .find(|root| !root.trim().is_empty())
+                .or_else(|| (!manifest.home.trim().is_empty()).then_some(manifest.home));
+            (dispatch, manifest_cwd)
+        }
+        None => (
+            root.get_at::<dyn HostDispatch>(&host_key(
+                &mount_target.service_name(SERVICE_HOST_PLATFORM),
+            )),
+            None,
+        ),
+    };
+    let Some(dispatch) = dispatch else {
+        return Err(McpServerError::TargetOffline {
+            target: mount_target.as_str().to_owned(),
+        });
+    };
+    Ok(ResolvedStdioTarget {
+        target: mount_target,
+        cwd: session_cwd.or(manifest_cwd),
+        remote_dispatch: Some(dispatch),
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum McpServerError {
     #[error("MCP server is closed")]
@@ -69,6 +234,12 @@ pub enum McpServerError {
     Timeout { millis: u64, origin: &'static str },
     #[error("invalid MCP configuration: {0}")]
     Configuration(&'static str),
+    #[error("host-local stdio MCP servers are disabled by server policy")]
+    LocalStdioDisabled,
+    #[error("MCP execution target `{target}` is not allowed in this session")]
+    TargetNotAllowed { target: String },
+    #[error("MCP execution target `{target}` is offline")]
+    TargetOffline { target: String },
     #[error(
         "MCP connection or request failed; remote effects may already have occurred; the operation was not replayed"
     )]
@@ -635,7 +806,7 @@ enum TransportConfig {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 struct RequestLimit {
@@ -673,8 +844,10 @@ fn request_limit(request: &ClientRequest, entry: Option<Duration>) -> RequestLim
 
 pub struct McpServer {
     server_id: String,
+    ctx: Ctx,
     transport: TransportConfig,
-    platform: Option<Arc<HostPlatform>>,
+    policy: McpStdioPolicy,
+    environments: Option<SessionEnvLookup>,
     tool_call_timeout: Option<Duration>,
     authorization: Option<Authorization>,
     elicitation: Option<Arc<McpElicitation>>,
@@ -1095,6 +1268,15 @@ impl McpServer {
                 if self.failure() == previous {
                     self.set_failure(error.to_string());
                 }
+                if matches!(
+                    error,
+                    McpServerError::LocalStdioDisabled
+                        | McpServerError::TargetNotAllowed { .. }
+                        | McpServerError::TargetOffline { .. }
+                ) {
+                    self.state.set(McpServerState::Failed);
+                    return Err(error);
+                }
                 let (delay, attempt) = self.record_failure();
                 self.state.set(McpServerState::Failed);
                 self.schedule_state_reset(delay, attempt);
@@ -1140,9 +1322,56 @@ impl McpServer {
                     .await
             }
             TransportConfig::Stdio(config) => {
+                let resolved = resolve_stdio_target(
+                    &self.ctx,
+                    self.policy,
+                    self.environments.as_ref(),
+                    config.target(),
+                )?;
+                let platform = match &resolved.remote_dispatch {
+                    Some(dispatch) => stdio::StdioPlatform::Remote {
+                        client: RemotePlatformClient::from_dispatch(
+                            resolved.target.clone(),
+                            dispatch.clone(),
+                        ),
+                        dispatch: dispatch.clone(),
+                        target: resolved.target.clone(),
+                        default_cwd: resolved.cwd.clone(),
+                        root: self.ctx.root_ctx(),
+                    },
+                    None => {
+                        let local = self.ctx.get_at(&Key::<HostPlatform>::of()).ok_or(
+                            McpServerError::Configuration(
+                                "HostPlatform is not available for MCP stdio",
+                            ),
+                        )?;
+                        stdio::StdioPlatform::Local {
+                            platform: local,
+                            default_cwd: matches!(
+                                config.target(),
+                                Some(McpStdioTarget::SessionDefault)
+                            )
+                            .then_some(resolved.cwd.clone())
+                            .flatten(),
+                        }
+                    }
+                };
+                let target_guard = stdio::TargetGuard {
+                    ctx: self.ctx.clone(),
+                    policy: self.policy,
+                    environments: self.environments.clone(),
+                    configured: config.target().cloned(),
+                    expected: resolved,
+                };
                 self.initialize(
                     config
-                        .spawn(self.failure.clone(), self.platform.clone())
+                        .spawn(
+                            self.failure.clone(),
+                            platform,
+                            target_guard,
+                            cancel,
+                            deadline,
+                        )
                         .await?,
                     cancel,
                     handshake_cancel,
@@ -1464,6 +1693,8 @@ pub(super) struct McpServerPlugin {
     pub key: Key<McpServer>,
     server_id: String,
     transport: TransportConfig,
+    policy: McpStdioPolicy,
+    environments: Option<SessionEnvLookup>,
     tool_call_timeout: Option<Duration>,
     oauth: Option<(super::auth::CredentialKey, reqwest_mcp::Url)>,
     elicitation: Option<Arc<McpElicitation>>,
@@ -1478,8 +1709,9 @@ impl McpServerPlugin {
                 args,
                 env,
                 cwd,
+                target,
                 ..
-            } => TransportConfig::Stdio(stdio::Config::new(command, args, env, cwd)?),
+            } => TransportConfig::Stdio(stdio::Config::new(command, args, env, cwd, target)?),
             McpServerSettings::Remote {
                 kind,
                 url,
@@ -1498,10 +1730,22 @@ impl McpServerPlugin {
             key,
             server_id: id.to_owned(),
             transport,
+            policy: McpStdioPolicy::default(),
+            environments: None,
             tool_call_timeout,
             oauth,
             elicitation: None,
         })
+    }
+
+    pub fn with_policy(mut self, policy: McpStdioPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn with_environments(mut self, environments: Option<SessionEnvLookup>) -> Self {
+        self.environments = environments;
+        self
     }
 
     pub fn with_elicitation(mut self, elicitation: Option<Arc<McpElicitation>>) -> Self {
@@ -1518,8 +1762,10 @@ impl Plugin for McpServerPlugin {
         let state = StateCell::new(McpServerState::Disconnected);
         let service = Arc::new(McpServer {
             server_id: self.server_id.clone(),
+            ctx: ctx.clone(),
             transport: self.transport.clone(),
-            platform: ctx.get_at(&Key::<HostPlatform>::of()),
+            policy: self.policy,
+            environments: self.environments.clone(),
             tool_call_timeout: self.tool_call_timeout,
             authorization: self.oauth.clone().map(|(key, server)| Authorization {
                 credential: auth.credential(key),

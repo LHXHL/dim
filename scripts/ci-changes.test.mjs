@@ -114,8 +114,8 @@ test('Windows-native flows follow their storage, host and named pipe paths',()=>
     'crates/dim-agent-capabilities/src/workspace_tools/resource_request.rs',
     'crates/dim-app-server/src/lib.rs',
     'crates/dim-app-server/src/transport.rs',
-    'crates/dim-app-server/src/pipe_client.rs',
-    'crates/dim-app-server/src/cli.rs',
+    'crates/dim-app-server/src/cli/pipe_client.rs',
+    'crates/dim-app-server/src/cli/mod.rs',
     'crates/dim-app-server/src/worktrees.rs',
     'crates/dim-app-server/src/permission_rules.rs',
     'crates/dim-app-server/src/session_grants.rs',
@@ -166,7 +166,7 @@ test('debug-only CLI tests follow their owning modules',()=>{
     'crates/dim-cli/src/ui/tui.rs',
   ]) assert.deepEqual(classify([file]),only('rust','windows','debug'),file);
   assert.deepEqual(classify(['crates/dim-app-server/src/storage/sqlite.rs']),only('rust','node','scripts','macos_scripts','debug'));
-  assert.deepEqual(classify(['crates/dim-app-server/src/cli.rs']),only('rust','node','debug','windows_native'));
+  assert.deepEqual(classify(['crates/dim-app-server/src/cli/mod.rs']),only('rust','node','debug','windows_native'));
   assert.deepEqual(classify(['crates/dim-app-server/src/transport.rs']),only('rust','node','debug','windows_native'));
   assert.deepEqual(classify(['crates/dim-agent-capabilities/src/build.rs']),only('rust','node','debug'));
   assert.deepEqual(classify(['crates/dimcode/src/main.rs']),only('rust','debug'));
@@ -177,6 +177,7 @@ test('debug-only CLI tests follow their owning modules',()=>{
 test('bridge, evaluation and wall-clock flows follow their owning paths',()=>{
   assert.deepEqual(classify(['crates/dim-cli/src/ui/tui.rs']),only('rust','windows','debug'));
   assert.deepEqual(classify(['crates/dimcode/tests/cli_flow/models.rs']),only('rust'));
+  assert.deepEqual(classify(['crates/dim-agent-types/src/lib.rs']),only('rust','windows','node','web','scripts'));
   assert.deepEqual(classify(['crates/dim-agent-types/src/tool.rs']),only('rust','windows','node'));
   assert.deepEqual(classify(['xtask/check/src/literal_main.rs']),only('static','xtask'));
   assert.deepEqual(classify(['xtask/src/scenario_eval.rs']),only('rust','node','eval'));

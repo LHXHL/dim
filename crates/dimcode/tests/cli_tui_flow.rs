@@ -1788,7 +1788,6 @@ fn home_after_new_drops_the_previous_sessions_effort() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_resizing_during_thinking_preserves_multiline_history() {
     let home = Home::new();
     fs::write(
@@ -2693,7 +2692,6 @@ fn tui_pasted_images_and_long_text_submit_as_user_content() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_at_mentions_pick_files_from_the_working_directory() {
     let home = Home::new();
     let project = home.0.join("project");
@@ -2916,7 +2914,6 @@ fn a_daemon_without_skill_catalog_keeps_a_working_command_palette() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_palette_tab_only_completes_and_enter_still_runs() {
     for fullscreen in [false, true] {
         let home = Home::new();
@@ -5127,10 +5124,10 @@ fn tui_export_dialog_matches_the_subcommand_and_cancel_sends_nothing() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
     for fullscreen in [false, true] {
         let home = Home::new();
+        let (submitted, received) = std::sync::mpsc::channel();
         let daemon = home.daemon(move |wire| {
             wire.hello(&[]);
             let attach = wire.read("session.attach");
@@ -5162,11 +5159,13 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
             let stop = wire.read("session.stop");
             wire.reply(&stop, json!({"sequence":13}));
             wire.notice("session.state", json!({"sessionId":"session","branchId":"main","running":false}));
+            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"stopped","sequence":14,"create_at":1,"type":"turn","name":"end","data":{"turn_id":"turn","status":"cancelled","reason":"User interrupted the run."}}}));
             wire.no_context();
             let submit = wire.read("session.submit");
             assert_eq!(submit["params"]["text"], "next input");
             wire.reply(&submit, json!({"event":{}}));
-            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"consumed","sequence":14,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"steer this"}}}));
+            submitted.send(()).unwrap();
+            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"consumed","sequence":15,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"steer this"}}}));
             wire.hold();
         });
         let mut command = home.command();
@@ -5185,38 +5184,64 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
         terminal.write(b"x");
         terminal.until("steer this");
         terminal.write(b"\r");
-        terminal.until("already left the queue");
-        terminal.until("No queued messages.");
+        terminal.wait_for("already left the queue and No queued messages.", |tail| {
+            let left = tail.find("already left the queue")?;
+            let empty = tail.find("No queued messages.")?;
+            Some((left + "already left the queue".len()).max(empty + "No queued messages.".len()))
+        });
         terminal.until("\x1b[?2026l");
+        let transcript_so_far = strip_ansi(&terminal.transcript);
+        assert!(
+            transcript_so_far.contains("┃ steer this"),
+            "the applied input never entered the transcript: {transcript_so_far}"
+        );
+        terminal.consumed = terminal.transcript.len();
         let applied_start = terminal.transcript.len();
-        terminal.write(b"\x1b");
-        terminal.until("steer this");
+        terminal.write(b"\x1b[27u");
+        terminal.until("Command");
         terminal.until("\x1b[?2026l");
         let applied = strip_ansi(&terminal.transcript[applied_start..]);
+        assert!(applied.contains("Command"), "{applied}");
         assert!(
             !applied.contains("Queue (") && !applied.contains("Incorporating"),
             "{applied}"
         );
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.consumed = terminal.transcript.len();
         let stopped_start = terminal.transcript.len();
-        terminal.write(b"\x1b");
+        terminal.write(b"\x1b[27u");
+        terminal.until("stopped");
         terminal.until("\x1b[?2026l");
         let stopped = strip_ansi(&terminal.transcript[stopped_start..]);
+        assert!(stopped.contains("stopped"), "{stopped}");
         assert!(
             !stopped.contains("Unread") && !stopped.contains("Queue ("),
             "{stopped}"
         );
+        terminal.consumed = terminal.transcript.len();
         let panel_start = terminal.transcript.len();
         terminal.write(b"/queue\r");
         terminal.until("No queued messages.");
         terminal.until("\x1b[?2026l");
         let panel = strip_ansi(&terminal.transcript[panel_start..]);
+        assert!(panel.contains("No queued messages."), "{panel}");
         assert!(
             !panel.contains("Enter steer") && !panel.contains("delete held"),
             "{panel}"
         );
-        terminal.write(b"x\r\x1b");
+        terminal.write(b"x\r");
+        terminal.write(b"\x1b[27u");
         terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.consumed = terminal.transcript.len();
         terminal.write(b"next input\r/queue\r");
+        received.recv_timeout(PATIENCE).unwrap();
         terminal.until("No queued messages.");
         let shown = strip_ansi(&terminal.transcript);
         assert!(
@@ -7048,7 +7073,6 @@ fn tui_rebuilds_compaction_rows_from_history_on_resume() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_draws_a_prompt_hooks_context_as_a_status_row() {
     let home = Home::new();
     let operator = "why does the parser stall?";

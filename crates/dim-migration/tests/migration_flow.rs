@@ -732,10 +732,10 @@ async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
         let build = Default::default();
         let names = dim_agent_runtime::Names::copy(&catalog, &build);
         let provider = owner.plugin(
-            dim_oauth::DimOAuthPlugin::new(
+            dim_app_server::managed_provider::dim_oauth::DimOAuthPlugin::new(
                 &names,
                 0,
-                dim_oauth::ClientIds {
+                dim_app_server::managed_provider::dim_oauth::ClientIds {
                     global: "test-global".into(),
                     cn: "test-cn".into(),
                 },
@@ -770,10 +770,12 @@ async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
                 database_path: Some(target.join("rust/dimcode.sqlite")),
                 product_home: Some(target),
                 unix_path: Some(directory.path().join("native.sock")),
-                managed_provider: Some(dim_oauth::row(dim_oauth::ClientIds {
-                    global: "test-global".into(),
-                    cn: "test-cn".into(),
-                })),
+                managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(
+                    dim_app_server::managed_provider::dim_oauth::ClientIds {
+                        global: "test-global".into(),
+                        cn: "test-cn".into(),
+                    },
+                )),
                 ..Default::default()
             },
         )

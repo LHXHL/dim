@@ -1911,18 +1911,7 @@ fn valid_task_id(task_id: &str) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreatedWorktreeReply {
-    pub task_id: String,
-    pub root: String,
-    pub cwd: String,
-    pub repository: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_cwd: Option<String>,
-    pub base: String,
-    pub branch: String,
-}
+pub use dim_agent_capabilities::CreatedWorktreeReply;
 
 impl CreatedWorktree {
     pub fn reply(&self) -> CreatedWorktreeReply {
