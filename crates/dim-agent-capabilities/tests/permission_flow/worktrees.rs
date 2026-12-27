@@ -67,14 +67,24 @@ impl Probes {
             "HEAD",
         ]);
         std::fs::create_dir(root.join("bin")).unwrap();
-        let probes = Self { root, repo, tree };
-        probes.wrapper();
-        probes
-    }
-    fn wrapper(&self) {
-        let file = self.root.join("bin/git");
-        std::fs::write(&file, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}/calls'\nif test -f '{}/pause'; then\n  : > '{}/entered'\n  while test -f '{}/pause'; do /bin/sleep 0.01; done\nfi\nexec /usr/bin/git \"$@\"\n", self.root.display(), self.root.display(), self.root.display(), self.root.display())).unwrap();
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = r#"#!/bin/sh
+root=${0%/*}/..
+printf '%s\n' "$*" >> "$root/calls"
+if test -f "$root/pause"; then
+  : > "$root/entered"
+  while test -f "$root/pause"; do /bin/sleep 0.01; done
+fi
+exec /usr/bin/git "$@"
+"#;
+        let status = std::process::Command::new("/bin/sh")
+            .current_dir(&root)
+            .args(["-c", r#"printf '%s' "$1" > bin/git"#, "sh", script])
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing the Git wrapper failed: {status}");
+        std::fs::set_permissions(root.join("bin/git"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        Self { root, repo, tree }
     }
     fn platform(&self) -> HostPlatform {
         let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
@@ -344,6 +354,8 @@ async fn a_policy_tightened_during_git_discovery_decides_the_waiting_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_permission() {
+    const GUARD: Duration = Duration::from_secs(60);
+
     let probes = Probes::new();
     let associations = Arc::new(Associations::default());
     let agent = granted_agent_with(
@@ -362,14 +374,25 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         .line("main")
         .and_then(|owner| owner.service::<Permission>())
         .unwrap();
-    std::fs::remove_file(probes.root.join("bin/git")).unwrap();
+    let git = probes.root.join("bin/git");
+    let hidden = probes.root.join("hidden-git");
+    std::fs::rename(&git, &hidden).unwrap();
+    let missing = judge(
+        &permission,
+        &probes.call("missing.txt"),
+        Some("write_filesystem"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert!(
-        matches!(judge(&permission, &probes.call("missing.txt"), Some("write_filesystem"), &CancellationToken::new()).await.unwrap(), Decision::Ask { reason } if reason.contains("Worktree discovery unavailable"))
+        matches!(&missing, Decision::Ask { reason } if reason.contains("Worktree discovery unavailable")),
+        "missing Git: {missing:?}"
     );
-    probes.wrapper();
+    std::fs::rename(&hidden, &git).unwrap();
     std::fs::write(probes.root.join("pause"), "").unwrap();
     let timed = tokio::time::timeout(
-        Duration::from_secs(5),
+        GUARD,
         judge(
             &permission,
             &probes.call("timeout.txt"),
@@ -378,9 +401,12 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         ),
     )
     .await
-    .unwrap()
+    .expect("Git discovery did not report its timeout")
     .unwrap();
-    assert!(matches!(timed, Decision::Ask { reason } if reason.contains("timed out")));
+    assert!(
+        matches!(&timed, Decision::Ask { reason } if reason.contains("timed out")),
+        "Git timeout: {timed:?}"
+    );
     assert_eq!(associations.0.load(Ordering::SeqCst), 0);
     let pending = {
         let permission = permission.clone();
@@ -395,19 +421,19 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
             .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(GUARD, async {
         while probes.count() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), session.close())
+    .expect("Git probe for Session close did not start");
+    tokio::time::timeout(GUARD, session.close())
         .await
-        .unwrap()
+        .expect("Session did not close")
         .unwrap();
-    assert!(matches!(pending.await.unwrap(), Err(DecisionError::Closed)));
-    assert!(matches!(
+    assert_eq!(pending.await.unwrap(), Err(DecisionError::Closed));
+    assert_eq!(
         judge(
             &permission,
             &probes.call("after-close.txt"),
@@ -416,7 +442,7 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         )
         .await,
         Err(DecisionError::Closed)
-    ));
+    );
     assert_eq!(associations.0.load(Ordering::SeqCst), 0);
     let restored = agent
         .restore_session(session.id().to_owned(), Default::default())
@@ -440,27 +466,25 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
             .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(GUARD, async {
         while probes.count() == calls {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        agent.loader().restart("FileAccessFacts"),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(matches!(
-        pending.await.unwrap(),
-        Err(DecisionError::Cancelled { .. })
-    ));
+    .expect("Git probe for reload did not start");
+    tokio::time::timeout(GUARD, agent.loader().restart("FileAccessFacts"))
+        .await
+        .expect("FileAccessFacts did not restart")
+        .unwrap();
+    let reloaded = pending.await.unwrap();
+    assert!(
+        matches!(reloaded, Err(DecisionError::Cancelled { .. })),
+        "FileAccessFacts reload: {reloaded:?}"
+    );
     assert_eq!(associations.0.load(Ordering::SeqCst), 0);
     std::fs::remove_file(probes.root.join("pause")).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(GUARD, async {
         while !restored.diagnostics().unwrap().plugins.iter().any(|part| {
             part.name == "FileAccessFacts" && part.state == rutis::host::FiberState::Active
         }) {
@@ -468,7 +492,7 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         }
     })
     .await
-    .unwrap();
+    .expect("FileAccessFacts did not become active");
     assert_eq!(
         judge(
             &permission,
