@@ -2438,7 +2438,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
         assert_eq!(request.model_id, selection.model_id);
         assert_eq!(
             request.config,
-            dim_agent_capabilities::context_model::adopted_config(
+            dim_agent_capabilities::context::model::adopted_config(
                 selection.capability_snapshot.as_ref(),
                 selection.config.as_ref(),
             )

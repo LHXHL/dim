@@ -4,13 +4,7 @@ pub mod approval;
 pub mod auxiliary_model;
 pub(crate) mod branch_input;
 pub mod build;
-pub mod compaction_settings;
-pub mod context_block;
-pub mod context_methods;
-pub mod context_model;
-mod context_policy;
-pub mod context_preparation;
-mod context_usage;
+pub mod context;
 pub mod defaults;
 pub mod environment;
 pub mod environment_clients;
@@ -52,17 +46,13 @@ pub mod prompt_sources;
 pub mod prompt_state;
 pub mod prompt_suggestion;
 pub mod provider_service;
-pub mod recall;
 pub mod session_broadcast;
 pub mod session_grants;
 pub mod settings;
-pub mod shell_input;
-pub mod shell_session;
-pub mod shell_tools;
+pub mod shell;
 pub mod skill_settings;
 pub mod skills;
 pub mod steer;
-pub mod summary_strategy;
 pub mod timeline_tree;
 pub mod timestamp;
 pub mod tool_binding;
@@ -141,16 +131,16 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<agent_loop::AgentLoop>(catalog, branch);
     register::<prompt::Prompt>(catalog, branch);
     catalog.register_shared_instance("prompt", BRANCH_GROUP);
-    register::<context_preparation::ContextPreparation>(catalog, branch);
+    register::<context::preparation::ContextPreparation>(catalog, branch);
     catalog.register_shared_instance("contextPreparation", BRANCH_GROUP);
     catalog.register_shared_instance(
         dim_agent_runtime::names::name_of::<agent_loop::AgentLoop>(),
         BRANCH_GROUP,
     );
-    register::<context_usage::ContextUsage>(catalog, branch);
+    register::<context::usage::ContextUsage>(catalog, branch);
     register::<model_provider::ModelProvider>(catalog, branch);
     catalog.register_shared_instance("modelProvider", BRANCH_GROUP);
-    register::<context_preparation::ConfigurationPublisher>(catalog, branch);
+    register::<context::preparation::ConfigurationPublisher>(catalog, branch);
     register::<tool_executor::ToolExecutor>(catalog, branch);
     register::<tool_binding::ToolBinding>(catalog, branch);
     register::<permission::Permission>(catalog, branch);
@@ -160,7 +150,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared_instance("skillsBranch", BRANCH_GROUP);
     register::<workspace_tools::background::BackgroundExec>(catalog, branch);
     catalog.register_shared_instance("backgroundExec", BRANCH_GROUP);
-    register::<shell_session::ShellSession>(catalog, branch);
+    register::<shell::session::ShellSession>(catalog, branch);
     catalog.register_shared_instance("shellSession", BRANCH_GROUP);
     register::<wait::Wait>(catalog, branch);
     catalog.register_shared_instance("wait", BRANCH_GROUP);
@@ -187,7 +177,7 @@ impl PublicService for input_queue::InputQueue {}
 impl PublicService for input_queue::SubmitChecks {}
 impl PublicService for permission::Permission {}
 impl PublicService for workspace_tools::background::BackgroundExec {}
-impl PublicService for shell_session::ShellSession {}
+impl PublicService for shell::session::ShellSession {}
 impl PublicService for workspace_tools::file_reads::FileReads {}
 impl PublicService for timeline_tree::BranchLine {}
 impl PublicService for tool_registry::ToolRegistry {}
@@ -203,7 +193,7 @@ impl PublicService for environment::SessionEnvironments {}
 impl PublicService for tool_registry::ToolSourcesView {}
 impl PublicService for methods::SessionMethods {}
 impl PublicService for agent_loop::AgentLoop {}
-impl PublicService for context_preparation::ContextPreparation {}
+impl PublicService for context::preparation::ContextPreparation {}
 impl PublicService for model_provider::ModelProvider {}
 
 pub mod session_files;

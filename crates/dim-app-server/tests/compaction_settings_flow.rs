@@ -1,4 +1,4 @@
-use dim_agent_capabilities::compaction_settings::CompactionSettingsBinding;
+use dim_agent_capabilities::context::compaction_settings::CompactionSettingsBinding;
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;

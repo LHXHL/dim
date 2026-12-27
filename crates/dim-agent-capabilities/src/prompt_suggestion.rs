@@ -313,7 +313,7 @@ pub fn last_user_text(request: &ModelRequest) -> Option<String> {
             MessageContent::Text(text) => Some(text.clone()),
             MessageContent::Parts(parts) => part_text(parts),
         }
-        .filter(|text| !crate::context_block::is_state_or_rule(text))
+        .filter(|text| !crate::context::block::is_state_or_rule(text))
     })
 }
 
@@ -1048,7 +1048,7 @@ impl Part {
         let Ok(Some(reply)) = reply else {
             return false;
         };
-        let Ok(usage) = serde_json::from_value::<crate::context_preparation::ContextUsage>(reply)
+        let Ok(usage) = serde_json::from_value::<crate::context::preparation::ContextUsage>(reply)
         else {
             return false;
         };

@@ -183,10 +183,11 @@ async fn configured_agent()
             ..Default::default()
         });
         dim_agent_capabilities::defaults::install_with_process_model(&mut builder);
+        use dim_agent_capabilities::context::summary_strategy::ProductSummaryStrategyConfig;
         dim_agent_capabilities::defaults::install_compaction(
             &mut builder,
             models.clone(),
-            dim_agent_capabilities::summary_strategy::ProductSummaryStrategyConfig::default(),
+            ProductSummaryStrategyConfig::default(),
         );
         builder
             .session_value(Arc::new(HistoryRenderer::default()))

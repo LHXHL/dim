@@ -18,7 +18,7 @@ use crate::collaboration_model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
 use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
-    context_block,
+    context::block as context_block,
     host::{HostError, HostFuture, ModelPortError, ToolExecutionContext},
     methods::RpcError,
     narrative::{self, Person, Query},

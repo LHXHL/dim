@@ -442,7 +442,7 @@ impl ContextUsage {
             provider_id: settings.provider_id,
             model_id: settings.model_id,
             capability_snapshot: settings.capability_snapshot.clone(),
-            config: crate::context_model::adopted_config(
+            config: crate::context::model::adopted_config(
                 settings.capability_snapshot.as_ref(),
                 settings.config.as_ref(),
             ),
@@ -498,7 +498,7 @@ impl ContextUsage {
         request.capability_snapshot = optional(capabilities)?;
         request.config = optional(config)?;
         request.metadata = optional(metadata)?;
-        request.config = crate::context_model::adopted_config(
+        request.config = crate::context::model::adopted_config(
             request.capability_snapshot.as_ref(),
             request.config.as_ref(),
         );

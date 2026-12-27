@@ -1,7 +1,7 @@
 pub mod read;
 
 use crate::{
-    context_policy::{CompactionStep, ContextPolicy, configured_request},
+    context::policy::{CompactionStep, ContextPolicy, configured_request},
     history::{HistoryRenderer, StreamedFold},
     host::{
         CancelledFn, CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost,
@@ -242,7 +242,7 @@ struct NativeAgentLoop {
     binding: Arc<ToolBinding>,
     prompt: Arc<crate::prompt::Prompt>,
     history: Arc<HistoryRenderer>,
-    preparation: Arc<crate::context_preparation::ContextPreparation>,
+    preparation: Arc<crate::context::preparation::ContextPreparation>,
     guide: Arc<crate::prompt_guide::GuideEntries>,
     branch: String,
     session_id: String,
@@ -815,7 +815,7 @@ impl NativeAgentLoop {
             .await?;
         let tool_mode = self.binding.effective_mode();
         let Some(request) = configured_request(
-            &crate::context_policy::PolicyContext::from_context(context.clone()),
+            &crate::context::policy::PolicyContext::from_context(context.clone()),
             &history,
             tool_mode,
         ) else {
@@ -824,7 +824,7 @@ impl NativeAgentLoop {
         let view = policy
             .view(
                 request,
-                crate::context_policy::PolicyContext::from_context(context),
+                crate::context::policy::PolicyContext::from_context(context),
                 history,
                 through,
                 Vec::new(),
@@ -1674,7 +1674,7 @@ impl NativeAgentLoop {
                     .await?;
                 let streamed = fold.context();
                 let (prefix, entries, configuration, prompt) = (
-                    crate::context_policy::PolicyContext::from_stream(streamed),
+                    crate::context::policy::PolicyContext::from_stream(streamed),
                     &streamed.history,
                     &streamed.configuration,
                     streamed.prompt.clone(),
@@ -1723,7 +1723,7 @@ impl NativeAgentLoop {
                                 .map_err(AgentError::InvalidInput)?,
                         }),
                         system: data.system.clone(),
-                        config: crate::context_model::adopted_config(
+                        config: crate::context::model::adopted_config(
                             data.settings.capability_snapshot.as_ref(),
                             data.settings.config.as_ref(),
                         ),
@@ -2347,7 +2347,7 @@ pub struct LoopPlugin {
     binding: Key<ToolBinding>,
     prompt: Key<crate::prompt::Prompt>,
     history: Key<HistoryRenderer>,
-    preparation: Key<crate::context_preparation::ContextPreparation>,
+    preparation: Key<crate::context::preparation::ContextPreparation>,
     context: Key<ContextModelHost>,
     strategy: Key<CompactionStrategyHost>,
     guide: Key<crate::prompt_guide::GuideEntries>,

@@ -800,24 +800,26 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
         let shell_session = session2
             .line("main")
             .unwrap()
-            .service::<dim_agent_capabilities::shell_session::ShellSession>()
+            .service::<dim_agent_capabilities::shell::session::ShellSession>()
             .unwrap();
         let shell_file = outside_dir.join("shell-granted.txt");
         let shell_revoked = outside_dir.join("shell-revoked.txt");
         let shell_ok = shell_session
-            .run_command(dim_agent_capabilities::shell_session::ShellCommandRequest {
-                command: format!("printf shell-ok > '{}'", shell_file.display()),
-                title: Some("Shell write granted".into()),
-                context: dim_agent_capabilities::shell_session::CallContext {
-                    turn_id: "t-shell-1".into(),
-                    request_id: "r-shell-1".into(),
-                    call_id: "c-shell-1".into(),
+            .run_command(
+                dim_agent_capabilities::shell::session::ShellCommandRequest {
+                    command: format!("printf shell-ok > '{}'", shell_file.display()),
+                    title: Some("Shell write granted".into()),
+                    context: dim_agent_capabilities::shell::session::CallContext {
+                        turn_id: "t-shell-1".into(),
+                        request_id: "r-shell-1".into(),
+                        call_id: "c-shell-1".into(),
+                    },
+                    timeout_ms: 15_000,
+                    run_in_background: false,
+                    env: None,
+                    expected_cwd: None,
                 },
-                timeout_ms: 15_000,
-                run_in_background: false,
-                env: None,
-                expected_cwd: None,
-            })
+            )
             .await
             .unwrap();
         assert_ne!(shell_ok.is_error, Some(true), "{shell_ok:?}");
@@ -838,19 +840,21 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
         assert_eq!(listed_empty["result"]["grants"], json!([]));
 
         let shell_denied = shell_session
-            .run_command(dim_agent_capabilities::shell_session::ShellCommandRequest {
-                command: format!("printf nope > '{}'", shell_revoked.display()),
-                title: Some("Shell write revoked".into()),
-                context: dim_agent_capabilities::shell_session::CallContext {
-                    turn_id: "t-shell-2".into(),
-                    request_id: "r-shell-2".into(),
-                    call_id: "c-shell-2".into(),
+            .run_command(
+                dim_agent_capabilities::shell::session::ShellCommandRequest {
+                    command: format!("printf nope > '{}'", shell_revoked.display()),
+                    title: Some("Shell write revoked".into()),
+                    context: dim_agent_capabilities::shell::session::CallContext {
+                        turn_id: "t-shell-2".into(),
+                        request_id: "r-shell-2".into(),
+                        call_id: "c-shell-2".into(),
+                    },
+                    timeout_ms: 15_000,
+                    run_in_background: false,
+                    env: None,
+                    expected_cwd: None,
                 },
-                timeout_ms: 15_000,
-                run_in_background: false,
-                env: None,
-                expected_cwd: None,
-            })
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -879,19 +883,21 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
         );
         let shell_full_file = outside_dir.join("shell-full-access.txt");
         let shell_full = shell_session
-            .run_command(dim_agent_capabilities::shell_session::ShellCommandRequest {
-                command: format!("printf full-shell > '{}'", shell_full_file.display()),
-                title: Some("Shell write under FullAccess".into()),
-                context: dim_agent_capabilities::shell_session::CallContext {
-                    turn_id: "t-shell-3".into(),
-                    request_id: "r-shell-3".into(),
-                    call_id: "c-shell-3".into(),
+            .run_command(
+                dim_agent_capabilities::shell::session::ShellCommandRequest {
+                    command: format!("printf full-shell > '{}'", shell_full_file.display()),
+                    title: Some("Shell write under FullAccess".into()),
+                    context: dim_agent_capabilities::shell::session::CallContext {
+                        turn_id: "t-shell-3".into(),
+                        request_id: "r-shell-3".into(),
+                        call_id: "c-shell-3".into(),
+                    },
+                    timeout_ms: 15_000,
+                    run_in_background: false,
+                    env: None,
+                    expected_cwd: None,
                 },
-                timeout_ms: 15_000,
-                run_in_background: false,
-                env: None,
-                expected_cwd: None,
-            })
+            )
             .await
             .unwrap();
         assert_ne!(
@@ -938,19 +944,21 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
         );
         let shell_back_file = outside_dir.join("shell-back-sandboxed.txt");
         let shell_back = shell_session
-            .run_command(dim_agent_capabilities::shell_session::ShellCommandRequest {
-                command: format!("printf nope > '{}'", shell_back_file.display()),
-                title: Some("Shell write after returning to WorkspaceWrite".into()),
-                context: dim_agent_capabilities::shell_session::CallContext {
-                    turn_id: "t-shell-4".into(),
-                    request_id: "r-shell-4".into(),
-                    call_id: "c-shell-4".into(),
+            .run_command(
+                dim_agent_capabilities::shell::session::ShellCommandRequest {
+                    command: format!("printf nope > '{}'", shell_back_file.display()),
+                    title: Some("Shell write after returning to WorkspaceWrite".into()),
+                    context: dim_agent_capabilities::shell::session::CallContext {
+                        turn_id: "t-shell-4".into(),
+                        request_id: "r-shell-4".into(),
+                        call_id: "c-shell-4".into(),
+                    },
+                    timeout_ms: 15_000,
+                    run_in_background: false,
+                    env: None,
+                    expected_cwd: None,
                 },
-                timeout_ms: 15_000,
-                run_in_background: false,
-                env: None,
-                expected_cwd: None,
-            })
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -973,7 +981,7 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
     use dim_agent_capabilities::{
         model_provider::ModelProviderPlugin,
         permission::{Decision, DecisionRequest, Permission},
-        shell_session::{CallContext, ShellCommandRequest, ShellSession},
+        shell::session::{CallContext, ShellCommandRequest, ShellSession},
         workspace_tools::{REQUEST_RESOURCE_ACCESS_TOOL, WorkspaceToolsConfig},
     };
     use dim_agent_runtime::SessionConfig;

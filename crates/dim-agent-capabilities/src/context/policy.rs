@@ -1,5 +1,5 @@
 use crate::{
-    context_usage::Estimate,
+    context::usage::Estimate,
     history::{
         HistoryEntry, HistoryRenderer, chain_by_id, context_compaction, context_configuration,
         digest_message, truncate_middle, user_message,
@@ -241,7 +241,7 @@ pub(crate) struct Compacted {
 
 pub(crate) struct PreparedRequest {
     pub request: Arc<ModelRequest>,
-    pub estimate: Option<crate::context_usage::PreparedEstimate>,
+    pub estimate: Option<crate::context::usage::PreparedEstimate>,
 }
 
 struct Composed {
@@ -383,7 +383,7 @@ pub(crate) fn configured_request(
             capability_snapshot: data.settings.capability_snapshot.clone(),
             tools,
             system: data.system.clone(),
-            config: crate::context_model::adopted_config(
+            config: crate::context::model::adopted_config(
                 data.settings.capability_snapshot.as_ref(),
                 data.settings.config.as_ref(),
             ),
@@ -947,7 +947,7 @@ impl ContextPolicy {
         request: Arc<ModelRequest>,
         source: &ContextPrepareData,
         projection: Option<crate::history::StreamedContext>,
-        usage: Option<&crate::context_usage::ContextUsage>,
+        usage: Option<&crate::context::usage::ContextUsage>,
         cancel: CancellationToken,
         cancelled: &(dyn Fn() -> String + Sync),
     ) -> Result<PreparedRequest, HostError> {
@@ -1068,7 +1068,7 @@ impl ContextPolicy {
                     self.record_budget(source, boundary, &estimate, model.as_ref())?;
                     return Ok(PreparedRequest {
                         request,
-                        estimate: Some(crate::context_usage::PreparedEstimate::new(
+                        estimate: Some(crate::context::usage::PreparedEstimate::new(
                             estimate,
                             model.as_ref(),
                         )),
@@ -1173,7 +1173,7 @@ impl ContextPolicy {
             if !recovery && estimate.input < model.threshold_tokens() {
                 return Ok(PreparedRequest {
                     request: view.prepared.clone(),
-                    estimate: Some(crate::context_usage::PreparedEstimate::new(
+                    estimate: Some(crate::context::usage::PreparedEstimate::new(
                         estimate,
                         model.as_ref(),
                     )),
@@ -1187,7 +1187,7 @@ impl ContextPolicy {
             {
                 return Ok(PreparedRequest {
                     request: view.prepared.clone(),
-                    estimate: Some(crate::context_usage::PreparedEstimate::new(
+                    estimate: Some(crate::context::usage::PreparedEstimate::new(
                         estimate,
                         model.as_ref(),
                     )),
@@ -1227,7 +1227,7 @@ impl ContextPolicy {
                     }
                     Ok(PreparedRequest {
                         request,
-                        estimate: Some(crate::context_usage::PreparedEstimate::new(
+                        estimate: Some(crate::context::usage::PreparedEstimate::new(
                             Estimate {
                                 input,
                                 source: BaselineSource::FullEstimate,
@@ -1249,7 +1249,7 @@ impl ContextPolicy {
                 ),
                 _ => Ok(PreparedRequest {
                     request: view.prepared.clone(),
-                    estimate: Some(crate::context_usage::PreparedEstimate::new(
+                    estimate: Some(crate::context::usage::PreparedEstimate::new(
                         estimate,
                         model.as_ref(),
                     )),
@@ -1285,7 +1285,7 @@ impl ContextPolicy {
         let carried = turn_id.and_then(|turn| carried_pins(view, turn));
         let turn = turn_id.map(|turn| (turn, carried.as_ref()));
         let manual = step.trigger == CompactionTrigger::Manual;
-        let budget = crate::summary_strategy::shaping_budget(
+        let budget = crate::context::summary_strategy::shaping_budget(
             step.trigger,
             step.provider_budget.as_ref(),
             model.as_ref(),
@@ -1756,7 +1756,7 @@ impl ContextPolicy {
     pub async fn validate(
         &self,
         request: Arc<ModelRequest>,
-        reference: Option<&crate::context_usage::PreparedEstimate>,
+        reference: Option<&crate::context::usage::PreparedEstimate>,
         cancel: CancellationToken,
     ) -> Result<(), HostError> {
         let model = self

@@ -1,6 +1,6 @@
 use crate::settings::{Settings, SourceDeclaration};
-pub use dim_agent_capabilities::compaction_settings::COMPACTION_SOURCE;
-use dim_agent_capabilities::compaction_settings::CompactionSettingsBinding;
+pub use dim_agent_capabilities::context::compaction_settings::COMPACTION_SOURCE;
+use dim_agent_capabilities::context::compaction_settings::CompactionSettingsBinding;
 use dim_agent_runtime::Names;
 use dim_agent_types::compaction_settings::{COMPACTION_WINDOW_RULE, CompactionSettings};
 use rutis::Ctx;
