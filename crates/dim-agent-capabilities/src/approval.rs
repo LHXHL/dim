@@ -20,7 +20,7 @@ use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
     ApprovalRespondData, ApprovalToolMeta, BranchSource, EventDraft, EventKind, McpToolOrigin,
     McpToolOwner, McpToolSource, PendingRequestSummary, PermissionRisk, TimelinePosition,
-    grant::{GrantMode, GrantScope},
+    grant::{GrantMode, GrantScope, SessionGrant},
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -75,6 +75,7 @@ pub struct PromptRequest {
 pub struct ApprovalToolIdentity {
     meta: ApprovalToolMeta,
     owner: Option<McpBindingOwner>,
+    pub grant: Option<SessionGrant>,
 }
 impl ApprovalToolIdentity {
     pub fn for_reader(&self, recipient: &str) -> ApprovalToolMeta {
@@ -441,6 +442,7 @@ impl Approval {
                 mcp: None,
             },
             owner: None,
+            grant: None,
         };
         let (response, mut received) = oneshot::channel();
         let committed = {
@@ -644,6 +646,16 @@ impl Approval {
                 mcp: mcp_origin,
             },
             owner: mcp_owner,
+            grant: match &bound_grant {
+                GrantEligibility::Eligible(target) if target.path.to_str().is_some() => {
+                    Some(SessionGrant {
+                        path: target.path.clone(),
+                        kind: target.kind,
+                        mode: target.mode,
+                    })
+                }
+                GrantEligibility::Eligible(_) | GrantEligibility::Unsupported(_) => None,
+            },
         };
         let (response, mut received) = oneshot::channel();
         let committed = {

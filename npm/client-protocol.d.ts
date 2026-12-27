@@ -392,6 +392,8 @@ export type ApprovalRequest = {
   env?: string
   /** Present only when the connection declared "session.approval.tool". */
   tool?: ApprovalToolMeta
+  /** Present only when the connection declared "session.approval.grant" and the approval can grant a path. */
+  grant?: { path: string; kind: "file" | "dir"; mode: "read" | "write" }
 }
 
 export type EnvironmentManifest = {

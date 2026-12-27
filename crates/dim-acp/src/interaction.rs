@@ -5,7 +5,7 @@ use agent_client_protocol::{
 };
 use dim_agent_types::{
     ApprovalCallView, ApprovalToolMeta, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
-    MemberApprovalDetail,
+    MemberApprovalDetail, grant::SessionGrant,
 };
 use dim_client::question::{self, Answer, Call};
 use serde::Deserialize;
@@ -26,6 +26,8 @@ pub(crate) struct Approval {
     pub reason: String,
     #[serde(default)]
     pub env: Option<String>,
+    #[serde(default)]
+    pub grant: Option<SessionGrant>,
     #[serde(default)]
     pub tool: Option<ApprovalToolMeta>,
     #[serde(skip)]
@@ -160,6 +162,7 @@ pub(crate) async fn approval(
                     &call_input,
                     &approval.reason,
                     approval.call.mcp.as_ref(),
+                    approval.grant.as_ref(),
                 );
                 (
                     action.title,
@@ -177,8 +180,10 @@ pub(crate) async fn approval(
                 approval.env.as_deref(),
                 environments_supported,
             );
-        let session_grant =
-            can_allow && retry.is_none() && (resource_request || (file_session_grant && grantable));
+        let session_grant = can_allow
+            && retry.is_none()
+            && approval.grant.is_some()
+            && (resource_request || (file_session_grant && grantable));
         let allow_once = can_allow && !resource_request;
         let mut fields = acp::ToolCallUpdateFields::new()
             .kind(kind)
