@@ -533,3 +533,33 @@ export type EnvironmentManifest = import('./branch-services.js').EnvironmentMani
 export type EnvManifestService = import('./branch-services.js').EnvManifestService;
 export type EnvironmentWake = import('./branch-services.js').EnvironmentWake;
 export type ExternalTurnSink = import('./branch-services.js').ExternalTurnSink;
+export type {
+  ProcessServices,
+  SessionServices,
+  BranchServices,
+} from './branch-services.js';
+
+export type VisibleProcessServices = import('./branch-services.js').ProcessServices;
+export type VisibleSessionServices =
+  & import('./branch-services.js').ProcessServices
+  & import('./branch-services.js').SessionServices;
+export type VisibleBranchServices =
+  & import('./branch-services.js').ProcessServices
+  & import('./branch-services.js').SessionServices
+  & import('./branch-services.js').BranchServices;
+
+export interface ScopedContext<S> {
+  use<K extends keyof S>(name: K): S[K];
+}
+export type ProcessContext = ScopedContext<VisibleProcessServices>;
+export type SessionContext = ScopedContext<VisibleSessionServices>;
+export type BranchContext = ScopedContext<VisibleBranchServices>;
+
+export interface ScopedPluginSpec<S, C = unknown> {
+  name?: string;
+  inject: readonly (keyof S & string)[];
+  apply(ctx: ScopedContext<S>, config: C): void | (() => unknown) | Promise<void | (() => unknown)>;
+}
+export type ProcessPluginSpec<C = unknown> = ScopedPluginSpec<VisibleProcessServices, C>;
+export type SessionPluginSpec<C = unknown> = ScopedPluginSpec<VisibleSessionServices, C>;
+export type BranchPluginSpec<C = unknown> = ScopedPluginSpec<VisibleBranchServices, C>;

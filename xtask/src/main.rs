@@ -61,7 +61,10 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             xtask_check::check_all(&root())?;
             catalog::collect().await?;
         }
-        Some("types") => xtask_check::types::write(&root())?,
+        Some("types") => {
+            let table = catalog::collect_table().await?;
+            xtask_check::types::write_with_scopes(&root(), &table.service_scopes())?;
+        }
         _ => {
             return Err(
                 "usage: cargo run -p xtask -- graph|module-graph DIR|measure [--model-config PATH]|context-replay|restore-replay DB SESSION|context-breakdown DB SESSION|migrate-prompt-references DB SESSION BRANCH|summary-eval [OPTIONS]|scenario-eval [OPTIONS]|check|types"
