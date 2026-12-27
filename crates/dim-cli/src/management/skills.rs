@@ -4,37 +4,9 @@ use serde_json::json;
 use super::Groups;
 use crate::client::Client;
 use crate::model::session::{
-    ActionKind, EntryState, ManagementAction, ManagementEntry, ManagementView, RemoveVerb,
+    ActionKind, Entry, EntryState, ManagementAction, ManagementEntry, ManagementView, RemoveVerb,
 };
 use crate::ui::i18n::t;
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Entry {
-    pub id: String,
-    pub source: Option<String>,
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    pub file_path: String,
-    pub enabled: bool,
-    pub shadowed_by: Option<String>,
-    #[serde(default = "invocable")]
-    pub user_invocable: bool,
-}
-
-fn invocable() -> bool {
-    true
-}
-
-impl Entry {
-    pub fn can_use(&self) -> bool {
-        self.enabled
-            && self.shadowed_by.is_none()
-            && self.user_invocable
-            && dim_agent_types::skill_token::names_a_token(&self.name)
-    }
-}
 
 #[derive(Debug, Deserialize)]
 pub struct Issue {

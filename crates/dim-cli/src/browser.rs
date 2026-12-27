@@ -44,6 +44,20 @@ pub fn open(url: &str) -> bool {
     }
 }
 
+pub(crate) async fn answer_browser(mut stream: tokio::net::TcpStream, completed: bool) {
+    use tokio::io::AsyncWriteExt;
+    let page = if completed {
+        "Sign-in completed. You can close this window."
+    } else {
+        "Return to the terminal to continue sign-in."
+    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{page}",
+        page.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,9 @@
 use crate::{
-    Result, args::Options, client::Client, input::Input, model::session::ACCOUNT_NAMESPACE,
+    Result,
+    args::Options,
+    client::Client,
+    input::Input,
+    model::session::{ACCOUNT_NAMESPACE, ChatGptProfile},
     sanitize::safe,
 };
 use serde::Deserialize;
@@ -377,18 +381,9 @@ async fn loopback_login(
             complete,
         )
         .await;
-    crate::session_host::answer_browser(stream, result.is_ok()).await;
+    crate::browser::answer_browser(stream, result.is_ok()).await;
     result?;
     Ok(finish_sign_in(client, provider).await)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ChatGptProfile {
-    pub id: String,
-    pub label: String,
-    pub active: bool,
-    pub signed_in: bool,
 }
 
 pub async fn account(client: &mut Client, provider_id: &str) -> Result<i32> {

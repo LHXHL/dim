@@ -6041,7 +6041,7 @@ impl Worker {
             )
             .await;
         if let Some(stream) = browser {
-            answer_browser(stream, result.is_ok()).await;
+            crate::browser::answer_browser(stream, result.is_ok()).await;
         }
         let id = self
             .mcp_attempt
@@ -7168,7 +7168,7 @@ impl Worker {
             )
             .await;
         if let Some(stream) = browser {
-            answer_browser(stream, result.is_ok()).await;
+            crate::browser::answer_browser(stream, result.is_ok()).await;
         }
         match result {
             Ok(_) => self.login_done(login).await,
@@ -8333,20 +8333,6 @@ impl Worker {
             self.send(Update::Failed(error.to_string()));
         }
     }
-}
-
-pub(crate) async fn answer_browser(mut stream: tokio::net::TcpStream, completed: bool) {
-    use tokio::io::AsyncWriteExt;
-    let page = if completed {
-        "Sign-in completed. You can close this window."
-    } else {
-        "Return to the terminal to continue sign-in."
-    };
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{page}",
-        page.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
 }
 
 fn group(n: u64) -> String {

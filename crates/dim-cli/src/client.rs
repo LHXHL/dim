@@ -811,12 +811,44 @@ async fn daemon_alive_after_drain(options: &Options, locale: crate::locale::Loca
     }
 }
 
+pub(crate) struct Signals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    pub(crate) fn listen() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                interrupt: signal(SignalKind::interrupt())?,
+                terminate: signal(SignalKind::terminate())?,
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+
+    pub(crate) async fn received(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 pub async fn stop_for_update(
     options: &Options,
     locale: crate::locale::Locale,
     drain_timeout: Duration,
     target_version: Option<&str>,
-    signals: &mut crate::plugins::Signals,
+    signals: &mut Signals,
 ) -> StopOutcome {
     let command = invocation(options);
     let mut stop_options = options.clone();
