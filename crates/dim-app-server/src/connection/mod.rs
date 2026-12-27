@@ -889,6 +889,13 @@ impl Connection {
                                         if self.hub.config().session_execution
                                             && (trusted || !self.hub.config().protected_profile())
                                         {
+                                            if dim_agent_runtime::has_part(
+                                                &self.hub.parts,
+                                                dim_agent_runtime::PartScope::Session,
+                                                "GoalSession",
+                                            ) {
+                                                features.push("session.goal");
+                                            }
                                             features.extend([
                                                 "session.history",
                                                 "session.branches",
@@ -3925,6 +3932,7 @@ struct UiPresence {
 }
 
 pub(crate) struct ConnectionHub {
+    parts: Arc<dim_agent_runtime::PartRegistry>,
     config: Arc<ServerConfig>,
     pub(crate) control: Arc<ProcessActivity>,
     pub(crate) ctx: Ctx,
@@ -4051,8 +4059,10 @@ impl ConnectionHub {
         control: Arc<ProcessActivity>,
         ctx: Ctx,
         ui: Arc<crate::ui::host::UiHost>,
+        parts: Arc<dim_agent_runtime::PartRegistry>,
     ) -> Self {
         Self {
+            parts,
             web: crate::web::entry::WebEntry::new(config.web_assets.clone()),
             ui,
             ui_presence: Mutex::new(UiPresence::default()),
@@ -4536,6 +4546,7 @@ impl DynPlugin for ConnectionPlugin {
                 control,
                 ctx.clone(),
                 ui.clone(),
+                parts.clone(),
             ));
             ui.connect(&hub);
             let owner = hub.clone();
