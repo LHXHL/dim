@@ -7,12 +7,9 @@ use serde_json::Value;
 
 #[derive(Clone)]
 pub(super) struct RequestBase {
-    pub epoch: String,
-    pub source: TimelinePosition,
+    pub state: Arc<State>,
+    pub source: Key,
     pub algorithm: String,
-    pub current: Option<NumericResult>,
-    pub legacy_result: Option<String>,
-    pub initialized: Key,
 }
 
 fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
@@ -114,17 +111,12 @@ impl ContextUsage {
         loop {
             let initial = self.initial_history.lock().unwrap().take();
             if let Some(initial) = initial.filter(|_| machine.needs_history) {
-                machine = self
-                    .initialize(initial.through, machine.state.branches.clone())
-                    .await?;
+                machine = initial.machine;
                 let counter = machine
                     .model
                     .as_ref()
                     .and_then(|model| model.contribution_counter())
                     .ok_or_else(|| fault("missing initial usage counter"))?;
-                if counter.algorithm() != initial.algorithm {
-                    return Err(fault("initial usage contribution algorithm changed"));
-                }
                 let mut summary = machine.state.summary();
                 summary.join(&initial.summary)?;
                 summary.local = Some(counter.estimate(total(&summary, false)?));
@@ -134,7 +126,7 @@ impl ContextUsage {
                         .append(
                             None,
                             Entry {
-                                at: machine.state.at(initial.through),
+                                at: machine.state.at(machine.source_through),
                                 summary,
                             },
                         )
@@ -143,7 +135,7 @@ impl ContextUsage {
                 machine.needs_history = false;
                 machine.unavailable = None;
                 self.save(&mut machine).await?;
-                covered = initial.through;
+                covered = machine.source_through;
                 self.publish(&machine, covered);
             }
             let wanted = self.wanted.load(Ordering::SeqCst);
@@ -204,13 +196,12 @@ impl ContextUsage {
     }
 
     async fn restore(&self, through: u64) -> Result<Machine> {
-        let branches: Vec<_> = self
+        let (branches, cuts): (Vec<_>, Vec<_>) = self
             .timeline
             .ancestors()
             .into_iter()
-            .map(|(branch, _)| branch)
-            .chain(std::iter::once(self.timeline.branch_id()))
-            .collect();
+            .chain(std::iter::once((self.timeline.branch_id(), through)))
+            .unzip();
         let saved = self
             .newest(request(
                 TimelineQueryScope::Chain,
@@ -250,12 +241,7 @@ impl ContextUsage {
                     .as_ref()
                     .is_some_and(String::is_empty)
                 || saved.source_through >= position.sequence
-                || saved.source_through
-                    > if saved_branch + 1 == branches.len() {
-                        through
-                    } else {
-                        self.timeline.segments(through)?[saved_branch].1
-                    }
+                || saved.source_through > cuts[saved_branch]
                 || saved.state.initialized > saved.state.at(saved.source_through)
                 || saved
                     .state
@@ -336,6 +322,7 @@ impl ContextUsage {
                     if counter.control_identity.is_none() {
                         counter.control_identity = Some(control_identity(
                             &request,
+                            own_extensions(&request),
                             &counter.algorithm,
                             counter.replays_provider_output,
                         )?);
@@ -556,7 +543,12 @@ impl ContextUsage {
                 let empty = counter.fixed(None, None);
                 machine.empty = (empty, counter.estimate(empty));
                 let replays = counter.replays_provider_output();
-                let identity = request_identity(&request, counter.algorithm(), replays)?;
+                let identity = request_identity(
+                    &request,
+                    own_extensions(&request),
+                    counter.algorithm(),
+                    replays,
+                )?;
                 let previous = machine.state.summary().configuration;
                 let fixed = match previous {
                     Some(Configuration::Ready { counter: previous })
@@ -576,6 +568,7 @@ impl ContextUsage {
                         request_identity: identity,
                         control_identity: Some(control_identity(
                             &request,
+                            own_extensions(&request),
                             counter.algorithm(),
                             replays,
                         )?),
@@ -622,7 +615,7 @@ impl ContextUsage {
         }
     }
 
-    async fn initialize(&self, through: u64, branches: Vec<String>) -> Result<Machine> {
+    pub(super) async fn initialize(&self, through: u64, branches: Vec<String>) -> Result<Machine> {
         let mut machine = self.uninitialized(through, branches, false);
         let Some(mut row) = self
             .newest(request(

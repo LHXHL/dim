@@ -927,7 +927,6 @@ impl ContextPreparationOwner {
                 "Context preparation must preserve the timeline history prefix; additional messages may be appended.",
             ));
         }
-        let exact_prefix = request.messages.len() == source.request.messages.len();
         let cancelled = || {
             let state = self.state.lock().unwrap();
             if generation.is_cancelled() || state.closed {
@@ -951,7 +950,7 @@ impl ContextPreparationOwner {
                         request,
                         &source,
                         projection,
-                        exact_prefix.then_some(self.usage.as_ref()),
+                        Some(self.usage.as_ref()),
                         cancel.clone(),
                         &cancelled,
                     )

@@ -953,6 +953,7 @@ impl ContextPolicy {
     ) -> Result<PreparedRequest, HostError> {
         let mut reusable = Vec::new();
         let through = self.timeline.committed();
+        let prefix_len = source.request.messages.len();
         let mut after = None;
         if source.through < through {
             loop {
@@ -1040,7 +1041,15 @@ impl ContextPolicy {
                 .await?;
             check_cancel(&cancel)?;
             let evidence = usage
-                .reference(source, source.through, &request, None, cancel.clone())
+                .reference(
+                    source,
+                    source.through,
+                    prefix_len,
+                    &request,
+                    model.as_ref(),
+                    None,
+                    cancel.clone(),
+                )
                 .await?;
             let ready = evidence.as_ref().and_then(|evidence| {
                 Some((
@@ -1098,6 +1107,7 @@ impl ContextPolicy {
             )
             .await?;
         let mut initial = None;
+        let mut actual_model = None;
         let prepared = async {
             let prepared_through = view
                 .adopted
@@ -1114,11 +1124,15 @@ impl ContextPolicy {
                     check_cancel(&cancel)?;
                     let evidence = match usage {
                         Some(usage) => {
+                            let appended =
+                                view.request.messages.len().saturating_sub(view.prefix_len);
                             usage
                                 .reference(
                                     source,
                                     prepared_through,
+                                    view.prepared.messages.len().saturating_sub(appended),
                                     &view.prepared,
+                                    model.as_ref(),
                                     prepared_compaction.as_deref(),
                                     cancel.clone(),
                                 )
@@ -1129,6 +1143,7 @@ impl ContextPolicy {
                     (model, evidence)
                 }
             };
+            actual_model = Some(model.clone());
             let estimate = match evidence
                 .as_ref()
                 .and_then(|evidence| evidence.estimate(model.as_ref()))
@@ -1140,6 +1155,7 @@ impl ContextPolicy {
                             usage
                                 .count_initial_history(
                                     source.through,
+                                    prefix_len,
                                     &view.history,
                                     &streamed,
                                     &view.prepared,
@@ -1261,10 +1277,19 @@ impl ContextPolicy {
             && Arc::ptr_eq(&prepared.request, &view.prepared)
             && let Some(usage) = usage
             && let Some(initial) = initial
+            && let Some(model) = actual_model
             && usage.initialize_counted(initial, cancel.clone()).await?
         {
             usage
-                .reference(source, source.through, &prepared.request, None, cancel)
+                .reference(
+                    source,
+                    source.through,
+                    prefix_len,
+                    &prepared.request,
+                    model.as_ref(),
+                    None,
+                    cancel,
+                )
                 .await?;
         }
         Ok(prepared)
