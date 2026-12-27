@@ -1420,16 +1420,28 @@ async fn idle_ends_reloading_on_an_index_reload_and_session_closed_on_close() {
         !idle.is_finished(),
         "the reload replaces the index, not the Session the wait holds"
     );
-    session.close().await.unwrap();
+    let mut held = dim_agent_runtime::testing::hold_close(session.id(), "main");
+    let closing = tokio::spawn({
+        let session = session.clone();
+        async move { session.close().await }
+    });
+    tokio::time::timeout(GUARD, held.arrived())
+        .await
+        .expect("the close paused before teardown");
     let ended = tokio::time::timeout(GUARD, idle)
         .await
-        .expect("idle did not end after the close")
+        .expect("idle did not end after the close started")
         .unwrap();
     assert_eq!(
         ended["ok"],
-        json!(true),
-        "the close settles the line, so the wait answers its cutoff: {ended}"
+        json!(false),
+        "the close ends the wait with Closed: {ended}"
     );
+    assert_eq!(ended["error"]["code"], "routed", "{ended}");
+    assert_eq!(ended["error"]["owner_code"], "Closed", "{ended}");
+    assert_eq!(ended["error"]["retryable"], json!(false), "{ended}");
+    held.release();
+    closing.await.unwrap().unwrap();
     let refused = sessions.line(&at, "idle", json!([])).await;
     assert_eq!(
         refused["error"]["code"], "no_session",
@@ -1934,9 +1946,12 @@ async fn a_consumer_deletes_its_launched_session_and_retries_a_failed_delete() {
     let ended = idle.await.unwrap();
     assert_eq!(
         ended["ok"],
-        json!(true),
-        "the delete settles the line, so the wait answers its cutoff: {ended}"
+        json!(false),
+        "the delete ends the wait with Closed: {ended}"
     );
+    assert_eq!(ended["error"]["code"], "routed", "{ended}");
+    assert_eq!(ended["error"]["owner_code"], "Closed", "{ended}");
+    assert_eq!(ended["error"]["retryable"], json!(false), "{ended}");
     assert!(agent.get_session(&id).is_none() && !stored(&id));
     for (started, method, args) in [
         (at.clone(), "idle", json!([])),

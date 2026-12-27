@@ -614,17 +614,16 @@ impl BranchRuntime {
             .ok_or_else(|| AgentError::Storage(format!("committed input {sequence} is missing")))
     }
 
+    fn close_error(&self) -> AgentError {
+        self.progress
+            .failure()
+            .or_else(|| self.timeline.failure().map(AgentError::from))
+            .unwrap_or_else(|| AgentError::Closed(self.id.clone()))
+    }
+
     pub(crate) async fn wait_dispatched(&self, through: u64) -> Result<()> {
         let mut dispatch = self.progress.watch();
         let mut closed = self.close.wait();
-        let short = || {
-            self.dispatcher
-                .dispatch()
-                .failure
-                .map(crate::AgentError::from)
-                .or_else(|| self.timeline.failure().map(AgentError::from))
-                .unwrap_or_else(|| AgentError::Closed(self.id.clone()))
-        };
         loop {
             if let Some(error) = self.progress.failure() {
                 return Err(error);
@@ -640,7 +639,7 @@ impl BranchRuntime {
                 }
                 return match self.dispatcher.sequence() >= through {
                     true => Ok(()),
-                    false => Err(short()),
+                    false => Err(self.close_error()),
                 };
             }
             tokio::select! {
@@ -648,7 +647,7 @@ impl BranchRuntime {
                     if result.is_err() {
                         return match self.dispatcher.sequence() >= through {
                             true => Ok(()),
-                            false => Err(short()),
+                            false => Err(self.close_error()),
                         };
                     }
                 }
@@ -674,12 +673,18 @@ impl BranchRuntime {
             if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
+            if self.close.started() {
+                return Err(self.close_error());
+            }
             let dispatched = self.dispatcher.sequence();
             let phase = self.loop_snapshot_settled().await?;
             if phase.phase == LoopPhase::Idle
                 && !self.timeline.has_pending()
                 && dispatched >= self.timeline.sequence()
             {
+                if self.close.started() {
+                    return Err(self.close_error());
+                }
                 return Ok(dispatched);
             }
             tokio::select! {
@@ -822,12 +827,7 @@ impl BranchRuntime {
             match self.loop_snapshot() {
                 Ok(snapshot) => return Ok(snapshot),
                 Err(_) if self.close.started() => {
-                    return Err(self
-                        .dispatcher
-                        .dispatch()
-                        .failure
-                        .map(AgentError::from)
-                        .unwrap_or_else(|| AgentError::Closed(self.id().into())));
+                    return Err(self.close_error());
                 }
                 Err(AgentError::Reloading(_)) => {}
                 Err(error) => return Err(error),
@@ -888,7 +888,7 @@ impl BranchRuntime {
     fn finish(self: &Arc<Self>, unloading: bool) -> BoxFuture<'static, Result<()>> {
         let this = self.clone();
         self.lifecycle.advance(BranchPhase::Closing);
-        self.close.start(self.ctx.handle(), async move {
+        let closing = self.close.start(self.ctx.handle(), async move {
             #[cfg(feature = "testing")]
             crate::testing::closing(&this.timeline.key().session_id, &this.id).await;
             let _guard = this.control.lock().await;
@@ -946,7 +946,9 @@ impl BranchRuntime {
                 },
             );
             AgentError::aggregate(errors)
-        })
+        });
+        self.changed.send_replace(());
+        closing
     }
 }
 
