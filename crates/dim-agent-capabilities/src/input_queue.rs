@@ -432,13 +432,25 @@ impl InputQueue {
         Ok(PendingReply { pending })
     }
 
-    fn holds_for_steer(&self, id: &str) -> bool {
+    async fn promotion_allowed(&self, id: &str, steer: Option<&InputMessageData>) -> Result<bool> {
+        let refused = steer
+            .and_then(|steer| steer.user.as_ref())
+            .and_then(|user| {
+                crate::skills::reject_promoted_skills(&self.ctx, &self.skills_branch, user).err()
+            });
+        if refused.is_some() {
+            self.wait_dispatched(self.timeline.sequence()).await?;
+        }
         let state = self.state.lock().unwrap();
-        !state.ending
+        let held = !state.ending
             && state
                 .entries
                 .iter()
-                .any(|e| e.id == id && !matches!(e.kind, EntryKind::Input { released: true, .. }))
+                .any(|e| e.id == id && !matches!(e.kind, EntryKind::Input { released: true, .. }));
+        if !held {
+            return Ok(false);
+        }
+        refused.map_or(Ok(true), Err)
     }
 
     async fn wait_dispatched(&self, through: u64) -> Result<()> {
@@ -709,17 +721,17 @@ impl InputQueue {
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
             verify_skills =
                 origin == SteerOrigin::Promoted && self.ctx.get_at(&self.skills_config).is_some();
-            if verify_skills && crate::skills::carries_promoted_skill(steer.user.as_ref()) {
-                if !self.holds_for_steer(&request.input_id) {
-                    return Ok(WithdrawalOutcome {
-                        withdrawal: Withdrawal::NotHeld,
-                        replacement: None,
-                        warnings: Vec::new(),
-                    });
-                }
-                if let Some(user) = steer.user.as_ref() {
-                    crate::skills::reject_promoted_skills(&self.ctx, &self.skills_branch, user)?;
-                }
+            if verify_skills
+                && crate::skills::carries_promoted_skill(steer.user.as_ref())
+                && !self
+                    .promotion_allowed(&request.input_id, Some(steer))
+                    .await?
+            {
+                return Ok(WithdrawalOutcome {
+                    withdrawal: Withdrawal::NotHeld,
+                    replacement: None,
+                    warnings: Vec::new(),
+                });
             }
             warnings = self
                 .run_submit_checks(
@@ -756,11 +768,11 @@ impl InputQueue {
             let through = verify_skills.then(|| self.timeline.committed());
             if let Some(through) = through {
                 self.wait_dispatched(through).await?;
-                if !self.holds_for_steer(&command.input_id) {
+                if !self
+                    .promotion_allowed(&command.input_id, command.steer.as_ref())
+                    .await?
+                {
                     return Ok((Withdrawal::NotHeld, None));
-                }
-                if let Some(user) = command.steer.as_ref().and_then(|steer| steer.user.as_ref()) {
-                    crate::skills::reject_promoted_skills(&self.ctx, &self.skills_branch, user)?;
                 }
             }
             let mut answers = self.answers.lock().unwrap();
