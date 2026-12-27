@@ -627,6 +627,8 @@ impl Gateway {
                         if !matches!(found, Delivery::Missing) || abort.is_cancelled() {
                             return Ok(found);
                         }
+                        #[cfg(feature = "testing")]
+                        crate::lookup_gate::pause(&id).await;
                     }
                     if let [Block::Text(t)] = blocks.as_slice()
                         && let Some((name, words)) = crate::commands::parse_text(&t.text)

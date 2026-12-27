@@ -358,3 +358,27 @@ async fn drain_connection(
     let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection).await;
     Ok(())
 }
+
+#[cfg(feature = "testing")]
+pub mod lookup_gate {
+    use super::*;
+    use std::{collections::HashMap, sync::LazyLock};
+
+    type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+    static GATES: LazyLock<Mutex<HashMap<String, Gate>>> = LazyLock::new(Mutex::default);
+
+    pub fn install(id: String) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (ready, paused) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        assert!(GATES.lock().unwrap().insert(id, (ready, resume)).is_none());
+        (paused, release)
+    }
+
+    pub(crate) async fn pause(id: &str) {
+        let gate = GATES.lock().unwrap().remove(id);
+        if let Some((ready, resume)) = gate {
+            let _ = ready.send(());
+            let _ = resume.await;
+        }
+    }
+}
