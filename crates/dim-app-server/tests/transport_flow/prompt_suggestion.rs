@@ -277,7 +277,7 @@ async fn serve_fixture(reply: Reply) -> Fixture {
         BranchToolConfig::default(),
     );
     prompt_suggestion::install_local(&mut builder);
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     let model = Scripted::new(reply);
     capability_defaults::mock_model_hosts_with_model(
         &mut builder,
@@ -508,7 +508,7 @@ async fn serve_compaction_fixture_with(
         BranchToolConfig::default(),
     );
     prompt_suggestion::install_local(&mut builder);
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     let model = Scripted::new(reply);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))

@@ -1,8 +1,8 @@
 use super::*;
+use crate::agents::session_tree::ended_head;
+use crate::agents::session_tree::lines;
 use crate::connection::outbound::Sender;
-use crate::session_tree::ended_head;
-use crate::session_tree::lines;
-use crate::tree_protocol as wire;
+use crate::connection::tree_protocol as wire;
 use crate::{mcp::identity as mcp_identity, mcp::identity::ToolIdentities};
 use dim_agent_capabilities::host::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
@@ -971,7 +971,7 @@ impl Connection {
         {
             record_info.title = Some(title);
         }
-        let pending = crate::approval::pending(rpc.index.as_ref(), &session_id).await;
+        let pending = crate::permissions::approval::pending(rpc.index.as_ref(), &session_id).await;
         let mut pending_ids = HashSet::with_capacity(pending.len());
         let mut pending_notices = Vec::with_capacity(pending.len());
         for (branch_id, request) in pending {
@@ -1403,7 +1403,7 @@ impl Connection {
             _ = cancel.cancelled() => return,
             result = session.closed() => result,
         };
-        if crate::control::is_shutdown_requested(&self.hub.control)
+        if crate::connection::control::is_shutdown_requested(&self.hub.control)
             && self
                 .hub
                 .ctx

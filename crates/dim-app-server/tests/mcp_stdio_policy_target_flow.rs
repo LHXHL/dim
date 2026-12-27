@@ -499,8 +499,8 @@ async fn start_server(ws: &TempWorkspace, disable_local_stdio: bool) -> RunningS
         HistoryRenderer::default(),
         Arc::new(StaticModel),
     );
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     let models = AimuxModels::from_config(
         serde_json::from_value::<ModelConfigFile>(json!({

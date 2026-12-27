@@ -957,7 +957,7 @@ fn declarations(
             "\"launch\" | \"reuse\"",
         )
         .declared(
-            "dim_app_server::worktrees::CancellableCreateWorktreeReply",
+            "dim_app_server::environment::worktrees::face::CancellableCreateWorktreeReply",
             "{ worktree: CreatedWorktreeReply; result: import('./plugin.js').BridgeJsonValue }",
         )
         .declared(

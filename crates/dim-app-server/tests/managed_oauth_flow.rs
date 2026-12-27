@@ -18,11 +18,11 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::Names;
 use dim_agent_types::{Message, ModelId, ModelRequest, Role};
 use dim_app_server::{
-    codex_oauth::{
+    provider::codex_oauth::{
         AttemptStatus, BrowserBegin, OAuthError, OpenAICodexOAuthConfig, OpenAICodexOAuthPlugin,
         OpenAICodexOAuthService,
     },
-    grok_oauth::{GrokOAuthPlugin, GrokOAuthService},
+    provider::grok_oauth::{GrokOAuthPlugin, GrokOAuthService},
     provider::{ModelPreferences, ProviderCatalog, ProviderError, ProviderPlugin, ProviderService},
 };
 use futures_util::StreamExt;
@@ -990,7 +990,8 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
     let (root, _, _, codex) = codex(&home, &f.base).await;
     let grok_plugin =
         root.plugin(GrokOAuthPlugin::with_config(&names, 0, config(&f.base, false)).unwrap());
-    let dim = root.plugin(dim_app_server::managed_provider::ManagedProvidersPlugin::new(None));
+    let dim =
+        root.plugin(dim_app_server::provider::managed_provider::ManagedProvidersPlugin::new(None));
     let sqlite = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
         home.join("native.sqlite"),
     ));
@@ -1633,7 +1634,8 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
     let (restarted, _, _, _) = self::codex(&home, &f.base).await;
     let plugins = [
         restarted.plugin(GrokOAuthPlugin::with_config(&names, 0, config(&f.base, false)).unwrap()),
-        restarted.plugin(dim_app_server::managed_provider::ManagedProvidersPlugin::new(None)),
+        restarted
+            .plugin(dim_app_server::provider::managed_provider::ManagedProvidersPlugin::new(None)),
         restarted.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
             home.join("native.sqlite"),
         )),
@@ -1747,7 +1749,8 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
     let (root, _, _, _) = codex(&home, &f.base).await;
     let grok_plugin =
         root.plugin(GrokOAuthPlugin::with_config(&names, 0, config(&f.base, false)).unwrap());
-    let dim = root.plugin(dim_app_server::managed_provider::ManagedProvidersPlugin::new(None));
+    let dim =
+        root.plugin(dim_app_server::provider::managed_provider::ManagedProvidersPlugin::new(None));
     let sqlite = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
         home.join("native.sqlite"),
     ));

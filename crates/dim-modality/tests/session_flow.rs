@@ -630,7 +630,7 @@ impl Session {
             Arc::new(MockTools) as Arc<dyn ToolDriver>,
         );
         dim_app_server::collaboration::install(&mut builder);
-        dim_app_server::session_grants::install(&mut builder);
+        dim_app_server::permissions::session_grants::install(&mut builder);
         if install {
             dim_modality::install_with(&mut builder, Default::default());
         }

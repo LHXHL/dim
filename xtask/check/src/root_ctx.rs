@@ -20,7 +20,7 @@ const ALLOWED_ROOT_OWNERS: [(&str, usize); 9] = [
     ("crates/dim-agent-runtime/src/testing.rs", 1),
     ("crates/dim-app-server/src/lib.rs", 1),
     (
-        "crates/dim-app-server/src/managed_provider/dim_oauth/remote_host.rs",
+        "crates/dim-app-server/src/provider/managed_provider/dim_oauth/remote_host.rs",
         1,
     ),
     ("crates/dim-app-server/src/storage/prompt_migration.rs", 1),

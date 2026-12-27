@@ -213,8 +213,8 @@ async fn grant_removal_revokes_windows_cap_sid_aces_respecting_shared_and_active
             },
             dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
         );
-        dim_app_server::permission_rules::install(&mut builder);
-        dim_app_server::session_grants::install(&mut builder);
+        dim_app_server::permissions::rules::install(&mut builder);
+        dim_app_server::permissions::session_grants::install(&mut builder);
         dim_agent_capabilities::permission::file_access::install(&mut builder);
         defaults::mock_model_hosts(&mut builder);
 

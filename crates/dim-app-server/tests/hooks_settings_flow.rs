@@ -2,11 +2,11 @@ use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_app_server::{
-    hooks_settings::{
+    methods::{ManagementMethods, ManagementMethodsPlugin},
+    plugin_manager::hooks_settings::{
         HookSourcesRequest, HooksPluginRequest, HooksService, HooksSettingsPlugin,
         RegisterHooksPlugin,
     },
-    methods::{ManagementMethods, ManagementMethodsPlugin},
     settings::SettingsPlugin,
 };
 use rutis::Ctx;

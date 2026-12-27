@@ -1791,7 +1791,7 @@ mod tests {
         ResolvedModelConnection, StrategyDiagnostics,
     };
     use dim_agent_types::{CompactionStrategyRecord, ModelCapabilitySnapshot};
-    use dim_app_server::model_catalog::FieldUpdate;
+    use dim_app_server::provider::model_catalog::FieldUpdate;
     use dim_app_server::provider::{CreateProvider, PreferencesPatch};
     use std::sync::Mutex;
 

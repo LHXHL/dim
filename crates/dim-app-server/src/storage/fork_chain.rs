@@ -1,4 +1,4 @@
-use crate::portable::PromptRecoveryFold;
+use crate::agents::portable::PromptRecoveryFold;
 use dim_agent_runtime::{AgentError, Result};
 use dim_agent_types::{
     AgentEvent, ContextCompactionResult, EventKind, ExtensionEvent, InputBlock, ROOT_BRANCH_ID,

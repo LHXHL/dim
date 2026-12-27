@@ -7,8 +7,8 @@ static ALLOCATOR: allocation::MeasuredAllocator = allocation::MeasuredAllocator;
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_runtime::Names;
 use dim_app_server::{
-    managed_provider::ManagedProvidersPlugin,
-    model_catalog::BundledCatalog,
+    provider::managed_provider::ManagedProvidersPlugin,
+    provider::model_catalog::BundledCatalog,
     provider::{
         ManagementPageRequest, ProviderPlugin, ProviderService, UpdateReplyKind, read_work,
     },
@@ -66,9 +66,12 @@ async fn provider_activation_and_target_reads_release_their_catalogs() {
             root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
             root.plugin(ManagedProvidersPlugin::new(None)),
             root.plugin(
-                dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap(),
+                dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0)
+                    .unwrap(),
             ),
-            root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap()),
+            root.plugin(
+                dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap(),
+            ),
             root.plugin(dim_agent_aimux::AimuxPlugin::default()),
         ];
         for plugin in &plugins {

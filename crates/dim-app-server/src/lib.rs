@@ -1,59 +1,25 @@
-pub mod account;
-mod agent_records;
-mod agents;
-mod approval;
-pub mod auto_review;
+pub mod agents;
 pub mod cli;
-pub mod codex_oauth;
 pub mod collaboration;
-mod collaboration_model_policy;
-pub mod compaction_settings;
-mod connection;
+pub mod connection;
 #[cfg(test)]
 #[path = "../tests/fixtures/content_encoding.rs"]
 mod content_encoding_fixture;
-mod control;
 pub mod environment;
-mod exec_shell_settings;
-mod execution_settings;
-mod external_agents;
-pub mod grok_oauth;
-pub mod hooks_settings;
-pub mod links;
-mod managed_oauth;
-pub mod managed_provider;
 pub mod mcp;
 pub mod methods;
-pub mod model_catalog;
-pub mod model_log;
-pub mod permission_rules;
+pub mod permissions;
 pub mod plugin_manager;
-mod portable;
 #[cfg(test)]
 #[path = "../tests/fixtures/postgres_request.rs"]
 mod postgres_request_fixture;
-mod prompt_settings;
-mod prompt_suggestion_settings;
 pub mod protocol;
 pub mod provider;
-pub mod provider_settings;
-pub mod sandbox_settings;
-pub mod session_grants;
-mod session_language;
-mod session_tool_mode;
-mod session_tree;
 pub mod settings;
-pub mod settings_methods;
-mod skills_management;
 pub mod storage;
-mod storage_methods;
-mod threads;
 mod transport;
-mod tree_protocol;
 pub mod ui;
 pub(crate) mod web;
-mod workspace_files;
-mod worktrees;
 
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
@@ -65,17 +31,17 @@ pub use agents::{
 pub use agents::{SessionsTestBackend, sessions_from_test_backend};
 use collaboration::CollaborationPlugin;
 pub use collaboration::{CollaborationMembers, MemberCall, MemberError, MemberReply};
-pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
-use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
-pub use control::AssemblyProbe;
+pub use connection::control::AssemblyProbe;
 #[cfg(feature = "testing")]
-pub use control::PublicationHold;
-use control::ServerControlPlugin;
-pub use control::{
+pub use connection::control::PublicationHold;
+use connection::control::ServerControlPlugin;
+pub use connection::control::{
     ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication, ShutdownError,
     ShutdownReply, ShutdownRequest,
 };
+pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
+use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 use dim_agent_capabilities::methods::RpcError;
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
@@ -113,7 +79,7 @@ pub struct ServerConfig {
     pub platform_home: Option<PathBuf>,
     pub secrets_store: Option<PathBuf>,
     pub secrets_key_file: Option<PathBuf>,
-    pub managed_provider: Option<managed_provider::ManagedProviderRow>,
+    pub managed_provider: Option<provider::managed_provider::ManagedProviderRow>,
     pub session_typescript: Option<plugin_manager::session_typescript::SessionTypeScriptConfig>,
     pub daemon_profile: protocol::DaemonProfile,
     pub session_execution: bool,
@@ -142,9 +108,9 @@ pub struct ServerConfig {
     pub expose_env: Option<String>,
     pub go_plugin_dirs: Vec<PathBuf>,
     pub links_file: Option<PathBuf>,
-    pub link_rows: Vec<links::LinkRow>,
+    pub link_rows: Vec<connection::links::LinkRow>,
     pub bridge_file: Option<PathBuf>,
-    pub bridge: Option<links::bridge::BridgeConfig>,
+    pub bridge: Option<connection::links::bridge::BridgeConfig>,
     pub sharing_helper: Option<PathBuf>,
     #[cfg(feature = "testing")]
     pub publication_hold: Option<Arc<PublicationHold>>,
@@ -399,10 +365,10 @@ pub struct RunningServer {
 }
 impl RunningServer {
     pub fn shutdown(&self) {
-        crate::control::request_shutdown(&self.control, false);
+        crate::connection::control::request_shutdown(&self.control, false);
     }
     pub fn shutdown_signal(&self) -> CancellationToken {
-        crate::control::closing_token(&self.control)
+        crate::connection::control::closing_token(&self.control)
     }
     pub async fn restart(&self, plugin: &str) -> Result<()> {
         #[cfg(windows)]
@@ -450,20 +416,20 @@ impl RunningServer {
     }
     pub fn bridge_address(&self) -> Option<SocketAddr> {
         self.root
-            .get::<links::bridge::BridgeMux>()
+            .get::<connection::links::bridge::BridgeMux>()
             .and_then(|mux| mux.listen_address())
     }
     pub async fn export_session(
         &self,
         params: protocol::SessionExport,
     ) -> std::result::Result<protocol::SessionExportResult, RpcError> {
-        portable::export_session(self, params).await
+        agents::portable::export_session(self, params).await
     }
     pub async fn import_session(
         &self,
         params: protocol::SessionImport,
     ) -> std::result::Result<protocol::SessionImportResult, RpcError> {
-        portable::import_session(self, params).await
+        agents::portable::import_session(self, params).await
     }
     pub fn host_dispatch(
         &self,
@@ -487,13 +453,13 @@ impl RunningServer {
     #[cfg(feature = "testing")]
     pub fn hold_next_unregistered_removal(&self) -> Option<Arc<UnregisteredRemovalHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_unregistered_removal())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_external_driver_unload(&self) -> Option<Arc<UnregisteredRemovalHold>> {
         self.root
-            .get::<external_agents::ExternalTurnRegistry>()
+            .get::<agents::external_agents::ExternalTurnRegistry>()
             .map(|registry| registry.hold_next_driver_unload())
     }
     #[cfg(feature = "testing")]
@@ -505,19 +471,19 @@ impl RunningServer {
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_recorded_removal())
     }
 
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_handoff(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_handoff())
     }
     #[cfg(feature = "testing")]
     pub fn prefer_next_worktree_task_id(&self, task_id: &str) -> bool {
-        match self.root.get::<worktrees::ManagedWorktrees>() {
+        match self.root.get::<environment::worktrees::ManagedWorktrees>() {
             Some(managed) => {
                 managed.prefer_next_task_id(task_id);
                 true
@@ -528,37 +494,37 @@ impl RunningServer {
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_creation(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_creation())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_creation_check(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_creation_check())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_rollback(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_rollback())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_source(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_source())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_thread_lookup(&self) -> Option<Arc<ThreadTestHold>> {
         self.root
-            .get::<threads::Threads>()
+            .get::<agents::threads::Threads>()
             .map(|threads| threads.hold_next_lookup())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_thread_read(&self) -> Option<Arc<ThreadTestHold>> {
         self.root
-            .get::<threads::Threads>()
+            .get::<agents::threads::Threads>()
             .map(|threads| threads.hold_next_read())
     }
     #[cfg(feature = "testing")]
@@ -566,7 +532,7 @@ impl RunningServer {
         &self,
     ) -> Option<Arc<std::sync::Mutex<storage::ThreadLookupReadTrace>>> {
         self.root
-            .get::<threads::Threads>()
+            .get::<agents::threads::Threads>()
             .map(|threads| threads.record_next_lookup_reads())
     }
     #[cfg(feature = "testing")]
@@ -661,7 +627,7 @@ impl RunningServer {
 }
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        crate::control::request_shutdown(&self.control, false);
+        crate::connection::control::request_shutdown(&self.control, false);
     }
 }
 
@@ -836,7 +802,7 @@ struct Startup {
 impl Drop for Startup {
     fn drop(&mut self) {
         if self.armed {
-            crate::control::request_shutdown(&self.control, false);
+            crate::connection::control::request_shutdown(&self.control, false);
             let shutdown = self.root.shutdown();
             self.root.handle().spawn(async move {
                 if let Err(error) = shutdown.await {
@@ -929,7 +895,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let bridge_config = match (&config.bridge, &config.bridge_file) {
         (Some(cfg), None) => Some(cfg.clone()),
         (None, Some(path)) => Some(
-            links::bridge::read_bridge_config(path)
+            connection::links::bridge::read_bridge_config(path)
                 .map_err(|error| ServerError::Configuration(error.to_string()))?,
         ),
         (None, None) => None,
@@ -1092,11 +1058,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .clone()
         .or_else(|| plugin_home.as_ref().map(|home| home.join("links.json")));
     let mut initial_link_rows = match &links_storage_path {
-        Some(path) => links::read_links_file(path).map_err(ServerError::Configuration)?,
+        Some(path) => {
+            connection::links::read_links_file(path).map_err(ServerError::Configuration)?
+        }
         None => Vec::new(),
     };
     if !config.link_rows.is_empty() {
-        links::validate_link_rows(&config.link_rows).map_err(ServerError::Configuration)?;
+        connection::links::validate_link_rows(&config.link_rows)
+            .map_err(ServerError::Configuration)?;
         for row in &config.link_rows {
             match initial_link_rows
                 .iter_mut()
@@ -1253,12 +1222,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .register_shared(dim_agent_runtime::names::name_of::<
             dim_agent_capabilities::methods::ReservedMethods,
         >());
-    let go_resolver = links::go_resolver(&go_dirs, builder.catalog());
+    let go_resolver = connection::links::go_resolver(&go_dirs, builder.catalog());
     let go_runtimes =
         rutis_loader::runtime::binary::BinaryRuntimes::<rutis_loader::runtime::go::Go>::new(
             go_resolver.clone(),
             go_project_dir,
-            links::go_spawner(),
+            connection::links::go_spawner(),
         );
     let go_runtimes_handle = go_runtimes.handle();
     let mut rows = vec![register_part(
@@ -1367,7 +1336,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(storage_methods::StorageMethodsPlugin::new(names)?))
+            Ok(Box::new(methods::storage::StorageMethodsPlugin::new(
+                names,
+            )?))
         })?);
         let blob_store = configured_blob_store.clone();
         rows.push(register_part(
@@ -1381,9 +1352,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         if config.session_execution {
-            builder.require_part(threads::SESSION_PART);
+            builder.require_part(agents::threads::SESSION_PART);
             rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-                Ok(Box::new(threads::ThreadsPlugin::new(names)?))
+                Ok(Box::new(agents::threads::ThreadsPlugin::new(names)?))
             })?);
         }
     }
@@ -1398,7 +1369,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             &mut builtins,
             builder.catalog(),
             move |names| {
-                let plugin = worktrees::ManagedWorktreesPlugin::new(names, home.clone())?;
+                let plugin =
+                    environment::worktrees::ManagedWorktreesPlugin::new(names, home.clone())?;
                 #[cfg(feature = "testing")]
                 let plugin = plugin.with_probe(probe.clone());
                 Ok(Box::new(plugin))
@@ -1425,7 +1397,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(links::LinksPlugin::new(
+                Ok(Box::new(connection::links::LinksPlugin::new(
                     names,
                     storage_path.clone(),
                     go_plugin_dirs.clone(),
@@ -1483,7 +1455,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             builder.catalog(),
             move |names| {
                 Ok(Box::new(
-                    workspace_files::WorkspaceFilesPlugin::new(names, projects)?
+                    environment::workspace_files::WorkspaceFilesPlugin::new(names, projects)?
                         .with_platform_home(workspace_platform_home.clone())
                         .with_workspace_boundary(workspace_boundary.clone()),
                 ))
@@ -1503,7 +1475,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             } else {
                 None
             };
-            let owner = managed_provider::ManagedProvidersPlugin::new(account);
+            let owner = provider::managed_provider::ManagedProvidersPlugin::new(account);
             let owner = match product_root {
                 Some(root) => owner.with_native_accounts(names.key()?, root),
                 None => owner,
@@ -1528,23 +1500,23 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         if let Some(provider) = &config.managed_provider {
             rows.push((provider.0)(&mut builtins, home_root));
             rows.push(register_part(&mut builtins, builder.catalog(), |_| {
-                Ok(Box::new(managed_provider::ManagedProviderBinding))
+                Ok(Box::new(provider::managed_provider::ManagedProviderBinding))
             })?);
         }
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(codex_oauth::OpenAICodexOAuthPlugin::new(
-                    names, home_root,
-                )?))
+                Ok(Box::new(
+                    provider::codex_oauth::OpenAICodexOAuthPlugin::new(names, home_root)?,
+                ))
             },
         )?);
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(grok_oauth::GrokOAuthPlugin::new(
+                Ok(Box::new(provider::grok_oauth::GrokOAuthPlugin::new(
                     names, home_root,
                 )?))
             },
@@ -1593,14 +1565,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             move |_| Ok(Box::new(settings.clone())),
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(settings_methods::SettingsMethodsPlugin::new(
+            Ok(Box::new(methods::settings::SettingsMethodsPlugin::new(
                 names,
             )?))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(sandbox_settings::SandboxSettingsPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                environment::sandbox_settings::SandboxSettingsPlugin::new(names)?,
+            ))
         })?);
         let endpoint_cache = config.file_roots[home_root].join("cache").join("endpoints");
         rows.push(register_part(
@@ -1622,7 +1594,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 &mut builtins,
                 builder.catalog(),
                 move |names| {
-                    Ok(Box::new(provider_settings::ProviderSettingsPlugin::new(
+                    Ok(Box::new(provider::settings::ProviderSettingsPlugin::new(
                         names,
                         settings_identity.clone(),
                     )?))
@@ -1631,7 +1603,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             rows.push(register_part(
                 &mut builtins,
                 builder.catalog(),
-                move |names| Ok(Box::new(model_log::ModelLogPlugin::new(names, home_root)?)),
+                move |names| {
+                    Ok(Box::new(provider::model_log::ModelLogPlugin::new(
+                        names, home_root,
+                    )?))
+                },
             )?);
         }
     }
@@ -1662,9 +1638,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(execution_settings::ExecutionSettingsPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                environment::execution_settings::ExecutionSettingsPlugin::new(names)?,
+            ))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
@@ -1681,7 +1657,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             >());
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
-                prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
+                agents::prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
             ))
         })?);
         {
@@ -1691,13 +1667,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 builder.catalog(),
                 move |names| {
                     Ok(Box::new(
-                        compaction_settings::CompactionSettingsPlugin::new(names, cell.clone())?,
+                        agents::compaction_settings::CompactionSettingsPlugin::new(
+                            names,
+                            cell.clone(),
+                        )?,
                     ))
                 },
             )?);
         }
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
+            Ok(Box::new(
+                agents::prompt_settings::PromptSettingsPlugin::new(names)?,
+            ))
         })?);
         let strict_boundary = config.workspace_boundary.is_some();
         let child_home = config.workspace_boundary.as_ref().map(|boundary| {
@@ -1741,19 +1722,19 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(exec_shell_settings::ExecShellSettingsPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                environment::exec_shell_settings::ExecShellSettingsPlugin::new(names)?,
+            ))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(execution_settings::ExecutionBackendPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                environment::execution_settings::ExecutionBackendPlugin::new(names)?,
+            ))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(skills_management::SkillsCatalogPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                plugin_manager::skills_management::SkillsCatalogPlugin::new(names)?,
+            ))
         })?);
         let has_store = config.database_path.is_some();
         rows.push(register_part(
@@ -1761,29 +1742,33 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             builder.catalog(),
             move |names| {
                 Ok(Box::new(
-                    permission_rules::PermissionRulesPlugin::with_workspace_grants(
+                    permissions::rules::PermissionRulesPlugin::with_workspace_grants(
                         names, has_store,
                     )?,
                 ))
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(auto_review::AutoReviewPlugin::new(names)?))
+            Ok(Box::new(permissions::auto_review::AutoReviewPlugin::new(
+                names,
+            )?))
         })?);
         let product_home = config.product_home.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(hooks_settings::HooksSettingsPlugin::new(
-                    names,
-                    product_home.clone(),
-                )?))
+                Ok(Box::new(
+                    plugin_manager::hooks_settings::HooksSettingsPlugin::new(
+                        names,
+                        product_home.clone(),
+                    )?,
+                ))
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
-                collaboration_model_policy::CollaborationModelPolicyPlugin::new(names)?,
+                collaboration::model_policy::CollaborationModelPolicyPlugin::new(names)?,
             ))
         })?);
     }
@@ -1904,14 +1889,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     rows.push(register_part(&mut builtins, builder.catalog(), |_| {
         Ok(Box::new(collaboration::CollaborationDirectoryPlugin))
     })?);
-    builder.exclude_part(external_agents::EXTERNAL_PROXY_BRANCH_PART);
+    builder.exclude_part(agents::external_agents::EXTERNAL_PROXY_BRANCH_PART);
     rows.push(register_part(
         &mut builtins,
         builder.catalog(),
         move |names| {
-            Ok(Box::new(external_agents::ExternalTurnSinkPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                agents::external_agents::ExternalTurnSinkPlugin::new(names)?,
+            ))
         },
     )?);
     {
@@ -1936,7 +1921,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             builder.catalog(),
             move |names| {
                 Ok(Box::new(
-                    external_agents::ExternalAgentsSupervisorPlugin::new(names, root.clone())?,
+                    agents::external_agents::ExternalAgentsSupervisorPlugin::new(
+                        names,
+                        root.clone(),
+                    )?,
                 ))
             },
         )?);
@@ -2000,7 +1988,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         Err(error) => {
             startup.armed = false;
-            crate::control::request_shutdown(&handle, false);
+            crate::connection::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -2017,7 +2005,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Ok(row) => row,
         Err(error) => {
             startup.armed = false;
-            crate::control::request_shutdown(&handle, false);
+            crate::connection::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -2141,7 +2129,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 }
                 let layers = std::iter::once(assembly.clone())
                     .chain(plugin_layer.clone())
-                    .chain(std::iter::once(links::links_layer(&initial_link_rows)))
+                    .chain(std::iter::once(connection::links::links_layer(
+                        &initial_link_rows,
+                    )))
                     .collect();
                 let report = processes
                     .loader
@@ -2194,7 +2184,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             }
         }
         startup.armed = false;
-        crate::control::request_shutdown(&handle, false);
+        crate::connection::control::request_shutdown(&handle, false);
         let cleanup = root.shutdown().await;
         return Err(match cleanup {
             Ok(()) => error,
@@ -2223,7 +2213,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let Some(assembly_progress) = &assembly_progress {
         assembly_progress.finish();
     }
-    crate::control::open(&handle);
+    crate::connection::control::open(&handle);
     let task = tokio::spawn(coordinate(root.clone(), handle.clone()));
     startup.armed = false;
     Ok(RunningServer {
@@ -2243,7 +2233,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<storage::SqliteStorage>(catalog, None);
     register::<storage::SessionStore>(catalog, None);
     catalog.register_shared("store");
-    register::<worktrees::ManagedWorktrees>(catalog, None);
+    register::<environment::worktrees::ManagedWorktrees>(catalog, None);
     catalog.register_shared("managedWorktrees");
     register::<AgentIndex>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
@@ -2256,25 +2246,25 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         ui::extensions::UiExtensions,
     >());
     register::<ui::extensions::UiResources>(catalog, Some(SESSION_GROUP));
-    register::<dyn managed_provider::ManagedProvider>(catalog, None);
-    register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
-    register::<grok_oauth::GrokOAuthService>(catalog, None);
-    register::<account::DimAccount>(catalog, None);
+    register::<dyn provider::managed_provider::ManagedProvider>(catalog, None);
+    register::<provider::codex_oauth::OpenAICodexOAuthService>(catalog, None);
+    register::<provider::grok_oauth::GrokOAuthService>(catalog, None);
+    register::<provider::account::DimAccount>(catalog, None);
     catalog.register_shared("dimAccount");
     register::<provider::ProviderSecretHost>(catalog, None);
     register::<mcp::McpService>(catalog, None);
     catalog.register_shared("mcpService");
-    register::<hooks_settings::HooksService>(catalog, None);
+    register::<plugin_manager::hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
     register::<environment::ExecutionEnvironments>(catalog, None);
     register::<environment::EnvironmentWake>(catalog, None);
     catalog.register_shared(dim_agent_capabilities::environment::SERVICE_ENVIRONMENT_WAKE);
-    register::<external_agents::ExternalTurnRegistry>(catalog, None);
-    register::<external_agents::ExternalTurnSink>(catalog, None);
+    register::<agents::external_agents::ExternalTurnRegistry>(catalog, None);
+    register::<agents::external_agents::ExternalTurnSink>(catalog, None);
     catalog.register_shared(
         dim_agent_capabilities::agent_loop::external_agent::SERVICE_EXTERNAL_TURN_SINK,
     );
-    register::<sandbox_settings::SandboxSettings>(catalog, None);
+    register::<environment::sandbox_settings::SandboxSettings>(catalog, None);
     register::<environment::e2b::E2bEnvironments>(catalog, None);
     register::<plugin_manager::runtime_manager::RuntimeService>(catalog, None);
     register::<collaboration::CollaborationMembers>(catalog, None);
@@ -2291,7 +2281,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "sessionFiles",
         "settings",
         "ocrHelper",
-        links::RUTIS_SESSIONS_SERVICE,
+        connection::links::RUTIS_SESSIONS_SERVICE,
     ] {
         catalog.register_shared(name);
     }
@@ -2354,7 +2344,7 @@ pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
 }
 
 async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<ShutdownReason> {
-    crate::control::shutdown_requested(&control).await;
+    crate::connection::control::shutdown_requested(&control).await;
     let hub = root.get::<ConnectionHub>();
     let rpc = hub.as_ref().and_then(|hub| hub.take_rpc());
     let replies = hub.as_ref().map(|hub| hub.replies.clone());
@@ -2362,11 +2352,11 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
         hub.shutdown_requests.close();
         hub.shutdown_requests.wait().await;
     }
-    if crate::control::forced(&control) {
+    if crate::connection::control::forced(&control) {
         if let Some(hub) = hub {
             hub.close().await;
         }
-        crate::control::settle_shutdown(&control, false);
+        crate::connection::control::settle_shutdown(&control, false);
         if let Some(replies) = replies {
             replies.close();
             replies.wait().await;
@@ -2375,7 +2365,7 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
     }
     let environments = root.get::<environment::ExecutionEnvironments>();
     let mut errors = vec![];
-    if let Some(providers) = root.get_at(&managed_provider::owner_key()) {
+    if let Some(providers) = root.get_at(&provider::managed_provider::owner_key()) {
         providers.quiesce().await;
     }
     if let Some(index) = root.get::<AgentIndex>() {
@@ -2407,7 +2397,7 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
         }
     }
     let cleanup = AgentError::aggregate(errors);
-    let result = if let Some(fault) = crate::control::take_fault(&control) {
+    let result = if let Some(fault) = crate::connection::control::take_fault(&control) {
         let fault = match fault.code.as_str() {
             "io" => ServerError::Io(std::io::Error::other(fault.message)),
             _ => ServerError::Runtime(AgentError::Build(fault.message)),
@@ -2424,7 +2414,7 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
             .map(|()| ShutdownReason::Graceful)
             .map_err(ServerError::from)
     };
-    crate::control::settle_shutdown(&control, result.is_ok());
+    crate::connection::control::settle_shutdown(&control, result.is_ok());
     if let Some(replies) = replies {
         replies.close();
         replies.wait().await;

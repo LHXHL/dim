@@ -1990,7 +1990,7 @@ async fn read_thread_authorization_paging_search_and_readonly_isolation() {
                     boundary: None,
                 },
             );
-            dim_app_server::session_grants::install(builder);
+            dim_app_server::permissions::session_grants::install(builder);
             dim_agent_capabilities::permission::file_access::install(builder);
         },
     )

@@ -661,7 +661,7 @@ impl SourceGraph {
             }
             if within(from, "dim_app_server::protocol")
                 && within(to, "dim_app_server")
-                && (within(to, "dim_app_server::skills_management")
+                && (within(to, "dim_app_server::plugin_manager::skills_management")
                     || to.split("::").any(|part| part == "management"))
             {
                 return Err(format!("protocol management dependency: {from} -> {to}").into());
@@ -917,8 +917,8 @@ mod tests {
                 Some("protocol management dependency"),
             ),
             (
-                "mod skills_management { pub struct Request; }
-                 mod protocol { pub type Request = crate::skills_management::Request; }",
+                "mod plugin_manager { pub mod skills_management { pub struct Request; } }
+                 mod protocol { pub type Request = crate::plugin_manager::skills_management::Request; }",
                 Some("protocol management dependency"),
             ),
         ] {

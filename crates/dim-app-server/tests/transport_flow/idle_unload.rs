@@ -1551,7 +1551,7 @@ async fn idle_unload_preserves_session_tmpdir_until_explicit_close_or_delete() {
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     loads.install(&mut builder);
     let server = serve(

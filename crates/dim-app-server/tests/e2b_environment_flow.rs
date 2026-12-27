@@ -21,7 +21,7 @@ use dim_agent_capabilities::file_storage::ReadReply;
 use dim_agent_capabilities::host::cancelled_on;
 use dim_app_server::environment::ExecutionEnvironments;
 use dim_app_server::environment::e2b::{E2bConnectRequest, E2bEnvironmentError, E2bEnvironments};
-use dim_app_server::sandbox_settings::{
+use dim_app_server::environment::sandbox_settings::{
     SOURCE as SANDBOX_SOURCE, SandboxSettings, SandboxSettingsError,
 };
 use dim_app_server::settings::{ReadUser, ReplaceUser, Settings, SettingsScope};
@@ -1842,7 +1842,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
     let cache_path = home
         .join("cache")
         .join("endpoints")
-        .join(dim_app_server::sandbox_settings::ENDPOINT_CONTRACT)
+        .join(dim_app_server::environment::sandbox_settings::ENDPOINT_CONTRACT)
         .join(version)
         .join("linux-x64")
         .join(source_a_hash)
@@ -1850,7 +1850,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
     let cache_path_b = home
         .join("cache")
         .join("endpoints")
-        .join(dim_app_server::sandbox_settings::ENDPOINT_CONTRACT)
+        .join(dim_app_server::environment::sandbox_settings::ENDPOINT_CONTRACT)
         .join(version)
         .join("linux-x64")
         .join(source_b_hash)
@@ -2551,8 +2551,8 @@ async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
         Default::default(),
     );
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     let server = serve(
         builder,
@@ -3574,7 +3574,9 @@ pub(super) async fn prepare_mock_e2b(server: &dim_app_server::RunningServer, rem
 
 #[tokio::test]
 async fn default_endpoint_release_and_elf_contract_are_enforced() {
-    use dim_app_server::sandbox_settings::{ENDPOINT_CONTRACT, default_endpoint_release_version};
+    use dim_app_server::environment::sandbox_settings::{
+        ENDPOINT_CONTRACT, default_endpoint_release_version,
+    };
     assert_eq!(
         default_endpoint_release_version("0.1.0-alpha.42"),
         "0.1.0-alpha.43"
@@ -3594,7 +3596,7 @@ async fn default_endpoint_release_and_elf_contract_are_enforced() {
 
     for bad_tag in ["v0.1.0-alpha.42", "v0.6.0-beta.0"] {
         let bad_url = format!("https://github.com/arcships/dim/releases/download/{bad_tag}");
-        let doc: dim_app_server::sandbox_settings::SandboxDocument =
+        let doc: dim_app_server::environment::sandbox_settings::SandboxDocument =
             serde_json::from_value(json!({
                 "e2b": {
                     "apiUrl": "https://api.example.test",
@@ -3606,7 +3608,7 @@ async fn default_endpoint_release_and_elf_contract_are_enforced() {
             }))
             .unwrap();
         assert!(
-            dim_app_server::sandbox_settings::SandboxSettings::new(doc)
+            dim_app_server::environment::sandbox_settings::SandboxSettings::new(doc)
                 .resolve_e2b()
                 .is_ok(),
             "unused endpointReleaseUrl for {bad_tag} must not reject preinstalled endpointBinary"

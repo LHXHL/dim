@@ -25,10 +25,10 @@ use dim_agent_types::{
     AgentEvent, CollaborationOutcome, EventKind, MessageContent, MessagePart, ModelRequest, Role,
     ToolContent, ToolMode,
 };
-use dim_app_server::environment::{EnvironmentError, ExecutionEnvironments};
-use dim_app_server::links::{
+use dim_app_server::connection::links::{
     LinkRow, archive_filename_for_current_host, lookup_official_plugin, read_links_file,
 };
+use dim_app_server::environment::{EnvironmentError, ExecutionEnvironments};
 use dim_app_server::{
     CollaborationMembers, MemberCall, MemberError, MemberReply, RunningServer, ServerConfig, serve,
 };
@@ -242,8 +242,8 @@ async fn start_server_with_model(
         Default::default(),
     );
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     let mut config = ServerConfig {
         unix_path: Some(base.join("server.sock")),
