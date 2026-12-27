@@ -61,11 +61,15 @@ pub(crate) fn shaping_budget(
     trigger: CompactionTrigger,
     provider_budget: Option<&ProviderOutputBudgetFacts>,
     model: &dyn ContextModel,
+    rejected: &ModelRequest,
 ) -> f64 {
-    if trigger == CompactionTrigger::Manual || provider_budget.is_some() {
-        (model.context_window() - model.output_tokens()).max(0.)
-    } else {
-        model.compaction_budget()
+    let full = (model.context_window() - model.output_tokens()).max(0.);
+    match provider_budget {
+        Some(facts) if trigger != CompactionTrigger::Manual && facts.input_tokens <= full => {
+            full.min(model.count_tokens(rejected))
+        }
+        _ if trigger == CompactionTrigger::Manual || provider_budget.is_some() => full,
+        _ => model.compaction_budget(),
     }
 }
 
@@ -222,6 +226,7 @@ impl SummaryStrategy {
             input.trigger,
             input.provider_budget.as_ref(),
             input.model.as_ref(),
+            &input.request,
         );
         let target = self
             .target
