@@ -67,7 +67,7 @@ pub struct OauthView {
     name: String,
     signed_in: bool,
     migrate_legacy: bool,
-    chatgpt_profiles: Vec<crate::login::ChatGptProfile>,
+    chatgpt_profiles: Vec<crate::model::session::ChatGptProfile>,
     profile_choice: usize,
     device: bool,
     phase: Phase,
@@ -175,7 +175,7 @@ impl OauthView {
 
     pub fn set_chatgpt_profiles(
         &mut self,
-        result: Result<Vec<crate::login::ChatGptProfile>, String>,
+        result: Result<Vec<crate::model::session::ChatGptProfile>, String>,
     ) -> Effect {
         match result {
             Ok(profiles) => {
@@ -1402,7 +1402,7 @@ mod tests {
             Effect::ChatGptProfiles
         ));
         let Effect::OauthStart(start) =
-            codex.set_chatgpt_profiles(Ok(vec![crate::login::ChatGptProfile {
+            codex.set_chatgpt_profiles(Ok(vec![crate::model::session::ChatGptProfile {
                 id: "connected-profile".into(),
                 label: "Connected profile".into(),
                 signed_in: true,

@@ -12,7 +12,7 @@ pub mod workspace_grants;
 
 use crate::client::Client;
 use crate::model::session::{
-    ActionKind, Area, ManagementAction, ManagementEntry, ManagementGroup, ManagementRefusal,
+    ActionKind, Area, Entry, ManagementAction, ManagementEntry, ManagementGroup, ManagementRefusal,
     ManagementRequest, ManagementResult, ManagementView,
 };
 use crate::ui::i18n::{self, t, tf};
@@ -304,7 +304,7 @@ fn named(workspace: Option<&str>) -> &str {
 
 pub struct Applied {
     pub result: ManagementResult,
-    pub skills: Option<Vec<skills::Entry>>,
+    pub skills: Option<Vec<Entry>>,
 }
 
 pub async fn apply(

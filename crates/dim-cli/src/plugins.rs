@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 
 use crate::args::Options;
 use crate::browser;
-use crate::client::{self, Client};
+use crate::client::{self, Client, Signals};
 use crate::session_host::SessionHost;
 use crate::ui::{self, tui::WebOpened};
 
@@ -227,38 +227,6 @@ impl WebHold {
             session_id: None,
         });
         Ok(true)
-    }
-}
-
-pub(crate) struct Signals {
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    terminate: tokio::signal::unix::Signal,
-}
-
-impl Signals {
-    pub(crate) fn listen() -> std::io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            Ok(Self {
-                interrupt: signal(SignalKind::interrupt())?,
-                terminate: signal(SignalKind::terminate())?,
-            })
-        }
-        #[cfg(not(unix))]
-        Ok(Self {})
-    }
-
-    pub(crate) async fn received(&mut self) {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = self.interrupt.recv() => {}
-            _ = self.terminate.recv() => {}
-        }
-        #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

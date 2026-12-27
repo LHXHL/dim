@@ -284,7 +284,7 @@ async fn update_after_tui(
         }
         Ok(code)
     };
-    let mut signals = plugins::Signals::listen()?;
+    let mut signals = client::Signals::listen()?;
     let run = update::run_orchestrated(
         options,
         locale,
@@ -1021,7 +1021,7 @@ async fn run_acp(
     agent_id: Option<String>,
     locale: locale::Locale,
 ) -> Result<i32> {
-    let mut signals = plugins::Signals::listen()?;
+    let mut signals = client::Signals::listen()?;
     let linked = client::connect_inner(options, true, locale)
         .await?
         .ok_or("App Server did not start")?;
@@ -1091,7 +1091,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     } = options.action
     {
         let locale = crate::ui::i18n::interface_locale(&options.home);
-        let mut signals = plugins::Signals::listen()?;
+        let mut signals = client::Signals::listen()?;
         let command = client::invocation(&options);
         let timeout = if no_wait {
             std::time::Duration::ZERO

@@ -198,7 +198,7 @@ impl ProvidersPanel {
 
     pub fn set_chatgpt_profiles(
         &mut self,
-        result: Result<Vec<crate::login::ChatGptProfile>, String>,
+        result: Result<Vec<crate::model::session::ChatGptProfile>, String>,
     ) -> Effect {
         if let Some(view) = self.oauth.as_mut().filter(|view| view.chatgpt_panel()) {
             return view.set_chatgpt_profiles(result);

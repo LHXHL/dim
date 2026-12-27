@@ -3933,7 +3933,7 @@ impl App {
                         Tone::Warning,
                     ),
                     DeleteOutcome::Unsupported => (
-                        t(crate::commands::session::DELETE_UNSUPPORTED).to_owned(),
+                        t(crate::model::session::DELETE_UNSUPPORTED).to_owned(),
                         Tone::Warning,
                     ),
                     DeleteOutcome::ClosedNotRemoved(message) | DeleteOutcome::Failed(message) => (
@@ -19732,7 +19732,7 @@ mod tests {
 
     #[test]
     fn the_palette_lists_enabled_unshadowed_skills() {
-        use crate::management::skills::Entry;
+        use crate::model::session::Entry;
         let key = |code| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, Modifiers::NONE));
         let (mut app, sent, _home) = session_with_queue(false, &[]);
         let entry = |name: &str, enabled: bool, shadowed_by: Option<&str>| Entry {
@@ -19803,7 +19803,7 @@ mod tests {
 
     #[test]
     fn a_skill_token_narrows_the_palette_and_sends_as_a_message() {
-        use crate::management::skills::Entry;
+        use crate::model::session::Entry;
         let key = |code| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, Modifiers::NONE));
         let (mut app, sent, _home) = session_with_queue(false, &[]);
         let entry = |name: &str| Entry {
@@ -19857,7 +19857,7 @@ mod tests {
 
     #[test]
     fn a_filled_skill_draws_its_reference_in_both_modes() {
-        use crate::management::skills::Entry;
+        use crate::model::session::Entry;
         for fullscreen in [false, true] {
             let mut drawn = Drawn::new((100, 30), None, false);
             drawn.app.fullscreen = fullscreen;
