@@ -1,0 +1,687 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+use v2::ContentBlock as Block;
+
+#[derive(Default)]
+pub(super) struct State {
+    restored: bool,
+    pending: Vec<Pending>,
+    keys: HashMap<v2::IdempotencyKey, Result<String, u32>>,
+    stop: Stop,
+}
+#[derive(Default, PartialEq)]
+enum Stop {
+    #[default]
+    None,
+    Withdraw,
+    Sent,
+    Returned,
+}
+
+struct Pending {
+    token: Uuid,
+    key: Option<v2::IdempotencyKey>,
+    attempt: u32,
+    submission: String,
+    blocks: Vec<Block>,
+    replies: Vec<Responder>,
+    cancelled: CancellationToken,
+    done: CancellationToken,
+    stage: Stage,
+    early: HashMap<String, bool>,
+    redirected: bool,
+}
+enum Stage {
+    Queued,
+    Checking(Check),
+    Reading(Check),
+    Waiting,
+    Sending,
+    Held(String, String),
+    Withdrawing(String),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    Cold,
+    Redirect,
+    Confirm,
+}
+pub(crate) enum Action {
+    Cancel(Uuid),
+    Stopped(Result<Value, Error>),
+    Checked(Uuid, Result<Receipt, Error>),
+    Submitted(Uuid, String, Result<Box<Submitted>, Error>),
+    Withdrawn(Uuid, Result<bool, Error>),
+}
+pub(crate) enum Receipt {
+    Free(u32, String, Option<String>),
+    Held(u32, String, String, String),
+    Applied(String),
+    Deleted,
+}
+
+fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
+    let hash = Sha256::new()
+        .chain_update(b"dim-acp-v2-prompt\0")
+        .chain_update((id.len() as u64).to_be_bytes())
+        .chain_update(id)
+        .chain_update(n.to_be_bytes())
+        .chain_update(key.as_str())
+        .finalize();
+    uuid::Builder::from_custom_bytes(hash[..16].try_into().unwrap())
+        .into_uuid()
+        .to_string()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Target<'a> {
+    session_id: &'a str,
+    branch_id: &'a str,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Lookup<'a> {
+    #[serde(flatten)]
+    target: Target<'a>,
+    submission_id: &'a str,
+}
+
+async fn lookup(
+    rpc: &Rpc,
+    id: &str,
+    mut sid: String,
+    key: Option<v2::IdempotencyKey>,
+    mut n: u32,
+    check: Check,
+) -> Result<Receipt, Error> {
+    #[derive(Deserialize)]
+    #[serde(tag = "status", rename_all = "lowercase")]
+    enum Found {
+        Accepted { event: Box<Event> },
+        Unknown,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Page<'a> {
+        #[serde(flatten)]
+        target: Target<'a>,
+        after: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        through: Option<u64>,
+    }
+    let tree: dim_client::wire::BranchDirectory = rpc
+        .typed(
+            "session.branches",
+            encode_native(SessionId { session_id: id })?,
+        )
+        .await?;
+    'slot: loop {
+        for line in &tree.branches {
+            let branch = &line.branch_id;
+            let target = || Target {
+                session_id: id,
+                branch_id: branch,
+            };
+            let query = Lookup {
+                target: target(),
+                submission_id: &sid,
+            };
+            let Found::Accepted { event } = rpc
+                .typed("session.input_lookup", encode_native(query)?)
+                .await?
+            else {
+                continue;
+            };
+            let mut after = event.sequence;
+            let mut through = None;
+            loop {
+                let page: dim_client::wire::History = rpc
+                    .typed(
+                        "session.history",
+                        encode_native(Page {
+                            target: target(),
+                            after,
+                            through,
+                        })?,
+                    )
+                    .await?;
+                let next = page.next(after, through).map_err(cursor_error)?;
+                for raw in page.events {
+                    match decode_native::<Event>(raw)?.content {
+                        EventContent::InputApplied(d) if d.input_id == event.id => {
+                            return Ok(Receipt::Applied(event.id));
+                        }
+                        EventContent::InputDeleted(d) if d.input_id == event.id => {
+                            let Some(key) = key.as_ref().filter(|_| check == Check::Cold) else {
+                                return Ok(Receipt::Deleted);
+                            };
+                            n += 1;
+                            sid = submission(id, key, n);
+                            continue 'slot;
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(at) = next else {
+                    return Ok(Receipt::Held(n, sid, branch.clone(), event.id));
+                };
+                after = at;
+                through = Some(page.through);
+            }
+        }
+        if check == Check::Confirm {
+            return Err(submission_unknown(id, &sid));
+        }
+        return Ok(Receipt::Free(n, sid, tree.default_branch_id));
+    }
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionId<'a> {
+    session_id: &'a str,
+}
+
+impl State {
+    pub(super) fn new(restored: bool) -> Self {
+        Self {
+            restored,
+            ..Self::default()
+        }
+    }
+    pub(super) fn closed(&mut self) {
+        self.stop = Stop::None;
+    }
+    fn bind(&mut self, i: usize, branch: String, input: String) -> Result<(), Error> {
+        let p = &mut self.pending[i];
+        if let Some(deleted) = p.early.remove(&input) {
+            return self.finish(
+                i,
+                if deleted {
+                    Err(Error::request_cancelled())
+                } else {
+                    Ok(input)
+                },
+                deleted,
+            );
+        }
+        p.early.clear();
+        p.stage = Stage::Held(branch, input);
+        Ok(())
+    }
+    pub(super) fn event(&mut self, branch: &str, event: &Event) -> Result<(), Error> {
+        let (input, deleted) = match &event.content {
+            EventContent::Input(data) => {
+                if let Some(sid) = &data.submission_id
+                    && let Some(p) = self
+                        .pending
+                        .iter_mut()
+                        .find(|p| p.submission == *sid && matches!(p.stage, Stage::Sending))
+                {
+                    p.stage = Stage::Held(branch.into(), event.id.clone());
+                }
+                return Ok(());
+            }
+            EventContent::InputApplied(d) => (&d.input_id, false),
+            EventContent::InputDeleted(d) => (&d.input_id, true),
+            _ => return Ok(()),
+        };
+        if let Some(i) = self.pending.iter().position(
+            |p| matches!(&p.stage, Stage::Held(_, id) | Stage::Withdrawing(id) if id == input),
+        ) {
+            let result = if deleted {
+                Err(Error::request_cancelled())
+            } else {
+                Ok(input.clone())
+            };
+            self.finish(i, result, deleted)?;
+        } else {
+            for p in &mut self.pending {
+                if matches!(p.stage, Stage::Sending | Stage::Reading(_)) {
+                    p.early.entry(input.clone()).or_insert(deleted);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        i: usize,
+        result: Result<String, Error>,
+        deleted: bool,
+    ) -> Result<(), Error> {
+        let p = self.pending.remove(i);
+        p.done.cancel();
+        if let Some(key) = p.key
+            && !matches!(p.stage, Stage::Waiting)
+        {
+            if let Ok(mid) = &result {
+                self.keys.insert(key, Ok(mid.clone()));
+            } else if deleted {
+                self.keys.insert(key, Err(p.attempt + 1));
+            } else {
+                self.keys.remove(&key);
+            }
+        }
+        for reply in p.replies {
+            reply.respond_with_result(result.clone().map(v2::PromptResponse::new))?;
+        }
+        Ok(())
+    }
+    pub(super) fn abandon(&mut self) -> Result<(), Error> {
+        while !self.pending.is_empty() {
+            self.finish(0, Err(rpc::unavailable()), false)?;
+        }
+        Ok(())
+    }
+    pub(super) fn cancel(&mut self) {
+        for p in &self.pending {
+            p.cancelled.cancel();
+        }
+        if self.stop != Stop::Sent {
+            self.stop = Stop::Withdraw;
+        }
+    }
+}
+
+impl Gateway {
+    pub(super) fn prompt_v2(
+        &mut self,
+        r: v2::PromptRequest,
+        reply: Responder,
+    ) -> Result<(), Error> {
+        let id = r.session_id.to_string();
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return reply.respond_with_error(self.missing(id));
+        };
+        if s.removing {
+            return reply.respond_with_error(self.missing(id));
+        }
+        if r.prompt.is_empty() {
+            return reply.respond_with_error(Error::invalid_params());
+        }
+        let key = r.idempotency_key;
+        let recorded = key.as_ref().and_then(|k| s.v2.keys.get(k));
+        if let Some(Ok(mid)) = recorded {
+            return reply.respond(v2::PromptResponse::new(mid.clone()));
+        }
+        let cancel = reply.cancellation();
+        let previous =
+            s.v2.pending
+                .iter_mut()
+                .rev()
+                .find(|p| key.is_some() && p.key == key);
+        let waiting = previous
+            .as_ref()
+            .is_some_and(|p| p.cancelled.is_cancelled());
+        let (token, done) = if let Some(p) = previous.filter(|_| !waiting) {
+            p.replies.push(reply);
+            (p.token, p.done.clone())
+        } else {
+            let token = Uuid::new_v4();
+            let done = CancellationToken::new();
+            let attempt = recorded
+                .and_then(|r| r.as_ref().err())
+                .copied()
+                .unwrap_or_default();
+            let sid = key
+                .as_ref()
+                .map_or_else(|| token.to_string(), |k| submission(&id, k, attempt));
+            let check = key.is_some() && recorded.is_none() && s.v2.restored;
+            s.v2.pending.push(Pending {
+                token,
+                key,
+                attempt,
+                submission: sid,
+                blocks: r.prompt,
+                replies: vec![reply],
+                cancelled: CancellationToken::new(),
+                done: done.clone(),
+                early: HashMap::new(),
+                redirected: false,
+                stage: if waiting {
+                    Stage::Waiting
+                } else if check {
+                    Stage::Checking(Check::Cold)
+                } else {
+                    Stage::Queued
+                },
+            });
+            (token, done)
+        };
+        let incoming = self.incoming.clone();
+        let rpc = self.rpc.clone();
+        let session = id.clone();
+        let stop = self.work_stop.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                _=stop.cancelled()=>{},
+                _=done.cancelled()=>{},
+                _=cancel.cancelled()=>{
+                    let work = Work::PromptV2(session, Action::Cancel(token));
+                    let item = Incoming::Work(rpc.generation(), Box::new(work));
+                    let _ = incoming.send(item).await;
+                }
+            }
+        });
+        self.drive_v2(id)
+    }
+    pub(super) fn drive_v2(&mut self, id: String) -> Result<(), Error> {
+        let rpc = self.rpc.clone();
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return Ok(());
+        };
+        if s.recovery.is_some() || !rpc.ready() {
+            return Ok(());
+        }
+        let v = &mut s.v2;
+        for i in (0..v.pending.len()).rev() {
+            let p = &mut v.pending[i];
+            if !p.cancelled.is_cancelled() {
+                continue;
+            }
+            match &p.stage {
+                Stage::Queued | Stage::Waiting => {
+                    v.finish(i, Err(Error::request_cancelled()), false)?
+                }
+                Stage::Held(branch, input) => {
+                    #[derive(Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Withdraw<'a> {
+                        #[serde(flatten)]
+                        target: Target<'a>,
+                        input_id: &'a str,
+                    }
+                    let args = encode_native(Withdraw {
+                        target: Target {
+                            session_id: &id,
+                            branch_id: branch,
+                        },
+                        input_id: input,
+                    })?;
+                    let token = p.token;
+                    p.stage = Stage::Withdrawing(input.clone());
+                    self.spawn(async move {
+                        let result = rpc
+                            .call("session.input.withdraw", args)
+                            .await
+                            .map(|r| r["status"] == "deleted");
+                        Work::PromptV2(id, Action::Withdrawn(token, result))
+                    });
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let branch = s.projection.branch.clone();
+        for i in 0..v.pending.len() {
+            if matches!(v.pending[i].stage, Stage::Waiting)
+                && !v.pending[..i].iter().any(|p| p.key == v.pending[i].key)
+            {
+                let key = v.pending[i].key.as_ref().unwrap();
+                if let Some(Ok(mid)) = v.keys.get(key) {
+                    v.finish(i, Ok(mid.clone()), false)?;
+                    return self.drive_v2(id);
+                }
+                if let Some(Err(n)) = v.keys.get(key) {
+                    let sid = submission(&id, key, *n);
+                    v.pending[i].attempt = *n;
+                    v.pending[i].submission = sid;
+                    v.pending[i].stage = Stage::Queued;
+                } else {
+                    v.pending[i].stage = Stage::Checking(Check::Cold);
+                }
+            }
+            let p = &mut v.pending[i];
+            if let Stage::Checking(check) = p.stage {
+                let (token, sid, n) = (p.token, p.submission.clone(), p.attempt);
+                let key = p.key.clone();
+                p.stage = Stage::Reading(check);
+                self.spawn(async move {
+                    let result = lookup(&rpc, &id, sid, key, n, check).await;
+                    Work::PromptV2(id, Action::Checked(token, result))
+                });
+                return Ok(());
+            }
+        }
+        if v.pending.iter().any(|p| p.cancelled.is_cancelled()) {
+            return Ok(());
+        }
+        match v.stop {
+            Stop::Withdraw if s.removing => {
+                v.stop = Stop::Sent;
+                let method = self.closing[&id].method;
+                let approvals = s.approvals.clone();
+                let detach = self.mcp.release(&id);
+                let args = encode_native(SessionId { session_id: &id })?;
+                self.spawn(async move {
+                    approvals.close();
+                    tokio::join!(approvals.wait(), detach);
+                    let result = rpc.call(method, args).await;
+                    Work::Closed { id, result }
+                });
+                return Ok(());
+            }
+            Stop::Withdraw => {
+                v.stop = Stop::Sent;
+                let args = encode_native(Target {
+                    session_id: &id,
+                    branch_id: &branch,
+                })?;
+                self.spawn(async move {
+                    let result = rpc.call("session.stop", args).await;
+                    Work::PromptV2(id, Action::Stopped(result))
+                });
+                return Ok(());
+            }
+            Stop::Returned if s.projection.turn.is_none() => v.stop = Stop::None,
+            Stop::None => {}
+            _ => return Ok(()),
+        }
+        let Some(p) = v
+            .pending
+            .iter_mut()
+            .find(|p| !matches!(p.stage, Stage::Held(..) | Stage::Withdrawing(_)))
+        else {
+            return Ok(());
+        };
+        if !matches!(p.stage, Stage::Queued) {
+            return Ok(());
+        }
+        let token = p.token;
+        let sid = p.submission.clone();
+        let blocks = p.blocks.clone();
+        let config = s.config.clone();
+        let cancel = p.cancelled.clone();
+        p.stage = Stage::Sending;
+        let mcp = self.mcp.clone();
+        let managed = self.managed();
+        self.spawn(async move {
+            let prepare = async {
+                mcp.ensure(&id).await?;
+                if let Some(model) = config.model {
+                    crate::auth::ensure(&rpc, &model.provider_id, &managed).await?;
+                }
+                let parts = blocks
+                    .into_iter()
+                    .map(|block| {
+                        let text = match block {
+                            Block::Text(t) => t.text,
+                            Block::ResourceLink(link) => format!("@{}", link.uri),
+                            _ => return Err(crate::protocol::unsupported_content()),
+                        };
+                        Ok(crate::content::Part::Inline(
+                            dim_agent_types::ContentBlock::Text { text },
+                        ))
+                    })
+                    .collect::<Result<_, _>>()?;
+                crate::content::upload(&rpc, &id, parts, config.methods.contains("session.sources"))
+                    .await
+            };
+            let result = async {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Submit<'a> {
+                    #[serde(flatten)]
+                    lookup: Lookup<'a>,
+                    user: UserInput,
+                    mode: dim_agent_types::InputMode,
+                    require_default: bool,
+                }
+                let user = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(Error::request_cancelled()),
+                    user = prepare => user?,
+                };
+                let target = Target {
+                    session_id: &id,
+                    branch_id: &branch,
+                };
+                let lookup = Lookup {
+                    target,
+                    submission_id: &sid,
+                };
+                rpc.typed(
+                    "session.submit",
+                    encode_native(Submit {
+                        lookup,
+                        user,
+                        mode: dim_agent_types::InputMode::Queue,
+                        require_default: true,
+                    })?,
+                )
+                .await
+            }
+            .await;
+            Work::PromptV2(id, Action::Submitted(token, branch, result))
+        });
+        Ok(())
+    }
+    pub(super) fn action_v2(&mut self, id: String, action: Action) -> Result<(), Error> {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return Ok(());
+        };
+        let v = &mut s.v2;
+        let find = |token| v.pending.iter().position(|p| p.token == token);
+        match action {
+            Action::Cancel(token) => {
+                if let Some(i) = find(token) {
+                    v.pending[i].cancelled.cancel()
+                }
+            }
+            Action::Stopped(result) => {
+                v.stop = if s.removing {
+                    Stop::Withdraw
+                } else if result.is_ok() {
+                    Stop::Returned
+                } else {
+                    Stop::None
+                };
+            }
+            Action::Checked(token, result) => {
+                if let Some(i) = find(token)
+                    && let Stage::Reading(check) = v.pending[i].stage
+                {
+                    let p = &mut v.pending[i];
+                    match result {
+                        Ok(Receipt::Free(n, sid, default)) => {
+                            if check != Check::Confirm
+                                && let Some(branch) = default
+                                && branch != s.projection.branch
+                            {
+                                s.projection.enter_branch(branch);
+                                s.projection.through = 0;
+                            }
+                            p.early.clear();
+                            p.attempt = n;
+                            p.submission = sid;
+                            p.stage = Stage::Queued;
+                        }
+                        Ok(Receipt::Held(n, sid, branch, input)) => {
+                            p.attempt = n;
+                            p.submission = sid;
+                            v.bind(i, branch, input)?;
+                        }
+                        Ok(Receipt::Applied(input)) => v.finish(i, Ok(input), false)?,
+                        Ok(Receipt::Deleted) => {
+                            v.finish(i, Err(Error::request_cancelled()), true)?
+                        }
+                        Err(e) => {
+                            let cancelling = p.cancelled.is_cancelled();
+                            v.finish(i, Err(e.clone()), false)?;
+                            if cancelling {
+                                v.stop = Stop::None;
+                            }
+                            if s.removing {
+                                return self.finish_close(&id, Err(e));
+                            }
+                        }
+                    }
+                }
+            }
+            Action::Submitted(token, branch, result) => {
+                if let Some(i) = find(token)
+                    && matches!(v.pending[i].stage, Stage::Sending)
+                {
+                    match result {
+                        Ok(r) => v.bind(i, branch, r.event.id)?,
+                        Err(e)
+                            if e.data
+                                .as_ref()
+                                .is_some_and(|d| d["code"] == "daemon_unavailable") =>
+                        {
+                            return Ok(());
+                        }
+                        Err(e)
+                            if !v.pending[i].redirected
+                                && e.data.as_ref().is_some_and(|d| {
+                                    d["nativeAppError"] == "branch_not_default"
+                                }) =>
+                        {
+                            v.pending[i].redirected = true;
+                            v.pending[i].stage = Stage::Checking(Check::Redirect);
+                        }
+                        Err(e)
+                            if e.data
+                                .as_ref()
+                                .is_some_and(|d| d["nativeAppError"] == "submission_unknown") =>
+                        {
+                            v.pending[i].stage = Stage::Checking(Check::Confirm);
+                        }
+                        Err(e) => v.finish(i, Err(e), false)?,
+                    }
+                }
+            }
+            Action::Withdrawn(token, result) => {
+                if let Some(i) = find(token)
+                    && matches!(v.pending[i].stage, Stage::Withdrawing(_))
+                {
+                    match result {
+                        Ok(true) => v.finish(i, Err(Error::request_cancelled()), true)?,
+                        Ok(false) => v.pending[i].stage = Stage::Checking(Check::Confirm),
+                        Err(e)
+                            if e.data.as_ref().is_some_and(|d| {
+                                matches!(
+                                    d["nativeAppError"].as_str(),
+                                    Some("publication_unknown" | "branch_ended")
+                                )
+                            }) =>
+                        {
+                            v.pending[i].stage = Stage::Checking(Check::Confirm)
+                        }
+                        Err(e) => {
+                            v.stop = Stop::None;
+                            v.finish(i, Err(e.clone()), false)?;
+                            if s.removing {
+                                return self.finish_close(&id, Err(e));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.drive_v2(id)
+    }
+}

@@ -23,6 +23,8 @@ const FEATURES: &[&str] = &[
     "session.history",
     "session.history.latestTurn",
     "session.input_lookup",
+    "session.input_lookup.ended",
+    "session.submit.requireDefault",
     "session.stop",
     "provider.routes.list",
     "provider.routes.set",
@@ -40,6 +42,7 @@ enum Daemon {
     Answer,
     V2Auth,
     V2Close,
+    Script,
     HoldProviders,
     RecordAndReject,
     BeforeFirstPacket {
@@ -53,6 +56,8 @@ enum Daemon {
 }
 
 struct Controls {
+    native: mpsc::UnboundedReceiver<Value>,
+    frames: mpsc::UnboundedSender<Value>,
     release: Option<oneshot::Sender<()>>,
     methods: mpsc::UnboundedReceiver<String>,
     deadline: Instant,
@@ -102,7 +107,14 @@ async fn greeted(
     let mut read = BufReader::new(read);
     let hello = read_frame(&mut read, deadline).await.unwrap();
     let mut features = FEATURES.to_vec();
+    if matches!(
+        daemon,
+        Daemon::V2Close | Daemon::Script | Daemon::V2Auth | Daemon::Answer
+    ) {
+        features.push("session.branches");
+    }
     match daemon {
+        Daemon::Script => features.retain(|name| name.starts_with("session.")),
         Daemon::V2Auth => {
             features.retain(|name| !name.starts_with("provider.routes."));
             features.extend([
@@ -155,8 +167,32 @@ async fn start_with(
     std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
     let (release, released) = oneshot::channel();
     let (method_sink, methods) = mpsc::unbounded_channel();
+    let (calls, native) = mpsc::unbounded_channel();
+    let (frames, mut responses) = mpsc::unbounded_channel::<Value>();
     let server = tokio::spawn(async move {
         let (mut read, mut write) = greeted(daemon, "fixture", &listener, deadline).await;
+        if daemon == Daemon::Script {
+            let mut lines = read.lines();
+            loop {
+                tokio::select! {
+                    line=lines.next_line()=>{
+                        let Some(line)=line.unwrap() else{return};
+                        let frame:Value=serde_json::from_str(&line).unwrap();
+                        if frame["method"]=="session.detach" {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
+                        } else {calls.send(frame).unwrap();}
+                    }
+                    frame=responses.recv()=>{
+                        let Some(frame)=frame else{return};
+                        if let Some(instance)=frame.as_str(){
+                            drop((lines,write));
+                            (read,write)=greeted(daemon,instance,&listener,deadline).await;
+                            lines=read.lines();
+                        }else{send(&mut write,frame).await;}
+                    }
+                }
+            }
+        }
         if daemon == Daemon::ReconnectStalled {
             drop((read, write));
             let (stream, _) = listener.accept().await.unwrap();
@@ -227,6 +263,7 @@ async fn start_with(
                     if daemon == Daemon::V2Close {
                         let result = match method {
                             "session.create" => json!({"sessionId":"session"}),
+                            "session.branches" => json!({"branches":[]}),
                             "session.attach" => json!({"sequence":8,"model":{"providerId":"test","modelId":"model"}}),
                             "session.history" => json!({"events":[],"through":8,"nextAfter":8,"done":true}),
                             "session.turn.get" => json!({"branchId":"main","through":8,"turn":null,"output":null}),
@@ -387,6 +424,8 @@ async fn start_with(
             _home: home,
         },
         Controls {
+            native,
+            frames,
             release: Some(release),
             methods,
             deadline,
@@ -1522,3 +1561,5 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
         harness.finish().await;
     }
 }
+
+mod prompts;

@@ -1,3 +1,4 @@
+mod prompts;
 use crate::outbox::{Outbox, Reply as Responder};
 use crate::{
     config::{Config, Initial, InitialPolicy, SelectedModel},
@@ -51,6 +52,7 @@ pub(crate) struct Refreshed {
 }
 
 pub(crate) enum Work {
+    PromptV2(String, prompts::Action),
     Response {
         reply: Responder,
         result: Result<Value, Error>,
@@ -528,6 +530,7 @@ struct RateLimits {
     again: bool,
 }
 struct Session {
+    v2: prompts::State,
     goal: goal::State,
     cwd: String,
     grantable: bool,
@@ -1174,6 +1177,9 @@ impl Gateway {
                     "session.create",
                     "session.history",
                     "session.history.latestTurn",
+                    "session.input_lookup.ended",
+                    "session.submit.requireDefault",
+                    "session.branches",
                 ]
                 .iter()
                 .all(|method| self.rpc.supports(method))
@@ -1242,6 +1248,32 @@ impl Gateway {
         let rpc = self.rpc.clone();
         let controls = if v2 {
             match request.method.as_str() {
+                #[cfg(feature = "testing")]
+                "_test/attach" => {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Attach {
+                        session_id: String,
+                        cwd: String,
+                    }
+                    let args = read!(Attach);
+                    if self.sessions.contains_key(&args.session_id) {
+                        return reply.respond_with_error(busy());
+                    }
+                    self.prepare(
+                        args.session_id,
+                        args.cwd,
+                        Waiter {
+                            reply,
+                            kind: Preparation::Resume,
+                        },
+                        false,
+                        None,
+                        None,
+                    );
+                    return Ok(());
+                }
+                "session/prompt" => return self.prompt_v2(read!(v2::PromptRequest), reply),
                 "session/set_title" if rpc.supports("session.rename") => {
                     let args = read!(v2::SetSessionTitleRequest);
                     self.spawn(async move {
@@ -1974,9 +2006,8 @@ impl Gateway {
                             return reply.respond_with_error(busy());
                         }
                         session.removing = true;
-                        let approvals = session.approvals.clone();
+                        session.v2.cancel();
                         self.release_interactions(&id);
-                        let detach = self.mcp.release(&id);
                         self.closing.insert(
                             id.clone(),
                             Closing {
@@ -1985,13 +2016,7 @@ impl Gateway {
                                 acknowledged: false,
                             },
                         );
-                        self.spawn(async move {
-                            approvals.close();
-                            tokio::join!(approvals.wait(), detach);
-                            let result = rpc.call(method, json!({"sessionId":id})).await;
-                            Work::Closed { id, result }
-                        });
-                        return Ok(());
+                        return self.drive_v2(id);
                     }
                     if method == "session.close" {
                         return reply.respond(v2::CloseSessionResponse::new());
@@ -2453,7 +2478,18 @@ impl Gateway {
     }
 
     fn cancel(&mut self, notification: UntypedMessage) -> Result<(), Error> {
-        if self.protocol == ProtocolVersion::V2 || notification.method != "session/cancel" {
+        if notification.method != "session/cancel" {
+            return Ok(());
+        }
+        if self.protocol == ProtocolVersion::V2 {
+            if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
+                let id = request.session_id.to_string();
+                if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+                    s.v2.cancel();
+                    self.release_interactions(&id);
+                    return self.drive_v2(id);
+                }
+            }
             return Ok(());
         }
         let Ok(request) = params::<acp::CancelNotification>(notification.params) else {
@@ -2600,6 +2636,7 @@ impl Gateway {
             }
         }
         match work {
+            Work::PromptV2(id, action) => return self.action_v2(id, action),
             Work::Goal {
                 id,
                 owner,
@@ -2819,6 +2856,10 @@ impl Gateway {
                         let chain_through = prepared.cursor_through();
                         let chain = (branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
                         let mut session = Session {
+                            v2: prompts::State::new(!matches!(
+                                loading.waiters[0].kind,
+                                Preparation::New
+                            )),
                             goal: goal::State {
                                 owner: preparation,
                                 ..Default::default()
@@ -3777,6 +3818,7 @@ impl Gateway {
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removing = false;
+            session.v2.closed();
         }
         if let Some(close) = self.closing.remove(id) {
             for reply in close.replies {
@@ -3805,6 +3847,7 @@ impl Gateway {
             self.mcp.forget(&closed.session_id);
             match self.sessions.remove(&closed.session_id) {
                 Some(Slot::Ready(mut session)) => {
+                    session.v2.abandon()?;
                     session.cancel_pending(closed.reason)?;
                     if let Some((method, reply)) = session.pending_remove.take() {
                         if method == "session.close" {
@@ -4242,6 +4285,12 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) else {
             return Ok(());
         };
+        if self.protocol == ProtocolVersion::V2 {
+            session.v2.event(&notice.branch_id, &notice.event)?;
+            if notice.branch_id != session.projection.branch {
+                return self.drive_v2(notice.session_id);
+            }
+        }
         if notice.branch_id != session.projection.branch {
             return Ok(());
         }
@@ -4336,15 +4385,25 @@ impl Gateway {
             if config_update {
                 return self.update_configured(&notice.session_id).await;
             }
+            match &notice.event.content {
+                EventContent::TurnStart(d) => session.projection.turn = Some(d.turn_id.clone()),
+                EventContent::TurnEnd(d)
+                    if session.projection.turn.as_ref() == Some(&d.turn_id) =>
+                {
+                    session.projection.turn = None
+                }
+                _ => {}
+            }
+            self.drive_v2(notice.session_id.clone())?;
             if let EventContent::TurnEnd(end) = &notice.event.content
                 && matches!(end.outcome, TurnOutcome::Cancelled { .. })
             {
-                return self.update_v2(
+                self.update_v2(
                     &notice.session_id,
                     v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
                         v2::IdleStateUpdate::new().stop_reason(v2::StopReason::Cancelled),
                     )),
-                );
+                )?;
             }
             return Ok(());
         }

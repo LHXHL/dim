@@ -814,3 +814,5 @@ async fn initial_mode_preserves_default_tool_rules() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+mod prompts;
