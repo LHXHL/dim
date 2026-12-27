@@ -7,8 +7,7 @@ use crate::{
     rpc::{self, Native, Rpc},
 };
 use agent_client_protocol::{
-    Client, Error, UntypedMessage,
-    v1::{ConnectionTo, schema as acp},
+    Client, ConnectionTo, Error, UntypedMessage, schema::ProtocolVersion, v1::schema as acp,
 };
 use dim_agent_types::{
     GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PermissionPreset,
@@ -65,7 +64,7 @@ pub(crate) enum Work {
     Authenticated {
         reply: Responder,
         provider: String,
-        result: Result<acp::AuthenticateResponse, Error>,
+        result: Result<(), Error>,
     },
     Created {
         reply: Responder,
@@ -550,6 +549,7 @@ enum Slot {
 pub(crate) struct Gateway {
     rpc: Rpc,
     cx: ConnectionTo<Client>,
+    protocol: ProtocolVersion,
     incoming: mpsc::Sender<Incoming>,
     tasks: TaskTracker,
     stop: CancellationToken,
@@ -682,6 +682,7 @@ impl Gateway {
     pub(crate) fn new(
         rpc: Rpc,
         cx: ConnectionTo<Client>,
+        protocol: ProtocolVersion,
         incoming: mpsc::Sender<Incoming>,
         tasks: TaskTracker,
         stop: CancellationToken,
@@ -695,6 +696,7 @@ impl Gateway {
         Self {
             rpc,
             cx,
+            protocol,
             incoming,
             tasks,
             stop,
@@ -2305,17 +2307,15 @@ impl Gateway {
                         self.auth_methods = methods;
                         self.initialized = true;
                         reply.respond(
-                            acp::InitializeResponse::new(
-                                agent_client_protocol::schema::ProtocolVersion::V1,
-                            )
-                            .agent_info(acp::Implementation::new("dimcode", &self.version))
-                            .auth_methods(
-                                self.auth_methods
-                                    .iter()
-                                    .map(|method| method.value())
-                                    .collect(),
-                            )
-                            .agent_capabilities(self.capabilities(session_title)),
+                            acp::InitializeResponse::new(self.protocol)
+                                .agent_info(acp::Implementation::new("dimcode", &self.version))
+                                .auth_methods(
+                                    self.auth_methods
+                                        .iter()
+                                        .map(|method| method.value())
+                                        .collect(),
+                                )
+                                .agent_capabilities(self.capabilities(session_title)),
                         )?;
                     }
                     Err(error) => reply.respond_with_error(error)?,
@@ -2327,7 +2327,7 @@ impl Gateway {
                 result,
             } => {
                 self.authenticating.remove(&provider);
-                reply.respond_with_result(result)?;
+                reply.respond_with_result(result.map(|()| acp::AuthenticateResponse::new()))?;
             }
             Work::Created {
                 reply,

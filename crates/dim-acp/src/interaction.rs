@@ -1,8 +1,5 @@
 use crate::projection::{approval_presentation, argument, presentation, tool_id};
-use agent_client_protocol::{
-    Client,
-    v1::{ConnectionTo, schema as acp},
-};
+use agent_client_protocol::{Client, ConnectionTo, v1::schema as acp};
 use dim_agent_types::{
     ApprovalCallView, ApprovalToolMeta, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
     MemberApprovalDetail, grant::SessionGrant,

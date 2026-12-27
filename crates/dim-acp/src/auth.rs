@@ -141,7 +141,7 @@ pub(crate) async fn authenticate(
     method: Method,
     cancel: RequestCancellation,
     stop: CancellationToken,
-) -> Result<acp::AuthenticateResponse, Error> {
+) -> Result<(), Error> {
     #[derive(Deserialize)]
     struct Account {
         account: Option<Value>,
@@ -158,7 +158,7 @@ pub(crate) async fn authenticate(
         .typed("account.status", json!({"providerId":provider}))
         .await?;
     if account.account.is_some() {
-        return Ok(acp::AuthenticateResponse::new());
+        return Ok(());
     }
     let capture = Capture::bind(&login.redirect_uri)
         .await
@@ -199,7 +199,7 @@ pub(crate) async fn authenticate(
                     result?;
                     let account: Account = rpc.typed("account.status",json!({"providerId":provider})).await?;
                     return if account.account.is_some() {
-                        Ok(acp::AuthenticateResponse::new())
+                        Ok(())
                     } else {
                         Err(failed("Login did not produce an authenticated account"))
                     };
@@ -216,7 +216,7 @@ pub(crate) async fn authenticate(
                         Some("completed") => {
                             let account: Account = rpc.typed("account.status",json!({"providerId":provider})).await?;
                             return if account.account.is_some() {
-                                Ok(acp::AuthenticateResponse::new())
+                                Ok(())
                             } else {
                                 Err(failed("Login completed without an account"))
                             };
