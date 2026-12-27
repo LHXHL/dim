@@ -1349,7 +1349,7 @@ impl Prompt {
             .map_or_else(|| state.skills.clone(), |(_, pin)| pin.skills.clone())
     }
     async fn consume_result(&self, id: &str) -> Result<()> {
-        let (update, loaded, valid) = {
+        let (update, loaded, open, valid) = {
             let mut state = self.state.lock().unwrap();
             let Some(pending) = state.pending.get_mut(id) else {
                 return Ok(());
@@ -1365,8 +1365,8 @@ impl Prompt {
                 })?;
                 (update, cancelled, loaded)
             };
-            let valid = !state.closed
-                && !cancelled
+            let open = self.check_open_locked(&state);
+            let valid = !cancelled
                 && update.sources.iter().all(|target| {
                     state
                         .owners
@@ -1374,8 +1374,12 @@ impl Prompt {
                         .is_some_and(|owner| owner == id)
                 })
                 && (update.model.is_none() || state.configuration_owner.as_deref() == Some(id));
-            (update, loaded, valid)
+            (update, loaded, open, valid)
         };
+        if let Err(error) = open {
+            self.finish(id, Err(PromptConfigureError::from(error.clone())));
+            return Err(error);
+        }
         if !valid {
             self.finish(id, Ok(ConfigureOutcome::Superseded));
             #[cfg(feature = "testing")]
@@ -1408,8 +1412,10 @@ impl Prompt {
             .iter()
             .map(|target| target.scope.clone())
             .collect();
-        self.ensure_scopes(&scopes, self.timeline.sequence())
-            .await?;
+        if let Err(error) = self.ensure_scopes(&scopes, self.timeline.sequence()).await {
+            self.finish(id, Err(PromptConfigureError::from(error.clone())));
+            return Err(error);
+        }
         #[cfg(feature = "testing")]
         let mut retried = false;
         loop {
@@ -1446,16 +1452,16 @@ impl Prompt {
                             &accepted_stamps,
                             &mut retry_stale,
                             |state| {
-                                let pending_valid = !state.closed
-                                    && state.pending.get(id).is_some_and(|pending| {
-                                        !pending.cancel.is_cancelled()
-                                            && pending.versions.iter().all(|(key, version)| {
-                                                state
-                                                    .adopted_versions
-                                                    .get(key)
-                                                    .is_none_or(|&adopted| *version >= adopted)
-                                            })
-                                    });
+                                self.check_open_locked(state)?;
+                                let pending_valid = state.pending.get(id).is_some_and(|pending| {
+                                    !pending.cancel.is_cancelled()
+                                        && pending.versions.iter().all(|(key, version)| {
+                                            state
+                                                .adopted_versions
+                                                .get(key)
+                                                .is_none_or(|&adopted| *version >= adopted)
+                                        })
+                                });
                                 if pending_valid {
                                     Ok(())
                                 } else {
@@ -1502,7 +1508,11 @@ impl Prompt {
                     continue;
                 }
                 Err(AgentError::Cancelled(_)) => {
-                    self.finish(id, Ok(ConfigureOutcome::Superseded));
+                    if let Err(error) = self.ensure_open() {
+                        self.finish(id, Err(error));
+                    } else {
+                        self.finish(id, Ok(ConfigureOutcome::Superseded));
+                    }
                     break;
                 }
                 Err(error) => {
@@ -1770,7 +1780,9 @@ impl DynPlugin for PromptPlugin {
                     .keys()
                     .cloned()
                     .collect::<Vec<_>>();
-                let error = if owner.branch_phase.phase() >= BranchPhase::Closing {
+                let error = if let Some(fault) = owner.scope.failure() {
+                    PromptConfigureError::from(AgentError::from(fault))
+                } else if owner.branch_phase.phase() >= BranchPhase::Closing {
                     PromptConfigureError::Closed {
                         message: "Prompt is closed".into(),
                     }
