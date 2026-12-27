@@ -57,6 +57,7 @@ pub(crate) enum Work {
     },
     Initialized {
         reply: Responder,
+        session_title: bool,
         result: Result<Vec<crate::auth::Method>, Error>,
     },
     Authenticated {
@@ -182,6 +183,7 @@ pub(crate) struct Prepared {
     config: Config,
     title: Option<String>,
     title_revision: u64,
+    title_source: Option<String>,
     questions: HashMap<String, (u64, Vec<dim_agent_types::PendingQuestionBatch>)>,
     tasks: Vec<dim_agent_types::PendingExec>,
     delegations: Vec<dim_agent_types::PendingDelegation>,
@@ -591,12 +593,12 @@ fn establishment(cwd: &Path, roots: usize) -> Result<(), Error> {
 }
 
 impl Gateway {
-    fn capabilities(&self) -> acp::AgentCapabilities {
+    fn capabilities(&self, session_title: bool) -> acp::AgentCapabilities {
         let fork = self.rpc.supports("session.fork") && self.rpc.supports("session.turn.get");
         let mut lody = acp::Meta::new();
         lody.insert(
             "lody".into(),
-            crate::lody::capabilities(fork, self.history_version_two),
+            crate::lody::capabilities(fork, self.history_version_two, session_title),
         );
         acp::AgentCapabilities::new()
             .load_session(true)
@@ -951,10 +953,11 @@ impl Gateway {
             self.initializing = true;
             let rpc = self.rpc.clone();
             let login = self.login.clone();
+            let declared = self.lody_extensions;
             self.spawn(async move {
-                Work::Initialized {
-                    reply,
-                    result: crate::auth::discover(
+                let (session_title, result) = tokio::join!(
+                    crate::lody::announces_session_title(&rpc, declared),
+                    crate::auth::discover(
                         &rpc,
                         login.as_ref(),
                         initialize.client_capabilities.auth.terminal
@@ -965,7 +968,11 @@ impl Gateway {
                                 .and_then(|meta| meta.get("terminal-auth"))
                                 == Some(&json!(true)),
                     )
-                    .await,
+                );
+                Work::Initialized {
+                    reply,
+                    session_title,
+                    result,
                 }
             });
             return Ok(());
@@ -2003,7 +2010,11 @@ impl Gateway {
                     Err(error) => reply.respond_with_error(error)?,
                 }
             }
-            Work::Initialized { reply, result } => {
+            Work::Initialized {
+                reply,
+                session_title,
+                result,
+            } => {
                 self.initializing = false;
                 match result {
                     Ok(methods) => {
@@ -2020,7 +2031,7 @@ impl Gateway {
                                     .map(|method| method.value())
                                     .collect(),
                             )
-                            .agent_capabilities(self.capabilities()),
+                            .agent_capabilities(self.capabilities(session_title)),
                         )?;
                     }
                     Err(error) => reply.respond_with_error(error)?,
@@ -2294,8 +2305,13 @@ impl Gateway {
                             .insert(id.clone(), Slot::Ready(Box::new(session)));
                         self.commands(&id)?;
                         if prepared.title_revision > 0 {
-                            self.title(&id, prepared.title, prepared.title_revision)
-                                .await?;
+                            self.title(
+                                &id,
+                                prepared.title,
+                                prepared.title_revision,
+                                prepared.title_source,
+                            )
+                            .await?;
                         }
                         let mut meta = if before.is_some() || !complete {
                             history(chain_through, before, complete, false)
@@ -2785,6 +2801,7 @@ impl Gateway {
                         session.question_through.clear();
                         let title = prepared.title;
                         let title_revision = prepared.title_revision;
+                        let title_source = prepared.title_source;
                         session.config = prepared.config;
                         session.model_through = prepared.model_through;
                         let child = prepared
@@ -2941,7 +2958,7 @@ impl Gateway {
                                 prompt.reply.respond(cancelled_prompt(true))?;
                             }
                         }
-                        self.title(&id, title, title_revision).await?;
+                        self.title(&id, title, title_revision, title_source).await?;
                         self.commands(&id)?;
                         if let Some(Slot::Ready(session)) = self.sessions.get(&id) {
                             self.update(
@@ -3195,6 +3212,7 @@ impl Gateway {
                 struct Title {
                     title: Option<String>,
                     title_revision: u64,
+                    title_source: Option<String>,
                 }
                 let notice: Notice = decode_native(params)?;
                 if notice.source == "Collaboration" && notice.kind == "memberApprovalEnded" {
@@ -3223,8 +3241,13 @@ impl Gateway {
                     }
                 } else if notice.source == "SessionStore" && notice.kind == "title" {
                     let title: Title = decode_native(notice.data)?;
-                    self.title(&notice.session_id, title.title, title.title_revision)
-                        .await?;
+                    self.title(
+                        &notice.session_id,
+                        title.title,
+                        title.title_revision,
+                        title.title_source,
+                    )
+                    .await?;
                 }
             }
             _ => {}
@@ -3273,16 +3296,30 @@ impl Gateway {
         Err(rpc::unavailable())
     }
 
-    async fn title(&mut self, id: &str, title: Option<String>, revision: u64) -> Result<(), Error> {
+    async fn title(
+        &mut self,
+        id: &str,
+        title: Option<String>,
+        revision: u64,
+        source: Option<String>,
+    ) -> Result<(), Error> {
+        let source = if self.lody_extensions {
+            crate::lody::title_source(source.as_deref())
+        } else {
+            None
+        };
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id)
             && session.title_revision.is_none_or(|old| revision > old)
         {
             session.title_revision = Some(revision);
-            self.update(
-                id,
-                acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().title(title)),
-            )
-            .await?;
+            let mut update = acp::SessionInfoUpdate::new().title(title);
+            if let Some(source) = source {
+                let mut meta = acp::Meta::new();
+                meta.insert("lody".into(), json!({"titleSource":source}));
+                update = update.meta(meta);
+            }
+            self.update(id, acp::SessionUpdate::SessionInfoUpdate(update))
+                .await?;
         }
         Ok(())
     }
@@ -4433,6 +4470,7 @@ async fn read_history(
         config,
         title: attached.title,
         title_revision: attached.title_revision,
+        title_source: attached.title_source,
         questions,
         tasks,
         delegations,

@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::projection::tool_id;
+use crate::rpc::Rpc;
 use agent_client_protocol::{Error, v1::schema as acp};
 use dim_agent_types::{
     CollaborationDelivery, CollaborationOutcome, PreferenceUpdate, SessionConfigExpectation,
@@ -8,6 +9,7 @@ use dim_client::wire::{Event, EventContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct Controls {
@@ -147,8 +149,11 @@ pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option
     }))
 }
 
-pub(crate) fn capabilities(fork: bool, history_version_two: bool) -> Value {
+pub(crate) fn capabilities(fork: bool, history_version_two: bool, session_title: bool) -> Value {
     let mut value = json!({"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+    if session_title {
+        value["sessionTitle"] = json!({"version":1});
+    }
     if history_version_two {
         value["sessionHistory"] = json!({"version":2});
     }
@@ -164,6 +169,35 @@ pub(crate) fn elicitation_meta(custom_answer_for: Option<&str>) -> acp::Meta {
         None => json!({"version":1}),
     };
     acp::Meta::from_iter([("lody".to_owned(), json!({"elicitation": elicitation}))])
+}
+
+pub(crate) fn title_source(source: Option<&str>) -> Option<&'static str> {
+    match source? {
+        "auto" => Some("generated"),
+        "manual" => Some("explicit"),
+        _ => None,
+    }
+}
+
+const SESSION_TITLE_SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) async fn announces_session_title(rpc: &Rpc, declared: bool) -> bool {
+    if !declared || !rpc.supports("settings.read") {
+        return false;
+    }
+    let settings = match tokio::time::timeout(
+        SESSION_TITLE_SETTINGS_TIMEOUT,
+        rpc.call(
+            "settings.read",
+            json!({"source":"session-title","scope":"user"}),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(settings)) => settings,
+        _ => return false,
+    };
+    settings.pointer("/document/enabled") == Some(&Value::Bool(true))
 }
 
 struct Run {
