@@ -303,7 +303,7 @@ async fn product_with_defaults(
         },
         Default::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);

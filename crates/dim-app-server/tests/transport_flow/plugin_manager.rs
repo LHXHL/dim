@@ -2514,7 +2514,7 @@ pub(super) fn product_builder() -> AgentBuilder {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     builder
 }
@@ -2928,7 +2928,7 @@ async fn plugin_content_follows_the_record_over_restarts() {
 
 fn hooks_builder(_home: &Path) -> AgentBuilder {
     let mut builder = product_builder();
-    dim_app_server::hooks_settings::install(&mut builder);
+    dim_app_server::plugin_manager::hooks_settings::install(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     builder
 }
@@ -4732,8 +4732,8 @@ async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose(
         skills::{PluginRoot, SetSkillEnabled, SkillRoot, SkillsCatalog},
     };
     use dim_app_server::{
-        hooks_settings::{HooksService, RegisterHooksPlugin},
         mcp::{McpService, RegisterMcpPlugin},
+        plugin_manager::hooks_settings::{HooksService, RegisterHooksPlugin},
     };
     use rutis::Plugin;
 

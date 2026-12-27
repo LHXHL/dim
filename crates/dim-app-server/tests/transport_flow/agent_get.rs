@@ -240,7 +240,7 @@ async fn a_preference_update_and_a_model_selection_keep_the_profile() {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
         builder,

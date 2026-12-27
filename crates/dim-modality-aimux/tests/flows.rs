@@ -1925,7 +1925,7 @@ async fn a_non_whole_word_seedance_id_is_neither_listed_nor_submitted() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-use dim_app_server::managed_provider::{
+use dim_app_server::provider::managed_provider::{
     AccountSnapshot, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError, ManagedFuture,
     ManagedModel, ManagedProvider, ManagedProviderRow, ProviderDescriptor, WebSearchRequest,
     WebSearchResponse,
@@ -1934,7 +1934,7 @@ use dim_app_server::managed_provider::{
         ManagedBrowserLoginComplete, ManagedLoginAttempt, Usage,
     },
 };
-use dim_app_server::model_catalog::ModelEntry;
+use dim_app_server::provider::model_catalog::ModelEntry;
 use rutis::host::BoxFuture;
 use std::sync::{Mutex as StdMutex, Weak};
 use tokio::sync::watch;

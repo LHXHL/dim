@@ -413,7 +413,7 @@ async fn launch_configured(native: &Path, models: Arc<AimuxModels>) -> RunningSe
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::install_compaction(
         &mut builder,
         models.clone(),

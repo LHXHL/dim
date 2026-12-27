@@ -1,5 +1,5 @@
 use super::new_api;
-use crate::model_catalog::{ModelEntry, NewApiEndpoint};
+use crate::provider::model_catalog::{ModelEntry, NewApiEndpoint};
 use dim_agent_capabilities::host::{HostError, HttpModelConnection, ModelProtocol};
 use std::collections::{BTreeMap, HashMap};
 

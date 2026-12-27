@@ -552,7 +552,7 @@ async fn migration_validates_dim_account_tokens_before_writing_the_account_file(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
     use dim_agent_capabilities::file_storage::FileStoragePlugin;
-    use dim_app_server::managed_provider::ManagedProvider;
+    use dim_app_server::provider::managed_provider::ManagedProvider;
     use sha2::{Digest, Sha256};
 
     let directory = tempfile::tempdir().unwrap();
@@ -732,10 +732,10 @@ async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
         let build = Default::default();
         let names = dim_agent_runtime::Names::copy(&catalog, &build);
         let provider = owner.plugin(
-            dim_app_server::managed_provider::dim_oauth::DimOAuthPlugin::new(
+            dim_app_server::provider::managed_provider::dim_oauth::DimOAuthPlugin::new(
                 &names,
                 0,
-                dim_app_server::managed_provider::dim_oauth::ClientIds {
+                dim_app_server::provider::managed_provider::dim_oauth::ClientIds {
                     global: "test-global".into(),
                     cn: "test-cn".into(),
                 },
@@ -770,8 +770,8 @@ async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
                 database_path: Some(target.join("rust/dimcode.sqlite")),
                 product_home: Some(target),
                 unix_path: Some(directory.path().join("native.sock")),
-                managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(
-                    dim_app_server::managed_provider::dim_oauth::ClientIds {
+                managed_provider: Some(dim_app_server::provider::managed_provider::dim_oauth::row(
+                    dim_app_server::provider::managed_provider::dim_oauth::ClientIds {
                         global: "test-global".into(),
                         cn: "test-cn".into(),
                     },
@@ -794,7 +794,7 @@ async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
         })
         .await
         .unwrap();
-        let account: dim_app_server::managed_provider::AccountSnapshot = client
+        let account: dim_app_server::provider::managed_provider::AccountSnapshot = client
             .typed("account.status", json!({"providerId":"dimcode-api-oauth"}))
             .await
             .unwrap_or_else(|error| {

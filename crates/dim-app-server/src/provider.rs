@@ -1,8 +1,15 @@
+pub mod account;
+pub mod codex_oauth;
 mod drivers;
 mod editing;
 mod face;
+pub mod grok_oauth;
 mod legacy;
-mod management;
+pub(crate) mod managed_oauth;
+pub mod managed_provider;
+pub(crate) mod management;
+pub mod model_catalog;
+pub mod model_log;
 mod models;
 pub(crate) mod naming;
 mod new_api;
@@ -12,6 +19,7 @@ mod query;
 #[cfg(feature = "testing")]
 pub mod read_work;
 mod remote;
+pub mod settings;
 pub use query::{ModelPage, ModelQuery};
 pub(crate) mod scoped_routes;
 mod secret_store;
@@ -45,14 +53,13 @@ pub use view::{
 };
 
 use crate::{
-    codex_oauth::OpenAICodexOAuthService,
-    grok_oauth::GrokOAuthService,
-    managed_oauth,
-    managed_provider::{
+    provider::codex_oauth::OpenAICodexOAuthService,
+    provider::grok_oauth::GrokOAuthService,
+    provider::managed_provider::{
         AccountSnapshot, CredentialLease, ManagedModel, ManagedProviders, SubscriptionExpiration,
         reason_excludes_modality,
     },
-    model_catalog::{
+    provider::model_catalog::{
         BundledCatalog, CatalogCapabilities, CatalogProvider, ModelEdit, ModelEntry, ModelMetadata,
         ModelSource, NewApiEndpoint, ProviderProjection, declarations_hold, declare,
         declare_supplied_limits, declared_limit_values, drop_undeclared_limits,
@@ -171,8 +178,8 @@ impl From<managed_oauth::OAuthError> for ProviderError {
         }
     }
 }
-impl From<crate::managed_provider::ManagedProviderError> for ProviderError {
-    fn from(error: crate::managed_provider::ManagedProviderError) -> Self {
+impl From<crate::provider::managed_provider::ManagedProviderError> for ProviderError {
+    fn from(error: crate::provider::managed_provider::ManagedProviderError) -> Self {
         match error.code {
             "account_required" | "account_recovery_required" => Self::AuthRequired,
             "account_changed" => Self::AccountChanged,
@@ -747,7 +754,7 @@ impl ProviderModel {
         let (input, output) = (modalities("input"), modalities("output"));
         let kind = field("type")
             .and_then(serde_json::Value::as_str)
-            .and_then(crate::model_catalog::kind_of);
+            .and_then(crate::provider::model_catalog::kind_of);
         let image_opt_out = field("imageGeneration") == Some(&serde_json::Value::Bool(false));
         let image_operations = || -> Vec<&'static str> {
             let mut operations = vec!["image.generate"];
@@ -1290,8 +1297,10 @@ fn static_models_from_entries(
                 .is_some_and(|protocol| protocol.supports_decision_model(preset.as_deref()));
             entry.resolve_service_tier(endpoint);
             let missing_limits = entry.capabilities.missing_limits();
-            let status_unavailable =
-                matches!(entry.status, crate::model_catalog::ModelStatus::Unavailable);
+            let status_unavailable = matches!(
+                entry.status,
+                crate::provider::model_catalog::ModelStatus::Unavailable
+            );
             let chat_route_unavailable = chat_unavailable.contains(&entry.model_id);
             let decision_only = endpoint == Some(ModelProtocol::Jev);
             let chat_only_unavailable = decision_only
@@ -1300,7 +1309,7 @@ fn static_models_from_entries(
                     && entry
                         .metadata
                         .as_ref()
-                        .and_then(crate::model_catalog::model_kind)
+                        .and_then(crate::provider::model_catalog::model_kind)
                         .is_some_and(|kind| kind != "chat"));
             let provider_unavailable = !record.enabled
                 || endpoint.is_none()
@@ -3280,7 +3289,7 @@ impl ProviderService {
 }
 #[derive(Clone, Copy)]
 enum ConnectionUse<'a> {
-    Authorized(&'a crate::managed_provider::ExecutionAuthorization),
+    Authorized(&'a crate::provider::managed_provider::ExecutionAuthorization),
     Chat(&'a ModelRequest),
     Modality { operation: &'a str },
     Decision,
@@ -3399,7 +3408,7 @@ impl ProviderService {
     pub(crate) async fn prepare_authorized(
         self: &Arc<Self>,
         target: &dim_agent_types::ModelId,
-        authorization: &crate::managed_provider::ExecutionAuthorization,
+        authorization: &crate::provider::managed_provider::ExecutionAuthorization,
         cancel: &CancellationToken,
     ) -> Result<ResolvedModelConnection, HostError> {
         if target.provider_id != authorization.provider_id {
@@ -3625,7 +3634,7 @@ impl ProviderService {
                 realtime,
             });
         }
-        if provider_id == crate::managed_provider::chatgpt::ID {
+        if provider_id == crate::provider::managed_provider::chatgpt::ID {
             let (Some(sessions), Some(session_id)) = (&self.sessions, use_.session_id()) else {
                 return Err(chatgpt_requires_client_session());
             };
@@ -3682,8 +3691,12 @@ impl ProviderService {
             lease,
             permit,
             match provider_id {
-                crate::managed_provider::chatgpt::ID => Some(crate::managed_provider::chatgpt::ID),
-                crate::managed_oauth::google::ID => Some(crate::managed_oauth::google::ID),
+                crate::provider::managed_provider::chatgpt::ID => {
+                    Some(crate::provider::managed_provider::chatgpt::ID)
+                }
+                crate::provider::managed_oauth::google::ID => {
+                    Some(crate::provider::managed_oauth::google::ID)
+                }
                 _ => None,
             },
         );
@@ -4088,7 +4101,9 @@ impl RecoverModelConnection for ManagedRecovery {
     }
 }
 
-fn authorization_error(error: crate::managed_provider::ManagedProviderError) -> HostError {
+fn authorization_error(
+    error: crate::provider::managed_provider::ManagedProviderError,
+) -> HostError {
     match error.code {
         "execution_authorization_denied"
         | "account_changed"
@@ -4102,7 +4117,7 @@ fn authorization_error(error: crate::managed_provider::ManagedProviderError) -> 
 }
 
 struct ExecutionPermit {
-    authorization: crate::managed_provider::ExecutionAuthorization,
+    authorization: crate::provider::managed_provider::ExecutionAuthorization,
     first: std::sync::atomic::AtomicBool,
 }
 
@@ -4163,7 +4178,7 @@ impl RecoverModelConnection for PluginRecovery {
         }))
     }
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
-        if self.preset == Some(crate::managed_provider::chatgpt::ID)
+        if self.preset == Some(crate::provider::managed_provider::chatgpt::ID)
             && matches!(phase, CredentialRecoveryPhase::Recovered)
         {
             CredentialRejection::Unrelated
@@ -4256,7 +4271,7 @@ impl ProviderPlugin {
             db: names.key()?,
             sessions: lifecycle.then(|| names.key()).transpose()?,
             index: lifecycle.then(|| names.key()).transpose()?,
-            oauth: crate::managed_provider::owner_key(),
+            oauth: crate::provider::managed_provider::owner_key(),
             codex: names.key()?,
             grok: names.key()?,
             secret_host: secret_host.then(|| names.key()).transpose()?,
@@ -4508,10 +4523,10 @@ pub mod testing {
 mod read_isolation_tests {
     use super::*;
     use crate::{
-        codex_oauth::OpenAICodexOAuthPlugin,
-        grok_oauth::GrokOAuthPlugin,
-        managed_provider::ManagedProvidersPlugin,
         methods::ManagementMethodsPlugin,
+        provider::codex_oauth::OpenAICodexOAuthPlugin,
+        provider::grok_oauth::GrokOAuthPlugin,
+        provider::managed_provider::ManagedProvidersPlugin,
         storage::{SqliteStorage, SqliteStoragePlugin},
     };
     use dim_agent_capabilities::file_storage::FileStoragePlugin;

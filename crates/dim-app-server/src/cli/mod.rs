@@ -2,7 +2,9 @@
 mod pipe_client;
 
 use crate::{
-    ServerConfig, ShutdownReason, collaboration, hooks_settings, permission_rules,
+    ServerConfig, ShutdownReason, collaboration,
+    permissions::rules as permission_rules,
+    plugin_manager::hooks_settings,
     plugin_manager::runtime_manager::Runtimes,
     plugin_manager::session_typescript::{PythonConfig, SessionTypeScriptConfig},
     serve,
@@ -31,7 +33,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<(), Box<dyn std::er
 
 pub fn process_entry(
     args: impl IntoIterator<Item = String>,
-    managed_provider: Option<crate::managed_provider::ManagedProviderRow>,
+    managed_provider: Option<crate::provider::managed_provider::ManagedProviderRow>,
     install: fn(&mut AgentBuilder),
     acquire: fn() -> Result<(), String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -180,7 +182,7 @@ pub fn user_agent_from_environment() -> Result<Option<String>, String> {
 
 pub fn run_with(
     args: impl IntoIterator<Item = String>,
-    managed_provider: Option<crate::managed_provider::ManagedProviderRow>,
+    managed_provider: Option<crate::provider::managed_provider::ManagedProviderRow>,
     install: fn(&mut AgentBuilder),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let argv: Vec<String> = args.into_iter().collect();
@@ -762,7 +764,7 @@ pub fn run_with(
             permission_rules::install(&mut builder);
             hooks_settings::install(&mut builder);
             dim_agent_capabilities::hooks::install(&mut builder);
-            crate::session_grants::install(&mut builder);
+            crate::permissions::session_grants::install(&mut builder);
             dim_agent_capabilities::permission::file_access::install(&mut builder);
             builder
                 .session_value(Arc::new(HistoryRenderer::default()))

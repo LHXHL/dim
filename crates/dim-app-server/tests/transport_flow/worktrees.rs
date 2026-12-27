@@ -217,8 +217,8 @@ async fn host(work: &Work) -> RunningServer {
         Default::default(),
     );
     defaults::mock_model_hosts(&mut builder);
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     builder.require_feature(
         Feature::new("ShellSession").branch("ShellSession", |names| {

@@ -31,7 +31,7 @@ const repo = path.resolve(import.meta.dirname, '..');
 const productVersion = readFileSync(path.join(repo, 'Cargo.toml'), 'utf8').match(/\[workspace.package\]\s+version = "([^"]+)"/)[1];
 assert.equal(version, productVersion, 'Version must match Cargo workspace');
 assert.equal(version, JSON.parse(readFileSync(path.join(repo, 'npm/package.json'))).version, 'Version must match npm wrapper');
-const storage = readFileSync(path.join(repo, 'crates/dim-app-server/src/storage/sqlite.rs'), 'utf8');
+const storage = readFileSync(path.join(repo, 'crates/dim-app-server/src/storage/sqlite/schema.rs'), 'utf8');
 const storeFormat = storage.match(/^pub const FORMAT: u32 = (\d+);/m);
 assert(storeFormat !== null, 'Could not read the native store format');
 const oldestUpdaterStoreFormat = 13;
