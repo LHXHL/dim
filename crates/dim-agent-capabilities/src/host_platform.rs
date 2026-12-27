@@ -3857,7 +3857,7 @@ impl DynPlugin for SessionTempScopePlugin {
                 let session_id = identity.session_id().clone();
                 ctx.effect(move || async move {
                     use futures_util::FutureExt;
-                    if lifecycle.closing().now_or_never().is_some() {
+                    if lifecycle.closing().now_or_never().is_some() && !lifecycle.unloading() {
                         let _ = platform
                             .release_temp_scope(TempScopeRequest {
                                 temp_scope: session_id,

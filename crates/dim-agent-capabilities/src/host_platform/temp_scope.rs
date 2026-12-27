@@ -188,13 +188,22 @@ pub(crate) fn root_lock_path(root: &Path) -> Option<PathBuf> {
     Some(parent.join(name))
 }
 
-fn lock_root(root: &Path) -> io::Result<FileLock> {
-    let lock_path = root_lock_path(root).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("sandbox temp root has no parent: {}", root.display()),
-        )
-    })?;
+#[cfg(unix)]
+fn same_file_identity(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(path_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !path_meta.file_type().is_symlink()
+        && path_meta.is_file()
+        && fd_meta.dev() == path_meta.dev()
+        && fd_meta.ino() == path_meta.ino()
+}
+
+fn open_root_lock_file(lock_path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -204,7 +213,7 @@ fn lock_root(root: &Path) -> io::Result<FileLock> {
     }
     #[cfg(windows)]
     {
-        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if let Ok(meta) = fs::symlink_metadata(lock_path) {
             use std::os::windows::fs::MetadataExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
             if meta.file_type().is_symlink()
@@ -221,7 +230,7 @@ fn lock_root(root: &Path) -> io::Result<FileLock> {
             }
         }
     }
-    let file = options.open(&lock_path)?;
+    let file = options.open(lock_path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -248,8 +257,38 @@ fn lock_root(root: &Path) -> io::Result<FileLock> {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
     }
-    file.lock()?;
-    Ok(FileLock(file))
+    Ok(file)
+}
+
+fn lock_root(root: &Path) -> io::Result<FileLock> {
+    let lock_path = root_lock_path(root).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sandbox temp root has no parent: {}", root.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        for _ in 0..16 {
+            let file = open_root_lock_file(&lock_path)?;
+            file.lock()?;
+            if same_file_identity(&file, &lock_path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+                return Ok(FileLock(file));
+            }
+        }
+        Err(io::Error::other(format!(
+            "sandbox temp root lock kept changing: {}",
+            lock_path.display()
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = open_root_lock_file(&lock_path)?;
+        file.lock()?;
+        let _ = file.set_modified(std::time::SystemTime::now());
+        Ok(FileLock(file))
+    }
 }
 
 fn sweep_stale_locked(root: &Path, remove_empty_root: bool) {
@@ -275,17 +314,30 @@ fn sweep_stale_locked(root: &Path, remove_empty_root: bool) {
         }
     }
     for (id, lock_path) in lock_entries {
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let Ok(file) = options.open(&lock_path) else {
             continue;
         };
         if file.try_lock().is_err() {
+            continue;
+        }
+        #[cfg(unix)]
+        if !same_file_identity(&file, &lock_path) {
             continue;
         }
         let locked = FileLock(file);
         remove_tree(&root.join(&id));
         #[cfg(unix)]
         {
-            let _ = fs::remove_file(&lock_path);
+            if same_file_identity(&locked.0, &lock_path) {
+                let _ = fs::remove_file(&lock_path);
+            }
             drop(locked);
         }
         #[cfg(not(unix))]
@@ -329,7 +381,11 @@ fn cleanup_instance(root: PathBuf, dir: PathBuf, lock_path: PathBuf, lock_file: 
         .flatten();
     #[cfg(unix)]
     {
-        if !lock_path.as_os_str().is_empty() {
+        if !lock_path.as_os_str().is_empty()
+            && lock_file
+                .as_ref()
+                .is_none_or(|lock| same_file_identity(&lock.0, &lock_path))
+        {
             let _ = fs::remove_file(&lock_path);
         }
         drop(lock_file);
@@ -830,6 +886,73 @@ mod tests {
             !root.exists(),
             "empty root must be removed after stress test"
         );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_root_reacquires_when_lock_file_is_unlinked_while_waiting() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let base = normalize_path(fs::canonicalize(std::env::temp_dir()).unwrap())
+            .join(format!("dim-root-lock-unlink-{}", short_random_hex()));
+        let root = base.join(session_temp_root_name());
+        create_private_dir(&base).unwrap();
+        let lock_path = root_lock_path(&root).unwrap();
+
+        let first = lock_root(&root).unwrap();
+        let waiter_acquired = Arc::new(AtomicBool::new(false));
+        let acquired_flag = waiter_acquired.clone();
+        let waiter_root = root.clone();
+        let waiter = std::thread::spawn(move || {
+            let guard = lock_root(&waiter_root).unwrap();
+            acquired_flag.store(true, Ordering::SeqCst);
+            let meta = guard.0.metadata().unwrap();
+            (meta.dev(), meta.ino())
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !waiter_acquired.load(Ordering::SeqCst),
+            "waiter must block while first root lock is held"
+        );
+
+        fs::remove_file(&lock_path).unwrap();
+        assert!(
+            !same_file_identity(&first.0, &lock_path),
+            "unlinked lock descriptor must no longer match path identity"
+        );
+
+        let second = lock_root(&root).unwrap();
+        assert!(
+            same_file_identity(&second.0, &lock_path),
+            "replacement lock descriptor must match current path identity"
+        );
+        assert!(
+            !same_file_identity(&first.0, &lock_path),
+            "stale lock descriptor must not match replacement inode"
+        );
+
+        drop(first);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !waiter_acquired.load(Ordering::SeqCst),
+            "waiter must not proceed on an unlinked lock inode while replacement lock is held"
+        );
+
+        let expected_meta = second.0.metadata().unwrap();
+        let expected_id = (expected_meta.dev(), expected_meta.ino());
+        drop(second);
+
+        let waiter_id = waiter.join().unwrap();
+        assert!(waiter_acquired.load(Ordering::SeqCst));
+        assert_eq!(
+            waiter_id, expected_id,
+            "waiter must acquire the replacement lock inode"
+        );
+
         fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -1039,6 +1039,7 @@ pub struct AgentIndex {
     records: Option<Arc<SessionStore>>,
     session_store: Option<Arc<SessionStore>>,
     settings: Option<Arc<Settings>>,
+    host_platform: Option<Arc<dim_agent_capabilities::host_platform::HostPlatform>>,
     agent_ops: tokio::sync::Mutex<()>,
     stopping: CancellationToken,
     #[cfg(feature = "testing")]
@@ -1447,6 +1448,15 @@ impl AgentIndex {
         inner.versions.remove(session_id);
         inner.sessions.remove(session_id);
     }
+    async fn release_session_temp(&self, id: &str) {
+        if let Some(platform) = &self.host_platform {
+            let _ = platform
+                .release_temp_scope(dim_agent_capabilities::host_platform::TempScopeRequest {
+                    temp_scope: id.to_owned(),
+                })
+                .await;
+        }
+    }
     pub(crate) async fn close_session(&self, id: &str) -> dim_agent_runtime::Result<()> {
         #[cfg(feature = "testing")]
         let close_hold = self.close_hold.lock().expect("close hold").take();
@@ -1468,6 +1478,7 @@ impl AgentIndex {
                 None => Ok(()),
             },
         };
+        self.release_session_temp(id).await;
         #[cfg(feature = "testing")]
         if let Some(hold) = close_hold {
             hold.wait().await;
@@ -3487,6 +3498,7 @@ impl AgentIndex {
                     );
                 }
             }
+            self.release_session_temp(id).await;
             self.directory.settle(id, None);
             self.directory.forget_member(id);
             if let Some(store) = &self.session_store {
@@ -3538,6 +3550,7 @@ impl AgentIndex {
                 tracing::error!(%error, session_id = id, "Session cleanup failed before its delete");
             }
         }
+        self.release_session_temp(id).await;
         self.directory.settle(id, None);
         let unloaded = !had_loaded && !slot.closed.load(Ordering::Acquire);
         let recorded_owner = match &self.session_store {
@@ -4371,6 +4384,7 @@ pub(crate) struct AgentsPlugin {
     root: Ctx,
     stored: Option<StoredKeys>,
     settings: Option<Key<Settings>>,
+    host_platform: Option<Key<dim_agent_capabilities::host_platform::HostPlatform>>,
     loader: Key<Loader>,
     directory: Key<AgentDirectory>,
     activity: Key<ProcessActivity>,
@@ -4394,6 +4408,10 @@ impl AgentsPlugin {
             settings: config
                 .local_execution()
                 .then(|| names.key::<Settings>())
+                .transpose()?,
+            host_platform: config
+                .local_execution()
+                .then(|| names.key::<dim_agent_capabilities::host_platform::HostPlatform>())
                 .transpose()?,
             loader: names.key()?,
             directory: Key::of(),
@@ -4419,6 +4437,9 @@ impl DynPlugin for AgentsPlugin {
         if let Some(settings) = &self.settings {
             injects.push(settings.erase());
         }
+        if let Some(host_platform) = &self.host_platform {
+            injects.push(host_platform.erase());
+        }
         injects.push(self.loader.erase());
         injects.push(self.directory.erase());
         injects.push(self.activity.erase());
@@ -4433,6 +4454,10 @@ impl DynPlugin for AgentsPlugin {
             };
             let settings = match &self.settings {
                 Some(settings) => Some(ctx.require_at(settings)?),
+                None => None,
+            };
+            let host_platform = match &self.host_platform {
+                Some(host_platform) => Some(ctx.require_at(host_platform)?),
                 None => None,
             };
             let loader = ctx.require_at(&self.loader)?;
@@ -4526,6 +4551,7 @@ impl DynPlugin for AgentsPlugin {
                 records,
                 session_store,
                 settings,
+                host_platform,
                 agent_ops: tokio::sync::Mutex::new(()),
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),
