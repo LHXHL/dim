@@ -43,6 +43,7 @@ enum Daemon {
     V2Auth,
     V2Close,
     Script,
+    HoldFirstDetach,
     NoEndedLookup,
     HoldProviders,
     RecordAndReject,
@@ -110,7 +111,11 @@ async fn greeted(
     let mut features = FEATURES.to_vec();
     if matches!(
         daemon,
-        Daemon::V2Close | Daemon::Script | Daemon::V2Auth | Daemon::Answer
+        Daemon::V2Close
+            | Daemon::Script
+            | Daemon::HoldFirstDetach
+            | Daemon::V2Auth
+            | Daemon::Answer
     ) {
         features.extend(["session.branches", "session.turn.get"]);
     }
@@ -119,7 +124,7 @@ async fn greeted(
             features.extend(["session.branches", "session.turn.get"]);
             features.retain(|name| *name != "session.input_lookup.ended");
         }
-        Daemon::Script => {
+        Daemon::Script | Daemon::HoldFirstDetach => {
             features.retain(|name| name.starts_with("session."));
             features.push("mcp.temporary.capabilities");
         }
@@ -179,14 +184,15 @@ async fn start_with(
     let (frames, mut responses) = mpsc::unbounded_channel::<Value>();
     let server = tokio::spawn(async move {
         let (mut read, mut write) = greeted(daemon, "fixture", &listener, deadline).await;
-        if daemon == Daemon::Script {
+        if matches!(daemon, Daemon::Script | Daemon::HoldFirstDetach) {
+            let mut hold_detach = daemon == Daemon::HoldFirstDetach;
             let mut lines = read.lines();
             loop {
                 tokio::select! {
                     line=lines.next_line()=>{
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
-                        if frame["method"]=="session.detach" {
+                        if frame["method"]=="session.detach" && !std::mem::take(&mut hold_detach) {
                             let _=method_sink.send("session.detach".into());
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
                         } else {calls.send(frame).unwrap();}

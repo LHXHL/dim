@@ -62,6 +62,7 @@ pub(crate) enum Work {
         tokio::sync::oneshot::Sender<Result<Option<Value>, Error>>,
     ),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
+    ResumeCleaned(String, u64),
     Response {
         reply: Responder,
         result: Result<Value, Error>,
@@ -2668,7 +2669,7 @@ impl Gateway {
         match work {
             Work::ReplayFrame(id, token, params, size, ack) => {
                 if let Some(pending) = self.resumes.get(&id)
-                    && pending.token == token
+                    && pending.preparing(token)
                 {
                     let result = if pending.cancelled() {
                         Err(Error::request_cancelled())
@@ -2683,6 +2684,7 @@ impl Gateway {
                 }
             }
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
+            Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,
             Work::PromptV2(id, action) => {
                 if let Some(pending) = self.resumes.get_mut(&id)
                     && matches!(
@@ -4005,7 +4007,11 @@ impl Gateway {
                 return Ok(());
             }
             let token = pending.token;
-            self.finish_resume(id, token, Err(busy())).await?;
+            self.finish_resume(id.clone(), token, Err(busy())).await?;
+            if !self.sessions.contains_key(&id) {
+                return Ok(());
+            }
+            self.resume_cleaned(&id, token).await?;
         }
         self.deliver_notice(method, params).await
     }

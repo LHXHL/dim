@@ -9,7 +9,7 @@ const HELD_BYTES: usize = 8 * 1024 * 1024;
 pub(super) struct Pending {
     pub(super) token: u64,
     reply: Responder,
-    staged: crate::mcp::Bindings,
+    phase: Phase,
     stop: CancellationToken,
     held: Vec<(String, Value)>,
     pub(super) actions: Vec<prompts::Action>,
@@ -17,7 +17,16 @@ pub(super) struct Pending {
     replay: bool,
 }
 
+enum Phase {
+    Preparing(crate::mcp::Bindings),
+    Cleaning(Error),
+}
+
 impl Pending {
+    pub(super) fn preparing(&self, token: u64) -> bool {
+        self.token == token && matches!(self.phase, Phase::Preparing(_))
+    }
+
     pub(super) fn cancelled(&self) -> bool {
         self.reply.cancellation().is_cancelled()
     }
@@ -466,8 +475,11 @@ impl Gateway {
         {
             return reply.respond_with_error(Error::invalid_params());
         }
-        if self.resumes.contains_key(&id) {
-            return reply.respond_with_error(Error::invalid_request());
+        if let Some(pending) = self.resumes.get(&id) {
+            return reply.respond_with_error(match pending.phase {
+                Phase::Preparing(_) => Error::invalid_request(),
+                Phase::Cleaning(_) => busy(),
+            });
         }
         if self.closing.contains_key(&id)
             || matches!(self.sessions.get(&id), Some(Slot::Loading(_)))
@@ -496,7 +508,7 @@ impl Gateway {
             Pending {
                 token,
                 reply,
-                staged: staged.clone(),
+                phase: Phase::Preparing(staged.clone()),
                 stop: stop.clone(),
                 held: Vec::new(),
                 actions: Vec::new(),
@@ -534,6 +546,28 @@ impl Gateway {
         Ok(())
     }
 
+    pub(super) async fn resume_cleaned(&mut self, id: &str, token: u64) -> Result<(), Error> {
+        if self.resumes.get(id).is_none_or(|p| p.token != token) {
+            return Ok(());
+        }
+        let pending = self.resumes.remove(id).unwrap();
+        let Phase::Cleaning(error) = pending.phase else {
+            unreachable!("cleanup follows a failed resume")
+        };
+        pending.stop.cancel();
+        pending.reply.respond_with_error(error)?;
+        if !self.sessions.contains_key(id) {
+            return Ok(());
+        }
+        for (method, params) in pending.held {
+            self.deliver_notice(method, params).await?;
+        }
+        for action in pending.actions {
+            self.action_v2(id.into(), action)?;
+        }
+        self.drive_v2(id.into())
+    }
+
     pub(super) async fn finish_resume(
         &mut self,
         id: String,
@@ -543,11 +577,11 @@ impl Gateway {
         if self
             .resumes
             .get(&id)
-            .is_none_or(|pending| pending.token != token)
+            .is_none_or(|pending| !pending.preparing(token))
         {
             return Ok(());
         }
-        let pending = self.resumes.remove(&id).unwrap();
+        let mut pending = self.resumes.remove(&id).unwrap();
         pending.stop.cancel();
         let result = if !self.rpc.ready() {
             Err(rpc::unavailable())
@@ -569,6 +603,9 @@ impl Gateway {
         } else {
             result
         };
+        let Phase::Preparing(staged) = pending.phase else {
+            unreachable!("only an open resume can finish preparation")
+        };
         let ready = match result {
             Err(error) => {
                 let closed = error
@@ -583,28 +620,36 @@ impl Gateway {
                     self.mcp.forget(&id);
                     return pending.reply.respond_with_error(self.missing(id));
                 }
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(5), pending.staged.release(&id)).await;
-                if !self.sessions.contains_key(&id) {
-                    let _ = step(self.rpc.call(
-                        "session.detach",
-                        encode_native(SessionId { session_id: &id })?,
-                    ))
-                    .await;
-                    return pending.reply.respond_with_error(error);
-                }
-                pending.reply.respond_with_error(error)?;
-                for (method, params) in pending.held {
-                    self.deliver_notice(method, params).await?;
-                }
-                for action in pending.actions {
-                    self.action_v2(id.clone(), action)?;
-                }
-                return self.drive_v2(id);
+                let rpc = self.rpc.clone();
+                let release = staged.release(&id);
+                let detach = (!self.sessions.contains_key(&id))
+                    .then(|| encode_native(SessionId { session_id: &id }))
+                    .transpose()?;
+                pending.phase = Phase::Cleaning(error);
+                pending.stop = CancellationToken::new();
+                let stop = pending.stop.clone();
+                self.resumes.insert(id.clone(), pending);
+                self.spawn(async move {
+                    let cleanup = async {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), release).await;
+                        if let Some(params) = detach
+                            && !stop.is_cancelled()
+                        {
+                            let _ = step(rpc.call("session.detach", params)).await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        () = cleanup => {},
+                        () = stop.cancelled() => {},
+                    }
+                    Work::ResumeCleaned(id, token)
+                });
+                return Ok(());
             }
             Ok(ready) => ready,
         };
-        let retired = self.mcp.replace(&id, pending.staged);
+        let retired = self.mcp.replace(&id, staged);
         self.tasks.spawn(retired);
         let Ready {
             session,

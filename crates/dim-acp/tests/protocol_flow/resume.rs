@@ -13,7 +13,11 @@ fn delta(seq: u64, name: &str, text: &str) -> Value {
 }
 
 async fn initialized() -> (Harness, Controls) {
-    let (mut h, c) = start_with(Daemon::Script, true, 64 * 1024, String::new()).await;
+    initialized_with(Daemon::Script).await
+}
+
+async fn initialized_with(daemon: Daemon) -> (Harness, Controls) {
+    let (mut h, c) = start_with(daemon, true, 64 * 1024, String::new()).await;
     let init = h
         .initialize(
             1,
@@ -383,5 +387,205 @@ async fn active_resume_commits_replacements_only_after_the_new_binding_succeeds(
             assert_eq!(h.frame().await["id"], id);
         }
     }
+    h.finish().await;
+}
+
+async fn held_detach(h: &mut Harness, c: &mut Controls, id: u64, session: &str) -> Value {
+    let mut args = replay();
+    args["sessionId"] = json!(session);
+    h.request(id, "session/resume", args).await;
+    c.answer("session.attach", json!({})).await;
+    c.directory("main").await;
+    let read = c.call("session.history").await;
+    c.reject(&read, "failed");
+    let detach = c.call("session.detach").await;
+    assert_eq!(detach["params"]["sessionId"], session);
+    detach
+}
+
+async fn held_release(h: &mut Harness, c: &mut Controls, session: &str) -> Value {
+    let mut args = replay();
+    args["sessionId"] = json!(session);
+    for id in [3, 4] {
+        if id == 4 {
+            args["mcpServers"] =
+                json!([{"type":"http","name":"broken","url":"http://127.0.0.1:1/mcp"}]);
+        }
+        h.request(id, "session/resume", args.clone()).await;
+        c.answer("session.attach", json!({})).await;
+        c.directory("main").await;
+        c.answer("session.history", page(0, json!([]))).await;
+        c.directory("main").await;
+        if id == 3 {
+            update(h, "replay_complete").await;
+            update(h, "state_update").await;
+            assert_eq!(h.frame().await["id"], id);
+        }
+    }
+    let attach = c.call("session.mcp_temporary.attach").await;
+    c.reject(&attach, "failed");
+    let detach = c.call("session.mcp_temporary.detach").await;
+    assert_eq!(detach["params"]["sessionId"], session);
+    assert_eq!(detach["params"]["bindingId"], attach["params"]["bindingId"]);
+    detach
+}
+
+#[tokio::test]
+async fn a_stalled_resume_cleanup_allows_another_session_to_prompt_and_cancel() {
+    for daemon in [Daemon::HoldFirstDetach, Daemon::Script] {
+        let (mut h, mut c) = initialized_with(daemon).await;
+        h.request(2, "session/new", json!({"cwd":"/tmp"})).await;
+        c.answer("session.create", json!({"sessionId":"session"}))
+            .await;
+        c.attach("main").await;
+        assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+        let release = daemon == Daemon::Script;
+        let stalled = if release {
+            let call = held_release(&mut h, &mut c, "other").await;
+            c.frames
+                .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+                    "sessionId":"other","branchId":"main","event":turn("held",1,None)
+                }}))
+                .unwrap();
+            call
+        } else {
+            held_detach(&mut h, &mut c, 4, "other").await
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            h.request(
+                5,
+                "session/resume",
+                json!({"sessionId":"other","cwd":"/tmp"}),
+            )
+            .await;
+            let busy = h.frame().await;
+            assert_eq!(busy["id"], 5, "{busy}");
+            assert_eq!(busy["error"]["data"]["code"], "session_busy");
+            if release {
+                h.request(
+                    8,
+                    "session/prompt",
+                    json!({
+                        "sessionId":"other","idempotencyKey":"pending",
+                        "prompt":[{"type":"text","text":"check"}]
+                    }),
+                )
+                .await;
+                let lookup = c.call("session.branches").await;
+                assert_eq!(lookup["params"]["sessionId"], "other");
+                c.reject(&lookup, "lookup_failed");
+            }
+            h.prompt(6, "independent").await;
+            let submit = c.call("session.submit").await;
+            assert_eq!(submit["params"]["sessionId"], "session");
+            let event = input(&submit, "accepted", 9);
+            c.event("main", event.clone());
+            c.event("main", terminal("accepted", 10, "applied"));
+            c.ok(&submit, json!({"event":event}));
+            assert_eq!(
+                update(&mut h, "user_message").await["messageId"],
+                "accepted"
+            );
+            let reply = h.frame().await;
+            assert_eq!(reply["id"], 6);
+            assert_eq!(reply["result"]["messageId"], "accepted");
+            c.event("main", turn("own", 11, None));
+            assert_eq!(update(&mut h, "state_update").await["state"], "running");
+            h.cancel().await;
+            let stop = c.call("session.stop").await;
+            assert_eq!(stop["params"]["sessionId"], "session");
+            c.ok(&stop, json!({}));
+            c.event("main", turn("own", 12, Some("cancelled")));
+            assert_eq!(
+                update(&mut h, "state_update").await["stopReason"],
+                "cancelled"
+            );
+        })
+        .await
+        .expect("another session must make progress before the cleanup deadline");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(if release { 6 } else { 31 })).await;
+        tokio::time::resume();
+        let failed = h.frame().await;
+        assert_eq!(failed["id"], 4, "{failed}");
+        assert_eq!(failed["error"]["data"]["nativeAppError"], "failed");
+        if release {
+            let running = h.frame().await;
+            assert_eq!(running["params"]["sessionId"], "other");
+            assert_eq!(running["params"]["update"]["state"], "running");
+            let action = h.frame().await;
+            assert_eq!(action["id"], 8);
+            assert_eq!(action["error"]["data"]["nativeAppError"], "lookup_failed");
+        }
+        c.ok(&stalled, json!({}));
+        h.request(7, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 7);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn disconnect_close_and_overflow_during_detach_answer_only_once() {
+    for fault in ["lost", "closed", "overflow"] {
+        let (mut h, mut c) = initialized_with(Daemon::HoldFirstDetach).await;
+        let detach = held_detach(&mut h, &mut c, 2, "session").await;
+        match fault {
+            "lost" => c.frames.send(json!("fixture")).unwrap(),
+            "closed" => c.frames.send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).unwrap(),
+            _ => {
+                for seq in 1..=2 {
+                    c.event("main",message(&"x".repeat(3*1024*1024),seq));
+                }
+                c.ok(&detach,json!({}));
+            }
+        }
+        let error = h.frame().await;
+        assert_eq!(error["id"], 2, "{fault}: {error}");
+        assert_eq!(
+            error["error"]["code"],
+            if fault == "closed" { -32002 } else { -32001 }
+        );
+        if fault == "lost" {
+            assert_eq!(c.next_method().await, "reconnected");
+        } else {
+            if fault == "closed" {
+                c.ok(&detach, json!({}));
+            }
+            h.prompt(3, "inactive").await;
+            let reply = h.frame().await;
+            assert_eq!(reply["id"], 3, "{fault}: {reply}");
+            assert_eq!(reply["error"]["code"], -32002);
+        }
+        h.shutdown().await;
+        assert!(h.read_until_close().await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn active_cleanup_overflow_releases_the_buffer_and_the_triggering_notice_once() {
+    let (mut h, mut c) = initialized().await;
+    let stalled = held_release(&mut h, &mut c, "session").await;
+    for (seq, reason) in [(1, None), (2, Some("done"))] {
+        let mut event = turn("held", seq, reason);
+        event["padding"] = json!("x".repeat(4 * 1024 * 1024));
+        c.event("main", event);
+    }
+    let failure = h.frame().await;
+    assert_eq!(failure["id"], 4);
+    assert_eq!(failure["error"]["data"]["nativeAppError"], "failed");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(
+        update(&mut h, "state_update").await["stopReason"],
+        "end_turn"
+    );
+    let page_request = begin(&mut h, &mut c, 5).await;
+    c.ok(&stalled, json!({}));
+    c.ok(&page_request, page(2, json!([])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    update(&mut h, "state_update").await;
+    assert_eq!(h.frame().await["id"], 5);
     h.finish().await;
 }
