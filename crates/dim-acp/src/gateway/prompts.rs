@@ -24,6 +24,7 @@ enum Stop {
     None,
     Withdraw,
     Sent,
+    Repeat,
     Returned,
 }
 
@@ -32,6 +33,14 @@ struct Local {
     name: String,
     words: String,
     cancel: CancellationToken,
+}
+
+#[derive(Default)]
+enum Withdrawal {
+    #[default]
+    Initial,
+    Retry,
+    Failed(Error),
 }
 
 struct Pending {
@@ -43,6 +52,9 @@ struct Pending {
     replies: Vec<Responder>,
     cancelled: CancellationToken,
     done: CancellationToken,
+    input: Option<(String, String)>,
+    withdrawal: Withdrawal,
+    stop_on_release: bool,
     stage: Stage,
     early: HashMap<String, bool>,
     redirected: bool,
@@ -50,7 +62,7 @@ struct Pending {
 }
 impl Pending {
     fn holds(&self, input: &str) -> bool {
-        matches!(&self.stage, Stage::Held(_,id)|Stage::Withdrawing(id) if id==input)
+        self.input.as_ref().is_some_and(|(_, id)| id == input)
     }
 }
 
@@ -60,8 +72,8 @@ enum Stage {
     Reading(Check),
     Waiting,
     Sending(Arc<AtomicBool>),
-    Held(String, String),
-    Withdrawing(String),
+    Held,
+    Withdrawing,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Check {
@@ -302,15 +314,15 @@ impl State {
             local.cancel.cancel();
         }
         if closing {
-            self.stop = Stop::None;
-        } else if self.stop == Stop::Sent {
+            self.closed();
+        } else if matches!(self.stop, Stop::Sent | Stop::Repeat) {
             self.stop = Stop::Withdraw;
         }
         for p in &mut self.pending {
             p.stage = match &p.stage {
                 Stage::Sending(claimed) if !claimed.swap(true, Ordering::AcqRel) => Stage::Queued,
                 Stage::Sending(_) => Stage::Checking(Check::Disconnected),
-                Stage::Held(..) | Stage::Withdrawing(_) => Stage::Checking(Check::Confirm),
+                Stage::Held | Stage::Withdrawing => Stage::Checking(Check::Confirm),
                 Stage::Reading(check) => Stage::Checking(*check),
                 _ => continue,
             };
@@ -334,6 +346,11 @@ impl State {
         }
     }
     pub(super) fn closed(&mut self) {
+        for p in &mut self.pending {
+            p.withdrawal = Withdrawal::Initial;
+            p.stop_on_release = false;
+            p.cancelled = CancellationToken::new();
+        }
         self.stop = Stop::None;
     }
     fn bind(&mut self, i: usize, branch: String, input: String) -> Result<(), Error> {
@@ -350,7 +367,8 @@ impl State {
             );
         }
         p.early.clear();
-        p.stage = Stage::Held(branch, input);
+        p.input = Some((branch, input));
+        p.stage = Stage::Held;
         Ok(())
     }
     pub(super) fn event(&mut self, branch: &str, event: &Event) -> Result<(), Error> {
@@ -362,7 +380,8 @@ impl State {
                         .iter_mut()
                         .find(|p| p.submission == *sid && matches!(p.stage, Stage::Sending(_)))
                 {
-                    p.stage = Stage::Held(branch.into(), event.id.clone());
+                    p.input = Some((branch.into(), event.id.clone()));
+                    p.stage = Stage::Held;
                 }
                 return Ok(());
             }
@@ -398,6 +417,12 @@ impl State {
     ) -> Result<(), Error> {
         let p = self.pending.remove(i);
         p.done.cancel();
+        if result.is_ok() && p.stop_on_release && matches!(p.withdrawal, Withdrawal::Failed(_)) {
+            self.stop = match self.stop {
+                Stop::Sent | Stop::Repeat => Stop::Repeat,
+                _ => Stop::Withdraw,
+            };
+        }
         if let Some(key) = p.key {
             if let Ok(mid) = &result {
                 self.keys.insert(key, KeyState::Inserted(mid.clone()));
@@ -430,10 +455,14 @@ impl State {
         for local in &self.commands {
             local.cancel.cancel();
         }
-        for p in &self.pending {
+        for p in &mut self.pending {
+            p.stop_on_release = true;
+            if matches!(p.withdrawal, Withdrawal::Failed(_)) {
+                p.withdrawal = Withdrawal::Initial;
+            }
             p.cancelled.cancel();
         }
-        if self.stop != Stop::Sent {
+        if !matches!(self.stop, Stop::Sent | Stop::Repeat) {
             self.stop = Stop::Withdraw;
         }
     }
@@ -514,6 +543,9 @@ impl Gateway {
                 early: HashMap::new(),
                 redirected: false,
                 destination: None,
+                input: None,
+                withdrawal: Withdrawal::Initial,
+                stop_on_release: false,
                 stage: if waiting { Stage::Waiting } else { stage },
             });
             (token, done)
@@ -571,14 +603,17 @@ impl Gateway {
         let v = &mut s.v2;
         for i in (0..v.pending.len()).rev() {
             let p = &mut v.pending[i];
-            if !p.cancelled.is_cancelled() {
+            if !p.cancelled.is_cancelled() || matches!(p.withdrawal, Withdrawal::Failed(_)) {
                 continue;
             }
             match &p.stage {
                 Stage::Queued | Stage::Waiting => {
                     v.finish(i, Err(Error::request_cancelled()), false)?
                 }
-                Stage::Held(branch, input) => {
+                Stage::Withdrawing | Stage::Reading(_) => return Ok(()),
+                Stage::Checking(_) => break,
+                Stage::Held => {
+                    let (branch, input) = p.input.as_ref().unwrap();
                     #[derive(Serialize)]
                     #[serde(rename_all = "camelCase")]
                     struct Withdraw<'a> {
@@ -594,7 +629,7 @@ impl Gateway {
                         input_id: input,
                     })?;
                     let token = p.token;
-                    p.stage = Stage::Withdrawing(input.clone());
+                    p.stage = Stage::Withdrawing;
                     self.spawn(async move {
                         let result = rpc
                             .call("session.input.withdraw", args)
@@ -626,6 +661,9 @@ impl Gateway {
             }
             let p = &mut v.pending[i];
             if let Stage::Checking(check) = p.stage {
+                if check == Check::Cold && v.stop != Stop::None && !p.cancelled.is_cancelled() {
+                    continue;
+                }
                 let (token, sid, n) = (p.token, p.submission.clone(), p.attempt);
                 let key = p.key.clone();
                 let destination = p.destination.clone();
@@ -637,11 +675,21 @@ impl Gateway {
                 return Ok(());
             }
         }
-        if v.pending.iter().any(|p| p.cancelled.is_cancelled()) {
+        if v.pending
+            .iter()
+            .any(|p| p.cancelled.is_cancelled() && !matches!(p.withdrawal, Withdrawal::Failed(_)))
+        {
             return Ok(());
         }
         match v.stop {
             Stop::Withdraw if s.removing => {
+                if let Some(error) = v.pending.iter().find_map(|p| match &p.withdrawal {
+                    Withdrawal::Failed(e) => Some(e.clone()),
+                    _ => None,
+                }) {
+                    self.finish_close(&id, Err(error))?;
+                    return self.drive_v2(id);
+                }
                 v.stop = Stop::Sent;
                 let method = self.closing[&id].method;
                 let approvals = s.approvals.clone();
@@ -660,7 +708,11 @@ impl Gateway {
                     && v.activity.compacting.is_empty()
                     && v.activity.released.is_empty() =>
             {
-                v.stop = Stop::None
+                if !v.commands.is_empty() {
+                    return Ok(());
+                }
+                v.stop = Stop::None;
+                return self.drive_v2(id);
             }
             Stop::Withdraw => {
                 v.stop = Stop::Sent;
@@ -675,7 +727,11 @@ impl Gateway {
                 return Ok(());
             }
             Stop::Returned if s.projection.turn.is_none() && v.activity.compacting.is_empty() => {
-                v.stop = Stop::None
+                if !v.commands.is_empty() {
+                    return Ok(());
+                }
+                v.stop = Stop::None;
+                return self.drive_v2(id);
             }
             Stop::None => {}
             _ => return Ok(()),
@@ -723,7 +779,7 @@ impl Gateway {
         let Some(p) = v
             .pending
             .iter_mut()
-            .find(|p| !matches!(p.stage, Stage::Held(..) | Stage::Withdrawing(_)))
+            .find(|p| !matches!(p.stage, Stage::Held | Stage::Withdrawing))
         else {
             return Ok(());
         };
@@ -834,7 +890,7 @@ impl Gateway {
                 }
             }
             Action::Stopped(result) => {
-                v.stop = if s.removing {
+                v.stop = if s.removing || v.stop == Stop::Repeat {
                     Stop::Withdraw
                 } else if result.is_ok() {
                     Stop::Returned
@@ -894,6 +950,12 @@ impl Gateway {
                         Ok(Receipt::Deleted) => {
                             v.finish(i, Err(Error::request_cancelled()), true)?
                         }
+                        Err(e) if p.input.is_some() => {
+                            p.stage = Stage::Held;
+                            if p.cancelled.is_cancelled() {
+                                p.withdrawal = Withdrawal::Failed(e);
+                            }
+                        }
                         Err(e) => {
                             let cancelling = p.cancelled.is_cancelled();
                             v.finish(i, Err(e.clone()), false)?;
@@ -946,26 +1008,22 @@ impl Gateway {
             }
             Action::Withdrawn(token, result) => {
                 if let Some(i) = find(token)
-                    && matches!(v.pending[i].stage, Stage::Withdrawing(_))
+                    && matches!(v.pending[i].stage, Stage::Withdrawing)
                 {
                     match result {
                         Ok(true) => v.finish(i, Err(Error::request_cancelled()), true)?,
-                        Ok(false) => v.pending[i].stage = Stage::Checking(Check::Confirm),
-                        Err(e)
-                            if e.data.as_ref().is_some_and(|d| {
-                                matches!(
-                                    d["nativeAppError"].as_str(),
-                                    Some("publication_unknown" | "branch_ended")
-                                )
-                            }) =>
-                        {
-                            v.pending[i].stage = Stage::Checking(Check::Confirm)
-                        }
-                        Err(e) => {
-                            v.stop = Stop::None;
-                            v.finish(i, Err(e.clone()), false)?;
-                            if s.removing {
-                                return self.finish_close(&id, Err(e));
+                        other => {
+                            let p = &mut v.pending[i];
+                            if matches!(p.withdrawal, Withdrawal::Retry) {
+                                p.withdrawal = Withdrawal::Failed(
+                                    other
+                                        .err()
+                                        .unwrap_or_else(|| submission_unknown(&id, &p.submission)),
+                                );
+                                p.stage = Stage::Held;
+                            } else {
+                                p.withdrawal = Withdrawal::Retry;
+                                p.stage = Stage::Checking(Check::Confirm);
                             }
                         }
                     }
