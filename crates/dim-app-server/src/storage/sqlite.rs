@@ -3,9 +3,6 @@ use dim_agent_runtime::{AgentError, ExternalProgress, Result, panic_message};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rutis::host::{CtxHost, ErrorKind, FiberState};
 use rutis::{Ctx, Plugin};
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reply, Value as BridgeValue, host_key,
-};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -2983,41 +2980,6 @@ impl SqliteStorage {
     }
 }
 
-struct SqliteFace(Arc<SqliteStorage>);
-
-impl HostDispatch for SqliteFace {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"storageReport":"async"}))
-    }
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        if method != "storageReport" {
-            return Err(BridgeError::value(format!(
-                "unknown sqliteStorage method {method}"
-            )));
-        }
-        let [request]: [serde_json::Value; 1] = serde_json::from_value(args.json()?)
-            .map_err(|error| BridgeError::value(error.to_string()))?;
-        if !request.as_object().is_some_and(|object| object.is_empty()) {
-            return Err(BridgeError::value(
-                "sqliteStorage request must be an empty object",
-            ));
-        }
-        let db = self.0.clone();
-        Ok(BridgeValue::cancellable_future(async move {
-            let report = db.storage_report().await.map_err(storage_failure)?;
-            Ok(serde_json::json!(report).into())
-        }))
-    }
-}
-
-fn storage_failure(error: AgentError) -> BridgeError {
-    let code = match error {
-        AgentError::Cancelled(_) | AgentError::Closed(_) => "cancelled",
-        _ => "storage_unavailable",
-    };
-    rutis_bridge::exports::failure("StorageError", code, error.to_string(), None)
-}
-
 const SHUTDOWN_OBSERVE_INTERVAL: Duration = Duration::from_millis(50);
 const OPEN_CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(10);
 
@@ -3259,10 +3221,6 @@ impl SqliteStoragePlugin {
         if let Some(before_provide) = before_provide {
             before_provide(&db);
         }
-        ctx.provide_at(
-            host_key("sqliteStorage"),
-            Arc::new(SqliteFace(db.clone())) as Arc<dyn HostDispatch>,
-        )?;
         ctx.provide_as::<SqliteStorage>(db)?;
         if ctx.is_shutting_down() {
             return Err(open_failed("the store open was cancelled during shutdown"));

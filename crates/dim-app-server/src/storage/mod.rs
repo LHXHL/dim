@@ -46,6 +46,7 @@ pub use catalog::{ThreadLookupReadTrace, ThreadReferenceTarget};
 pub use codec::NodeLoads;
 pub use dim_agent_capabilities::file_access::WorktreeDirectory;
 pub use export::export_timeline;
+pub use face::{StoreError, StoreService};
 pub use identities::initialize_session_output_id_index;
 pub use members::initialize_session_member_index;
 #[cfg(feature = "testing")]

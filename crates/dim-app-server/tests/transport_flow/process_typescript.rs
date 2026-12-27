@@ -317,23 +317,38 @@ async fn node_store_calls_the_generated_service() {
         serde_json::to_value(native).unwrap()
     );
 
-    let refused = client
-        .rpc("storeprobe.refuse", json!({"directory": directory}))
-        .await;
-    assert_ok(&refused);
-    assert_eq!(refused["result"]["called"], false, "{refused}");
-    assert_eq!(refused["result"]["code"], "InUse", "{refused}");
+    let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let called_flag = called.clone();
+    let refused = store
+        .remove_worktree(directory.clone(), move |_| {
+            called_flag.store(true, std::sync::atomic::Ordering::Release);
+            Box::pin(async { Ok(()) })
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, dim_agent_runtime::AgentError::InUse(_)),
+        "{refused:?}"
+    );
+    assert!(!called.load(std::sync::atomic::Ordering::Acquire));
     assert!(workspace.is_dir());
 
     assert!(store.delete_session("store-user").await.unwrap());
-    let removed = client
-        .rpc("storeprobe.remove", json!({"directory": directory}))
-        .await;
-    assert_ok(&removed);
-    assert_eq!(
-        removed["result"],
-        json!({"removed": true, "received": workspace})
-    );
+    let received = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let received_slot = received.clone();
+    let removed = store
+        .remove_worktree(directory.clone(), move |path| {
+            *received_slot.lock().unwrap() = Some(path.clone());
+            Box::pin(async move {
+                tokio::fs::remove_dir_all(&path)
+                    .await
+                    .map_err(|error| dim_agent_runtime::AgentError::Storage(error.to_string()))
+            })
+        })
+        .await
+        .unwrap();
+    assert!(removed);
+    assert_eq!(received.lock().unwrap().as_ref(), Some(&workspace));
     assert!(!workspace.exists());
     assert!(store.worktree_directories().await.unwrap().is_empty());
     server.shutdown();

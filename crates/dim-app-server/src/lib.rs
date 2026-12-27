@@ -2228,7 +2228,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     use dim_agent_runtime::{SESSION_GROUP, names::register};
     register::<storage::SqliteStorage>(catalog, None);
-    catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
     catalog.register_shared("store");
     register::<worktrees::ManagedWorktrees>(catalog, None);
@@ -2315,6 +2314,10 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     ] {
         builder.internal_name(name, reason);
     }
+    builder.internal_name(
+        &dim_agent_runtime::names::name_of::<storage::SqliteStorage>(),
+        "owner-api",
+    );
 }
 
 pub fn catalog() -> dim_agent_runtime::names::ServiceCatalog {

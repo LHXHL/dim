@@ -43,24 +43,14 @@ impl rutis::host::DynPlugin for MetadataConsumer {
 }
 impl Metadata {
     fn start(&self, method: &str, request: Value) -> Reply {
-        let (method, args) = match method {
-            "title" => ("metadata", json!([request["sessionId"]])),
-            "setTitle" => {
-                let mut args = vec![
-                    request["sessionId"].clone(),
-                    request["expectedRevision"].clone(),
-                ];
-                if let Some(title) = request.get("title") {
-                    args.push(title.clone());
-                }
-                ("setTitle", Value::Array(args))
-            }
-            method => (method, json!([request])),
+        let method = match method {
+            "title" => "metadata",
+            method => method,
         };
         self.0
             .get()
             .expect("a Session injected store")
-            .invoke(method, args.into())
+            .invoke(method, json!([request]).into())
     }
     async fn call(&self, method: &str, request: Value) -> Value {
         match self.start(method, request) {
@@ -101,7 +91,10 @@ async fn envelope(reply: rutis_bridge::session::Value) -> Value {
 }
 fn failure(error: &rutis_bridge::session::Error) -> Value {
     let message = error.to_string();
-    let message = message.strip_prefix("MetadataError: ").unwrap_or(&message);
+    let message = message
+        .strip_prefix("StoreError: ")
+        .or_else(|| message.strip_prefix("MetadataError: "))
+        .unwrap_or(&message);
     json!({"ok": false, "error": {"code": error.code(), "message": message}})
 }
 fn set_request(session: &str, expected: u64, title: Value) -> Value {

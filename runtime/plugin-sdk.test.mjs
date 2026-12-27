@@ -417,23 +417,32 @@ declare const schedulerError: SchedulerErrorThrown;
 const schedulerCode: 'schedule_invalid' | 'schedule_not_found' | 'schedule_conflict' | 'invalid_data' | 'invalid_params' | 'loop_invalid' | 'loop_limit' | 'loop_not_found' | 'session_closed' | 'service_reloading' | 'service_unavailable' | 'io' | 'unsynced' | 'storage' | 'cancelled' = schedulerError.code;
 const schedulerErrorData: SchedulerError = schedulerError.data;
 void [schedulerCode, schedulerErrorData];
-const stored: Promise<{ revision: number | bigint; title?: { text: string; source: 'auto' | 'manual' } | null }> = store.metadata(at.sessionId);
+const stored: Promise<{ revision: number | bigint; title?: { text: string; source: 'auto' | 'manual' } | null }> = store.metadata({ sessionId: at.sessionId });
 void stored;
 const created: Promise<{ worktree: WorktreeReply; result: unknown }> =
   managed.create({ source: '/tmp/source' }, async worktree => ({ result: { worktree } }));
 void created;
 void managed.list({});
 void managed.remove({ taskId: 'abc123', force: false });
-void store.associateWorktree(at.sessionId, { repository: '/repo/.git', root: '/worktrees/abc123/repo' }, '/worktrees/abc123/repo');
-const titled: Promise<number | bigint> = store.setTitle(at.sessionId, 0, { text: 'Notebook', source: 'manual' });
+// @ts-expect-error store does not expose host-only mutation methods.
+void store.associateWorktree;
+// @ts-expect-error store does not expose host-only deletion methods.
+void store.deleteSession;
+const titled: Promise<number | bigint> = store.setTitle({ sessionId: at.sessionId, expectedRevision: 0, title: { text: 'Notebook', source: 'manual' } });
 void titled;
-void store.setTitle(at.sessionId, 1, null);
-const listed = await store.catalog({ cwd: '/work' }, null, 3, [], [], () => new Promise<void>(() => {}));
+void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null });
+const storageReport: Promise<{ databaseBytes: number | bigint; walBytes: number | bigint; reclaimableBytes: number | bigint }> = store.storageReport({});
+void storageReport;
+const listed = await store.catalog({ request: { cwd: '/work' }, agent: null, version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
 const rows: [string, string][] = listed.sessions.map(row => [row.sessionId, row.cwd]);
 void rows;
-void store.catalog({ cwd: ['/work', '/other'], limit: 10 }, 'agent', 3, [], [], () => new Promise<void>(() => {}));
+void store.catalog({ request: { cwd: ['/work', '/other'], limit: 10 }, agent: 'agent', version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
 // @ts-expect-error catalog's optional fields are omitted, not null.
-void store.catalog({ limit: null }, null, 3, [], [], () => new Promise<void>(() => {}));
+void store.catalog({ request: { limit: null }, agent: null, version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
+// @ts-expect-error store.metadata takes a single request object.
+void store.metadata(at.sessionId);
+// @ts-expect-error store.storageReport takes an empty request object.
+void store.storageReport();
 declare const modality: ModalityTasks;
 void modality.list();
 void modality.list({ state: 'running', limit: 5 });
@@ -496,7 +505,7 @@ void provider.invoke({ request: { messages: [] }, mode: 'once' }, neverCancel);
 // @ts-expect-error the binding accepts one call object, not positional arguments.
 void provider.invoke({ providerId: 'provider', modelId: 'title' }, { });
 // @ts-expect-error a title's source is auto or manual.
-void store.setTitle(at.sessionId, 1, { text: 'x', source: 'user' });
+void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: { text: 'x', source: 'user' } });
 const page: { data?: string | null; size: number | bigint; eof: boolean } =
   await files.read({ name: 'notebook/state.json', offset: 0, length: 64 });
 const transaction: Promise<unknown> = files.withLock(
