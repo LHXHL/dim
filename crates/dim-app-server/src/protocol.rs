@@ -1855,6 +1855,8 @@ pub struct ModelPreviewResult {
     pub permission_policy: dim_agent_types::PermissionPolicy,
     pub model: ModelId,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compact_window_elevation: Option<crate::provider::AutoCompactWindowElevation>,

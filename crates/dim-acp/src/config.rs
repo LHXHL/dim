@@ -60,6 +60,12 @@ pub(crate) struct UpdatedConfig {
     pub config: Config,
     pub model_through: Option<u64>,
 }
+fn catalog_provider(model: &Configuration) -> &str {
+    model
+        .catalog_provider_id
+        .as_deref()
+        .unwrap_or(&model.provider_id)
+}
 struct ModelUpdate {
     catalog_provider: String,
     model: ModelId,
@@ -349,13 +355,10 @@ impl Config {
 
     fn selected(&self) -> Option<&Model> {
         let model = self.model.as_ref()?;
-        let provider = model
-            .catalog_provider_id
-            .as_ref()
-            .unwrap_or(&model.provider_id);
+        let provider = catalog_provider(model);
         self.models
             .iter()
-            .find(|m| m.id == model.model_id && m.provider == *provider)
+            .find(|m| m.id == model.model_id && m.provider == provider)
     }
 
     options!(options, acp, false);
@@ -396,12 +399,6 @@ impl Config {
             selection: dim_client::wire::AdoptedModel,
             permission_policy: Option<PermissionPolicy>,
         }
-        let models = models(rpc).await?;
-        let model = options
-            .iter()
-            .find(|o| o.config_id.0.as_ref() == "model")
-            .and_then(|o| o.value.as_id())
-            .and_then(|id| SelectedModel::find(&models, &id.0));
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Request<'a> {
@@ -411,12 +408,30 @@ impl Config {
             #[serde(skip_serializing_if = "Option::is_none")]
             model: Option<&'a SelectedModel>,
         }
-        let args = crate::gateway::encode_native(Request {
-            cwd,
-            agent_id: agent,
-            model: model.as_ref(),
-        })?;
-        let preview: Preview = rpc.typed("session.model.preview", args).await?;
+        let preview = async |model: Option<&SelectedModel>| {
+            let args = crate::gateway::encode_native(Request {
+                cwd,
+                agent_id: agent,
+                model,
+            })?;
+            rpc.typed::<Preview>("session.model.preview", args).await
+        };
+        let models = models(rpc).await?;
+        let default = preview(None).await;
+        let current_id = default
+            .as_ref()
+            .ok()
+            .map(|p| p.selection.model.model_id.as_str());
+        let model = options
+            .iter()
+            .find(|o| o.config_id.0.as_ref() == "model")
+            .and_then(|o| o.value.as_id())
+            .filter(|id| Some(id.0.as_ref()) != current_id)
+            .and_then(|id| SelectedModel::find(&models, &id.0));
+        let preview = match &model {
+            Some(selected) => preview(Some(selected)).await?,
+            None => default?,
+        };
         let mut policy = preview.permission_policy.filter(|_| {
             rpc.supports("session.permission.get") && rpc.supports("session.permission.update")
         });
@@ -431,7 +446,7 @@ impl Config {
             model,
             ..Initial::default()
         };
-        let efforts = config.selected().and_then(|m| m.efforts.as_ref());
+        let efforts = config.effort(true).map(|(values, _)| values);
         for option in options {
             let Some(value) = option.value.as_id() else {
                 continue;
@@ -445,10 +460,14 @@ impl Config {
                         initial.permission_policy = Some(InitialPolicy::Full(policy));
                     }
                 }
-                "model" if initial.model.is_some() => {
+                "model" if config.model.as_ref().is_some_and(|m| m.model_id == value) => {
                     initial.model_preferences.reasoning_effort = None
                 }
-                "effort" if efforts.is_some_and(|values| values.iter().any(|v| v == value)) => {
+                "effort"
+                    if efforts
+                        .as_ref()
+                        .is_some_and(|values| values.iter().any(|v| v == value)) =>
+                {
                     initial.model_preferences.reasoning_effort = if value == PROVIDER_DEFAULT {
                         rpc.supports("session.create.clearModelPreferences")
                             .then_some(PreferenceUpdate::CLEAR)
@@ -502,6 +521,30 @@ impl Config {
         value: &str,
         require_expired_route: bool,
     ) -> Result<ModelUpdate, Error> {
+        let model = self
+            .models
+            .iter()
+            .find(|model| model.unique_id && model.id == value)
+            .ok_or_else(Error::invalid_params)?;
+        Self::update_model(
+            rpc,
+            id,
+            branch,
+            &model.provider,
+            value,
+            require_expired_route,
+        )
+        .await
+    }
+
+    async fn update_model(
+        rpc: &Rpc,
+        id: &str,
+        branch: &str,
+        provider: &str,
+        value: &str,
+        require_expired_route: bool,
+    ) -> Result<ModelUpdate, Error> {
         #[derive(Deserialize)]
         struct Adopted {
             model: ModelId,
@@ -517,16 +560,11 @@ impl Config {
             #[serde(skip_serializing_if = "Option::is_none")]
             require_expired_route: Option<bool>,
         }
-        let model = self
-            .models
-            .iter()
-            .find(|model| model.unique_id && model.id == value)
-            .ok_or_else(Error::invalid_params)?;
         let params = serde_json::to_value(Select {
             session_id: id,
             branch_id: branch,
-            provider_id: &model.provider,
-            model_id: &model.id,
+            provider_id: provider,
+            model_id: value,
             require_expired_route: require_expired_route.then_some(true),
         })
         .map_err(|_| Error::internal_error())?;
@@ -535,7 +573,7 @@ impl Config {
             return Err(Error::internal_error());
         }
         Ok(ModelUpdate {
-            catalog_provider: model.provider.clone(),
+            catalog_provider: provider.to_owned(),
             model: result.model,
             unchanged: result.outcome == "unchanged",
         })
@@ -548,7 +586,7 @@ impl Config {
         branch: &str,
         key: &str,
         value: &str,
-        catalog_fallback: bool,
+        v2: bool,
     ) -> Result<UpdatedConfig, Error> {
         let mut model_through = None;
         match key {
@@ -565,7 +603,7 @@ impl Config {
                 struct Adopted {
                     outcome: String,
                 }
-                let Some((values, _)) = self.effort(catalog_fallback) else {
+                let Some((values, _)) = self.effort(v2) else {
                     return Err(Error::invalid_params());
                 };
                 let patch = if value == PROVIDER_DEFAULT {
@@ -593,16 +631,19 @@ impl Config {
                 }
             }
             "model" => {
-                let updated = self.set_model(rpc, id, branch, value, false).await?;
+                let updated = if v2
+                    && let Some(current) = self.model.as_ref().filter(|m| m.model_id == value)
+                {
+                    Self::update_model(rpc, id, branch, catalog_provider(current), value, false)
+                        .await?
+                } else {
+                    self.set_model(rpc, id, branch, value, false).await?
+                };
                 let kept = updated.unchanged
                     && self.model.as_ref().is_some_and(|current| {
                         current.provider_id == updated.model.provider_id
                             && current.model_id == updated.model.model_id
-                            && current
-                                .catalog_provider_id
-                                .as_deref()
-                                .unwrap_or(&current.provider_id)
-                                == updated.catalog_provider
+                            && catalog_provider(current) == updated.catalog_provider
                             && (current.capability_snapshot.is_some()
                                 || !rpc.supports("session.model.get"))
                     });

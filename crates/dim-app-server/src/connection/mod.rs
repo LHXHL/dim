@@ -5823,6 +5823,7 @@ impl RpcService {
         }
         Ok(Reply::ModelPreview(ModelPreviewResult {
             permission_policy: config.permission_policy,
+            capability_snapshot: config.model.capability_snapshot.map(Box::new),
             model_preferences: crate::provider::adopted_selection_preferences(
                 config.model.config.as_ref(),
                 config.model.metadata.as_ref(),

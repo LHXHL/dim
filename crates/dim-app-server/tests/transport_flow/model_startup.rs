@@ -2834,12 +2834,16 @@ async fn model_preview_reports_the_permission_policy_that_creation_adopts() {
     );
     let created = native.rpc("session.create", params).await;
     assert_ok(&created);
-    let policy = native
-        .rpc(
-            "session.permission.get",
-            json!({"sessionId":created["result"]["sessionId"],"branchId":"main"}),
-        )
-        .await;
+    let session = json!({"sessionId":created["result"]["sessionId"],"branchId":"main"});
+    let adopted = native.rpc("session.model.get", session.clone()).await;
+    assert_ok(&adopted);
+    let snapshot = &preview["result"]["capabilitySnapshot"];
+    assert!(snapshot.is_object(), "{preview}");
+    assert_eq!(
+        *snapshot,
+        adopted["result"]["configuration"]["capabilitySnapshot"]
+    );
+    let policy = native.rpc("session.permission.get", session).await;
     assert_eq!(
         policy["result"]["policy"], preview["result"]["permissionPolicy"],
         "{policy}"
