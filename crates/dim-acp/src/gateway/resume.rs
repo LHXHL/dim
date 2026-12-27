@@ -130,7 +130,7 @@ pub(crate) struct Ready {
 }
 
 enum ResumeState {
-    Live(Option<(Config, u64)>),
+    Live(Option<(Box<Config>, u64)>),
     Snapshot(Snapshot),
 }
 
@@ -514,7 +514,7 @@ async fn prepare(
     if live {
         let cut = refresh_config(rpc, id, branch, &mut config, None).await?;
         return Ok(Box::new(Ready {
-            state: ResumeState::Live(Some((config, cut))),
+            state: ResumeState::Live(Some((Box::new(config), cut))),
             attached,
         }));
     }
@@ -1285,7 +1285,7 @@ impl Gateway {
                     return pending.reply.respond_with_error(self.missing(id));
                 };
                 if let Some((config, cut)) = config {
-                    s.config = config;
+                    s.config = *config;
                     s.model_through = cut;
                     s.v2.activity.config_through = cut;
                 }
