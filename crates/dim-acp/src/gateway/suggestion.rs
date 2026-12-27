@@ -42,7 +42,6 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
         };
-        let goal = session.goal.read.as_ref().and_then(|r| r.goal.as_ref());
         if !self.declarations.suggestions
             || !session.config.methods.contains(REQUEST)
             || self.rpc.generation() != generation
@@ -51,11 +50,21 @@ impl Gateway {
             || session.removing
             || session.questions.calls().next().is_some()
             || self.interactions.values().any(|i| i.session == id)
-            || goals
-                && session.config.methods.contains("session.goal.get")
-                && (session.goal.read.is_none() || session.goal.stale())
-            || matches!(goal, Some(g) if g.status == GoalViewStatus::Active)
         {
+            return Ok(());
+        }
+        if goals
+            && session.config.methods.contains("session.goal.get")
+            && (session.goal.read.is_none() || session.goal.stale())
+        {
+            if session.goal.reading.is_none() {
+                session.goal.dirty = session.goal.dirty.max(session.projection.through);
+                self.goal_read(id, None)?;
+            }
+            return Ok(());
+        }
+        let goal = session.goal.read.as_ref().and_then(|r| r.goal.as_ref());
+        if matches!(goal, Some(g) if g.status == GoalViewStatus::Active) {
             return Ok(());
         }
         session.suggestion = Asking(turn.clone(), None);

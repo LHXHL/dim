@@ -112,12 +112,10 @@ fn observe_requests(gateway: &mut Wire, mut server: UnixStream, replies: mpsc::S
     assert!(pending.lock().unwrap().is_empty());
 }
 
-#[test]
-fn predictions_follow_the_user_setting_and_resume_after_raising_the_limit() {
-    let home = Home::new();
-    let model = Model::new(&home);
-    let endpoint = home.0.join("rust/model.sock");
-    let _server = model_server(&home, &endpoint);
+fn connect(
+    home: &Home,
+    endpoint: std::path::PathBuf,
+) -> (Wire, Peer, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
     let mut native = Wire::new(UnixStream::connect(&endpoint).unwrap());
     native.0.get_ref().set_read_timeout(Some(PATIENCE)).unwrap();
     native.send(json!({"jsonrpc":"2.0","id":1,"method":"hello",
@@ -134,6 +132,16 @@ fn predictions_follow_the_user_setting_and_resume_after_raising_the_limit() {
             .arg("acp"),
     );
     initialize(&mut peer, Some(1));
+    (native, peer, rx, observer)
+}
+
+#[test]
+fn predictions_follow_the_user_setting_and_resume_after_raising_the_limit() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/model.sock");
+    let _server = model_server(&home, &endpoint);
+    let (mut native, mut peer, rx, observer) = connect(&home, endpoint);
     let session = open(&mut peer, &home);
     let turn = |peer: &mut Peer, id: i64| {
         answer(model.next(&format!("message {id}")), "Done");
@@ -172,6 +180,128 @@ fn predictions_follow_the_user_setting_and_resume_after_raising_the_limit() {
     observer.join().unwrap();
     assert!(rx.try_recv().is_err());
     assert!(model.requests.try_recv().is_err());
+}
+
+enum GoalOrder {
+    GoalOnly,
+    GoalThenOther,
+    OtherThenWithdrawnGoal,
+}
+
+fn paused_goal(order: GoalOrder) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/model.sock");
+    let _server = model_server(&home, &endpoint);
+    let (mut native, mut peer, rx, observer) = connect(&home, endpoint);
+    configure(&mut native, true, 20);
+    let session = open(&mut peer, &home);
+    let mut call = |id: u64, method: &str, params: Value| {
+        native.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        response(&mut native, id)
+    };
+    call(4, "session.attach", json!({"sessionId":session}));
+    let mut queue = || {
+        call(
+            5,
+            "session.submit",
+            json!({
+                "sessionId":session,"branchId":"main","text":"Other client","mode":"queue"
+            }),
+        );
+    };
+    let held = match order {
+        GoalOrder::OtherThenWithdrawnGoal => {
+            queue();
+            let held = model.next("Other client");
+            session_goal::prompt(&mut peer, 3, &session, "set");
+            session_goal::wait_status(&mut peer, 0, "active");
+            held
+        }
+        GoalOrder::GoalOnly | GoalOrder::GoalThenOther => {
+            session_goal::prompt(&mut peer, 3, &session, "set");
+            let held = model.next("Reach Venus");
+            if matches!(order, GoalOrder::GoalThenOther) {
+                queue();
+                answer(held, "First reply");
+                model.next("Other client")
+            } else {
+                held
+            }
+        }
+    };
+    if !matches!(order, GoalOrder::GoalOnly) {
+        peer.wait_update("other client's consumed input", &|frame| {
+            frame["params"]["update"]["content"]["text"] == "Other client"
+        });
+    }
+    peer.send(
+        4,
+        "_lody/session/goal",
+        json!({"sessionId":session,"action":"pause"}),
+    );
+    assert_eq!(peer.response(4)["result"]["goal"]["status"], "paused");
+    let branch = json!({"sessionId":session,"branchId":"main"});
+    if matches!(order, GoalOrder::OtherThenWithdrawnGoal) {
+        let pending = call(6, "session.input.pending", branch.clone());
+        let queued: Vec<_> = pending["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|input| input["mode"] == "queue")
+            .collect();
+        assert_eq!(queued.len(), 1, "{pending}");
+        let withdrawn = call(
+            7,
+            "session.input.withdraw",
+            json!({
+                "sessionId":session,"branchId":"main","inputId":queued[0]["inputId"]
+            }),
+        );
+        assert_eq!(withdrawn["status"], "deleted");
+    }
+    answer(held, "Final reply");
+    completed(&mut peer, 3);
+    assert!(
+        peer.updates
+            .iter()
+            .any(|frame| frame["params"]["update"]["content"]["text"] == "Final reply")
+    );
+    if matches!(order, GoalOrder::GoalOnly) {
+        assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), json!({"accepted":true}));
+        answer(model.next("You predict the next message"), "Show the diff");
+        let source = suggestion(&mut peer, &session, Some("Show the diff"));
+        let latest = call(8, "session.turn.get", branch);
+        assert_eq!(latest["turn"]["turnId"], source);
+    }
+    session_goal::barrier(&mut peer, 5);
+    peer.input.shutdown(Shutdown::Write).unwrap();
+    let remaining = until_eof(peer.output);
+    assert!(
+        remaining
+            .iter()
+            .all(|frame| frame["method"] != NOTIFICATION),
+        "{remaining:?}"
+    );
+    assert!(wait(peer.child).status.success());
+    observer.join().unwrap();
+    assert!(rx.try_recv().is_err(), "unexpected suggestion request");
+    assert!(model.requests.try_recv().is_err(), "unexpected model call");
+}
+
+#[test]
+fn a_paused_goal_does_not_predict_for_another_clients_queued_turn() {
+    paused_goal(GoalOrder::GoalThenOther);
+}
+
+#[test]
+fn a_withdrawn_goal_does_not_predict_for_another_clients_running_turn() {
+    paused_goal(GoalOrder::OtherThenWithdrawnGoal);
+}
+
+#[test]
+fn a_paused_goal_predicts_once_for_its_own_completed_turn() {
+    paused_goal(GoalOrder::GoalOnly);
 }
 
 fn notice(wire: &mut Wire, turn: &str, kind: &str, detail: &str) {
@@ -299,6 +429,116 @@ fn missing_or_unknown_versions_active_goals_and_questions_skip_predictions() {
         peer.close();
         daemon.join().unwrap();
     }
+}
+
+fn failed_goal_read(refresh: bool) {
+    let home = Home::new();
+    let (failed, failure) = mpsc::channel();
+    let (release, ready) = mpsc::channel();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&[METHODS, &["session.goal"]].concat());
+        wire.created();
+        command_session(wire, &[REQUEST, "session.goal.get"]);
+        if refresh {
+            session_goal::read(wire, 8, Value::Null);
+            session_goal::marker(wire, 9, "append");
+        }
+        session_goal::reject_read(wire);
+        failed.send(()).unwrap();
+        session_goal::listed(wire);
+        account_turn(wire, 10);
+        ready.recv_timeout(PATIENCE).unwrap();
+        let status = if refresh { "active" } else { "clear" };
+        session_goal::read(wire, 13, session_goal::view(status));
+        account_turn(wire, 14);
+        if !refresh {
+            let next = request(wire, 14);
+            wire.reply(&next, json!({"accepted":true}));
+            notice(wire, "turn-session-14", "offer", "next turn");
+        }
+        session_goal::listed(wire);
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    initialize(&mut peer, Some(1));
+    let session = open(&mut peer, &home);
+    failure.recv_timeout(PATIENCE).unwrap();
+    session_goal::barrier(&mut peer, 3);
+    prompt(&mut peer, 4, &session);
+    completed(&mut peer, 4);
+    let start = peer.updates.len();
+    release.send(()).unwrap();
+    if refresh {
+        session_goal::wait_status(&mut peer, start, "active");
+    } else {
+        peer.wait_update_after(start, "confirmed absence of a goal", &|frame| {
+            session_goal::snapshot(frame).is_some_and(Value::is_null)
+        });
+    }
+    prompt(&mut peer, 5, &session);
+    completed(&mut peer, 5);
+    if !refresh {
+        assert_eq!(
+            suggestion(&mut peer, &session, Some("next turn")),
+            "turn-session-14"
+        );
+    }
+    session_goal::barrier(&mut peer, 6);
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_failed_goal_refresh_cannot_reuse_the_old_absence_of_a_goal() {
+    failed_goal_read(true);
+}
+
+#[test]
+fn a_failed_initial_goal_read_recovers_for_the_next_prompt_only() {
+    failed_goal_read(false);
+}
+
+#[test]
+fn prompt_completion_shares_a_pending_goal_read_and_never_retries_in_a_loop() {
+    let home = Home::new();
+    let (started, pending) = mpsc::channel();
+    let (release, ready) = mpsc::channel();
+    let (failed, failure) = mpsc::channel();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&[METHODS, &["session.goal"]].concat());
+        wire.created();
+        command_session(wire, &[REQUEST, "session.goal.get"]);
+        session_goal::read(wire, 8, Value::Null);
+        session_goal::marker(wire, 9, "append");
+        let get = wire.read("session.goal.get");
+        started.send(()).unwrap();
+        account_turn(wire, 10);
+        ready.recv_timeout(PATIENCE).unwrap();
+        wire.send(json!({"jsonrpc":"2.0","id":get["id"],
+            "error":{"code":-32000,"message":"Goal read failed"}}));
+        failed.send(()).unwrap();
+        session_goal::listed(wire);
+        account_turn(wire, 14);
+        session_goal::reject_read(wire);
+        failed.send(()).unwrap();
+        session_goal::listed(wire);
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    initialize(&mut peer, Some(1));
+    let session = open(&mut peer, &home);
+    pending.recv_timeout(PATIENCE).unwrap();
+    prompt(&mut peer, 3, &session);
+    completed(&mut peer, 3);
+    release.send(()).unwrap();
+    failure.recv_timeout(PATIENCE).unwrap();
+    session_goal::barrier(&mut peer, 4);
+    prompt(&mut peer, 5, &session);
+    completed(&mut peer, 5);
+    failure.recv_timeout(PATIENCE).unwrap();
+    session_goal::barrier(&mut peer, 6);
+    peer.close();
+    daemon.join().unwrap();
 }
 
 fn load_history(wire: &mut Wire, through: u64) {

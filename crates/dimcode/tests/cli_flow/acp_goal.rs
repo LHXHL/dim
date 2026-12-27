@@ -2,7 +2,7 @@ use super::*;
 use std::sync::mpsc::{self, Receiver};
 use tokio::sync::oneshot;
 
-fn snapshot(frame: &Value) -> Option<&Value> {
+pub(super) fn snapshot(frame: &Value) -> Option<&Value> {
     let update = &frame["params"]["update"];
     let goal = update["_meta"]["lody"].get("goal")?;
     assert_eq!(update["sessionUpdate"], "session_info_update");
@@ -44,7 +44,7 @@ fn initialize(peer: &mut Peer, declared: bool, enabled: bool) {
     }
 }
 
-fn prompt(peer: &mut Peer, id: i64, session: &str, action: &str) {
+pub(super) fn prompt(peer: &mut Peer, id: i64, session: &str, action: &str) {
     let mut control = json!({"version":1,"action":action});
     if action == "set" {
         control["objective"] = json!("Reach Venus");
@@ -71,7 +71,7 @@ fn expect_stop(peer: &mut Peer, id: i64, reason: &str) {
     assert_eq!(response["result"]["stopReason"], reason, "{response}");
 }
 
-fn wait_status(peer: &mut Peer, start: usize, status: &str) {
+pub(super) fn wait_status(peer: &mut Peer, start: usize, status: &str) {
     peer.wait_update_after(start, status, &|frame| {
         snapshot(frame).is_some_and(|goal| goal["status"] == status)
     });
@@ -440,7 +440,7 @@ fn notify(wire: &mut Wire, evt: Value) {
     );
 }
 
-fn marker(wire: &mut Wire, n: u64, mode: &str) {
+pub(super) fn marker(wire: &mut Wire, n: u64, mode: &str) {
     let block = if mode == "queue" {
         json!({"type":"raw","text":"<dim-goal kind=\"continuation\">"})
     } else {
@@ -672,7 +672,7 @@ fn cancellation_between_turns_stops_and_settles_even_if_the_read_fails() {
     daemon.join().unwrap();
 }
 
-fn reject_read(wire: &mut Wire) {
+pub(super) fn reject_read(wire: &mut Wire) {
     let get = wire.read("session.goal.get");
     wire.send(json!({"jsonrpc":"2.0","id":get["id"],"error":{"code":-32000,"message":"Goal read failed"}}));
 }
@@ -894,12 +894,12 @@ fn cancel_before_set_returns_pauses_then_withdraws_and_stops_if_already_released
     daemon.join().unwrap();
 }
 
-fn barrier(peer: &mut Peer, id: i64) {
+pub(super) fn barrier(peer: &mut Peer, id: i64) {
     peer.send(id, "session/list", json!({}));
     assert!(response_within(peer, id, PATIENCE)["error"].is_null());
 }
 
-fn listed(wire: &mut Wire) {
+pub(super) fn listed(wire: &mut Wire) {
     let list = wire.read("session.list");
     wire.reply(&list, json!([]));
 }

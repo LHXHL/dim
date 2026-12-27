@@ -3970,18 +3970,15 @@ impl Gateway {
             self.outbox
                 .suggestion(&self.cx, &notice.session_id, &turn, None)?;
         }
-        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
-        session
-            .goal
-            .event(&notice.event, run, session.projection.turn.as_deref());
         let mut finish = None;
         if let Some(prompt) = &mut session.prompt {
             prompt.model.event(&notice.event.content, None);
             match &notice.event.content {
                 EventContent::TurnEnd(data) if prompt.goal.is_some() => {
-                    if prompt.goal.as_ref().is_some_and(|run| run.driving) {
-                        prompt.goal_turn = Some(data.turn_id.clone());
-                    }
+                    let owned = prompt.goal.as_ref().is_some_and(|run| {
+                        run.driving && run.turn.as_deref() == Some(&data.turn_id)
+                    });
+                    prompt.goal_turn = owned.then(|| data.turn_id.clone());
                     let failure = prompt.model.failure(&data.turn_id, &data.outcome);
                     prompt.terminal = Some(prompt_outcome(false, &data.outcome, failure));
                 }
@@ -4032,6 +4029,10 @@ impl Gateway {
                 _ => {}
             }
         }
+        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
+        session
+            .goal
+            .event(&notice.event, run, session.projection.turn.as_deref());
         let updates = session.projection.event(&notice.event);
         let snapshots = session.subagents.event(
             &notice.session_id,
