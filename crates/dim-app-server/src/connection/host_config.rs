@@ -146,7 +146,10 @@ pub(super) async fn get(
     let view = read(index, session, None, None).await?;
     let config = session.config();
     let effective = instructions.then_some(view.1);
-    let selected = if skills { config.skills.clone() } else { None };
+    let selected = skills
+        .then_some(view.0.effective_skills(config))
+        .flatten()
+        .map(<[String]>::to_vec);
     Ok(reply(view.0, effective, selected))
 }
 
@@ -155,20 +158,25 @@ pub(super) async fn update(
     session: &Session,
     params: UpdateHostConfig,
     negotiated: bool,
+    skills_negotiated: bool,
 ) -> Result<HostConfigResult, RpcError> {
     if params.tools.is_none()
         && params.append_system_prompt.is_none()
         && params.project_instructions.is_none()
         && params.user_instructions.is_none()
+        && params.skills.is_none()
     {
         return Err(RpcError::invalid(
-            "specify tools, appendSystemPrompt, projectInstructions or userInstructions",
+            "specify tools, appendSystemPrompt, projectInstructions, userInstructions or skills",
         ));
     }
     if params.previous_append_system_prompt.is_some() && params.append_system_prompt.is_none() {
         return Err(RpcError::invalid(
             "previousAppendSystemPrompt requires appendSystemPrompt",
         ));
+    }
+    if let Some(skills) = &params.skills {
+        crate::agents::validate_skill_names(skills).map_err(RpcError::invalid)?;
     }
     let current = read(
         index,
@@ -186,6 +194,7 @@ pub(super) async fn update(
             append_system_prompt: params.append_system_prompt,
             project_instructions: params.project_instructions,
             user_instructions: params.user_instructions,
+            skills: params.skills,
         },
     )
     .await
@@ -194,7 +203,11 @@ pub(super) async fn update(
         UpdateError::Runtime(error) => runtime_error(error),
     })?;
     let instructions = negotiated.then_some(instructions);
-    Ok(reply(snapshot, instructions, None))
+    let skills = skills_negotiated
+        .then_some(snapshot.effective_skills(session.config()))
+        .flatten()
+        .map(<[String]>::to_vec);
+    Ok(reply(snapshot, instructions, skills))
 }
 
 fn base_prompt_text(text: host_config::BasePromptText) -> BasePromptTextVersion {

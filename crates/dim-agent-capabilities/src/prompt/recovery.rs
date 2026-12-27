@@ -520,7 +520,7 @@ async fn scope_edges(
 
 const CONSUMPTION_IDS: usize = 128;
 
-async fn consumed(
+pub(crate) async fn consumed(
     timeline: &Timeline,
     inputs: &[String],
     through: u64,

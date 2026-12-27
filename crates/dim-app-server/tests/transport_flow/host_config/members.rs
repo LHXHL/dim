@@ -1443,3 +1443,113 @@ async fn a_mid_life_disable_does_not_swallow_the_next_tool() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+fn write_member_skills(home: &Path) {
+    for (name, description) in [
+        ("docs-style", "Writes product documentation"),
+        ("release-ops", "Ships releases"),
+    ] {
+        let dir = home.join("work/.agents/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\nFollow {name}.\n"),
+        )
+        .unwrap();
+    }
+}
+
+async fn member_skill_names(client: &mut Client, session: &str) -> Vec<String> {
+    let reply = client
+        .rpc(
+            "session.skills",
+            json!({"sessionId":session,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&reply);
+    let mut names: Vec<String> = reply["result"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parent_skill_updates_leave_members_alone_and_members_can_be_updated() {
+    let home = private_temp_dir("dm-skills-");
+    let root = home.path().canonicalize().unwrap();
+    write_member_skills(&root);
+    let (server, _, model) = product(&root, None).await;
+    let mut client = Client::new_version_offering(
+        &server,
+        false,
+        4,
+        &[
+            "session.host_config.skills",
+            "session.host_config.update.skills",
+        ],
+    )
+    .await;
+    let work = root.join("work");
+    let lead = create_leader(&mut client, &work, None, None).await;
+    let (_, member) = delegate(&mut client, &server, &model, &lead, "both skills").await;
+    assert_eq!(
+        member_skill_names(&mut client, &member).await,
+        ["docs-style", "release-ops"]
+    );
+
+    let narrowed = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":lead,"expectedVersion":0,"skills":["docs-style"]}),
+        )
+        .await;
+    assert_ok(&narrowed);
+    assert_eq!(
+        member_skill_names(&mut client, &member).await,
+        ["docs-style", "release-ops"],
+        "a parent update reached the member"
+    );
+    turn_messages(
+        &mut client,
+        &model,
+        &member,
+        "main",
+        "member after parent update",
+    )
+    .await;
+    let body = body_for(&model, &member);
+    assert!(
+        body.contains("docs-style") && body.contains("release-ops"),
+        "{body}"
+    );
+
+    let member_update = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":member,"expectedVersion":0,"skills":["release-ops"]}),
+        )
+        .await;
+    assert_ok(&member_update);
+    assert_eq!(member_update["result"]["skills"], json!(["release-ops"]));
+    turn_messages(
+        &mut client,
+        &model,
+        &member,
+        "main",
+        "member after its own update",
+    )
+    .await;
+    let body = body_for(&model, &member);
+    let list_tail = body.rsplit("dim/skills/list").next().unwrap();
+    assert!(
+        list_tail.contains("release-ops") && !list_tail.contains("docs-style"),
+        "{body}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
