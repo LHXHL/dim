@@ -1165,7 +1165,7 @@ async fn cancel_stops_while_lookup_or_submit_is_in_flight() {
             assert_eq!(stop["method"], "session.stop");
             c.ok(&stop, json!({}));
         } else {
-            c.reject(&blocked, "service_reloading");
+            c.reject(&blocked, "operation_interrupted");
             assert!(h.answer(3).await["error"].is_object());
         }
         h.unkeyed(4, "new").await;
@@ -1666,10 +1666,10 @@ async fn cached_retries_bypass_a_slow_lookup_even_when_cancelled_or_closed() {
             }
         }
         assert_eq!(h.answer(5).await["result"]["messageId"], "original");
-        c.reject(&blocked, "service_reloading");
+        c.reject(&blocked, "operation_interrupted");
         assert_eq!(
             h.answer(4).await["error"]["data"]["nativeAppError"],
-            "service_reloading"
+            "operation_interrupted"
         );
         if cancel == "close" {
             assert_eq!(h.answer(6).await["error"]["code"], -32001);
@@ -1720,7 +1720,7 @@ async fn failed_reads_after_an_uncertain_submit_preserve_the_submission_identity
             c.reject(&first, "submission_unknown");
         }
         let read = c.call("session.input_lookup").await;
-        c.reject(&read, "service_reloading");
+        c.reject(&read, "operation_interrupted");
         let answer = h.answer(3).await;
         let data = &answer["error"]["data"];
         assert_eq!(data["code"], "submission_unknown");
@@ -1879,5 +1879,190 @@ async fn a_failed_read_between_withdrawals_keeps_reconciliation_live_after_close
     c.ok(&check, accepted("main", held, "released"));
     assert_eq!(h.answer(3).await["result"]["messageId"], "held");
     h.barrier(&mut c, 5).await;
+    h.finish().await;
+}
+
+async fn expect_receipt_retry(h: &mut Harness, c: &mut Controls, initial: &Value) {
+    let retry = tokio::select! {
+        retry = c.call("session.input_lookup") => retry,
+        reply = h.answer(3) => panic!("prompt settled before receipt retry: {reply}"),
+    };
+    assert_eq!(
+        retry["params"]["submissionId"],
+        initial["params"]["submissionId"]
+    );
+    c.ok(
+        &retry,
+        accepted("main", input(initial, "original", 9), "released"),
+    );
+    assert_eq!(h.answer(3).await["result"]["messageId"], "original");
+}
+
+#[tokio::test]
+async fn reload_during_first_key_lookup_rechecks_before_replying() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "known").await;
+    let first = c.call("session.input_lookup").await;
+    c.reject(&first, "service_reloading");
+    expect_receipt_retry(&mut h, &mut c, &first).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reload_during_submit_rechecks_before_replying() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "known").await;
+    c.unseen().await;
+    let first = c.call("session.submit").await;
+    c.reject(&first, "submission_unknown");
+    expect_receipt_retry(&mut h, &mut c, &first).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reload_during_submit_and_lookup_rechecks_before_replying() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "known").await;
+    c.unseen().await;
+    let first = c.call("session.submit").await;
+    c.reject(&first, "submission_unknown");
+    let read = c.call("session.input_lookup").await;
+    c.reject(&read, "service_reloading");
+    expect_receipt_retry(&mut h, &mut c, &first).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reload_during_request_cancellation_never_submits_a_missing_key() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "cancel").await;
+    let first = c.call("session.input_lookup").await;
+    c.reject(&first, "service_reloading");
+    h.cancel_request(3).await;
+    h.barrier(&mut c, 4).await;
+    let retry = c.call("session.input_lookup").await;
+    assert_eq!(retry["params"], first["params"]);
+    c.ok(&retry, json!({"status":"unknown"}));
+    assert_eq!(h.answer(3).await["error"]["code"], -32800);
+    h.barrier(&mut c, 5).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reload_during_session_cancel_withdraws_the_recovered_input() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "queued").await;
+    let first = c.call("session.submit").await;
+    c.reject(&first, "submission_unknown");
+    let read = c.call("session.input_lookup").await;
+    c.reject(&read, "service_reloading");
+    h.cancel().await;
+    h.barrier(&mut c, 4).await;
+    let retry = c.call("session.input_lookup").await;
+    assert_eq!(retry["params"], read["params"]);
+    c.ok(&retry, accepted("main", input(&first, "held", 9), "queued"));
+    let withdraw = c.call("session.input.withdraw").await;
+    assert_eq!(withdraw["params"]["inputId"], "held");
+    c.ok(&withdraw, json!({"status":"deleted","sequence":10}));
+    assert_eq!(h.answer(3).await["error"]["code"], -32800);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reload_during_close_keeps_a_released_receipt() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "done").await;
+    let first = c.call("session.input_lookup").await;
+    c.reject(&first, "service_reloading");
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 5).await;
+    expect_receipt_retry(&mut h, &mut c, &first).await;
+    c.answer("session.close", json!({})).await;
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
+        .unwrap();
+    assert_eq!(h.answer(4).await["result"], json!({}));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reload_during_disconnect_retires_the_old_lookup() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "reload-disconnect").await;
+    let first = c.call("session.input_lookup").await;
+    let sid = first["params"]["submissionId"].as_str().unwrap();
+    let (paused, release) = dim_acp::lookup_gate::install(sid.to_owned());
+    c.reject(&first, "service_reloading");
+    tokio::select! {
+        ready = timeout_at(c.deadline, paused) => ready.unwrap().unwrap(),
+        reply = h.answer(3) => panic!("prompt settled before disconnect: {reply}"),
+    }
+    c.frames.send(json!("fixture")).unwrap();
+    c.attach("main").await;
+    let current = c.call("session.input_lookup").await;
+    assert_eq!(current["params"], first["params"]);
+    release.send(()).unwrap();
+    h.barrier(&mut c, 5).await;
+    c.ok(
+        &current,
+        accepted("main", input(&first, "original", 9), "released"),
+    );
+    assert_eq!(h.answer(3).await["result"]["messageId"], "original");
+    h.barrier(&mut c, 6).await;
+    h.finish().await;
+}
+
+async fn persistent_reload(sent: bool) {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "known").await;
+    if sent {
+        c.unseen().await;
+        let submit = c.call("session.submit").await;
+        c.reject(&submit, "submission_unknown");
+    }
+    let first = c.call("session.input_lookup").await;
+    let start = Instant::now();
+    c.reject(&first, "service_reloading");
+    let answer = loop {
+        tokio::select! {
+            retry = c.call("session.input_lookup") => {
+                assert_eq!(retry["params"], first["params"]);
+                c.reject(&retry, "service_reloading");
+            }
+            reply = h.answer(3) => break reply,
+        }
+    };
+    assert!(start.elapsed() >= Duration::from_millis(4750), "{answer}");
+    let data = &answer["error"]["data"];
+    if sent {
+        assert_eq!(data["code"], "submission_unknown");
+        assert_eq!(data["submissionId"], first["params"]["submissionId"]);
+    } else {
+        assert_eq!(data["nativeAppError"], "service_reloading");
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn persistent_reload_before_submission_returns_the_read_error() {
+    persistent_reload(false).await;
+}
+
+#[tokio::test]
+async fn persistent_reload_after_submission_preserves_its_identity() {
+    persistent_reload(true).await;
+}
+
+#[tokio::test]
+async fn reload_during_submit_refusal_returns_the_original_error() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "refused").await;
+    let submit = c.call("session.submit").await;
+    c.reject(&submit, "service_reloading");
+    tokio::select! {
+        reply = h.answer(3) => assert_eq!(reply["error"]["data"]["nativeAppError"], "service_reloading"),
+        call = c.native.recv() => panic!("unexpected call after a definitive refusal: {call:?}"),
+    }
     h.finish().await;
 }

@@ -46,6 +46,29 @@ pub(super) async fn lookup(rpc: &Rpc, id: &str, sid: &str) -> Result<Delivery, E
     })
 }
 
+pub(super) async fn lookup_after_reload(rpc: &Rpc, id: &str, sid: &str) -> Result<Delivery, Error> {
+    let generation = rpc.generation();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match lookup(rpc, id, sid).await {
+            Err(e)
+                if e.data
+                    .as_ref()
+                    .is_some_and(|d| d["nativeAppError"] == "service_reloading")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(RETRY).await;
+                #[cfg(feature = "testing")]
+                crate::lookup_gate::pause(sid).await;
+                if rpc.generation() != generation {
+                    return Err(rpc::unavailable());
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) async fn withdraw(
     rpc: &Rpc,
     id: &str,
@@ -151,6 +174,6 @@ pub(super) async fn submit(
             }
             Ok(Delivery::Rejected(e))
         }
-        Err(_) => lookup(rpc, id, sid).await,
+        Err(_) => lookup_after_reload(rpc, id, sid).await,
     }
 }

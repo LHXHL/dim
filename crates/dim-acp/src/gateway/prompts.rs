@@ -623,7 +623,7 @@ impl Gateway {
             self.spawn(async move {
                 let result = async {
                     if check {
-                        let found = lookup(&rpc, &id, &sid).await?;
+                        let found = receipts::lookup_after_reload(&rpc, &id, &sid).await?;
                         if !matches!(found, Delivery::Missing) || abort.is_cancelled() {
                             return Ok(found);
                         }
