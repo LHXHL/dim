@@ -1747,7 +1747,7 @@ impl Peer {
             assert!(
                 matches!(
                     frame["method"].as_str(),
-                    Some("session/update" | "_lody/subagents/event")
+                    Some("session/update" | "_lody/subagents/event" | "_lody/rate_limits/update")
                 ),
                 "{frame}"
             );
@@ -1805,7 +1805,16 @@ impl Peer {
     }
 
     fn wait_update(&mut self, what: &str, predicate: &impl Fn(&Value) -> bool) -> Value {
-        if let Some(frame) = self.updates.iter().find(|frame| predicate(frame)) {
+        self.wait_update_after(0, what, predicate)
+    }
+
+    fn wait_update_after(
+        &mut self,
+        start: usize,
+        what: &str,
+        predicate: &impl Fn(&Value) -> bool,
+    ) -> Value {
+        if let Some(frame) = self.updates[start..].iter().find(|frame| predicate(frame)) {
             return frame.clone();
         }
         let deadline = Instant::now() + PATIENCE;
@@ -1814,7 +1823,7 @@ impl Peer {
                 panic!("timed out waiting for {what}; received: {:?}", self.updates);
             };
             match frame["method"].as_str() {
-                Some("session/update" | "_lody/subagents/event") => {
+                Some("session/update" | "_lody/subagents/event" | "_lody/rate_limits/update") => {
                     let matched = predicate(&frame);
                     self.updates.push(frame.clone());
                     if matched {
@@ -1847,7 +1856,7 @@ impl Peer {
         assert_eq!(response["result"]["protocolVersion"], 1, "{response}");
     }
 
-    fn close(self) {
+    fn shutdown(self) -> Vec<Value> {
         let _ = self.input.shutdown(Shutdown::Write);
         drop(self.input);
         let output = wait(self.child);
@@ -1856,6 +1865,11 @@ impl Peer {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        self.updates
+    }
+
+    fn close(self) {
+        let _ = self.shutdown();
     }
 }
 
@@ -9919,4 +9933,1931 @@ fn acp_stdio_marks_rate_limits_and_leaves_other_model_failures_unchanged() {
         assert_eq!(model.join().unwrap(), attempts, "{case}");
         peer.close();
     }
+}
+
+fn account_provider(id: &str) -> Value {
+    json!({"providerId":id,"displayName":id,"loginMethods":[]})
+}
+
+fn account_signed_in(signed_in: bool) -> Value {
+    if signed_in {
+        json!({"account":{}})
+    } else {
+        json!({"account":null})
+    }
+}
+
+fn account_turn(wire: &mut Wire, sequence: u64) {
+    account_turn_on(wire, "session", sequence);
+}
+
+fn account_turn_on(wire: &mut Wire, session: &str, sequence: u64) {
+    let submit = wire.read("session.submit");
+    assert_eq!(submit["params"]["sessionId"], session);
+    let input = event(
+        sequence,
+        &format!("input-{sequence}"),
+        "input",
+        "message",
+        json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}),
+    );
+    wire.reply(&submit, json!({"event":input}));
+    let turn = format!("turn-{session}-{sequence}");
+    for fact in [
+        input,
+        event(
+            sequence + 1,
+            &format!("start-{sequence}"),
+            "turn",
+            "start",
+            json!({"turn_id":turn}),
+        ),
+        event(
+            sequence + 2,
+            &format!("consumed-{sequence}"),
+            "input",
+            "consumed",
+            json!({"input_id":format!("input-{sequence}")}),
+        ),
+        event(
+            sequence + 3,
+            &format!("end-{sequence}"),
+            "turn",
+            "end",
+            json!({"turn_id":turn,"status":"completed","reason":"end_turn"}),
+        ),
+    ] {
+        wire.notice(
+            "session.event",
+            json!({"sessionId":session,"branchId":"main","event":fact}),
+        );
+    }
+}
+
+fn created_session(wire: &mut Wire, id: &str, provider: &str, model: &str) {
+    let create = wire.read("session.create");
+    wire.reply(
+        &create,
+        json!({"sessionId":id,"sequence":8,"model":{"providerId":provider,"modelId":model}}),
+    );
+}
+
+fn attached_session(wire: &mut Wire, id: &str, provider: &str, model: &str) {
+    let attach = wire.read("session.attach");
+    assert_eq!(attach["params"]["sessionId"], id);
+    wire.reply(
+        &attach,
+        json!({"sequence":8,"model":{"providerId":provider,"modelId":model}}),
+    );
+    let history = wire.read("session.history");
+    assert_eq!(history["params"]["sessionId"], id);
+    wire.reply(
+        &history,
+        json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+    );
+}
+
+fn session_methods(wire: &mut Wire, names: &[&str]) {
+    let methods = wire.read("session.methods");
+    wire.reply(
+        &methods,
+        json!({"methods":names.iter().map(|name| json!({"name":name,"mutating":true})).collect::<Vec<_>>()}),
+    );
+}
+
+fn model_catalog(wire: &mut Wire, models: Value) {
+    let catalog = wire.read("provider.models.query");
+    wire.reply(&catalog, json!({"models":models,"next":null}));
+}
+
+fn rate_limits_read(wire: &mut Wire, provider: &str, windows: Value) {
+    let providers = wire.read("account.providers");
+    rate_limits_reply(wire, &providers, provider, windows);
+}
+
+fn rate_limits_reply(wire: &mut Wire, providers: &Value, provider: &str, windows: Value) {
+    wire.reply(providers, json!([account_provider(provider)]));
+    let status = wire.read("account.status");
+    assert_eq!(status["params"]["providerId"], provider);
+    wire.reply(&status, account_signed_in(true));
+    let usage = wire.read("account.usage");
+    assert_eq!(usage["params"]["providerId"], provider);
+    wire.reply(&usage, json!({"windows":windows}));
+}
+
+fn serve_until_eof(
+    wire: &mut Wire,
+    providers: Value,
+    windows: Vec<Value>,
+    through: u64,
+    notice: Option<Value>,
+) -> usize {
+    let mut reads = 0;
+    loop {
+        let Some(line) = wire.trailing_request() else {
+            return reads;
+        };
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        match frame["method"].as_str() {
+            Some("account.providers") => {
+                reads += 1;
+                wire.reply(&frame, providers.clone());
+            }
+            Some("account.status") => {
+                wire.reply(&frame, account_signed_in(true));
+            }
+            Some("account.usage") => {
+                let windows = windows
+                    .get(reads.saturating_sub(1))
+                    .or_else(|| windows.last())
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                wire.reply(&frame, json!({"windows":windows}));
+            }
+            Some("provider.models.query") => {
+                wire.reply(&frame, json!({"models":model_rows(),"next":null}));
+            }
+            Some("session.methods") => {
+                wire.reply(
+                    &frame,
+                    json!({"methods":[{"name":"session.model.update","mutating":true}]}),
+                );
+            }
+            Some("session.exec.pending") => {
+                wire.reply(
+                    &frame,
+                    json!({"branchId":"main","through":through,"tasks":[],"next":null}),
+                );
+            }
+            Some("session.input.pending") => {
+                wire.reply(
+                    &frame,
+                    json!({"branchId":"main","through":through,"inputs":[],"next":null}),
+                );
+            }
+            Some("session.question.pending") => {
+                wire.reply(
+                    &frame,
+                    json!({"branchId":"main","through":through,"batches":[],"next":null}),
+                );
+            }
+            Some("session.turn.get") => {
+                wire.reply(
+                    &frame,
+                    json!({"branchId":"main","through":through,"turn":null,"output":null}),
+                );
+            }
+            Some("session.history") => {
+                if let Some(event) = notice.clone() {
+                    wire.notice(
+                        "session.event",
+                        json!({"sessionId":"session","branchId":"main","event":event}),
+                    );
+                }
+                wire.reply(
+                    &frame,
+                    json!({"events":[],"through":through,"nextAfter":through,"done":true}),
+                );
+            }
+            Some("session.detach") => {
+                wire.reply(&frame, json!({}));
+            }
+            other => panic!("unexpected native method {other:?}: {frame}"),
+        }
+    }
+}
+
+fn rate_limits_providers(wire: &mut Wire, providers: Value) {
+    let request = wire.read("account.providers");
+    wire.reply(&request, providers);
+}
+
+fn rate_limits_initialize(declared: bool) -> Value {
+    if declared {
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{}}}})
+    } else {
+        json!({"protocolVersion":1,"clientCapabilities":{}})
+    }
+}
+
+fn rate_limits_notification(frame: &Value) -> bool {
+    frame["method"] == "_lody/rate_limits/update"
+}
+
+fn update_after(
+    peer: &mut Peer,
+    start: usize,
+    label: &str,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    peer.wait_update_after(start, label, &predicate)
+}
+
+#[test]
+fn acp_stdio_rate_limits_report_windows_without_a_session() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        wire.hello(&methods);
+        let discovery = json!([
+            account_provider("alpha"),
+            account_provider("beta"),
+            account_provider("signed-out"),
+            account_provider("gamma"),
+        ]);
+        rate_limits_providers(wire, discovery.clone());
+        for (provider, signed_in) in [
+            ("alpha", true),
+            ("beta", true),
+            ("signed-out", false),
+            ("gamma", true),
+        ] {
+            let status = wire.read("account.status");
+            assert_eq!(status["params"]["providerId"], provider);
+            wire.reply(&status, account_signed_in(signed_in));
+        }
+        rate_limits_providers(wire, discovery);
+        let status = wire.read("account.status");
+        assert_eq!(status["params"]["providerId"], "alpha");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        wire.reply(
+            &usage,
+            json!({"windows":[
+                {"durationHours":5,"tokenUsed":250,"tokenCap":1000,"expiresAt":"2026-11-16T02:00:00Z"},
+                {"durationHours":5,"tokenUsed":10,"tokenCap":100},
+                {"durationHours":2,"tokenUsed":1500,"tokenCap":1000,"expiresAt":"not-a-time"},
+                {"durationHours":168,"tokenUsed":50,"tokenCap":100,"expiresAt":"1969-12-31T23:59:59Z"},
+                {"durationHours":2,"tokenUsed":0,"tokenCap":0},
+            ]}),
+        );
+        let status = wire.read("account.status");
+        assert_eq!(status["params"]["providerId"], "beta");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        wire.reply(
+            &usage,
+            json!({"windows":[{"durationHours":2,"tokenUsed":0,"tokenCap":500}]}),
+        );
+        let status = wire.read("account.status");
+        assert_eq!(status["params"]["providerId"], "signed-out");
+        wire.reply(&status, account_signed_in(false));
+        let status = wire.read("account.status");
+        assert_eq!(status["params"]["providerId"], "gamma");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        wire.reply(
+            &usage,
+            json!({"windows":[{"durationHours":3,"tokenUsed":5,"tokenCap":0}]}),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(false));
+    let initialized = peer.response(1);
+    assert_eq!(
+        initialized["result"]["agentCapabilities"]["_meta"]["lody"]["rateLimits"],
+        json!({"version":1,"query":true}),
+        "{initialized}"
+    );
+    peer.send(2, "_lody/rate_limits/get", json!({}));
+    let reply = peer.response(2);
+    assert_eq!(
+        reply["result"],
+        json!({"rateLimits":[
+            {"limitId":"alpha","scope":{"providerId":"alpha"},"windows":[
+                {"usedPercent":25.0,"windowDurationSeconds":18000,"resetsAtEpochSeconds":1794794400u64},
+                {"usedPercent":10.0,"windowDurationSeconds":18000,"resetsAtEpochSeconds":null},
+                {"usedPercent":100.0,"windowDurationSeconds":7200,"resetsAtEpochSeconds":null},
+                {"usedPercent":50.0,"windowDurationSeconds":604800,"resetsAtEpochSeconds":null},
+            ]},
+            {"limitId":"beta","scope":{"providerId":"beta"},"windows":[
+                {"usedPercent":0.0,"windowDurationSeconds":7200,"resetsAtEpochSeconds":null},
+            ]},
+        ]}),
+        "{reply}"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_report_failed_reads_as_errors_and_keep_the_connection() {
+    for failed in ["status", "usage"] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            let mut methods = METHODS.to_vec();
+            methods.extend(["account.providers", "account.status", "account.usage"]);
+            wire.hello(&methods);
+            let providers = json!([account_provider("alpha"), account_provider("beta")]);
+            rate_limits_providers(wire, providers.clone());
+            for provider in ["alpha", "beta"] {
+                let status = wire.read("account.status");
+                assert_eq!(status["params"]["providerId"], provider);
+                wire.reply(&status, account_signed_in(true));
+            }
+            rate_limits_providers(wire, providers.clone());
+            let status = wire.read("account.status");
+            assert_eq!(status["params"]["providerId"], "alpha");
+            wire.reply(&status, account_signed_in(true));
+            let usage = wire.read("account.usage");
+            assert_eq!(usage["params"]["providerId"], "alpha");
+            wire.reply(
+                &usage,
+                json!({"windows":[{"durationHours":4,"tokenUsed":1,"tokenCap":4}]}),
+            );
+            let status = wire.read("account.status");
+            assert_eq!(status["params"]["providerId"], "beta");
+            if failed == "status" {
+                wire.send(json!({"jsonrpc":"2.0","id":status["id"],"error":{"code":-32000,"message":"fixture failure","data":{"appError":"fixture_failure"}}}));
+            } else {
+                wire.reply(&status, account_signed_in(true));
+                let usage = wire.read("account.usage");
+                assert_eq!(usage["params"]["providerId"], "beta");
+                wire.send(json!({"jsonrpc":"2.0","id":usage["id"],"error":{"code":-32000,"message":"fixture failure","data":{"appError":"fixture_failure"}}}));
+            }
+            rate_limits_providers(wire, providers.clone());
+            for (provider, used) in [("alpha", 1), ("beta", 2)] {
+                let status = wire.read("account.status");
+                assert_eq!(status["params"]["providerId"], provider);
+                wire.reply(&status, account_signed_in(true));
+                let usage = wire.read("account.usage");
+                assert_eq!(usage["params"]["providerId"], provider);
+                wire.reply(
+                    &usage,
+                    json!({"windows":[{"durationHours":4,"tokenUsed":used,"tokenCap":8}]}),
+                );
+            }
+            detached_eof(wire);
+        });
+        let mut peer = Peer::start(&home);
+        peer.initialize();
+        peer.send(2, "_lody/rate_limits/get", json!({}));
+        let reply = peer.response(2);
+        assert_eq!(
+            reply["error"]["data"]["nativeAppError"], "fixture_failure",
+            "{reply}"
+        );
+        peer.send(3, "_lody/rate_limits/get", json!({}));
+        let reply = peer.response(3);
+        assert_eq!(
+            reply["result"],
+            json!({"rateLimits":[
+                {"limitId":"alpha","scope":{"providerId":"alpha"},"windows":[
+                    {"usedPercent":12.5,"windowDurationSeconds":14400,"resetsAtEpochSeconds":null},
+                ]},
+                {"limitId":"beta","scope":{"providerId":"beta"},"windows":[
+                    {"usedPercent":25.0,"windowDurationSeconds":14400,"resetsAtEpochSeconds":null},
+                ]},
+            ]}),
+            "{reply}"
+        );
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_rate_limits_take_a_session_filter_and_reject_unusable_filters() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("alpha"), account_provider("beta")]);
+        rate_limits_providers(wire, providers.clone());
+        for provider in ["alpha", "beta"] {
+            let status = wire.read("account.status");
+            assert_eq!(status["params"]["providerId"], provider);
+            wire.reply(&status, account_signed_in(true));
+        }
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"model":{"providerId":"beta","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        rate_limits_providers(wire, providers.clone());
+        let read = wire.read("account.providers");
+        wire.reply(&read, providers);
+        let status = wire.read("account.status");
+        assert_eq!(status["params"]["providerId"], "beta");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        assert_eq!(usage["params"]["providerId"], "beta");
+        wire.reply(
+            &usage,
+            json!({"windows":[{"durationHours":6,"tokenUsed":2,"tokenCap":8}]}),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(3, "_lody/rate_limits/get", json!({"sessionId":"missing"}));
+    assert_eq!(
+        peer.response(3)["error"],
+        serde_json::to_value(acp::Error::resource_not_found(Some("missing".into()))).unwrap()
+    );
+    peer.send(4, "_lody/rate_limits/get", json!({"accountId":"account"}));
+    let reply = peer.response(4);
+    assert_eq!(
+        reply["error"]["data"],
+        json!({"code":"unsupported_control","field":"accountId"}),
+        "{reply}"
+    );
+    peer.send(5, "_lody/rate_limits/get", json!({"modelId":"model"}));
+    let reply = peer.response(5);
+    assert_eq!(
+        reply["error"]["data"],
+        json!({"code":"unsupported_control","field":"modelId"}),
+        "{reply}"
+    );
+    peer.send(6, "_lody/rate_limits/get", json!({"sessionId":5}));
+    assert_eq!(peer.response(6)["error"]["code"], -32602);
+    peer.send(7, "_lody/rate_limits/get", json!({"sessionId":"session"}));
+    let reply = peer.response(7);
+    assert_eq!(
+        reply["result"],
+        json!({"rateLimits":[{"limitId":"beta","scope":{"providerId":"beta"},"windows":[
+            {"usedPercent":25.0,"windowDurationSeconds":21600,"resetsAtEpochSeconds":null},
+        ]}]}),
+        "{reply}"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_need_all_three_account_methods() {
+    for missing in ["account.providers", "account.status", "account.usage"] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            let mut methods = METHODS.to_vec();
+            for method in ["account.providers", "account.status", "account.usage"] {
+                if method != missing {
+                    methods.push(method);
+                }
+            }
+            wire.hello(&methods);
+            if missing != "account.providers" {
+                rate_limits_providers(wire, json!([]));
+            }
+            detached_eof(wire);
+        });
+        let mut peer = Peer::start(&home);
+        peer.send(1, "initialize", rate_limits_initialize(false));
+        let initialized = peer.response(1);
+        assert!(
+            initialized["result"]["agentCapabilities"]["_meta"]["lody"]
+                .get("rateLimits")
+                .is_none(),
+            "missing {missing}: {initialized}"
+        );
+        peer.send(2, "_lody/rate_limits/get", json!({}));
+        let reply = peer.response(2);
+        assert_eq!(reply["error"]["code"], -32601, "missing {missing}: {reply}");
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_rate_limits_update_after_a_turn_without_delaying_its_reply() {
+    let home = Home::new();
+    let (held, waiting) = std::sync::mpsc::sync_channel(0);
+    let (release, released) = std::sync::mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        rate_limits_providers(wire, providers.clone());
+        account_turn(wire, 9);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        held.send(()).unwrap();
+        released.recv_timeout(PATIENCE).unwrap();
+        wire.reply(
+            &usage,
+            json!({"windows":[{"durationHours":5,"tokenUsed":1250,"tokenCap":10000,"expiresAt":"2027-01-01T00:00:00Z"}]}),
+        );
+        rate_limits_read(
+            wire,
+            "dim",
+            json!([{"durationHours":5,"tokenUsed":1250,"tokenCap":10000,"expiresAt":"2027-01-01T00:00:00Z"}]),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    let initialized = peer.response(1);
+    assert_eq!(
+        initialized["result"]["agentCapabilities"]["_meta"]["lody"]["rateLimits"],
+        json!({"version":1,"query":true}),
+        "{initialized}"
+    );
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"One"}]}),
+    );
+    waiting.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(peer.response(3)["result"]["stopReason"], "end_turn");
+    assert!(
+        !peer.updates.iter().any(rate_limits_notification),
+        "the turn reply goes before the update: {:?}",
+        peer.updates
+    );
+    release.send(()).unwrap();
+    let update = peer.wait_update("a rate limit update", &rate_limits_notification);
+    let expected = json!({"rateLimits":[{"limitId":"dim","scope":{"providerId":"dim"},"windows":[
+        {"usedPercent":12.5,"windowDurationSeconds":18000,"resetsAtEpochSeconds":1798761600u64},
+    ]}]});
+    assert_eq!(update["params"], expected, "{update}");
+    peer.send(4, "_lody/rate_limits/get", json!({}));
+    let reply = peer.response(4);
+    assert_eq!(reply["result"], expected, "{reply}");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_stay_quiet_without_the_lody_declaration() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        rate_limits_providers(wire, providers);
+        account_turn(wire, 9);
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(false));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"One"}]}),
+    );
+    assert_eq!(peer.response(3)["result"]["stopReason"], "end_turn");
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    assert!(
+        !peer.updates.iter().any(rate_limits_notification),
+        "{:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_coalesce_turn_ends_while_a_read_is_running() {
+    let home = Home::new();
+    let (held, waiting) = std::sync::mpsc::sync_channel(0);
+    let (release, released) = std::sync::mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        rate_limits_providers(wire, providers.clone());
+        account_turn(wire, 9);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        held.send(()).unwrap();
+        account_turn(wire, 13);
+        account_turn(wire, 17);
+        released.recv_timeout(PATIENCE).unwrap();
+        wire.reply(
+            &usage,
+            json!({"windows":[{"durationHours":5,"tokenUsed":1,"tokenCap":10}]}),
+        );
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        wire.reply(
+            &usage,
+            json!({"windows":[{"durationHours":5,"tokenUsed":2,"tokenCap":10}]}),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    for (id, text) in [(3, "One"), (4, "Two"), (5, "Three")] {
+        peer.send(
+            id,
+            "session/prompt",
+            json!({"sessionId":"session","prompt":[{"type":"text","text":text}]}),
+        );
+        if id == 3 {
+            waiting.recv_timeout(PATIENCE).unwrap();
+        }
+        assert_eq!(peer.response(id)["result"]["stopReason"], "end_turn");
+        assert!(!peer.updates.iter().any(rate_limits_notification), "{id}");
+    }
+    release.send(()).unwrap();
+    let update = peer.wait_update("the first rate limit update", &|frame| {
+        rate_limits_notification(frame)
+            && frame["params"]["rateLimits"][0]["windows"][0]["usedPercent"].as_f64() == Some(10.0)
+    });
+    assert_eq!(
+        update["params"]["rateLimits"][0]["windows"][0]["usedPercent"],
+        10.0
+    );
+    peer.wait_update("the second rate limit update", &|frame| {
+        rate_limits_notification(frame)
+            && frame["params"]["rateLimits"][0]["windows"][0]["usedPercent"].as_f64() == Some(20.0)
+    });
+    assert_eq!(
+        peer.updates
+            .iter()
+            .filter(|frame| rate_limits_notification(frame))
+            .count(),
+        2,
+        "{:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_skip_api_key_providers() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"model":{"providerId":"api-key","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        rate_limits_providers(wire, providers);
+        account_turn(wire, 9);
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"One"}]}),
+    );
+    assert_eq!(peer.response(3)["result"]["stopReason"], "end_turn");
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    assert!(
+        !peer.updates.iter().any(rate_limits_notification),
+        "{:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_survive_an_empty_read_and_push_on_the_next_turn() {
+    for empty in [false, true] {
+        let home = Home::new();
+        let (held, waiting) = std::sync::mpsc::sync_channel(0);
+        let (release, released) = std::sync::mpsc::sync_channel(0);
+        let daemon = home.daemon(move |wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        rate_limits_providers(wire, providers.clone());
+        account_turn(wire, 9);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        held.send(()).unwrap();
+        account_turn(wire, 13);
+        released.recv_timeout(PATIENCE).unwrap();
+        if empty {
+            wire.reply(
+                &usage,
+                json!({"windows":[{"durationHours":1,"tokenUsed":0,"tokenCap":0}]}),
+            );
+        } else {
+            wire.send(json!({"jsonrpc":"2.0","id":usage["id"],"error":{"code":-32000,"message":"fixture failure","data":{"appError":"fixture_failure"}}}));
+        }
+        rate_limits_read(
+            wire,
+            "dim",
+            json!([{"durationHours":2,"tokenUsed":1,"tokenCap":2}]),
+        );
+        detached_eof(wire);
+    });
+        let mut peer = Peer::start(&home);
+        peer.send(1, "initialize", rate_limits_initialize(true));
+        assert!(peer.response(1).get("error").is_none());
+        peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+        assert!(peer.response(2).get("error").is_none());
+        for (id, text) in [(3, "One"), (4, "Two")] {
+            peer.send(
+                id,
+                "session/prompt",
+                json!({"sessionId":"session","prompt":[{"type":"text","text":text}]}),
+            );
+            if id == 3 {
+                waiting.recv_timeout(PATIENCE).unwrap();
+            }
+            assert_eq!(peer.response(id)["result"]["stopReason"], "end_turn");
+            assert!(!peer.updates.iter().any(rate_limits_notification), "{id}");
+        }
+        release.send(()).unwrap();
+        let update = peer.wait_update("the rate limit update", &rate_limits_notification);
+        assert_eq!(
+            update["params"]["rateLimits"][0]["windows"][0]["usedPercent"], 50.0,
+            "{update}"
+        );
+        assert_eq!(
+            peer.updates
+                .iter()
+                .filter(|frame| rate_limits_notification(frame))
+                .count(),
+            1,
+            "{:?}",
+            peer.updates
+        );
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_rate_limits_push_again_after_a_reconnect() {
+    let home = Home::new();
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon = thread::spawn(move || {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        let mut wire = accept_native(&listener);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(&mut wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        rate_limits_providers(&mut wire, providers.clone());
+        account_turn(&mut wire, 9);
+        rate_limits_providers(&mut wire, providers.clone());
+        drop(wire);
+
+        let mut wire = accept_native(&listener);
+        wire.hello(&methods);
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[
+                event(9,"input-9","input","message",json!({"submission_id":"submission","user":{"content":[{"type":"text","text":"One"}]},"mode":"queue"})),
+                event(10,"start-9","turn","start",json!({"turn_id":"turn-9"})),
+                event(11,"consumed-9","input","consumed",json!({"input_id":"input-9"})),
+                event(12,"end-9","turn","end",json!({"turn_id":"turn-9","status":"completed","reason":"end_turn"})),
+            ],"through":12,"nextAfter":12,"done":true}),
+        );
+        rate_limits_providers(&mut wire, providers.clone());
+        let turn = wire.read("session.turn.get");
+        wire.reply(
+            &turn,
+            json!({"branchId":"main","through":12,"turn":null,"output":null}),
+        );
+        wire.notice(
+            "session.event",
+            json!({"sessionId":"session","branchId":"main","event":event(13,"end-13","turn","end",json!({"turn_id":"turn-13","status":"completed","reason":"end_turn"}))}),
+        );
+        rate_limits_read(
+            &mut wire,
+            "dim",
+            json!([{"durationHours":3,"tokenUsed":1,"tokenCap":4}]),
+        );
+        detached_eof(&mut wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"One"}]}),
+    );
+    assert_eq!(peer.response(3)["result"]["stopReason"], "end_turn");
+    let update = peer.wait_update(
+        "the rate limit update after reconnecting",
+        &rate_limits_notification,
+    );
+    assert_eq!(
+        update["params"]["rateLimits"][0]["windows"][0]["usedPercent"], 25.0,
+        "{update}"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_cancel_a_held_query_and_stay_usable() {
+    let home = Home::new();
+    let (held, waiting) = std::sync::mpsc::sync_channel(0);
+    let (release, released) = std::sync::mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        held.send(()).unwrap();
+        released.recv_timeout(PATIENCE).unwrap();
+        wire.reply(
+            &usage,
+            json!({"windows":[{"durationHours":1,"tokenUsed":1,"tokenCap":10}]}),
+        );
+        rate_limits_read(
+            wire,
+            "dim",
+            json!([{"durationHours":1,"tokenUsed":2,"tokenCap":10}]),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "_lody/rate_limits/get", json!({}));
+    waiting.recv_timeout(PATIENCE).unwrap();
+    writeln!(
+        peer.input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":2}})
+    )
+    .unwrap();
+    peer.input.flush().unwrap();
+    assert_eq!(peer.response(2)["error"]["code"], -32800);
+    release.send(()).unwrap();
+    peer.send(3, "_lody/rate_limits/get", json!({}));
+    let reply = peer.response(3);
+    assert_eq!(
+        reply["result"]["rateLimits"][0]["windows"][0]["usedPercent"], 20.0,
+        "{reply}"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+fn provider_event(sequence: u64, provider: &str, model: &str) -> Value {
+    event(
+        sequence,
+        &format!("configured-{sequence}"),
+        "context",
+        "configured",
+        json!({"timeline":"main","revision":"revision-1","provider_id":provider,"model_id":model}),
+    )
+}
+
+fn model_rows() -> Value {
+    json!([
+        {"providerId":"api-key","model":{"id":"api-model","name":"API"}},
+        {"providerId":"dim","model":{"id":"api-model","name":"API"}},
+        {"providerId":"dim","model":{"id":"model","name":"Dim"}},
+    ])
+}
+
+#[test]
+fn acp_stdio_rate_limits_push_when_the_configuration_notice_arrives_first() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend([
+            "account.providers",
+            "account.status",
+            "account.usage",
+            "session.model.update",
+        ]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        created_session(wire, "session", "api-key", "api-model");
+        attached_session(wire, "session", "api-key", "api-model");
+        session_methods(wire, &["session.model.update"]);
+        model_catalog(wire, model_rows());
+        rate_limits_providers(wire, providers.clone());
+        let update = wire.read("session.model.update");
+        assert_eq!(
+            update["params"],
+            json!({"sessionId":"session","branchId":"main","providerId":"dim","modelId":"model"})
+        );
+        wire.notice(
+            "session.event",
+            json!({"sessionId":"session","branchId":"main","event":provider_event(9,"dim","model")}),
+        );
+        wire.reply(
+            &update,
+            json!({"outcome":"adopted","model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let windows = json!([{"durationHours":1,"tokenUsed":1,"tokenCap":4}]);
+        let reads = serve_until_eof(wire, providers, vec![windows], 8, None);
+        assert_eq!(reads, 1);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"session","configId":"model","value":"model"}),
+    );
+    assert!(peer.response(3).get("error").is_none());
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    let update = update_after(
+        &mut peer,
+        0,
+        "the provider change update",
+        rate_limits_notification,
+    );
+    assert_eq!(
+        update["params"]["rateLimits"][0]["windows"][0]["usedPercent"], 25.0,
+        "{update}"
+    );
+    assert_eq!(
+        peer.updates
+            .iter()
+            .filter(|frame| rate_limits_notification(frame))
+            .count(),
+        1,
+        "{:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_push_when_the_configuration_result_arrives_first() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend([
+            "account.providers",
+            "account.status",
+            "account.usage",
+            "session.model.update",
+        ]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        created_session(wire, "session", "api-key", "api-model");
+        attached_session(wire, "session", "api-key", "api-model");
+        session_methods(wire, &["session.model.update"]);
+        model_catalog(wire, model_rows());
+        rate_limits_providers(wire, providers.clone());
+        let update = wire.read("session.model.update");
+        assert_eq!(
+            update["params"],
+            json!({"sessionId":"session","branchId":"main","providerId":"dim","modelId":"model"})
+        );
+        wire.reply(
+            &update,
+            json!({"outcome":"adopted","model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let windows = json!([{"durationHours":1,"tokenUsed":1,"tokenCap":4}]);
+        let extra = json!([{"durationHours":1,"tokenUsed":2,"tokenCap":4}]);
+        let reads = serve_until_eof(
+            wire,
+            providers,
+            vec![windows, extra],
+            8,
+            Some(provider_event(9, "dim", "model")),
+        );
+        assert_eq!(reads, 1);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"session","configId":"model","value":"model"}),
+    );
+    assert!(peer.response(3).get("error").is_none());
+    let first = update_after(&mut peer, 0, "the first rate limit update", |frame| {
+        rate_limits_notification(frame)
+            && frame["params"]["rateLimits"][0]["windows"][0]["usedPercent"].as_f64() == Some(25.0)
+    });
+    assert_eq!(
+        first["params"]["rateLimits"][0]["windows"][0]["usedPercent"],
+        25.0
+    );
+    let baseline = peer.updates.len();
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    update_after(
+        &mut peer,
+        baseline,
+        "the provider configuration update",
+        |frame| frame["params"]["update"]["sessionUpdate"] == "config_option_update",
+    );
+    assert_eq!(
+        peer.updates
+            .iter()
+            .filter(|frame| rate_limits_notification(frame))
+            .count(),
+        1,
+        "{:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_stay_quiet_when_only_the_model_changes() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend([
+            "account.providers",
+            "account.status",
+            "account.usage",
+            "session.model.update",
+        ]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        created_session(wire, "session", "dim", "api-model");
+        attached_session(wire, "session", "dim", "api-model");
+        session_methods(wire, &["session.model.update"]);
+        model_catalog(wire, model_rows());
+        rate_limits_providers(wire, providers.clone());
+        let update = wire.read("session.model.update");
+        assert_eq!(
+            update["params"],
+            json!({"sessionId":"session","branchId":"main","providerId":"dim","modelId":"model"})
+        );
+        wire.reply(
+            &update,
+            json!({"outcome":"adopted","model":{"providerId":"dim","modelId":"model"}}),
+        );
+        wire.notice(
+            "session.event",
+            json!({"sessionId":"session","branchId":"main","event":provider_event(9,"dim","model")}),
+        );
+        let reads = serve_until_eof(wire, providers, Vec::new(), 8, None);
+        assert_eq!(reads, 0);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"session","configId":"model","value":"model"}),
+    );
+    assert!(peer.response(3).get("error").is_none());
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    assert!(
+        !peer.updates.iter().any(rate_limits_notification),
+        "{:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_push_when_recovery_changes_the_provider() {
+    let home = Home::new();
+    let (disconnect, disconnected) = std::sync::mpsc::sync_channel(0);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon = thread::spawn(move || {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        let providers = json!([account_provider("dim")]);
+        let mut wire = accept_native(&listener);
+        wire.hello(&methods);
+        rate_limits_providers(&mut wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        created_session(&mut wire, "session", "api-key", "model");
+        attached_session(&mut wire, "session", "api-key", "model");
+        rate_limits_providers(&mut wire, providers.clone());
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        disconnected.recv_timeout(PATIENCE).unwrap();
+        drop(wire);
+
+        let mut wire = accept_native(&listener);
+        wire.hello(&methods);
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"sequence":8,"model":{"providerId":"api-key","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.notice(
+            "session.event",
+            json!({"sessionId":"session","branchId":"main","event":provider_event(9,"dim","model")}),
+        );
+        wire.reply(
+            &history,
+            json!({"events":[],"through":9,"nextAfter":9,"done":true}),
+        );
+        session_methods(&mut wire, &["session.model.update"]);
+        model_catalog(&mut wire, model_rows());
+        rate_limits_providers(&mut wire, providers.clone());
+        let windows = json!([{"durationHours":1,"tokenUsed":1,"tokenCap":4}]);
+        let reads = serve_until_eof(&mut wire, providers, vec![windows], 9, None);
+        assert_eq!(reads, 1);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(3).get("error").is_none());
+    disconnect.send(()).unwrap();
+    update_after(&mut peer, 0, "the recovery config update", |frame| {
+        frame["params"]["update"]["sessionUpdate"] == "config_option_update"
+            && frame["params"]["update"]["_meta"]["dim/history"].is_object()
+    });
+    let update = update_after(
+        &mut peer,
+        0,
+        "the recovery rate limit update",
+        rate_limits_notification,
+    );
+    assert_eq!(
+        update["params"]["rateLimits"][0]["windows"][0]["usedPercent"], 25.0,
+        "{update}"
+    );
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    let updates = peer.shutdown();
+    daemon.join().unwrap();
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|frame| rate_limits_notification(frame))
+            .count(),
+        1,
+        "{updates:?}"
+    );
+}
+
+#[test]
+fn acp_stdio_rate_limits_push_when_recovery_snapshot_changes_the_provider() {
+    let home = Home::new();
+    let (disconnect, disconnected) = std::sync::mpsc::sync_channel(0);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon = thread::spawn(move || {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        let providers = json!([account_provider("dim")]);
+        let mut wire = accept_native(&listener);
+        wire.hello(&methods);
+        rate_limits_providers(&mut wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        created_session(&mut wire, "session", "api-key", "model");
+        attached_session(&mut wire, "session", "api-key", "model");
+        rate_limits_providers(&mut wire, providers.clone());
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        disconnected.recv_timeout(PATIENCE).unwrap();
+        drop(wire);
+
+        let mut wire = accept_native(&listener);
+        wire.hello(&methods);
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"sequence":8,"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        session_methods(&mut wire, &["session.model.update"]);
+        model_catalog(&mut wire, model_rows());
+        rate_limits_providers(&mut wire, providers.clone());
+        let windows = json!([{"durationHours":1,"tokenUsed":1,"tokenCap":4}]);
+        let reads = serve_until_eof(&mut wire, providers, vec![windows], 8, None);
+        assert_eq!(reads, 1);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(3).get("error").is_none());
+    disconnect.send(()).unwrap();
+    update_after(&mut peer, 0, "the recovery config update", |frame| {
+        frame["params"]["update"]["sessionUpdate"] == "config_option_update"
+            && frame["params"]["update"]["_meta"]["dim/history"].is_object()
+    });
+    let update = update_after(
+        &mut peer,
+        0,
+        "the recovery rate limit update",
+        rate_limits_notification,
+    );
+    assert_eq!(
+        update["params"]["rateLimits"][0]["windows"][0]["usedPercent"], 25.0,
+        "{update}"
+    );
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    let updates = peer.shutdown();
+    daemon.join().unwrap();
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|frame| rate_limits_notification(frame))
+            .count(),
+        1,
+        "{updates:?}"
+    );
+}
+
+#[test]
+fn acp_stdio_rate_limits_stay_quiet_when_recovery_keeps_the_provider() {
+    let home = Home::new();
+    let (disconnect, disconnected) = std::sync::mpsc::sync_channel(0);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon = thread::spawn(move || {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        let providers = json!([account_provider("dim")]);
+        let mut wire = accept_native(&listener);
+        wire.hello(&methods);
+        rate_limits_providers(&mut wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        created_session(&mut wire, "session", "dim", "model");
+        attached_session(&mut wire, "session", "dim", "model");
+        rate_limits_providers(&mut wire, providers.clone());
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        disconnected.recv_timeout(PATIENCE).unwrap();
+        drop(wire);
+
+        let mut wire = accept_native(&listener);
+        wire.hello(&methods);
+        let attach = wire.read("session.attach");
+        wire.reply(
+            &attach,
+            json!({"sequence":8,"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        session_methods(&mut wire, &["session.model.update"]);
+        model_catalog(&mut wire, model_rows());
+        rate_limits_providers(&mut wire, providers.clone());
+        let reads = serve_until_eof(&mut wire, providers, Vec::new(), 8, None);
+        assert_eq!(reads, 0);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(3).get("error").is_none());
+    disconnect.send(()).unwrap();
+    update_after(&mut peer, 0, "the recovery config update", |frame| {
+        frame["params"]["update"]["sessionUpdate"] == "config_option_update"
+            && frame["params"]["update"]["_meta"]["dim/history"].is_object()
+    });
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    let updates = peer.shutdown();
+    daemon.join().unwrap();
+    assert!(!updates.iter().any(rate_limits_notification), "{updates:?}");
+}
+
+#[test]
+fn acp_stdio_rate_limits_push_when_a_rejected_configuration_refreshes_to_a_new_provider() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend([
+            "account.providers",
+            "account.status",
+            "account.usage",
+            "session.model.update",
+        ]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        created_session(wire, "session", "api-key", "api-model");
+        attached_session(wire, "session", "api-key", "api-model");
+        session_methods(wire, &["session.model.update"]);
+        model_catalog(wire, model_rows());
+        rate_limits_providers(wire, providers.clone());
+        let update = wire.read("session.model.update");
+        assert_eq!(
+            update["params"],
+            json!({"sessionId":"session","branchId":"main","providerId":"dim","modelId":"model"})
+        );
+        wire.send(json!({"jsonrpc":"2.0","id":update["id"],"error":{"code":-32000,"message":"configuration superseded","data":{"appError":"configuration_superseded"}}}));
+        let attach = wire.read("session.attach");
+        assert_eq!(attach["params"]["sessionId"], "session");
+        wire.reply(
+            &attach,
+            json!({"sequence":8,"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        session_methods(wire, &["session.model.update"]);
+        model_catalog(wire, model_rows());
+        rate_limits_providers(wire, providers.clone());
+        let windows = json!([{"durationHours":1,"tokenUsed":1,"tokenCap":4}]);
+        let reads = serve_until_eof(wire, providers, vec![windows], 8, None);
+        assert_eq!(reads, 1);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"session","configId":"model","value":"model"}),
+    );
+    let refused = peer.response(3);
+    assert_eq!(
+        refused["error"]["data"]["nativeAppError"], "configuration_superseded",
+        "{refused}"
+    );
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    let update = peer.wait_update("the refreshed provider update", &rate_limits_notification);
+    assert_eq!(
+        update["params"]["rateLimits"][0]["windows"][0]["usedPercent"], 25.0,
+        "{update}"
+    );
+    assert_eq!(
+        peer.updates
+            .iter()
+            .filter(|frame| rate_limits_notification(frame))
+            .count(),
+        1,
+        "{:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_follow_up_after_the_triggering_session_closes() {
+    let home = Home::new();
+    let (held, waiting) = std::sync::mpsc::sync_channel(0);
+    let (release, released) = std::sync::mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend([
+            "account.providers",
+            "account.status",
+            "account.usage",
+            "session.close",
+        ]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        for id in ["a", "b"] {
+            created_session(wire, id, "dim", "model");
+            attached_session(wire, id, "dim", "model");
+            rate_limits_providers(wire, providers.clone());
+        }
+        account_turn_on(wire, "a", 9);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        let usage = wire.read("account.usage");
+        held.send(()).unwrap();
+        account_turn_on(wire, "b", 9);
+        account_turn_on(wire, "a", 13);
+        let close = wire.read("session.close");
+        assert_eq!(close["params"]["sessionId"], "a");
+        wire.reply(&close, json!({}));
+        released.recv_timeout(PATIENCE).unwrap();
+        wire.reply(
+            &usage,
+            json!({"windows":[{"durationHours":1,"tokenUsed":1,"tokenCap":10}]}),
+        );
+        rate_limits_read(
+            wire,
+            "dim",
+            json!([{"durationHours":1,"tokenUsed":2,"tokenCap":10}]),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(3, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(3).get("error").is_none());
+    peer.send(
+        4,
+        "session/prompt",
+        json!({"sessionId":"a","prompt":[{"type":"text","text":"One"}]}),
+    );
+    waiting.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(peer.response(4)["result"]["stopReason"], "end_turn");
+    peer.send(
+        5,
+        "session/prompt",
+        json!({"sessionId":"b","prompt":[{"type":"text","text":"Two"}]}),
+    );
+    assert_eq!(peer.response(5)["result"]["stopReason"], "end_turn");
+    peer.send(
+        6,
+        "session/prompt",
+        json!({"sessionId":"a","prompt":[{"type":"text","text":"Three"}]}),
+    );
+    assert_eq!(peer.response(6)["result"]["stopReason"], "end_turn");
+    peer.send(7, "session/close", json!({"sessionId":"a"}));
+    assert!(peer.response(7).get("error").is_none());
+    release.send(()).unwrap();
+    let first = peer.wait_update("the first rate limit update", &rate_limits_notification);
+    assert_eq!(
+        first["params"]["rateLimits"][0]["windows"][0]["usedPercent"], 10.0,
+        "{first}"
+    );
+    let second = peer.wait_update("the follow-up rate limit update", &|frame| {
+        rate_limits_notification(frame)
+            && frame["params"]["rateLimits"][0]["windows"][0]["usedPercent"].as_f64() == Some(20.0)
+    });
+    assert_eq!(
+        second["params"]["rateLimits"][0]["windows"][0]["usedPercent"],
+        20.0
+    );
+    assert_eq!(
+        peer.updates
+            .iter()
+            .filter(|frame| rate_limits_notification(frame))
+            .count(),
+        2,
+        "{:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_query_without_params_lists_every_provider() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend(["account.providers", "account.status", "account.usage"]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("alpha"), account_provider("beta")]);
+        rate_limits_providers(wire, providers.clone());
+        for _ in 0..2 {
+            let status = wire.read("account.status");
+            wire.reply(&status, account_signed_in(true));
+        }
+        for _ in 0..2 {
+            rate_limits_providers(wire, providers.clone());
+            for (provider, used) in [("alpha", 1), ("beta", 2)] {
+                let status = wire.read("account.status");
+                assert_eq!(status["params"]["providerId"], provider);
+                wire.reply(&status, account_signed_in(true));
+                let usage = wire.read("account.usage");
+                assert_eq!(usage["params"]["providerId"], provider);
+                wire.reply(
+                    &usage,
+                    json!({"windows":[{"durationHours":1,"tokenUsed":used,"tokenCap":10}]}),
+                );
+            }
+        }
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    let expected = json!({"rateLimits":[
+        {"limitId":"alpha","scope":{"providerId":"alpha"},"windows":[
+            {"usedPercent":10.0,"windowDurationSeconds":3600,"resetsAtEpochSeconds":null},
+        ]},
+        {"limitId":"beta","scope":{"providerId":"beta"},"windows":[
+            {"usedPercent":20.0,"windowDurationSeconds":3600,"resetsAtEpochSeconds":null},
+        ]},
+    ]});
+    writeln!(
+        peer.input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"_lody/rate_limits/get"})
+    )
+    .unwrap();
+    peer.input.flush().unwrap();
+    let omitted = peer.response(2);
+    assert_eq!(omitted["result"], expected, "{omitted}");
+    writeln!(
+        peer.input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"_lody/rate_limits/get","params":null})
+    )
+    .unwrap();
+    peer.input.flush().unwrap();
+    let null = peer.response(3);
+    assert_eq!(null["result"], expected, "{null}");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_rate_limits_report_no_windows_as_an_empty_list() {
+    for case in ["signed-out", "empty", "plan"] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            let mut methods = METHODS.to_vec();
+            methods.extend(["account.providers", "account.status", "account.usage"]);
+            wire.hello(&methods);
+            let providers = json!([account_provider("dim")]);
+            rate_limits_providers(wire, providers.clone());
+            let status = wire.read("account.status");
+            assert_eq!(status["params"]["providerId"], "dim");
+            wire.reply(&status, account_signed_in(case != "signed-out"));
+            rate_limits_providers(wire, providers);
+            let status = wire.read("account.status");
+            assert_eq!(status["params"]["providerId"], "dim");
+            wire.reply(&status, account_signed_in(case != "signed-out"));
+            if case != "signed-out" {
+                let usage = wire.read("account.usage");
+                if case == "empty" {
+                    wire.reply(&usage, json!({"windows":[]}));
+                } else {
+                    wire.reply(
+                        &usage,
+                        json!({
+                            "plan":{"name":"Plan","status":"active"},
+                            "credits":{"usedUnits":1,"totalUnits":10,"remainingUnits":9},
+                            "windows":[],
+                        }),
+                    );
+                }
+            }
+            detached_eof(wire);
+        });
+        let mut peer = Peer::start(&home);
+        peer.initialize();
+        peer.send(2, "_lody/rate_limits/get", json!({}));
+        assert_eq!(peer.response(2)["result"], json!({"rateLimits":[]}));
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_rate_limits_push_when_reload_changes_the_provider() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend([
+            "account.providers",
+            "account.status",
+            "account.usage",
+            "session.model.update",
+        ]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        created_session(wire, "session", "api-key", "model");
+        attached_session(wire, "session", "api-key", "model");
+        session_methods(wire, &["session.model.update"]);
+        model_catalog(wire, model_rows());
+        rate_limits_providers(wire, providers.clone());
+        let attach = wire.read("session.attach");
+        assert_eq!(attach["params"]["sessionId"], "session");
+        wire.reply(
+            &attach,
+            json!({"sequence":8,"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        session_methods(wire, &["session.model.update"]);
+        model_catalog(wire, model_rows());
+        rate_limits_providers(wire, providers.clone());
+        let windows = json!([{"durationHours":1,"tokenUsed":1,"tokenCap":4}]);
+        let reads = serve_until_eof(wire, providers, vec![windows], 8, None);
+        assert_eq!(reads, 1);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/load",
+        json!({"sessionId":"session","cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(peer.response(3).get("error").is_none());
+    let update = update_after(
+        &mut peer,
+        0,
+        "the reload rate limit update",
+        rate_limits_notification,
+    );
+    assert_eq!(
+        update["params"]["rateLimits"][0]["windows"][0]["usedPercent"], 25.0,
+        "{update}"
+    );
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    let updates = peer.shutdown();
+    daemon.join().unwrap();
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|frame| rate_limits_notification(frame))
+            .count(),
+        1,
+        "{updates:?}"
+    );
+}
+
+#[test]
+fn acp_stdio_rate_limits_stay_quiet_when_reload_keeps_the_provider() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend([
+            "account.providers",
+            "account.status",
+            "account.usage",
+            "session.model.update",
+        ]);
+        wire.hello(&methods);
+        let providers = json!([account_provider("dim")]);
+        rate_limits_providers(wire, providers.clone());
+        let status = wire.read("account.status");
+        wire.reply(&status, account_signed_in(true));
+        created_session(wire, "session", "dim", "model");
+        attached_session(wire, "session", "dim", "model");
+        session_methods(wire, &["session.model.update"]);
+        model_catalog(wire, model_rows());
+        rate_limits_providers(wire, providers.clone());
+        let attach = wire.read("session.attach");
+        assert_eq!(attach["params"]["sessionId"], "session");
+        wire.reply(
+            &attach,
+            json!({"sequence":8,"model":{"providerId":"dim","modelId":"model"}}),
+        );
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        session_methods(wire, &["session.model.update"]);
+        model_catalog(wire, model_rows());
+        rate_limits_providers(wire, providers.clone());
+        let reads = serve_until_eof(wire, providers, Vec::new(), 8, None);
+        assert_eq!(reads, 0);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", rate_limits_initialize(true));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    peer.send(
+        3,
+        "session/load",
+        json!({"sessionId":"session","cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(peer.response(3).get("error").is_none());
+    peer.send(
+        4,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2}),
+    );
+    assert!(peer.response(4).get("error").is_none());
+    let updates = peer.shutdown();
+    daemon.join().unwrap();
+    assert!(!updates.iter().any(rate_limits_notification), "{updates:?}");
 }

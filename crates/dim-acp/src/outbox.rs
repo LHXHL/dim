@@ -145,7 +145,11 @@ impl Reply {
         let read = permit.is_some()
             && matches!(
                 responder.method(),
-                "session/list" | "session/load" | "session/resume" | "_lody/session/history/read"
+                "session/list"
+                    | "session/load"
+                    | "session/resume"
+                    | "_lody/session/history/read"
+                    | "_lody/rate_limits/get"
             );
         let cancellation = responder.cancellation();
         let responder = Arc::new(Mutex::new(Some(responder)));

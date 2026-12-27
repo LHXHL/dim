@@ -1,3 +1,4 @@
+use crate::commands;
 use crate::config::Config;
 use crate::projection::tool_id;
 use crate::rpc::Rpc;
@@ -152,6 +153,79 @@ pub(crate) fn unsupported(field: &str) -> Error {
         .data(json!({"code":"unsupported_control","field":field}))
 }
 
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Snapshot {
+    pub(crate) rate_limits: Vec<Limit>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Limit {
+    limit_id: String,
+    scope: Scope,
+    windows: Vec<Window>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Scope {
+    provider_id: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Window {
+    used_percent: f64,
+    window_duration_seconds: Option<u64>,
+    resets_at_epoch_seconds: Option<u64>,
+}
+
+pub(crate) async fn rate_limits(rpc: &Rpc, provider: Option<&str>) -> Result<Snapshot, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Provider {
+        provider_id: String,
+    }
+    let mut providers: Vec<Provider> = rpc.typed("account.providers", json!({})).await?;
+    if let Some(provider) = provider {
+        providers.retain(|listed| listed.provider_id == provider);
+    }
+    let mut rate_limits = Vec::new();
+    for Provider { provider_id } in providers {
+        let Some(report) = commands::usage_report(rpc, &provider_id, None).await? else {
+            continue;
+        };
+        let windows: Vec<Window> = report.windows.iter().filter_map(window).collect();
+        if windows.is_empty() {
+            continue;
+        }
+        rate_limits.push(Limit {
+            limit_id: provider_id.clone(),
+            scope: Scope { provider_id },
+            windows,
+        });
+    }
+    Ok(Snapshot { rate_limits })
+}
+
+fn window(window: &commands::Window) -> Option<Window> {
+    if window.token_cap == 0 {
+        return None;
+    }
+    Some(Window {
+        used_percent: ((window.token_used as f64 / window.token_cap as f64) * 100.0)
+            .clamp(0.0, 100.0),
+        window_duration_seconds: window.duration_hours.checked_mul(3600),
+        resets_at_epoch_seconds: window.expires_at.as_deref().and_then(epoch_seconds),
+    })
+}
+
+fn epoch_seconds(value: &str) -> Option<u64> {
+    let at =
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()?;
+    u64::try_from(at.unix_timestamp())
+        .ok()
+        .filter(|seconds| *seconds > 0)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelCapabilities<'a> {
@@ -180,7 +254,12 @@ pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option
     }))
 }
 
-pub(crate) fn capabilities(fork: bool, history_version_two: bool, session_title: bool) -> Value {
+pub(crate) fn capabilities(
+    fork: bool,
+    history_version_two: bool,
+    session_title: bool,
+    rate_limits: bool,
+) -> Value {
     let mut value = json!({"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
     if session_title {
         value["sessionTitle"] = json!({"version":1});
@@ -190,6 +269,9 @@ pub(crate) fn capabilities(fork: bool, history_version_two: bool, session_title:
     }
     if fork {
         value["forkAtTurn"] = json!({"version":1});
+    }
+    if rate_limits {
+        value["rateLimits"] = json!({"version":1,"query":true});
     }
     value
 }

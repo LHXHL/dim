@@ -117,6 +117,10 @@ pub(crate) enum Work {
         id: String,
         result: Result<Value, Error>,
     },
+    RateLimits {
+        reply: Option<Responder>,
+        result: Result<crate::lody::Snapshot, Error>,
+    },
     Command {
         id: String,
         command_id: uuid::Uuid,
@@ -489,6 +493,11 @@ struct Command {
     compact: bool,
     cancelled: CancellationToken,
 }
+#[derive(Default)]
+struct RateLimits {
+    scheduled: bool,
+    again: bool,
+}
 struct Session {
     cwd: String,
     projection: Projection,
@@ -538,6 +547,8 @@ pub(crate) struct Gateway {
     authenticating: std::collections::HashSet<String>,
     declarations: crate::lody::Declarations,
     compaction_updates: bool,
+    rate_limits: RateLimits,
+    rate_limits_read: Arc<tokio::sync::Mutex<()>>,
     recovering: bool,
     recovering_sessions: usize,
     outbox: Outbox,
@@ -589,13 +600,32 @@ fn establishment(cwd: &Path, roots: usize) -> Result<(), Error> {
     Ok(())
 }
 
+fn provider_changed(before: Option<&str>, after: &Config) -> bool {
+    before != after.model.as_ref().map(|model| model.provider_id.as_str())
+}
+
+fn replace_config(session: &mut Session, config: Config) -> bool {
+    let before = session
+        .config
+        .model
+        .as_ref()
+        .map(|model| model.provider_id.clone());
+    session.config = config;
+    provider_changed(before.as_deref(), &session.config)
+}
+
 impl Gateway {
     fn capabilities(&self, session_title: bool) -> acp::AgentCapabilities {
         let fork = self.rpc.supports("session.fork") && self.rpc.supports("session.turn.get");
         let mut lody = acp::Meta::new();
         lody.insert(
             "lody".into(),
-            crate::lody::capabilities(fork, self.declarations.history, session_title),
+            crate::lody::capabilities(
+                fork,
+                self.declarations.history,
+                session_title,
+                self.rate_limits_supported(),
+            ),
         );
         acp::AgentCapabilities::new()
             .load_session(true)
@@ -663,6 +693,8 @@ impl Gateway {
             authenticating: std::collections::HashSet::new(),
             declarations: crate::lody::Declarations::default(),
             compaction_updates: false,
+            rate_limits: RateLimits::default(),
+            rate_limits_read: Arc::new(tokio::sync::Mutex::new(())),
             recovering: false,
             recovering_sessions: 0,
             outbox,
@@ -1748,6 +1780,7 @@ impl Gateway {
     fn extension(&mut self, method: &str, value: Value, reply: Responder) -> Result<(), Error> {
         match method {
             "_lody/session/history/read" => self.history_read(value, reply),
+            "_lody/rate_limits/get" => self.rate_limits_get(value, reply),
             _ => reply.respond_with_error(Error::method_not_found()),
         }
     }
@@ -1869,6 +1902,65 @@ impl Gateway {
         Ok(())
     }
 
+    fn rate_limits_get(&mut self, value: Value, reply: Responder) -> Result<(), Error> {
+        let value = if value.is_null() { json!({}) } else { value };
+        if !self.rate_limits_supported() {
+            return reply.respond_with_error(Error::method_not_found());
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            session_id: Option<String>,
+            account_id: Option<String>,
+            model_id: Option<String>,
+        }
+        let args: Request = match params(value) {
+            Ok(args) => args,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        if args.account_id.is_some() {
+            return reply.respond_with_error(crate::lody::unsupported("accountId"));
+        }
+        if args.model_id.is_some() {
+            return reply.respond_with_error(crate::lody::unsupported("modelId"));
+        }
+        let provider = match args.session_id {
+            Some(id) => match self.sessions.get(&id) {
+                Some(Slot::Ready(session)) => match &session.config.model {
+                    Some(model) => Some(model.provider_id.clone()),
+                    None => return reply.respond(crate::lody::Snapshot::default()),
+                },
+                _ => {
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
+                }
+            },
+            None => None,
+        };
+        let rpc = self.rpc.clone();
+        let reading = Arc::clone(&self.rate_limits_read);
+        let cancelled = reply.cancellation();
+        self.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => Err(Error::request_cancelled()),
+                guard = reading.lock() => {
+                    let _guard = guard;
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => Err(Error::request_cancelled()),
+                        result = crate::lody::rate_limits(&rpc, provider.as_deref()) => result,
+                    }
+                }
+            };
+            Work::RateLimits {
+                reply: Some(reply),
+                result,
+            }
+        });
+        Ok(())
+    }
+
     fn cancel(&mut self, notification: UntypedMessage) -> Result<(), Error> {
         if notification.method != "session/cancel" {
             return Ok(());
@@ -1974,7 +2066,10 @@ impl Gateway {
                 | Work::Listed { reply, .. }
                 | Work::History { reply, .. }
                 | Work::Removed { reply, .. }
-                | Work::Configured { reply, .. } => {
+                | Work::Configured { reply, .. }
+                | Work::RateLimits {
+                    reply: Some(reply), ..
+                } => {
                     return reply.respond_with_error(rpc::unavailable());
                 }
                 _ => return Ok(()),
@@ -2155,6 +2250,9 @@ impl Gateway {
                             matches!(waiter.kind, Preparation::Load)
                                 && !waiter.reply.cancellation().is_cancelled()
                         });
+                        let provider_moved = loading.previous.as_mut().is_some_and(|previous| {
+                            replace_config(previous, prepared.config.clone())
+                        });
                         let branch = prepared.branch.clone();
                         let before = delivered(loading.previous.as_deref(), &prepared, replay);
                         let complete = before.is_none() && prepared.chain.reaches_root;
@@ -2289,6 +2387,9 @@ impl Gateway {
                             .flatten();
                         self.sessions
                             .insert(id.clone(), Slot::Ready(Box::new(session)));
+                        if provider_moved {
+                            self.rate_limits_refresh(&id);
+                        }
                         self.commands(&id)?;
                         if prepared.title_revision > 0 {
                             self.title(
@@ -2592,7 +2693,7 @@ impl Gateway {
                             }
                             None => {}
                         }
-                        session.config = config;
+                        let provider_moved = replace_config(session, config);
                         let options = session.config.options();
                         let current_mode = session
                             .config
@@ -2616,6 +2717,9 @@ impl Gateway {
                             )
                             .await?;
                         }
+                        if provider_moved {
+                            self.rate_limits_refresh(&id);
+                        }
                     }
                     Err(error) => {
                         if let Some(refreshed) = refreshed
@@ -2637,10 +2741,13 @@ impl Gateway {
                             } else {
                                 config.model.clone_from(&session.config.model);
                             }
-                            session.config = config;
+                            let provider_moved = replace_config(session, config);
                             let options = session.config.options();
                             reply.respond_with_error(error)?;
                             self.update_configured(&id, options).await?;
+                            if provider_moved {
+                                self.rate_limits_refresh(&id);
+                            }
                         } else {
                             reply.respond_with_error(error)?;
                         }
@@ -2745,6 +2852,24 @@ impl Gateway {
                     }
                 }
             }
+            Work::RateLimits { reply, result } => match reply {
+                Some(reply) => reply.respond_with_result(result)?,
+                None => {
+                    self.rate_limits.scheduled = false;
+                    if let Ok(snapshot) = &result
+                        && !snapshot.rate_limits.is_empty()
+                    {
+                        self.outbox.notify(
+                            &self.cx,
+                            "_lody/rate_limits/update",
+                            serde_json::to_value(snapshot).map_err(|_| Error::internal_error())?,
+                        )?;
+                    }
+                    if std::mem::take(&mut self.rate_limits.again) {
+                        self.start_rate_limits_read();
+                    }
+                }
+            },
             Work::Recovered { id, result } => {
                 if let Err(error) = &*result
                     && error
@@ -2788,7 +2913,7 @@ impl Gateway {
                         let title = prepared.title;
                         let title_revision = prepared.title_revision;
                         let title_source = prepared.title_source;
-                        session.config = prepared.config;
+                        let provider_moved = replace_config(session, prepared.config);
                         session.model_through = prepared.model_through;
                         let child = prepared
                             .history
@@ -2955,6 +3080,9 @@ impl Gateway {
                                 ),
                             )
                             .await?;
+                        }
+                        if provider_moved {
+                            self.rate_limits_refresh(&id);
                         }
                     }
                     Err(error) => {
@@ -3324,6 +3452,7 @@ impl Gateway {
     fn lost(&mut self) -> Result<(), Error> {
         self.recovering = true;
         self.recovering_sessions = 0;
+        self.rate_limits = RateLimits::default();
         for token in self
             .interactions
             .drain()
@@ -3519,13 +3648,23 @@ impl Gateway {
         if notice.branch_id != session.projection.branch {
             return Ok(());
         }
+        let provider = session
+            .config
+            .model
+            .as_ref()
+            .map(|model| model.provider_id.clone());
         if matches!(notice.event.content, EventContent::Configuration(_))
             && notice.event.sequence > session.model_through
         {
             session.config.event(&notice.event);
             session.model_through = notice.event.sequence;
         }
+        let provider_changed = matches!(notice.event.content, EventContent::Configuration(_))
+            && provider_changed(provider.as_deref(), &session.config);
         if notice.event.sequence <= session.projection.through {
+            if provider_changed {
+                self.rate_limits_refresh(&notice.session_id);
+            }
             return Ok(());
         }
         let mut finish = None;
@@ -3638,6 +3777,9 @@ impl Gateway {
         ) {
             self.usage(&notice.session_id);
         }
+        if matches!(&notice.event.content, EventContent::TurnEnd(_)) || provider_changed {
+            self.rate_limits_refresh(&notice.session_id);
+        }
         Ok(())
     }
 
@@ -3727,6 +3869,49 @@ impl Gateway {
             )?;
         }
         Ok(())
+    }
+
+    fn rate_limits_supported(&self) -> bool {
+        self.rpc.supports("account.providers")
+            && self.rpc.supports("account.status")
+            && self.rpc.supports("account.usage")
+    }
+
+    fn rate_limits_eligible(&self, id: &str) -> bool {
+        if !self.declarations.lody || !self.rate_limits_supported() {
+            return false;
+        }
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return false;
+        };
+        let Some(model) = session.config.model.as_ref() else {
+            return false;
+        };
+        session.config.usage_providers.contains(&model.provider_id)
+    }
+
+    fn rate_limits_refresh(&mut self, id: &str) {
+        if !self.rate_limits_eligible(id) {
+            return;
+        }
+        if self.rate_limits.scheduled {
+            self.rate_limits.again = true;
+            return;
+        }
+        self.start_rate_limits_read();
+    }
+
+    fn start_rate_limits_read(&mut self) {
+        self.rate_limits.scheduled = true;
+        let rpc = self.rpc.clone();
+        let reading = Arc::clone(&self.rate_limits_read);
+        self.spawn(async move {
+            let _reading = reading.lock().await;
+            Work::RateLimits {
+                reply: None,
+                result: crate::lody::rate_limits(&rpc, None).await,
+            }
+        });
     }
 
     fn usage(&mut self, id: &str) {
