@@ -1,7 +1,7 @@
 use super::ProviderService;
 use crate::{
     methods::{ManagementMethods, SelectionScope},
-    protocol::{Empty, canonical_cwd, optional_non_null},
+    protocol::{Empty, ProviderTarget, canonical_cwd, optional_non_null},
 };
 use dim_agent_capabilities::methods::{
     ErrorData, Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -72,11 +72,6 @@ pub struct SetEnabledModels {
     pub provider_id: String,
     pub expected_version: u32,
     pub model_ids: Vec<String>,
-}
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProviderTarget {
-    pub provider_id: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

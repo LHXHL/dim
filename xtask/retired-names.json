@@ -174,6 +174,7 @@
     { "old": "dim_agent_capabilities::workspace_tools::background::OUTPUT_PAGE_BYTES", "new": "dim_agent_capabilities::host_platform::output::OUTPUT_PAGE_BYTES" },
     { "old": "dim_agent_capabilities::workspace_tools::background::OUTPUT_PAGE_BYTES_MAX", "new": "dim_agent_capabilities::host_platform::output::OUTPUT_PAGE_BYTES_MAX" },
     { "old": "SqliteFace", "new": "StoreService::storage_report" },
-    { "old": "sqliteStorage", "new": "store.storageReport" }
+    { "old": "sqliteStorage", "new": "store.storageReport" },
+    { "old": "dim_app_server::storage::TitleFields", "new": "dim_app_server::protocol::TitleFields" }
   ]
 }
