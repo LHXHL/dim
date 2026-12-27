@@ -7,10 +7,10 @@ use dim_agent_capabilities::{
     },
     agent_loop::narrative::{self, NarrativeSource, Person, Query, StoredNarrativeSource},
     context::block as context_block,
-    host::{HostError, HostFuture, ToolExecutionContext},
+    host::{HostError, HostFuture, ToolConcurrency, ToolExecutionContext},
     prompt::guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TimelineTree,
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Names, PartRegistry, PartScope, QueryComparison, QueryFilter,

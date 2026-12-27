@@ -216,6 +216,7 @@
     { "old": "dim_agent_capabilities::prompt_suggestion", "new": "dim_agent_capabilities::agent_loop::prompt_suggestion" },
     { "old": "dim_agent_capabilities::skill_settings", "new": "dim_agent_capabilities::skills::settings" },
     { "old": "dim_agent_capabilities::mcp_names", "new": "dim_agent_capabilities::tool_registry::mcp_names" },
+    { "old": "dim_agent_capabilities::tool_registry::ToolConcurrency", "new": "dim_agent_capabilities::host::ToolConcurrency" },
     { "old": "dim_agent_capabilities::tool_binding", "new": "dim_agent_capabilities::workspace_tools::tool_binding" },
     { "old": "dim_agent_capabilities::tool_executor", "new": "dim_agent_capabilities::workspace_tools::tool_executor" },
     { "old": "dim_app_server::agent_records", "new": "dim_app_server::agents::agent_records" },

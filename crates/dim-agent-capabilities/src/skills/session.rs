@@ -7,13 +7,13 @@ use crate::{
     agent_loop::input_queue::{
         CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
-    host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
+    host::{HostError, HostFuture, LoadPrompt, ToolConcurrency, ToolExecutionContext},
     prompt::sources::{
         PromptRegistryReady, PromptSetting, PromptSources, registry_ready_key, sha256_version,
         source_callback, targets,
     },
     prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
+    tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
     AgentError, BRANCH_GROUP, BranchLifecycle, BranchOpening, BranchPhase, ConfigureOutcome, Names,

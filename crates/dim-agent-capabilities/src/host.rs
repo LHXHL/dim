@@ -903,6 +903,13 @@ pub(crate) async fn observe_cell<T: Clone + Send + Sync + 'static>(
     .await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolConcurrency {
+    Concurrent,
+    Exclusive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolExecutionContext {
@@ -919,8 +926,8 @@ pub trait ToolDriver: Send + Sync + 'static {
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {
         Box::pin(async move { Ok(call) })
     }
-    fn concurrency(&self, _: &ToolCall) -> crate::tool_registry::ToolConcurrency {
-        crate::tool_registry::ToolConcurrency::Exclusive
+    fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
+        ToolConcurrency::Exclusive
     }
     fn execute(
         &self,
@@ -974,7 +981,7 @@ impl ToolHost {
         .await
     }
 
-    pub fn ordering(&self, call: ToolCall) -> crate::tool_registry::ToolConcurrency {
+    pub fn ordering(&self, call: ToolCall) -> ToolConcurrency {
         self.0.concurrency(&call)
     }
 }

@@ -11,8 +11,8 @@ use crate::{
         approval::{AdmitError, AdmitRequest, Approval},
     },
     tool_registry::{
-        AdoptionId, ReleaseClaims, ResolveWrite, RunCall, ToolCallPublication, ToolConcurrency,
-        ToolError, ToolRegistry, mcp_names::LegacyAlias,
+        AdoptionId, ReleaseClaims, ResolveWrite, RunCall, ToolCallPublication, ToolError,
+        ToolRegistry, mcp_names::LegacyAlias,
     },
     workspace_tools::files::{
         env_not_allowed_result, env_not_started_result, env_offline_result,
