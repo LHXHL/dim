@@ -193,6 +193,7 @@ pub(crate) struct HistoryPage {
 const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub(crate) struct RecoveredSession {
+    retired_compactions: HashSet<u64>,
     prepared: Prepared,
     input: Option<Event>,
     prompt_turn: Option<TurnRead>,
@@ -3540,6 +3541,7 @@ impl Gateway {
                 let buffered = std::mem::take(session.recovery.as_mut().unwrap());
                 match *result {
                     Ok(RecoveredSession {
+                        retired_compactions,
                         prepared,
                         input,
                         prompt_turn,
@@ -3632,6 +3634,16 @@ impl Gateway {
                             if let Some(finish) = prompt.accepted(input.id.clone()) {
                                 prompt.terminal = Some(finish);
                             }
+                        }
+                        if let Some(update) = session.retire_compactions(retired_compactions) {
+                            self.outbox.notify(
+                                &self.cx,
+                                "session/update",
+                                encode_native(v2::UpdateSessionNotification::new(
+                                    id.clone(),
+                                    update,
+                                ))?,
+                            )?;
                         }
                         if v2
                             && let Some(read) = &prompt_turn
@@ -4248,6 +4260,7 @@ impl Gateway {
                     id.clone(),
                     session.cwd.clone(),
                     session.projection.branch.clone(),
+                    session.pending_compactions(),
                     session
                         .prompt
                         .as_ref()
@@ -4274,7 +4287,7 @@ impl Gateway {
             self.recovering = false;
         }
         let goals = self.goals();
-        for (id, cwd, conversation, submission, accepted_input, turn_id) in sessions {
+        for (id, cwd, conversation, compactions, submission, accepted_input, turn_id) in sessions {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
             self.spawn_generation(generation, async move {
@@ -4308,12 +4321,19 @@ impl Gateway {
                         }
                     }
                     let history=read_history(&rpc,&id,Some(cwd),None,None,Some(deadline),goals);
-                    let prepared=history.await?;
+                    let mut prepared = history.await?;
                     let input_id = input
                         .as_ref()
                         .map(|event| event.id.clone())
                         .or(accepted_input);
                     let kept = conversation == prepared.branch;
+                    let retired_compactions = if let Some(active) = compactions.filter(|_| kept) {
+                        prompts::recover_compactions(
+                            &rpc, &id, &mut prepared, active, same_instance,
+                        ).await?
+                    } else {
+                        HashSet::new()
+                    };
                     let missing_turn = v2 && turn_id.is_some() && turn_id != prepared.turn
                         && !prepared.history.last().is_some_and(|segment| {
                             segment.events.iter().any(|event| {
@@ -4345,6 +4365,7 @@ impl Gateway {
                     };
                     mcp.ensure(&id).await?;
                     Ok(RecoveredSession {
+                        retired_compactions,
                         prepared,
                         input,
                         prompt_turn,

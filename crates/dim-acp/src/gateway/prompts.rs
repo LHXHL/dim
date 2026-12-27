@@ -113,6 +113,71 @@ struct Lookup<'a> {
     submission_id: &'a str,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Page<'a> {
+    #[serde(flatten)]
+    target: Target<'a>,
+    after: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<u64>,
+}
+
+impl Page<'_> {
+    async fn read(&self, rpc: &Rpc) -> Result<(dim_client::wire::History, Option<u64>), Error> {
+        let page: dim_client::wire::History =
+            rpc.typed("session.history", encode_native(self)?).await?;
+        let next = page.next(self.after, self.through).map_err(cursor_error)?;
+        Ok((page, next))
+    }
+}
+
+pub(super) async fn recover_compactions(
+    rpc: &Rpc,
+    session_id: &str,
+    prepared: &mut Prepared,
+    (mut after, mut outstanding): (u64, HashSet<u64>),
+    same_instance: bool,
+) -> Result<HashSet<u64>, Error> {
+    let child = prepared.history.last_mut().expect("a history window");
+    let start = |event: &Event| match &event.content {
+        EventContent::Compaction(end) => end.start,
+        EventContent::CompactionSummary(end) => end.start,
+        _ => None,
+    };
+    for sequence in child.events.iter().filter_map(start) {
+        outstanding.remove(&sequence);
+    }
+    let original = child.events.len();
+    while !outstanding.is_empty() && after < prepared.through {
+        let (page, next) = Page {
+            target: Target {
+                session_id,
+                branch_id: &prepared.branch,
+            },
+            after,
+            through: Some(prepared.through),
+        }
+        .read(rpc)
+        .await?;
+        for raw in page.events {
+            let event = decode_native::<Event>(raw)?;
+            if start(&event).is_some_and(|sequence| outstanding.remove(&sequence)) {
+                child.events.push(event);
+            }
+        }
+        let Some(next) = next else { break };
+        after = next;
+    }
+    if original != child.events.len() {
+        child.events.sort_by_key(|event| event.sequence);
+    }
+    if same_instance {
+        outstanding.clear();
+    }
+    Ok(outstanding)
+}
+
 async fn lookup(
     rpc: &Rpc,
     id: &str,
@@ -126,15 +191,6 @@ async fn lookup(
     enum Found {
         Accepted { event: Box<Event> },
         Unknown,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Page<'a> {
-        #[serde(flatten)]
-        target: Target<'a>,
-        after: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        through: Option<u64>,
     }
     let generation = rpc.generation();
     'retry: loop {
@@ -167,17 +223,13 @@ async fn lookup(
                 let mut after = event.sequence;
                 let mut through = None;
                 loop {
-                    let page: dim_client::wire::History = rpc
-                        .typed(
-                            "session.history",
-                            encode_native(Page {
-                                target: target(),
-                                after,
-                                through,
-                            })?,
-                        )
-                        .await?;
-                    let next = page.next(after, through).map_err(cursor_error)?;
+                    let (page, next) = Page {
+                        target: target(),
+                        after,
+                        through,
+                    }
+                    .read(rpc)
+                    .await?;
                     for raw in page.events {
                         match decode_native::<Event>(raw)?.content {
                             EventContent::InputApplied(d) if d.input_id == event.id => {

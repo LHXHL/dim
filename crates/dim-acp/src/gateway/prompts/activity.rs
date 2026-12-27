@@ -94,6 +94,24 @@ impl Session {
         self.settle_v2(reason)
     }
 
+    pub(in crate::gateway) fn pending_compactions(&self) -> Option<(u64, HashSet<u64>)> {
+        let active = &self.v2.activity.compacting;
+        (!active.is_empty()).then(|| (self.projection.through, active.clone()))
+    }
+    pub(in crate::gateway) fn retire_compactions(
+        &mut self,
+        starts: HashSet<u64>,
+    ) -> Option<Update> {
+        if starts.is_empty() {
+            return None;
+        }
+        self.v2
+            .activity
+            .compacting
+            .retain(|start| !starts.contains(start));
+        self.settle_v2(Reason::Cancelled)
+    }
+
     pub(in crate::gateway) fn sync_v2(
         &mut self,
         tasks: &[dim_agent_types::PendingExec],
