@@ -1611,6 +1611,7 @@ async fn reconnect_queued(h: &mut Harness, c: &mut Controls) -> (Value, Value) {
         "agent_message"
     );
     c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
     c.answer(
         "session.attach",
         json!({"sequence":10,"model":{"providerId":"test","modelId":"model"}}),
