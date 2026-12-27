@@ -1,5 +1,5 @@
 use crate::rpc::Rpc;
-use agent_client_protocol::{Error, schema::v1 as acp};
+use agent_client_protocol::{Error, v1::schema as acp};
 use dim_agent_types::{
     ModelId, ModelReasoning, PermissionPolicy, PermissionPreset, ROOT_BRANCH_ID,
 };

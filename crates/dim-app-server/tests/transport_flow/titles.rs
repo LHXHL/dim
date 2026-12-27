@@ -2,7 +2,7 @@ use super::deletion::{Store, session, turn};
 use super::*;
 use dim_agent_runtime::SessionLines;
 use dim_app_server::{
-    session_typescript::SessionTypeScriptConfig, storage::testing::hold_title_write,
+    plugin_manager::session_typescript::SessionTypeScriptConfig, storage::testing::hold_title_write,
 };
 use futures_util::FutureExt;
 use rutis::host::CtxHost;

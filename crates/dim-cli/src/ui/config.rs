@@ -1,6 +1,6 @@
 use std::path::Path;
 
-pub(crate) use crate::config::{read, remove, write};
+pub(crate) use crate::configure::config::{read, remove, write};
 
 const TERMINAL_MODE_KEY: &str = "tuiMode";
 

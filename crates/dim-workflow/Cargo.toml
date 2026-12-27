@@ -25,7 +25,6 @@ path = "tests/script_owner_flow.rs"
 dim-agent-capabilities.workspace = true
 dim-agent-runtime.workspace = true
 dim-agent-types.workspace = true
-dim-app-server.workspace = true
 jiff.workspace = true
 rquickjs.workspace = true
 rutis.workspace = true
@@ -40,7 +39,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [features]
-testing = ["dim-app-server/testing", "dim-agent-runtime/testing"]
+testing = ["dim-agent-runtime/testing"]
 
 [dev-dependencies]
 dim-workflow = { path = ".", features = ["testing"] }

@@ -1,6 +1,6 @@
 use super::*;
 use dim_agent_capabilities::{
-    context_block,
+    context::block as context_block,
     history::{
         context_configuration, context_messages, project_context_history, projection_checkpoint,
     },

@@ -1,8 +1,8 @@
 use super::deletion::{Store, eventually, session, turn};
 use super::*;
 use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
-use dim_agent_capabilities::context_methods::ContextMethodsPlugin;
-use dim_agent_capabilities::context_model::window_facts;
+use dim_agent_capabilities::context::methods::ContextMethodsPlugin;
+use dim_agent_capabilities::context::model::window_facts;
 use dim_agent_capabilities::history::{HistoryRenderer, summary_message};
 use dim_agent_capabilities::host::{
     CompactionInput, CompactionStrategy, CompactionStrategyHost, ContextModel, ContextModelHost,

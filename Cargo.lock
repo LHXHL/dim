@@ -10,12 +10,13 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-client-protocol"
-version = "3.5.0"
+version = "5.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bbe69c878aef64a3d92041e256e75acdb1bf2ea8e55ef3313e69dbb2f5bd75a"
+checksum = "66ced73f124af0757e04b871b75ab9496d1f14a7e49e6c56cab77eeb5283daa2"
 dependencies = [
  "agent-client-protocol-derive",
  "agent-client-protocol-schema",
+ "anyhow",
  "futures",
  "futures-concurrency",
  "rustc-hash",
@@ -27,9 +28,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-derive"
-version = "3.5.0"
+version = "5.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25b7ae92f0d1ba46ca61e7e03d4a9758e877d100b783aa1c62b140d5a9d59fb2"
+checksum = "c1162a949199ec1707ef3ffcb394dbf18fded196f6f8c5d47ed6add589bbff02"
 dependencies = [
  "quote",
  "syn 3.0.6",
@@ -37,12 +38,13 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-schema"
-version = "1.12.0"
+version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "430e900fdb40a811c1a3e0d85b1134e485d96699f8b90889a15c1da6a0b26c3f"
+checksum = "b4bc17cc5ef7b062a8c228d97758de7564a1e0c9695e40c1afeee5c71ca1223a"
 dependencies = [
  "anyhow",
  "derive_more",
+ "indexmap 2.14.1",
  "serde",
  "serde_json",
  "serde_with",
@@ -1197,6 +1199,7 @@ dependencies = [
  "ignore",
  "image",
  "jiff",
+ "jsonschema",
  "libc",
  "mxc-sdk",
  "portable-pty",
@@ -1388,8 +1391,6 @@ dependencies = [
  "dim-agent-capabilities",
  "dim-agent-types",
  "dim-client",
- "dim-import-openwebui",
- "dim-migration",
  "flate2",
  "ignore",
  "image",
@@ -1547,31 +1548,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dim-import"
-version = "0.1.0-alpha.41"
-dependencies = [
- "dim-agent-types",
- "rutis",
- "rutis-bridge",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "dim-import-openwebui"
-version = "0.1.0-alpha.41"
-dependencies = [
- "base64 0.23.1",
- "dim-agent-types",
- "dim-import",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
-]
-
-[[package]]
 name = "dim-migration"
 version = "0.1.0-alpha.41"
 dependencies = [
@@ -1583,12 +1559,11 @@ dependencies = [
  "dim-agent-types",
  "dim-app-server",
  "dim-client",
- "dim-import",
- "dim-oauth",
  "jiff",
  "reqwest 0.12.28",
  "rusqlite",
  "rutis",
+ "rutis-bridge",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -1655,36 +1630,6 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite 0.29.0",
- "tokio-util",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "dim-oauth"
-version = "0.1.0-alpha.41"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "dim-agent-capabilities",
- "dim-agent-runtime",
- "dim-agent-types",
- "dim-app-server",
- "dim-client",
- "getrandom 0.3.4",
- "httpdate",
- "regex",
- "reqwest 0.12.28",
- "rusqlite",
- "rutis",
- "rutis-bridge",
- "rutis-loader",
- "serde",
- "serde_jcs",
- "serde_json",
- "sha2 0.10.9",
- "time",
- "tokio",
  "tokio-util",
  "url",
  "uuid",
@@ -1817,12 +1762,13 @@ dependencies = [
  "dim-app-server",
  "dim-cli",
  "dim-client",
+ "dim-endpoint",
  "dim-event-hub",
  "dim-goal",
  "dim-image-understanding",
+ "dim-migration",
  "dim-modality",
  "dim-modality-aimux",
- "dim-oauth",
  "dim-ocr",
  "dim-report",
  "dim-session-title",

@@ -80,6 +80,35 @@ impl ExecutionSettings {
         Self(read)
     }
 
+    pub fn from_settings(
+        settings: Arc<crate::settings::Settings>,
+        source: crate::settings::SourceId,
+    ) -> Self {
+        Self::from_read(move |cancel| {
+            let settings = settings.clone();
+            let source = source.clone();
+            Box::pin(async move {
+                let document = settings
+                    .read(
+                        crate::settings::ReadSettings {
+                            source,
+                            scope: crate::settings::SettingsScope::User,
+                        },
+                        crate::host::cancelled_on(&cancel),
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        crate::settings::SettingsFaceError::Cancelled => {
+                            HostError::Cancelled(error.to_string())
+                        }
+                        error => HostError::failed(error.to_string()),
+                    })?;
+                serde_json::from_value(document)
+                    .map_err(|error| HostError::failed(error.to_string()))
+            })
+        })
+    }
+
     pub fn fixed(switches: Switches) -> Self {
         struct Fixed(Switches);
         impl ExecutionSettingsRead for Fixed {

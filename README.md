@@ -80,7 +80,7 @@ The Rust harness can be embedded as a library. The App Server hosts it with pers
 | Native CLI and Web | The CLI keeps output in terminal scrollback. Open `/web` for the Web workspace, `/resume` to reconnect to a saved session, or use `dima --prompt TEXT` for a single turn. [Clients and interaction](docs/requirements/clients-and-interaction.md) |
 | Agent Client Protocol (ACP) | ACP clients such as acpx can launch `dima acp` over stdio. The gateway connects to the local App Server and handles protocol I/O, session projection and reconnection. Model selection and managed login depend on the daemon’s capabilities. [ACP gateway contract](docs/requirements/clients-and-interaction.md#3-acp-gateway-contract) |
 | Model Context Protocol (MCP) | MCP servers supply tools alongside native tools. Servers supplied by an ACP client are scoped to its session and their configuration is discarded afterwards. Older daemons without this capability ignore the list. The gateway supports one workspace root. [Providers and extensions](docs/requirements/providers-extensions-and-capabilities.md#2-mcp-skills-hooks-plugins-and-runtime-manager) |
-| Model providers | Aimux connects the harness to OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini GenerateContent and compatible chat endpoints. The optional Dim account plugin supplies managed login. [Model host](crates/dim-agent-aimux) · [Dim account plugin](crates/dim-oauth) |
+| Model providers | Aimux connects the harness to OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini GenerateContent and compatible chat endpoints. The optional Dim account plugin supplies managed login. [Model host](crates/dim-agent-aimux) · [Dim account plugin](crates/dim-app-server/src/managed_provider/dim_oauth) |
 
 An ACP client can also start a source-built binary with an explicit home and model configuration:
 
@@ -146,7 +146,7 @@ The CLI also accepts redirected stdin for a single turn. Ctrl+C during a turn re
 | [Runtime](crates/dim-agent-runtime), [types](crates/dim-agent-types), [capabilities](crates/dim-agent-capabilities) | Agent and session lifecycles, Timelines, event contracts, input, model execution, permissions and branches |
 | [App Server](crates/dim-app-server), [client](crates/dim-client), [ACP gateway](crates/dim-acp) | Session hosting, persistence, RPC transport, product events, questions and protocol adapters |
 | [dimcode](crates/dimcode), [native CLI](crates/dim-cli), [npm](npm/) | One executable for the CLI and its `app-server` subcommand, plus platform packaging and command aliases |
-| [Model host](crates/dim-agent-aimux), [Dim account](crates/dim-oauth) | Model protocols and account-enabled builds. Account OAuth client IDs are supplied at build time |
+| [Model host](crates/dim-agent-aimux), [Dim account](crates/dim-app-server/src/managed_provider/dim_oauth) | Model protocols and account-enabled builds. Account OAuth client IDs are supplied at build time |
 | [Tests](tests/), [xtask](xtask/) | Extension and integration flows, architecture boundary checks, generated graphs and measurements |
 
 ### Verify

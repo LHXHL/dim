@@ -49,7 +49,10 @@ dev-tests = []
 
 [dependencies]
 serde_json.workspace = true
+tokio.workspace = true
 dim-cli = { path = "../dim-cli" }
+dim-endpoint.workspace = true
+dim-migration.workspace = true
 dim-app-server.workspace = true
 dim-session-title.workspace = true
 dim-goal.workspace = true
@@ -58,7 +61,6 @@ dim-modality.workspace = true
 dim-image-understanding.workspace = true
 dim-ocr.workspace = true
 dim-modality-aimux.workspace = true
-dim-oauth = { path = "../dim-oauth" }
 dim-agent-scheduler = { path = "../dim-agent-scheduler" }
 dim-workflow = { path = "../dim-workflow" }
 dim-event-hub = { path = "../dim-event-hub" }
@@ -67,7 +69,7 @@ dim-agent-capabilities.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-agent-client-protocol-schema = { version = "=1.12.0", default-features = false }
+agent-client-protocol-schema = { version = "=1.26.1", default-features = false }
 base64 = "0.22.1"
 sha2 = "0.10.9"
 dim-client.workspace = true

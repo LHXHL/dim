@@ -1,6 +1,7 @@
 mod arrays;
 mod backup;
 mod binding;
+mod blob;
 mod catalog;
 mod codec;
 mod compact;
@@ -9,6 +10,11 @@ mod face;
 mod files;
 pub(crate) use files::MAX_BYTES as MAX_SESSION_FILE_BYTES;
 pub(crate) mod fork_chain;
+pub use blob::{
+    BlobByteStream, BlobError, BlobKind, BlobListPage, BlobMeta, BlobPutSource, BlobRange,
+    BlobStore, BlobStoreConfig, BlobStream, LocalFsBlobStore, S3BlobStore, S3BlobStoreConfig,
+    S3Credentials, S3CredentialsSource,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use files::ReadGapGuard;
 mod identities;
@@ -67,8 +73,7 @@ pub(crate) enum LaunchKeyLookup {
 }
 
 pub(crate) use sqlite::{
-    ImportUser, LaunchKeyInput, LaunchKeyRecord, ReplaceUser, UserDecision, UserDocument,
-    UserWriteError,
+    ImportUser, LaunchKeyInput, LaunchKeyRecord, ReplaceUser, UserDecision, UserWriteError,
 };
 pub use text::initialize_session_text_index;
 #[cfg(feature = "testing")]

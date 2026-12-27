@@ -4,12 +4,12 @@ use crate::script_engine::{
     StarterStatus,
 };
 use crate::script_owner::WorkflowError;
+use dim_agent_capabilities::{SessionPermissions, SessionRef};
 use dim_agent_types::markup::escaped;
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputBlock, InputMessageData, InputMode, ModelId,
     PermissionPolicy, UserInput,
 };
-use dim_app_server::{SessionPermissions, SessionRef};
 use rutis_bridge::session::{HostDispatch, settle};
 use serde::Serialize;
 use serde_json::{Value, json};

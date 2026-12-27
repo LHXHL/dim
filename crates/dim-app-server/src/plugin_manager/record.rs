@@ -197,7 +197,7 @@ pub struct Defaults {
     pub plugins: BTreeMap<String, PathBuf>,
     pub optional: BTreeMap<String, PathBuf>,
     pub locked: Vec<String>,
-    pub runtimes: crate::runtime_manager::Choices,
+    pub runtimes: crate::plugin_manager::runtime_manager::Choices,
 }
 
 #[derive(Deserialize)]
@@ -210,7 +210,7 @@ struct DefaultsFile {
     #[serde(default)]
     locked: Vec<String>,
     #[serde(default)]
-    runtimes: crate::runtime_manager::Choices,
+    runtimes: crate::plugin_manager::runtime_manager::Choices,
 }
 
 impl Defaults {
@@ -251,7 +251,7 @@ pub struct Manifest {
     pub skills: Option<PathBuf>,
     pub mcp: Option<PathBuf>,
     pub hooks: Option<PathBuf>,
-    pub ui: Option<crate::ui_extensions::manifest::Package>,
+    pub ui: Option<crate::ui::extensions::manifest::Package>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -375,8 +375,8 @@ impl Manifest {
             mcp: path(file.mcp, "mcp")?,
             hooks: path(file.hooks, "hooks")?,
             ui: file.ui.map(|value| {
-                crate::ui_extensions::manifest::Package::read(dir, value).unwrap_or_else(
-                    |message| crate::ui_extensions::manifest::Package::Rejected { message },
+                crate::ui::extensions::manifest::Package::read(dir, value).unwrap_or_else(
+                    |message| crate::ui::extensions::manifest::Package::Rejected { message },
                 )
             }),
         })

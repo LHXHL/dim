@@ -7624,7 +7624,7 @@ async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execut
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost, PrepareContextHost,
         ToolHost,
     };
-    use dim_agent_capabilities::shell_session::{
+    use dim_agent_capabilities::shell::session::{
         CallContext, ShellCommandRequest, ShellSession, ShellSessionPlugin,
     };
     use dim_agent_capabilities::workspace_tools::background::BackgroundExecPlugin;

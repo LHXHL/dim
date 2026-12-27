@@ -147,8 +147,11 @@ pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option
     }))
 }
 
-pub(crate) fn capabilities(fork: bool) -> Value {
-    let mut value = json!({"sessionHistory":{"version":2},"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+pub(crate) fn capabilities(fork: bool, history_version_two: bool) -> Value {
+    let mut value = json!({"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+    if history_version_two {
+        value["sessionHistory"] = json!({"version":2});
+    }
     if fork {
         value["forkAtTurn"] = json!({"version":1});
     }

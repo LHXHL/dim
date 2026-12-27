@@ -1,5 +1,5 @@
 use crate::{
-    context_block,
+    context::block as context_block,
     environment::{
         MountTarget, REMOTE_DESCRIBE_TIMEOUT, RemoteFsClient, RemoteHostInfo, RemotePlatformClient,
         RemoteShellStatus, SessionEnvSnapshot, SessionEnvironments, describe_env, env_online,

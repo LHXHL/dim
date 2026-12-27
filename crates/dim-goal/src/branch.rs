@@ -1,5 +1,6 @@
 use crate::fold::{self, Conclusion, ConclusionAction, Decision, Fold, TurnEnd};
 use crate::text::{self, GoalTexts, Live};
+use dim_agent_capabilities::settings::{ReadUser, Settings, SettingsScope};
 use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher, Names, QueryComparison,
@@ -11,7 +12,6 @@ use dim_agent_types::{
     AgentEvent, BranchSource, EventDraft, EventKind, ExecStatus, GoalRead, InputBlock,
     InputMessageData, InterruptScope, TurnEndData, TurnOutcome,
 };
-use dim_app_server::settings::{Settings, SettingsScope};
 use rutis::Ctx;
 use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -836,7 +836,7 @@ impl Owner {
         let snapshot = match self
             .settings
             .read_user(
-                dim_app_server::settings::ReadUser {
+                ReadUser {
                     source: SOURCE.into(),
                     scope: SettingsScope::User,
                 },

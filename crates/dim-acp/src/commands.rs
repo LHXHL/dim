@@ -1,5 +1,5 @@
 use crate::{config::Config, rpc::Rpc};
-use agent_client_protocol::{Error, schema::v1 as acp};
+use agent_client_protocol::{Error, v1::schema as acp};
 use dim_agent_types::{GoalRead, GoalViewStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};

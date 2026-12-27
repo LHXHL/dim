@@ -1,4 +1,7 @@
-use dim_agent_capabilities::defaults;
+use dim_agent_capabilities::{
+    defaults,
+    file_storage::plugin_files::{PluginFiles, WithLock, WithLockChange},
+};
 use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionLines, cancelled_on};
 use dim_agent_scheduler::{
     Caller, JobHistoryRequest, JobListRequest, JobRequest, JobWriteRequest, Loops, Schedule,
@@ -26,7 +29,7 @@ impl DynPlugin for Probe {
             host_key("sessions").erase(),
             host_key("scheduleJobs").erase(),
             TypeKey::of::<ScheduleJobs>(),
-            TypeKey::of::<dim_app_server::plugin_files::PluginFiles>(),
+            TypeKey::of::<PluginFiles>(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -183,10 +186,7 @@ impl Rig {
     }
 
     async fn hold_runs_file(&self) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
-        let files = self
-            .ctx
-            .require::<dim_app_server::plugin_files::PluginFiles>()
-            .unwrap();
+        let files = self.ctx.require::<PluginFiles>().unwrap();
         let (release, held) = std::sync::mpsc::channel();
         let held = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
         let (entered, entered_rx) = tokio::sync::oneshot::channel();
@@ -195,7 +195,7 @@ impl Rig {
             files
                 .with_lock(
                     &Ctx::root().unwrap(),
-                    dim_app_server::plugin_files::WithLock {
+                    WithLock {
                         name: "scheduler/runs.json".into(),
                     },
                     move |_| {
@@ -214,7 +214,7 @@ impl Rig {
                             })
                             .await
                             .unwrap();
-                            Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                            Ok(Some(WithLockChange {
                                 text: None,
                                 value: serde_json::Value::Null,
                             }))
@@ -762,7 +762,7 @@ async fn a_process_call_by_id_reaches_a_live_session_and_names_the_reason_it_can
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_a_typescript_row_manages_schedule_jobs_through_the_face() {
-    use dim_app_server::session_typescript::SessionTypeScriptConfig;
+    use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
     use std::path::Path;
 
     let home = tempfile::tempdir().unwrap();

@@ -1,6 +1,6 @@
 use super::web_entry::{frontend_fixture, http, post, web_client};
 use super::*;
-use dim_app_server::ui_extensions::{
+use dim_app_server::ui::extensions::{
     Directory, ExtensionPageRequest, ExtensionResourceRequest, ExtensionsChanged, PluginRequest,
     PublishFile, RegisterRequest, ResourceError, ResourcePage, ResourcePageRequest,
     ResourceRequest, ResourceStat, UiExtensions, UiResources,
@@ -2015,7 +2015,7 @@ async fn ui_extensions_refuse_non_utf8_paths_without_lossy_conversion() {
     assert!(
         matches!(
             error,
-            dim_app_server::ui_extensions::UiExtensionsError::ResourceUnavailable { .. }
+            dim_app_server::ui::extensions::UiExtensionsError::ResourceUnavailable { .. }
         ),
         "{error:?}"
     );

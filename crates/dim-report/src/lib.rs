@@ -4,11 +4,11 @@ mod evidence;
 pub mod redaction;
 mod render;
 
+use dim_agent_capabilities::methods::ManagementMethods;
 use dim_agent_capabilities::{methods::SessionMethods, timeline_tree::TimelineTree};
 use dim_agent_runtime::{
     AgentBuilder, Names, PartRegistry, PartScope, SessionLifecycle, SessionScope,
 };
-use dim_app_server::methods::ManagementMethods;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 

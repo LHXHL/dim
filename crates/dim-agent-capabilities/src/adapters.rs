@@ -26,9 +26,9 @@ impl EchoModel {
             .rev()
             .find_map(|(index, message)| {
                 let runtime = match &message.content {
-                    MessageContent::Text(text) => crate::context_block::is_state_or_rule(text),
+                    MessageContent::Text(text) => crate::context::block::is_state_or_rule(text),
                     MessageContent::Parts(parts) => matches!(parts.as_slice(),
-                    [MessagePart::Text {text,..}] if crate::context_block::is_state_or_rule(text)),
+                    [MessagePart::Text {text,..}] if crate::context::block::is_state_or_rule(text)),
                 };
                 (Some(index) == operator || message.role != Role::User || !runtime)
                     .then_some(message.as_ref())
@@ -43,7 +43,7 @@ impl ModelDriver for EchoModel {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
         Box::pin(async move {
-            crate::context_policy::check_cancel(&cancel)?;
+            crate::context::policy::check_cancel(&cancel)?;
             let id = uuid::Uuid::new_v4().to_string();
             let mut chunks = vec![Ok(ModelChunk::MessageStart {
                 message_id: id.clone(),
@@ -185,7 +185,7 @@ impl ToolDriver for MockTools {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
-            crate::context_policy::check_cancel(&cancel)?;
+            crate::context::policy::check_cancel(&cancel)?;
             match call.name.as_str() {
                 "echo" => {
                     #[derive(serde::Deserialize)]
@@ -249,7 +249,7 @@ impl PrepareModel for DefaultPrepareModel {
         settings.system = (!self.config.system_prompt.is_empty())
             .then(|| SystemPrompt::Text(self.config.system_prompt.clone()));
         settings.tools = Some(available_tools.to_vec());
-        settings.config = crate::context_model::adopted_config(
+        settings.config = crate::context::model::adopted_config(
             settings.capability_snapshot.as_ref(),
             self.config.model.config.as_ref(),
         );

@@ -3718,7 +3718,6 @@ fn acp_stdio_initialize_names_every_capability_it_reports() {
                     "sessionCapabilities":{"resume":{},"list":{},"close":{}},
                     "auth":{},
                     "_meta":{"lody":{
-                        "sessionHistory":{"version":2},
                         "compaction":{"version":1},
                         "tasks":{"version":1,"background":true},
                         "subagentEvents":{"version":1}
@@ -3729,6 +3728,140 @@ fn acp_stdio_initialize_names_every_capability_it_reports() {
         );
         peer.close();
         daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_lody_session_history_follows_the_client_declaration() {
+    fn initialize(params: Value) -> Value {
+        let home = Home::new();
+        let daemon = home.daemon(|wire| {
+            let mut methods = METHODS.to_vec();
+            methods.extend(["session.fork", "session.turn.get"]);
+            wire.hello(&methods);
+            detached_eof(wire);
+        });
+        let mut peer = Peer::start(&home);
+        peer.send(1, "initialize", params);
+        let result = peer.response(1)["result"].clone();
+        peer.close();
+        daemon.join().unwrap();
+        result
+    }
+
+    fn expected(result: &Value, history: bool) -> Value {
+        let version = result["agentInfo"]["version"].as_str().unwrap();
+        let mut lody = json!({
+            "compaction":{"version":1},
+            "tasks":{"version":1,"background":true},
+            "subagentEvents":{"version":1},
+            "forkAtTurn":{"version":1}
+        });
+        if history {
+            lody["sessionHistory"] = json!({"version":2});
+        }
+        json!({
+            "protocolVersion":1,
+            "agentInfo":{"name":"dimcode","version":version},
+            "authMethods":[],
+            "agentCapabilities":{
+                "loadSession":true,
+                "promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},
+                "mcpCapabilities":{"http":false,"sse":false},
+                "sessionCapabilities":{"resume":{},"list":{},"close":{},"fork":{}},
+                "auth":{},
+                "_meta":{"lody":lody}
+            }
+        })
+    }
+
+    let client = json!({
+        "terminal":true,
+        "plan":{},
+        "auth":{"terminal":true},
+        "session":{"configOptions":{"boolean":{}}},
+        "fs":{"readTextFile":true,"writeTextFile":true},
+        "elicitation":{"form":{}},
+        "_meta":{"lody":{"elicitation":{"version":1,"answerNotes":true},"subagentEvents":{"version":1},"promptSuggestions":{"version":1}}}
+    });
+    let asking_client = {
+        let mut client = client.clone();
+        client["_meta"]["lody"]["sessionHistory"] = json!({"version":2});
+        client
+    };
+    let capabilities = json!({
+        "auth":{"terminal":{}},
+        "elicitation":{"form":{}},
+        "session":{"promptSuggestions":{},"commands":{"skill":{}}},
+        "_meta":{
+            "ai.lody/elicitation":{"version":1,"answerNotes":true},
+            "ai.lody/prompt_suggestions":{"version":1},
+            "lody":{"elicitation":{"version":1,"answerNotes":true},"subagentEvents":{"version":1},"promptSuggestions":{"version":1}}
+        }
+    });
+    let asking_capabilities = {
+        let mut capabilities = capabilities.clone();
+        capabilities["_meta"]["lody"]["sessionHistory"] = json!({"version":2});
+        capabilities
+    };
+    let mixed = |capabilities: Value, client: Value| {
+        json!({
+            "protocolVersion":2,
+            "info":{"name":"lody","title":"Lody","version":"2.0.0"},
+            "capabilities":capabilities,
+            "clientCapabilities":client,
+            "clientInfo":{"name":"lody","title":"Lody","version":"1"}
+        })
+    };
+    for (case, params, history) in [
+        (
+            "the released Lody session handshake",
+            mixed(capabilities.clone(), client.clone()),
+            false,
+        ),
+        (
+            "the released Lody short-lived connection",
+            json!({
+                "protocolVersion":2,
+                "info":{"name":"lody-session-archive","title":"Lody","version":"2.0.0"},
+                "capabilities":{},
+                "clientCapabilities":{"terminal":false,"fs":{"readTextFile":false,"writeTextFile":false}}
+            }),
+            false,
+        ),
+        (
+            "a mixed handshake that asks in the v2 capabilities",
+            mixed(asking_capabilities, client),
+            true,
+        ),
+        (
+            "a mixed handshake that asks only in the dropped v1 capabilities",
+            mixed(capabilities, asking_client),
+            false,
+        ),
+        (
+            "a version one handshake that asks in its client capabilities",
+            json!({
+                "protocolVersion":1,
+                "clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1},"sessionHistory":{"version":2}}}}
+            }),
+            true,
+        ),
+        (
+            "a version one handshake that declares version one",
+            json!({
+                "protocolVersion":1,
+                "clientCapabilities":{"_meta":{"lody":{"sessionHistory":{"version":1}}}}
+            }),
+            false,
+        ),
+    ] {
+        let result = initialize(params);
+        assert_eq!(
+            result,
+            expected(&result, history),
+            "{case}: the whole initialize result"
+        );
     }
 }
 
@@ -5516,6 +5649,328 @@ fn acp_stdio_recognizes_max_tokens_before_a_late_submit_reply() {
     assert_eq!(limited["result"]["stopReason"], "max_tokens", "{limited}");
     peer.close();
     daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_marks_a_rate_limited_turn_before_a_late_submit_reply() {
+    for (failure, model_error, turn_error, restarted, next, expected) in [
+        (
+            Some(
+                json!({"kind":"rate_limited","status":429,"attempts":2,"waitedMs":0,"retried":true}),
+            ),
+            "fixture rate limit",
+            "fixture rate limit",
+            false,
+            false,
+            Some("rate_limit"),
+        ),
+        (
+            Some(json!({"kind":"quota_exhausted","status":402,"attempts":1,"waitedMs":0})),
+            "fixture quota",
+            "fixture quota",
+            false,
+            false,
+            None,
+        ),
+        (
+            None,
+            "fixture turn failure",
+            "fixture turn failure",
+            false,
+            false,
+            None,
+        ),
+        (
+            Some(
+                json!({"kind":"rate_limited","status":429,"attempts":2,"waitedMs":0,"retried":true}),
+            ),
+            "fixture rate limit",
+            "fixture rate limit",
+            true,
+            false,
+            None,
+        ),
+        (
+            Some(
+                json!({"kind":"rate_limited","status":429,"attempts":2,"waitedMs":0,"retried":true}),
+            ),
+            "fixture rate limit",
+            "fixture rate limit",
+            false,
+            true,
+            Some("rate_limit"),
+        ),
+        (
+            Some(
+                json!({"kind":"rate_limited","status":429,"attempts":2,"waitedMs":0,"retried":true}),
+            ),
+            "fixture rate limit",
+            "capability reloading",
+            false,
+            false,
+            None,
+        ),
+    ] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            wire.hello(METHODS);
+            wire.created();
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, json!({}));
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+            );
+            let submit = wire.read("session.submit");
+            let input = event(
+                9,
+                "limited-input",
+                "input",
+                "message",
+                json!({"submission_id":submit["params"]["submissionId"],"user":{"content":[{"type":"text","text":"Hello"}]},"mode":"queue"}),
+            );
+            let notice = |wire: &mut Wire, value: Value| {
+                wire.notice(
+                    "session.event",
+                    json!({"sessionId":"session","branchId":"main","event":value}),
+                )
+            };
+            notice(
+                wire,
+                event(10, "start", "turn", "start", json!({"turn_id":"limited"})),
+            );
+            notice(
+                wire,
+                event(
+                    11,
+                    "consumed",
+                    "input",
+                    "consumed",
+                    json!({"input_id":"limited-input"}),
+                ),
+            );
+            let mut model = json!({"turn_id":"limited","request_id":"model","status":"failed","error":model_error});
+            if let Some(failure) = failure {
+                model["failure"] = failure;
+            }
+            notice(
+                wire,
+                event(12, "limited", "step", "model-output-end", model),
+            );
+            let ended = if restarted {
+                notice(
+                    wire,
+                    event(
+                        13,
+                        "next",
+                        "step",
+                        "model-start",
+                        json!({"turn_id":"limited","request_id":"next"}),
+                    ),
+                );
+                14
+            } else {
+                13
+            };
+            notice(
+                wire,
+                event(
+                    ended,
+                    "end",
+                    "turn",
+                    "end",
+                    json!({"turn_id":"limited","status":"failed","error":turn_error}),
+                ),
+            );
+            if next {
+                notice(
+                    wire,
+                    event(
+                        ended + 1,
+                        "later",
+                        "step",
+                        "model-start",
+                        json!({"turn_id":"later","request_id":"later"}),
+                    ),
+                );
+            }
+            wire.reply(&submit, json!({"event":input}));
+            detached_eof(wire);
+        });
+        let mut peer = Peer::start(&home);
+        peer.initialize();
+        peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+        assert_eq!(peer.response(2)["result"]["sessionId"], "session");
+        peer.send(
+            3,
+            "session/prompt",
+            json!({"sessionId":"session","prompt":[{"type":"text","text":"Hello"}]}),
+        );
+        let limited = peer.response(3);
+        assert_eq!(limited["error"]["code"], -32001, "{limited}");
+        assert_eq!(limited["error"]["message"], turn_error, "{limited}");
+        let mut data = json!({"code":"turn_failed"});
+        if let Some(kind) = expected {
+            data["errorKind"] = json!(kind);
+        }
+        assert_eq!(limited["error"]["data"], data, "{limited}");
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_marks_a_recovered_rate_limited_turn() {
+    for (turn_error, expected) in [
+        ("fixture rate limit", Some("rate_limit")),
+        ("capability reloading", None),
+    ] {
+        let home = Home::new();
+        let cwd = fs::canonicalize(&home.0).unwrap();
+        let endpoint = home.0.join("rust/daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let daemon = thread::spawn(move || {
+            let mut wire = accept_native(&listener);
+            recovery_hello(&mut wire, "first");
+            wire.created();
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, json!({}));
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":7,"nextAfter":7,"done":true}),
+            );
+            let submit = wire.read("session.submit");
+            let submission = submit["params"]["submissionId"].clone();
+            let input = event(
+                9,
+                "accepted-input",
+                "input",
+                "message",
+                json!({"submission_id":submission.clone(),"user":submit["params"]["user"],"mode":"queue"}),
+            );
+            let lookup = input.clone();
+            wire.reply(&submit, json!({"event":input.clone()}));
+            let notice = |wire: &mut Wire, value: Value| {
+                wire.notice(
+                    "session.event",
+                    json!({"sessionId":"session","branchId":"main","event":value}),
+                )
+            };
+            notice(&mut wire, input);
+            notice(
+                &mut wire,
+                event(10, "start", "turn", "start", json!({"turn_id":"owned"})),
+            );
+            notice(
+                &mut wire,
+                event(
+                    11,
+                    "consumed",
+                    "input",
+                    "consumed",
+                    json!({"input_id":"accepted-input"}),
+                ),
+            );
+            drop(wire);
+
+            let end = event(
+                13,
+                "limited",
+                "step",
+                "model-output-end",
+                json!({"turn_id":"owned","request_id":"model","status":"failed","error":"fixture rate limit","failure":{"kind":"rate_limited","status":429,"attempts":2,"waitedMs":0,"retried":true}}),
+            );
+
+            let mut wire = accept_native(&listener);
+            recovery_hello(&mut wire, "first");
+            wire.2 = false;
+            let attach = loop {
+                let request = wire.read_any();
+                match request["method"].as_str().unwrap_or_default() {
+                    "session.input_lookup" => {
+                        assert_eq!(request["params"]["submissionId"], submission);
+                        wire.reply(
+                            &request,
+                            json!({"status":"accepted","event":lookup.clone()}),
+                        );
+                    }
+                    "session.attach" => break request,
+                    other => panic!("unexpected {other}: {request}"),
+                }
+            };
+            assert_eq!(attach["params"]["expectedCwd"], json!(cwd));
+            wire.reply(&attach, json!({}));
+            let mut pages = 0;
+            let mut reads = 0;
+            loop {
+                let request = wire.read_any();
+                match request["method"].as_str().unwrap_or_default() {
+                    "session.history" => {
+                        pages += 1;
+                        if pages == 1 {
+                            wire.reply(
+                                &request,
+                                json!({"events":[end],"through":14,"nextBefore":13,"nextAfter":13,"done":true}),
+                            );
+                        } else {
+                            wire.reply(
+                                &request,
+                                json!({"events":[],"through":14,"nextBefore":null,"nextAfter":14,"done":true}),
+                            );
+                        }
+                    }
+                    "session.methods" => {
+                        wire.reply(&request, json!({"methods":[]}));
+                    }
+                    "session.turn.get" => {
+                        reads += 1;
+                        if reads == 1 {
+                            assert!(request["params"].get("turnId").is_none());
+                            wire.reply(
+                                &request,
+                                json!({"branchId":"main","through":14,"turn":null,"output":null}),
+                            );
+                        } else {
+                            assert!(
+                                request["params"].get("turnId").is_some()
+                                    || request["params"].get("inputId").is_some(),
+                                "{request}"
+                            );
+                            wire.reply(
+                                &request,
+                                json!({"branchId":"main","through":14,"turn":{"turnId":"owned","sequence":14,"ended":true,"outcome":{"status":"failed","error":turn_error}},"output":null}),
+                            );
+                            break;
+                        }
+                    }
+                    other => panic!("unexpected {other}: {request}"),
+                }
+            }
+            detached_eof(&mut wire);
+        });
+        let mut peer = Peer::start(&home);
+        peer.initialize();
+        peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+        peer.response(2);
+        peer.send(
+            3,
+            "session/prompt",
+            json!({"sessionId":"session","prompt":[{"type":"text","text":"Once"}]}),
+        );
+        let failed = peer.response(3);
+        assert_eq!(failed["error"]["code"], -32001, "{failed}");
+        assert_eq!(failed["error"]["message"], turn_error, "{failed}");
+        let mut data = json!({"code":"turn_failed"});
+        if let Some(kind) = expected {
+            data["errorKind"] = json!(kind);
+        }
+        assert_eq!(failed["error"]["data"], data, "{failed}");
+        peer.close();
+        daemon.join().unwrap();
+    }
 }
 
 #[test]
@@ -8230,4 +8685,271 @@ fn real_acp_pages_two_large_opening_appends_to_a_reading_peer() {
     assert_eq!(seen, [b'a', b'b']);
     peer.close();
     drop(server);
+}
+
+fn fixture_model_error(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    retry_after: Option<&str>,
+    body: &Value,
+) {
+    let body = body.to_string();
+    let retry = retry_after
+        .map(|value| format!("Retry-After: {value}\r\n"))
+        .unwrap_or_default();
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    stream.flush().unwrap();
+}
+
+fn fixture_model_text(stream: &mut std::net::TcpStream, text: &str) {
+    let chunk = |delta: Value, finish: Value| {
+        json!({"id":"fixture","object":"chat.completion.chunk","model":"fixture-model","choices":[{"index":0,"delta":delta,"finish_reason":finish}]}).to_string()
+    };
+    let data = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        chunk(json!({"role":"assistant","content":text}), Value::Null),
+        chunk(json!({}), json!("stop"))
+    );
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+        data.len()
+    )
+    .unwrap();
+    stream.flush().unwrap();
+}
+
+fn serve_failure_model(
+    listener: std::net::TcpListener,
+    case: &'static str,
+    retrying: std::sync::mpsc::SyncSender<()>,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> usize {
+    let mut seen = 0usize;
+    while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        let Some(stream) = accepted(&listener, Instant::now() + Duration::from_millis(50)) else {
+            continue;
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+        let mut length = 0;
+        loop {
+            line.clear();
+            stream.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).unwrap();
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        if title_request_input(&request).is_some() {
+            fixture_model_text(stream.get_mut(), "Fixture title");
+            continue;
+        }
+        let rate_limit =
+            json!({"error":{"message":"fixture rate limit","code":"rate_limit_exceeded"}});
+        match (case, seen) {
+            ("rate_limit", _) => fixture_model_error(
+                stream.get_mut(),
+                "429 Too Many Requests",
+                Some("0"),
+                &rate_limit,
+            ),
+            ("quota", _) => fixture_model_error(
+                stream.get_mut(),
+                "402 Payment Required",
+                None,
+                &json!({"error":{"message":"fixture quota","code":"insufficient_quota"}}),
+            ),
+            ("auth", _) => fixture_model_error(
+                stream.get_mut(),
+                "401 Unauthorized",
+                None,
+                &json!({"error":{"message":"fixture key","code":"invalid_api_key"}}),
+            ),
+            ("server", _) => fixture_model_error(
+                stream.get_mut(),
+                "500 Internal Server Error",
+                Some("0"),
+                &json!({"error":{"message":"fixture server"}}),
+            ),
+            ("retry_other", 0) | ("retry_succeeds", 0) => fixture_model_error(
+                stream.get_mut(),
+                "429 Too Many Requests",
+                Some("0"),
+                &rate_limit,
+            ),
+            ("retry_other", _) => fixture_model_error(
+                stream.get_mut(),
+                "401 Unauthorized",
+                None,
+                &json!({"error":{"message":"fixture key","code":"invalid_api_key"}}),
+            ),
+            ("retry_succeeds", _) => fixture_model_text(stream.get_mut(), "fixture answer"),
+            ("cancel", 0) => fixture_model_error(
+                stream.get_mut(),
+                "429 Too Many Requests",
+                Some("0"),
+                &rate_limit,
+            ),
+            ("cancel", _) => {
+                retrying.send(()).unwrap();
+                let mut byte = [0u8; 1];
+                let _ = stream.read(&mut byte);
+            }
+            _ => panic!("unexpected model case"),
+        }
+        seen += 1;
+    }
+    seen
+}
+
+#[test]
+fn acp_stdio_marks_rate_limits_and_leaves_other_model_failures_unchanged() {
+    for (case, attempts) in [
+        ("rate_limit", 8),
+        ("quota", 1),
+        ("auth", 1),
+        ("server", 8),
+        ("retry_succeeds", 2),
+        ("retry_other", 2),
+        ("cancel", 2),
+    ] {
+        let home = Home::new();
+        let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let (retrying, seen_retrying) = std::sync::mpsc::sync_channel(0);
+        let model = thread::spawn(move || serve_failure_model(listener, case, retrying, stopping));
+        let config = home.0.join("model.json");
+        fs::write(&config, json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string()).unwrap();
+        let mut command = home.command();
+        command
+            .args(["--model-config", config.to_str().unwrap(), "acp"])
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .env_remove("RUST_LOG");
+        let mut peer = Peer::spawn(&mut command);
+        peer.initialize();
+        peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+        let created = peer.response(2);
+        assert!(created.get("error").is_none(), "{created}");
+        let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        peer.send(
+            3,
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"Rate limit fixture"}]}),
+        );
+        if case == "cancel" {
+            seen_retrying.recv_timeout(PATIENCE).unwrap();
+            writeln!(
+                peer.input,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}})
+            )
+            .unwrap();
+            peer.input.flush().unwrap();
+        }
+        let reply = peer.response(3);
+        match case {
+            "rate_limit" => {
+                assert_eq!(reply["error"]["code"], -32001, "{reply}");
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("fixture rate limit")),
+                    "{reply}"
+                );
+                assert_eq!(
+                    reply["error"]["data"],
+                    json!({"code":"turn_failed","errorKind":"rate_limit"}),
+                    "{reply}"
+                );
+            }
+            "quota" => {
+                assert_eq!(reply["error"]["code"], -32001, "{reply}");
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("fixture quota")),
+                    "{reply}"
+                );
+                assert_eq!(
+                    reply["error"]["data"],
+                    json!({"code":"turn_failed"}),
+                    "{reply}"
+                );
+            }
+            "auth" => {
+                assert_eq!(reply["error"]["code"], -32001, "{reply}");
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("fixture key")),
+                    "{reply}"
+                );
+                assert_eq!(
+                    reply["error"]["data"],
+                    json!({"code":"turn_failed"}),
+                    "{reply}"
+                );
+            }
+            "server" => {
+                assert_eq!(reply["error"]["code"], -32001, "{reply}");
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("fixture server")),
+                    "{reply}"
+                );
+                assert_eq!(
+                    reply["error"]["data"],
+                    json!({"code":"turn_failed"}),
+                    "{reply}"
+                );
+            }
+            "retry_succeeds" => {
+                assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+                assert!(reply.get("error").is_none(), "{reply}");
+            }
+            "retry_other" => {
+                assert_eq!(reply["error"]["code"], -32001, "{reply}");
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("fixture key")),
+                    "{reply}"
+                );
+                assert_eq!(
+                    reply["error"]["data"],
+                    json!({"code":"turn_failed"}),
+                    "{reply}"
+                );
+            }
+            "cancel" => {
+                assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+                assert!(reply.get("error").is_none(), "{reply}");
+            }
+            _ => unreachable!(),
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(model.join().unwrap(), attempts, "{case}");
+        peer.close();
+    }
 }

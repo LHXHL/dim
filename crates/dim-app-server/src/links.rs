@@ -1,3 +1,4 @@
+pub mod bridge;
 mod install;
 
 use std::collections::HashMap;
@@ -29,8 +30,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::control::ProcessActivity;
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
+use bridge::{
+    BoundBridgeListener, BridgeConfig, BridgeMux, BridgeMuxError, BridgePolicy, BridgeRejection,
+    BridgeStatusReply, ValidatedBridgePolicy, write_bridge_config,
+};
+use rutis_bridge::PeerId;
+use tokio_util::sync::CancellationToken;
 
 const LINKS_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -107,6 +115,163 @@ struct LinkRemoveParams {
 struct LinkRemoveReply {
     removed: bool,
     id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeRejectionsParams {
+    #[serde(default)]
+    since_seq: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeRejectionsReply {
+    pub rejections: Vec<BridgeRejection>,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgePeerParams {
+    peer_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgePeerActionReply {
+    pub peer_id: String,
+    pub applied: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgePolicySetParams {
+    policy: BridgePolicy,
+}
+
+struct BridgeAdminService {
+    mux: Option<Arc<BridgeMux>>,
+    listener_config: Option<bridge::BridgeListenerConfig>,
+    storage_path: Option<PathBuf>,
+    local_peer: PeerId,
+    write_lock: Mutex<()>,
+}
+
+impl BridgeAdminService {
+    fn status(&self) -> BridgeStatusReply {
+        match &self.mux {
+            Some(mux) => mux.status(),
+            None => BridgeStatusReply {
+                enabled: false,
+                listen_address: None,
+                path: None,
+                peers: Vec::new(),
+                rejection_count: 0,
+            },
+        }
+    }
+
+    fn rejections(&self, params: BridgeRejectionsParams) -> BridgeRejectionsReply {
+        match &self.mux {
+            Some(mux) => BridgeRejectionsReply {
+                rejections: mux.rejections(params.since_seq, params.limit),
+                total: mux.audit().count(),
+            },
+            None => BridgeRejectionsReply {
+                rejections: Vec::new(),
+                total: 0,
+            },
+        }
+    }
+
+    fn require_mux(&self) -> Result<&Arc<BridgeMux>, RpcError> {
+        self.mux.as_ref().ok_or_else(|| {
+            RpcError::service(
+                "bridge_disabled",
+                "multiplexed bridge listener is not enabled on this server",
+            )
+        })
+    }
+
+    async fn disconnect(&self, peer_id: String) -> Result<BridgePeerActionReply, RpcError> {
+        let mux = self.require_mux()?;
+        let applied = mux
+            .disconnect_peer(&peer_id)
+            .await
+            .map_err(map_bridge_mux_error)?;
+        Ok(BridgePeerActionReply { peer_id, applied })
+    }
+
+    async fn revoke(&self, peer_id: String) -> Result<BridgePeerActionReply, RpcError> {
+        let mux = self.require_mux()?;
+        let _guard = self.write_lock.lock().await;
+        if let (Some(path), Some(listener)) = (&self.storage_path, &self.listener_config) {
+            let mut next_policy = mux.policy_snapshot();
+            let Some(peer) = next_policy
+                .peers
+                .iter_mut()
+                .find(|peer| peer.peer_id == peer_id)
+            else {
+                return Err(RpcError::service(
+                    "bridge_peer_not_found",
+                    format!("peer {peer_id:?} is not enrolled"),
+                ));
+            };
+            peer.revoked = true;
+            write_bridge_config(
+                path,
+                &BridgeConfig {
+                    listener: listener.clone(),
+                    policy: next_policy,
+                },
+            )
+            .map_err(|error| RpcError::service("bridge_persist_failed", error.to_string()))?;
+        }
+        let applied = mux
+            .revoke_peer(&peer_id)
+            .await
+            .map_err(map_bridge_mux_error)?;
+        Ok(BridgePeerActionReply { peer_id, applied })
+    }
+
+    async fn set_policy(&self, policy: BridgePolicy) -> Result<BridgeStatusReply, RpcError> {
+        let mux = self.require_mux()?;
+        let _guard = self.write_lock.lock().await;
+        ValidatedBridgePolicy::compile(policy.clone(), Some(&self.local_peer))
+            .map_err(|error| RpcError::invalid(error.to_string()))?;
+        if let (Some(path), Some(listener)) = (&self.storage_path, &self.listener_config) {
+            write_bridge_config(
+                path,
+                &BridgeConfig {
+                    listener: listener.clone(),
+                    policy: policy.clone(),
+                },
+            )
+            .map_err(|error| RpcError::service("bridge_persist_failed", error.to_string()))?;
+        }
+        mux.update_policy(policy)
+            .await
+            .map_err(map_bridge_mux_error)?;
+        Ok(mux.status())
+    }
+}
+
+fn map_bridge_mux_error(error: BridgeMuxError) -> RpcError {
+    match error {
+        BridgeMuxError::UnknownPeer { .. } => {
+            RpcError::service("bridge_peer_not_found", error.to_string())
+        }
+        BridgeMuxError::Policy(_) => RpcError::invalid(error.to_string()),
+        BridgeMuxError::PeerRevoked { .. } | BridgeMuxError::AuthRejected => {
+            RpcError::service("bridge_auth_rejected", error.to_string())
+        }
+        BridgeMuxError::Relay(_) | BridgeMuxError::Closing => {
+            RpcError::service("bridge_error", error.to_string())
+        }
+    }
 }
 
 struct LinksService {
@@ -430,27 +595,42 @@ impl LinksService {
 pub(crate) struct LinksPlugin {
     loader: Key<Loader>,
     methods: Key<ManagementMethods>,
+    control: Key<ProcessActivity>,
     storage_path: Option<PathBuf>,
     go_plugin_dirs: Vec<PathBuf>,
     initial_rows: Vec<LinkRow>,
     go_runtimes: Option<BinaryRuntimesHandle<Go>>,
+    local_peer: PeerId,
+    bridge_config: Option<BridgeConfig>,
+    bridge_storage_path: Option<PathBuf>,
 }
 
 impl LinksPlugin {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "plugin wiring carries distinct link and multiplexed bridge configuration inputs"
+    )]
     pub(crate) fn new(
         names: &Names<'_>,
         storage_path: Option<PathBuf>,
         go_plugin_dirs: Vec<PathBuf>,
         initial_rows: Vec<LinkRow>,
         go_runtimes: Option<BinaryRuntimesHandle<Go>>,
+        local_peer: PeerId,
+        bridge_config: Option<BridgeConfig>,
+        bridge_storage_path: Option<PathBuf>,
     ) -> rutis::Result<Self> {
         Ok(Self {
             loader: names.key()?,
             methods: names.key()?,
+            control: names.key()?,
             storage_path,
             go_plugin_dirs,
             initial_rows,
             go_runtimes,
+            local_peer,
+            bridge_config,
+            bridge_storage_path,
         })
     }
 }
@@ -461,7 +641,11 @@ impl DynPlugin for LinksPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.loader.erase(), self.methods.erase()]
+        vec![
+            self.loader.erase(),
+            self.methods.erase(),
+            self.control.erase(),
+        ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -469,9 +653,13 @@ impl DynPlugin for LinksPlugin {
         let go_plugin_dirs = self.go_plugin_dirs.clone();
         let initial_rows = self.initial_rows.clone();
         let go_runtimes = self.go_runtimes.clone();
+        let local_peer = self.local_peer.clone();
+        let bridge_config = self.bridge_config.clone();
+        let bridge_storage_path = self.bridge_storage_path.clone();
         Box::pin(async move {
             let loader = (*ctx.require_at(&self.loader)?).clone();
             let methods = ctx.require_at(&self.methods)?;
+            let control = ctx.require_at(&self.control)?;
             let service = Arc::new(LinksService {
                 loader,
                 storage_path,
@@ -480,6 +668,84 @@ impl DynPlugin for LinksPlugin {
                 rows: Mutex::new(initial_rows),
                 install_locks: Mutex::new(HashMap::new()),
             });
+
+            let (bridge_mux, listener_config) = match bridge_config {
+                Some(config) => {
+                    let compiled = ValidatedBridgePolicy::compile(config.policy, Some(&local_peer))
+                        .map_err(|error| {
+                            rutis::Error::from(rutis::host::ErrorKind::PluginFailed(Box::new(
+                                error,
+                            )))
+                        })?;
+                    let bound = BoundBridgeListener::bind(config.listener.clone())
+                        .await
+                        .map_err(|error| {
+                            rutis::Error::from(rutis::host::ErrorKind::PluginFailed(Box::new(
+                                error,
+                            )))
+                        })?;
+                    let mux = BridgeMux::new(
+                        ctx.root_ctx(),
+                        local_peer.clone(),
+                        compiled,
+                        config.listener.path.clone(),
+                        config.listener.handshake_timeout(),
+                    );
+                    mux.set_listen_address(bound.local_addr());
+                    ctx.provide_as::<BridgeMux>(mux.clone())?;
+                    let stop = CancellationToken::new();
+                    let serve_stop = stop.clone();
+                    let serve_mux = mux.clone();
+                    let serve_control = control.clone();
+                    let listener_task = tokio::spawn(async move {
+                        let closing = crate::control::closing_token(&serve_control);
+                        let activated = tokio::select! {
+                            biased;
+                            _ = serve_stop.cancelled() => false,
+                            _ = closing.cancelled() => false,
+                            opened = serve_control.activated() => opened,
+                        };
+                        if !activated {
+                            return;
+                        }
+                        let linked_stop = CancellationToken::new();
+                        let watcher_stop = linked_stop.clone();
+                        let serve_stop_watch = serve_stop.clone();
+                        let closing_watch = closing.clone();
+                        let watcher_mux = serve_mux.clone();
+                        let cancel_watcher = tokio::spawn(async move {
+                            tokio::select! {
+                                _ = serve_stop_watch.cancelled() => {}
+                                _ = closing_watch.cancelled() => {}
+                            }
+                            watcher_mux.stop_accepting();
+                            watcher_stop.cancel();
+                        });
+                        if let Err(error) = bound.serve(serve_mux, linked_stop).await {
+                            tracing::error!(%error, "multiplexed bridge listener exited with error");
+                        }
+                        cancel_watcher.abort();
+                    });
+                    let shutdown_mux = mux.clone();
+                    ctx.effect(move || async move {
+                        stop.cancel();
+                        shutdown_mux.cancel();
+                        let _ = tokio::join!(listener_task, shutdown_mux.shutdown());
+                        Ok(())
+                    })?;
+                    (Some(mux), Some(config.listener))
+                }
+                None => (None, None),
+            };
+
+            let bridge_admin = Arc::new(BridgeAdminService {
+                mux: bridge_mux,
+                listener_config,
+                storage_path: bridge_storage_path,
+                local_peer,
+                write_lock: Mutex::new(()),
+            });
+
             ManagementMethods::register_handler(
                 &methods,
                 ctx,
@@ -525,6 +791,58 @@ impl DynPlugin for LinksPlugin {
                             }
                             other => {
                                 Err(RpcError::invalid(format!("unknown links method: {other}")))
+                            }
+                        }
+                    })
+                }),
+            )?;
+
+            ManagementMethods::register_handler(
+                &methods,
+                ctx,
+                "environments.bridge",
+                vec![
+                    MethodDecl::new("environments.bridge.status", false, Interruption::Report),
+                    MethodDecl::new(
+                        "environments.bridge.rejections",
+                        false,
+                        Interruption::Report,
+                    ),
+                    MethodDecl::new("environments.bridge.disconnect", true, Interruption::Report),
+                    MethodDecl::new("environments.bridge.revoke", true, Interruption::Report),
+                    MethodDecl::new("environments.bridge.policy.set", true, Interruption::Report),
+                ],
+                Arc::new(move |call, _, _| {
+                    let MethodCall {
+                        method,
+                        params: value,
+                        ..
+                    } = call;
+                    let admin = bridge_admin.clone();
+                    Box::pin(async move {
+                        match method.as_str() {
+                            "environments.bridge.status" => {
+                                let _: Empty = params(value)?;
+                                reply(admin.status())
+                            }
+                            "environments.bridge.rejections" => {
+                                let request: BridgeRejectionsParams = params(value)?;
+                                reply(admin.rejections(request))
+                            }
+                            "environments.bridge.disconnect" => {
+                                let request: BridgePeerParams = params(value)?;
+                                reply(admin.disconnect(request.peer_id).await?)
+                            }
+                            "environments.bridge.revoke" => {
+                                let request: BridgePeerParams = params(value)?;
+                                reply(admin.revoke(request.peer_id).await?)
+                            }
+                            "environments.bridge.policy.set" => {
+                                let request: BridgePolicySetParams = params(value)?;
+                                reply(admin.set_policy(request.policy).await?)
+                            }
+                            other => {
+                                Err(RpcError::invalid(format!("unknown bridge method: {other}")))
                             }
                         }
                     })

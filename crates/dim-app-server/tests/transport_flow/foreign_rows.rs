@@ -5,7 +5,7 @@ use super::session_typescript::{
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
-use dim_app_server::session_typescript::{PythonConfig, SessionTypeScriptConfig};
+use dim_app_server::plugin_manager::session_typescript::{PythonConfig, SessionTypeScriptConfig};
 use std::path::PathBuf;
 
 async fn active(server: &RunningServer, name: &str, expected: usize) {
