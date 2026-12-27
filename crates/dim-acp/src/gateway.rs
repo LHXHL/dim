@@ -4487,9 +4487,7 @@ impl Gateway {
             && (notice.branch_id != session.projection.branch
                 || notice.event.sequence <= session.projection.through)
         {
-            session
-                .v2
-                .event(&notice.session_id, &notice.branch_id, &notice.event)?;
+            session.v2.event(&notice, &session.projection.branch)?;
             return self.drive_v2(notice.session_id);
         }
         if notice.branch_id != session.projection.branch {
@@ -4607,9 +4605,7 @@ impl Gateway {
                     ))?,
                 )?;
             }
-            session
-                .v2
-                .event(&notice.session_id, &notice.branch_id, &notice.event)?;
+            session.v2.event(&notice, &session.projection.branch)?;
             return self.drive_v2(notice.session_id);
         }
         let updates = session.projection.event(&notice.event);

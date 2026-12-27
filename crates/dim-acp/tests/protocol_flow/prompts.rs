@@ -2337,3 +2337,43 @@ async fn known_absence_before_submission_is_a_cancellation() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn old_release_after_cancellation_never_stops_a_later_turn() {
+    for state in ["released", "queued", "held"] {
+        let (mut h, mut c) = open(false).await;
+        h.prompt(3, "previous").await;
+        let lookup = c.call("session.input_lookup").await;
+        if state == "held" {
+            c.ok(
+                &lookup,
+                accepted("old", input(&lookup, "held", 9), "queued"),
+            );
+            h.unkeyed(7, "/usage").await;
+            h.answer(7).await;
+            h.state("running").await;
+            h.state("idle").await;
+        }
+        h.cancel().await;
+        if state == "held" {
+            let withdraw = c.call("session.input.withdraw").await;
+            assert_eq!(withdraw["params"]["branchId"], "old");
+        }
+        h.barrier(&mut c, 4).await;
+        c.event("main", turn("other", 9, None));
+        h.state("running").await;
+        if state != "released" {
+            c.event("old", terminal("held", 10, "applied"));
+        }
+        if state != "held" {
+            c.ok(&lookup, accepted("old", input(&lookup, "held", 9), state));
+        }
+        assert_eq!(h.answer(3).await["result"]["messageId"], "held");
+        c.event("old", terminal("held", 11, "consumed"));
+        h.barrier(&mut c, 5).await;
+        c.event("main", turn("other", 10, Some("done")));
+        assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+        h.barrier(&mut c, 6).await;
+        h.finish().await;
+    }
+}

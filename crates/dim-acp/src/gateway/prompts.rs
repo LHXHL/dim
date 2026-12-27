@@ -207,14 +207,15 @@ impl State {
             };
         }
     }
-    fn observe(&mut self, i: usize, mut notice: Notice) -> Result<(), Error> {
+    fn observe(&mut self, i: usize, mut notice: Notice, current: &str) -> Result<(), Error> {
         loop {
             let p = &mut self.pending[i];
             let input = p.input.as_mut().unwrap();
             match notice {
                 Notice::Released => {
                     let id = input.id.clone();
-                    return self.finish(i, Ok(id));
+                    let here = input.branch == current;
+                    return self.release(i, id, here);
                 }
                 Notice::Deleted(Some(next)) => {
                     input.id = next;
@@ -240,24 +241,25 @@ impl State {
         }
     }
 
-    pub(super) fn event(
-        &mut self,
-        session: &str,
-        branch: &str,
-        event: &Event,
-    ) -> Result<(), Error> {
+    pub(super) fn event(&mut self, notice: &EventNotice, current: &str) -> Result<(), Error> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let (id, notice) = match &event.content {
+        let (id, notice) = match &notice.event.content {
             EventContent::Input(d) => {
                 if let Some(sid) = &d.submission_id
                     && let Some(i) = self.pending.iter().position(|p| {
                         matches!(&p.stage, Stage::Sending(prep) if prep.sent.get() == Some(&true))
-                            && p.sid(session) == *sid
+                            && p.sid(&notice.session_id) == *sid
                     })
                 {
-                    self.bind(i, branch.into(), event.id.clone(), Origin::Inserted)?;
+                    self.bind(
+                        i,
+                        notice.branch_id.clone(),
+                        notice.event.id.clone(),
+                        Origin::Inserted,
+                        current,
+                    )?;
                 }
                 return Ok(());
             }
@@ -266,13 +268,20 @@ impl State {
             _ => return Ok(()),
         };
         if let Some(i) = self.pending.iter().position(|p| p.holds(id)) {
-            self.observe(i, notice)
+            self.observe(i, notice, current)
         } else {
             self.seen.entry(id.clone()).or_insert(notice);
             Ok(())
         }
     }
-    fn bind(&mut self, i: usize, branch: String, id: String, origin: Origin) -> Result<(), Error> {
+    fn bind(
+        &mut self,
+        i: usize,
+        branch: String,
+        id: String,
+        origin: Origin,
+        current: &str,
+    ) -> Result<(), Error> {
         let p = &mut self.pending[i];
         if !p.holds(&id) {
             p.withdraw_failed = None;
@@ -286,9 +295,18 @@ impl State {
         });
         p.stage = Stage::Held;
         if let Some(notice) = early {
-            self.observe(i, notice)?;
+            self.observe(i, notice, current)?;
         }
         Ok(())
+    }
+    fn release(&mut self, i: usize, mid: String, current: bool) -> Result<(), Error> {
+        if current && self.pending[i].cancel == Cancellation::Session {
+            self.stop = match self.stop {
+                Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_) => Stop::Repeat,
+                _ => Stop::Withdraw,
+            };
+        }
+        self.finish(i, Ok(mid))
     }
     fn finish(&mut self, i: usize, result: Result<String, Error>) -> Result<(), Error> {
         let p = self.pending.remove(i);
@@ -296,16 +314,8 @@ impl State {
         if self.pending.is_empty() {
             self.seen.clear();
         }
-        if let Ok(mid) = &result {
-            if p.cancel == Cancellation::Session {
-                self.stop = match self.stop {
-                    Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_) => Stop::Repeat,
-                    _ => Stop::Withdraw,
-                };
-            }
-            if let Some(key) = p.key {
-                self.done.insert(key, mid.clone());
-            }
+        if let (Ok(mid), Some(key)) = (&result, p.key) {
+            self.done.insert(key, mid.clone());
         }
         for reply in p.replies {
             reply.respond_with_result(result.clone().map(v2::PromptResponse::new))?;
@@ -601,21 +611,22 @@ impl Gateway {
                 }
             }
             let active = s.projection.turn.is_some() || !v.activity.compacting.is_empty();
+            let stoppable = active
+                || !v.activity.released.is_empty()
+                || v.commands.front().is_some_and(|local| local.server_compact);
             match v.stop {
                 Stop::Withdraw
                     if v.pending.iter().any(|p| {
-                        p.input.is_some()
-                            && p.cancel == Cancellation::Session
+                        p.cancel == Cancellation::Session
                             && p.withdraw_failed.is_none()
+                            && p.input
+                                .as_ref()
+                                .is_some_and(|input| stoppable || input.branch == branch)
                     }) =>
                 {
                     return Ok(());
                 }
-                Stop::Withdraw
-                    if active
-                        || !v.activity.released.is_empty()
-                        || v.commands.front().is_some_and(|local| local.server_compact) =>
-                {
+                Stop::Withdraw if stoppable => {
                     v.stop = Stop::Sent;
                     let args = encode_native(Target {
                         session_id: &id,
@@ -891,7 +902,7 @@ impl Gateway {
                                         v.activity.released.insert(mid.clone());
                                     }
                                 }
-                                v.finish(i, Ok(mid))?;
+                                v.release(i, mid, r.branch_id == s.projection.branch)?;
                             }
                             _ => {
                                 let origin = if r.replaced_by.is_some() {
@@ -901,7 +912,7 @@ impl Gateway {
                                 } else {
                                     Origin::Existing
                                 };
-                                v.bind(i, r.branch_id, mid, origin)?
+                                v.bind(i, r.branch_id, mid, origin, &s.projection.branch)?
                             }
                         }
                     }
