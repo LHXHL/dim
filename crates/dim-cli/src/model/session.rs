@@ -200,6 +200,7 @@ pub enum Command {
         branch_id: String,
         request_id: String,
         call_id: String,
+        inherited: bool,
     },
     Report(crate::report::Request),
     CompactionDetails {

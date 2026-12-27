@@ -39,6 +39,7 @@ pub enum RowTone {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewRow {
     pub row_id: String,
+    pub branch_id: Option<String>,
     pub provisional_id: Option<String>,
     pub kind: RowKind,
     pub display: Option<String>,
@@ -151,6 +152,7 @@ pub struct CompactionTarget {
     pub branch_id: String,
     pub event_id: String,
     pub sequence: u64,
+    pub inherited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -444,6 +446,7 @@ pub struct ViewSnapshot {
     pub unread_lines: std::collections::BTreeSet<String>,
     pub default_branch_id: String,
     pub focus: String,
+    pub focus_reset_revision: u64,
     pub side: Option<SideLine>,
     pub goal: Option<crate::goal::Goal>,
     pub retry: Option<RetryView>,

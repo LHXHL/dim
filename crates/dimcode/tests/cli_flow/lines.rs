@@ -127,6 +127,7 @@ fn tui_lines_panel_marks_the_default_branch_and_p_moves_it() {
         wire.reply(&read, history(8, vec![created("line-1", 2)]));
 
         let mut moved_on = false;
+        let mut parent_read = false;
         loop {
             let request = next(wire);
             match request["method"].as_str().unwrap() {
@@ -145,10 +146,28 @@ fn tui_lines_panel_marks_the_default_branch_and_p_moves_it() {
                     wire.reply(&request, entry("line-1", "main"));
                 }
                 "session.history" => {
+                    let branch = request["params"]["branchId"].as_str().unwrap_or_default();
+                    if moved_on && branch == "main" {
+                        assert!(
+                            request["params"].get("before").is_none(),
+                            "the parent is read from its cut"
+                        );
+                        assert_eq!(
+                            request["params"]["through"],
+                            json!(1),
+                            "the parent is read up to the line's cut"
+                        );
+                        assert!(!parent_read, "the parent is read once");
+                        parent_read = true;
+                        wire.reply(
+                            &request,
+                            json!({"events":[],"through":1,"nextAfter":1,"done":true}),
+                        );
+                        continue;
+                    }
                     if moved_on {
                         assert_eq!(
-                            request["params"]["branchId"],
-                            json!("line-1"),
+                            branch, "line-1",
                             "the shown transcript is the line the move reached"
                         );
                     }
@@ -375,6 +394,22 @@ fn tui_resumes_the_shown_line_from_the_attach_cursor() {
                             &request,
                             json!({"branchId":line,"through":cursor,
                                 "configuration":{"model":{"providerId":"test","modelId":"line-model"}}}),
+                        );
+                    }
+                    "session.history.display" => {
+                        assert_eq!(
+                            request["params"]["branchId"],
+                            json!(parent.expect("an inherited parent")),
+                            "only the parent is read again"
+                        );
+                        assert!(
+                            request["params"].get("before").is_none(),
+                            "the parent is read from its cut"
+                        );
+                        assert_eq!(request["params"]["through"], json!(1));
+                        wire.reply(
+                            &request,
+                            json!({"items":[],"through":1,"nextAfter":1,"done":true}),
                         );
                     }
                     other => panic!("unexpected {other}: {request}"),
@@ -803,13 +838,34 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
                     );
                 }
                 "session.history" if branch != "line-1" => {
-                    wire.reply(&request, history(8, vec![]));
+                    assert_eq!(branch, "main", "the only other branch is the parent");
+                    assert!(
+                        request["params"].get("before").is_none(),
+                        "neither branch pages while reading the first frame"
+                    );
+                    let through = if session == "on-the-line" {
+                        assert_eq!(
+                            request["params"]["through"],
+                            json!(1),
+                            "the line reads its parent only up to its cut"
+                        );
+                        1
+                    } else {
+                        assert!(
+                            request["params"].get("through").is_none(),
+                            "the root reads its latest window"
+                        );
+                        8
+                    };
+                    wire.reply(
+                        &request,
+                        json!({"events":[],"through":through,"nextAfter":through,"done":true}),
+                    );
                 }
                 "session.history" if request["params"].get("before").is_some() => {
                     assert_eq!(request["params"], json!({"sessionId":"on-the-line","branchId":"line-1","before":4,"through":6,"limit":256}));
                     wire.reply(&request, json!({"events":events[..3],"through":6,"nextAfter":3,"nextBefore":1,"done":true}));
                     asked.send(()).unwrap();
-                    break;
                 }
                 "session.history" => {
                     assert!(request["params"].get("after").is_none(), "{request}");
@@ -836,7 +892,6 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
                 other => panic!("unexpected {other}: {request}"),
             }
         }
-        wire.hold();
     });
     let mut command = home.command();
     sized(&mut command, 100, 32);
@@ -870,7 +925,7 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
     terminal.write(b"/lines\r");
     terminal.until("Main line");
     terminal.write(b"\r");
-    terminal.until("resumed line");
+    terminal.until_anywhere("resumed line");
     terminal.write(b"/earlier\r");
     let mut attempts = 0;
     while earlier_seen
@@ -2575,13 +2630,31 @@ fn tui_a_launch_home_permission_change_does_not_reach_the_resumed_session() {
                             &request,
                             directory(default, &[("main", None), ("line-1", Some("main"))]),
                         ),
-                        "session.history" => wire.reply(
-                            &request,
-                            history(
-                                8,
-                                vec![said(3, "resumed conversation"), applied(4, "input-3")],
-                            ),
-                        ),
+                        "session.history" => {
+                            let branch = request["params"]["branchId"].as_str().unwrap_or_default();
+                            if default == "line-1" && branch == "main" {
+                                assert!(
+                                    request["params"].get("before").is_none(),
+                                    "the parent is read from its cut"
+                                );
+                                assert_eq!(request["params"]["through"], json!(1));
+                                wire.reply(
+                                    &request,
+                                    json!({"events":[],"through":1,"nextAfter":1,"done":true}),
+                                );
+                            } else {
+                                wire.reply(
+                                    &request,
+                                    history(
+                                        8,
+                                        vec![
+                                            said(3, "resumed conversation"),
+                                            applied(4, "input-3"),
+                                        ],
+                                    ),
+                                );
+                            }
+                        }
                         "session.permission.get" => wire.reply(
                             &request,
                             json!({"version":version,"policy":policy("read-only")}),
@@ -2638,7 +2711,7 @@ fn tui_a_launch_home_permission_change_does_not_reach_the_resumed_session() {
                 update_seen.try_recv().is_err(),
                 "the launch Home gesture writes no resumed line of its own"
             );
-            terminal.until("nothing was changed");
+            terminal.until_anywhere("nothing was changed");
             home.kill(&terminal);
             terminal.wait();
             daemon.join().unwrap();
@@ -3147,4 +3220,150 @@ fn real_server_branch_create_title_wire_roundtrip() {
         server.shutdown();
         server.join().await.unwrap();
     });
+}
+
+#[test]
+fn tui_resume_shows_the_conversation_before_an_edited_default_branch() {
+    use dim_agent_capabilities::defaults;
+    use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionLines};
+    use dim_agent_types::{InputMode, ROOT_BRANCH_ID};
+    use dim_app_server::{ServerConfig, serve};
+
+    let home = Home::new();
+    let project = home.0.join("work");
+    fs::create_dir(&project).unwrap();
+    let project = fs::canonicalize(&project).unwrap();
+    let socket = home.0.join("rust/daemon.sock");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (server, session_id) = runtime.block_on(async {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_hosts(&mut builder);
+        defaults::install(&mut builder);
+        let server = serve(
+            builder,
+            ServerConfig {
+                unix_path: Some(socket.clone()),
+                database_path: Some(home.0.join("rust/dimcode.sqlite")),
+                daemon_profile: dim_app_server::protocol::DaemonProfile::Product,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+            endpoint: socket.clone(),
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-cli-tui-inherited-history-test",
+            protocol_version: 4,
+        })
+        .await
+        .unwrap();
+        let created: Value = client
+            .typed("session.create", json!({"cwd": project}))
+            .await
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        let session = server.agent().unwrap().get_session(&session_id).unwrap();
+        session
+            .submit("first question".into(), InputMode::Queue, ROOT_BRANCH_ID)
+            .await
+            .unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        session
+            .submit("second question".into(), InputMode::Queue, ROOT_BRANCH_ID)
+            .await
+            .unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        let history: Value = client
+            .typed(
+                "session.history",
+                json!({"sessionId":session_id,"branchId":ROOT_BRANCH_ID}),
+            )
+            .await
+            .unwrap();
+        let second = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["type"] == "input"
+                    && event["name"] == "message"
+                    && event["data"]["user"]["content"][0]["text"] == json!("second question")
+            })
+            .map(|event| event["sequence"].as_u64().unwrap())
+            .expect("the second message is on the root branch");
+        let replaced: Value = client
+            .typed(
+                "session.branch_replace",
+                json!({
+                    "sessionId": session_id,
+                    "parentBranchId": ROOT_BRANCH_ID,
+                    "at": second,
+                    "submissionId": uuid::Uuid::new_v4().to_string(),
+                    "text": "edited question",
+                }),
+            )
+            .await
+            .unwrap();
+        let edited = replaced["branch"]["branchId"].as_str().unwrap().to_owned();
+        assert_eq!(replaced["defaultBranchId"], json!(edited));
+        session.idle(&edited).await.unwrap();
+        let attached: Value = client
+            .typed(
+                "session.attach",
+                json!({"sessionId":session_id,"display":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attached["defaultBranch"]["branchId"], json!(edited));
+        (server, session_id)
+    });
+
+    let mut command = home.command();
+    command.args(["--resume", &session_id]);
+    sized(&mut command, 100, 40);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until("edited question");
+    terminal.until("Echo: edited question");
+    terminal.write(b"/earlier\r");
+    terminal.until_visible("Echo: first question");
+    let screen = terminal.screen_text();
+    assert!(
+        !screen.contains("second question"),
+        "the replaced message is gone: {screen}"
+    );
+    let lines: Vec<&str> = screen.lines().collect();
+    let count = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
+    let position = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(text))
+            .unwrap_or_else(|| panic!("{text:?} in {screen}"))
+    };
+    assert_eq!(count("┃ first question"), 1, "{screen}");
+    assert_eq!(count("Echo: first question"), 1, "{screen}");
+    assert_eq!(count("┃ edited question"), 1, "{screen}");
+    assert_eq!(count("Echo: edited question"), 1, "{screen}");
+    let first_question = position("┃ first question");
+    let first_answer = position("Echo: first question");
+    let edited_question = position("┃ edited question");
+    let edited_answer = position("Echo: edited question");
+    assert!(
+        first_question < first_answer
+            && first_answer < edited_question
+            && edited_question < edited_answer,
+        "the parent then the child, each once: {screen}"
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    drop(server);
 }

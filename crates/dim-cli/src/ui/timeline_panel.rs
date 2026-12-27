@@ -248,6 +248,7 @@ mod tests {
             reportable: false,
             review: None,
             row_id: id.into(),
+            branch_id: None,
             provisional_id: None,
             kind,
             text: text.into(),

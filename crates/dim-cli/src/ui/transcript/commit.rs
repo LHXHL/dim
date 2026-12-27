@@ -1,6 +1,7 @@
 #[derive(Debug, Default, Clone)]
 pub struct CommitState {
     committed: Vec<String>,
+    inherited_reordered: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -10,7 +11,11 @@ pub struct CommitPlan {
 }
 
 impl CommitState {
-    pub fn plan(&mut self, settled: &[String]) -> CommitPlan {
+    pub fn inherited_reordered(&self) -> bool {
+        self.inherited_reordered
+    }
+
+    pub fn plan(&mut self, settled: &[String], inherited: impl FnOnce() -> bool) -> CommitPlan {
         let committed = &self.committed;
         let extends = committed.is_empty()
             || (settled.len() >= committed.len()
@@ -32,6 +37,9 @@ impl CommitState {
             }
         };
         self.committed = settled.to_vec();
+        if plan.rewritten {
+            self.inherited_reordered = inherited();
+        }
         plan
     }
 }
@@ -47,8 +55,11 @@ mod tests {
     #[test]
     fn extension_commits_only_the_new_tail() {
         let mut state = CommitState::default();
-        assert_eq!(state.plan(&ids(&["a", "b"])).fresh, ids(&["a", "b"]));
-        let plan = state.plan(&ids(&["a", "b", "c"]));
+        assert_eq!(
+            state.plan(&ids(&["a", "b"]), || false).fresh,
+            ids(&["a", "b"])
+        );
+        let plan = state.plan(&ids(&["a", "b", "c"]), || false);
         assert_eq!(
             plan,
             CommitPlan {
@@ -56,17 +67,32 @@ mod tests {
                 rewritten: false
             }
         );
-        assert!(state.plan(&ids(&["a", "b", "c"])).fresh.is_empty());
+        assert!(
+            state
+                .plan(&ids(&["a", "b", "c"]), || false)
+                .fresh
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_rewrite_records_whether_inherited_rows_are_still_drawn() {
+        let mut state = CommitState::default();
+        state.plan(&ids(&["a", "c"]), || false);
+        state.plan(&ids(&["a", "b", "c"]), || true);
+        assert!(state.inherited_reordered());
+        state.plan(&ids(&["a", "b"]), || false);
+        assert!(!state.inherited_reordered());
     }
 
     #[test]
     fn a_late_row_is_appended_not_reprinted() {
         let mut state = CommitState::default();
-        state.plan(&ids(&["a", "c"]));
-        let plan = state.plan(&ids(&["a", "b", "c"]));
+        state.plan(&ids(&["a", "c"]), || false);
+        let plan = state.plan(&ids(&["a", "b", "c"]), || false);
         assert!(plan.rewritten);
         assert_eq!(plan.fresh, ids(&["b"]));
-        let plan = state.plan(&ids(&["a", "b", "c", "d"]));
+        let plan = state.plan(&ids(&["a", "b", "c", "d"]), || false);
         assert_eq!(
             plan,
             CommitPlan {

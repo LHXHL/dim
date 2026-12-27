@@ -41,6 +41,9 @@ pub trait Document {
     fn estimate(&self, index: usize, cols: usize) -> usize;
     fn message(&self, index: usize) -> Option<&str>;
     fn cut(&self, index: usize) -> Option<u64>;
+    fn branch(&self, _index: usize) -> Option<&str> {
+        None
+    }
     fn cards(&self, index: usize) -> Vec<String>;
     fn card_rows(&self, index: usize, cols: usize, card: &str) -> Option<(usize, usize)>;
     fn card_at(&self, index: usize, cols: usize, row: usize) -> Option<String>;
@@ -633,6 +636,17 @@ impl FullScreen {
         }
         let index = self.focus?.checked_sub(doc.dropped())?;
         (index < doc.len()).then(|| doc.cut(index)).flatten()
+    }
+
+    pub fn focused_branch(&self, doc: &dyn Document) -> Option<String> {
+        if self.focus_card.is_some() || self.focus_tool.is_some() {
+            return None;
+        }
+        let index = self.focus?.checked_sub(doc.dropped())?;
+        (index < doc.len())
+            .then(|| doc.branch(index))
+            .flatten()
+            .map(str::to_owned)
     }
 
     pub fn focused_card(&self) -> Option<&str> {

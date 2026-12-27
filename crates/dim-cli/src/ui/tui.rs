@@ -816,10 +816,11 @@ fn run_terminal(
                         if let (Some(text), Some(at)) =
                             (full.focused_text(&app), full.focused_cut(&app))
                         {
+                            let branch = full.focused_branch(&app);
                             if pressed == 'b' {
-                                app.draft_line(at, &text);
+                                app.draft_line(branch.as_deref(), at, &text);
                             } else {
-                                app.ask_fork(at, text.clone(), Some(text));
+                                app.ask_fork(branch.as_deref(), at, text.clone(), Some(text));
                             }
                         }
                         full.clear_focus();
@@ -3348,8 +3349,11 @@ impl App {
                     .snapshot
                     .as_ref()
                     .is_some_and(|shown| shown.focus != snapshot.focus);
+                let manual = self.snapshot.as_ref().is_some_and(|shown| {
+                    shown.focus_reset_revision != snapshot.focus_reset_revision
+                });
                 if switched {
-                    self.switch_line(snapshot.focus.clone());
+                    self.switch_line(snapshot.focus.clone(), manual);
                 } else if self
                     .snapshot
                     .as_ref()
@@ -5673,6 +5677,7 @@ impl App {
             .iter()
             .filter(|row| {
                 row.line.is_none()
+                    && row.branch_id.is_none()
                     && row.kind == RowKind::UserMessage
                     && row.cut.is_some_and(|cut| cut < at)
             })
@@ -5757,7 +5762,7 @@ impl App {
     }
 
     fn open_branch_command(&mut self, args: &str, title: Option<String>) -> Outcome {
-        match self.head_cut().and_then(|at| self.line_at(at)) {
+        match self.head_cut().and_then(|at| self.line_at(None, at)) {
             Some(draft) => {
                 self.line_draft = Some(draft);
                 self.open_line(args, title);
@@ -5767,8 +5772,8 @@ impl App {
         Outcome::Continue
     }
 
-    fn draft_line(&mut self, at: u64, text: &str) {
-        if let Some(draft) = self.line_at(at) {
+    fn draft_line(&mut self, branch: Option<&str>, at: u64, text: &str) {
+        if let Some(draft) = self.line_at(branch, at) {
             self.detach_send_now_for_overlay();
             self.line_title.clear();
             self.line_draft = Some(draft);
@@ -5777,7 +5782,7 @@ impl App {
         }
     }
 
-    fn line_at(&mut self, at: u64) -> Option<LineDraft> {
+    fn line_at(&mut self, branch: Option<&str>, at: u64) -> Option<LineDraft> {
         let Some(snapshot) = &self.snapshot else {
             self.set_notice(t("No active session"));
             return None;
@@ -5793,39 +5798,42 @@ impl App {
         }
         let session_id = snapshot.session_id.clone();
         let projection_id = snapshot.projection_id;
-        let parent = snapshot.focus.clone();
+        let parent = branch.unwrap_or(&snapshot.focus).to_owned();
+        let message_number = (parent == snapshot.focus)
+            .then(|| self.cut_message_count(at))
+            .flatten();
         Some(LineDraft {
             session_id,
             projection_id,
             parent,
             at,
-            message_number: self.cut_message_count(at),
+            message_number,
         })
     }
 
-    fn ask_fork(&mut self, at: u64, text: String, before: Option<String>) {
-        match &self.snapshot {
-            None => self.set_notice(t("No active session")),
-            Some(snapshot) if snapshot.focus != ROOT_BRANCH_ID => {
-                self.set_notice(t("A fork copies main; b opens a line here"));
-            }
-            Some(_) => {
-                let timeline = match self.prompt.take() {
-                    Some(Prompt::Timeline(panel)) => Some(panel),
-                    prompt => {
-                        self.prompt = prompt;
-                        None
-                    }
-                };
-                self.open_prompt(Prompt::Fork(ForkAsk {
-                    at,
-                    text,
-                    before,
-                    create: false,
-                    timeline,
-                }));
-            }
+    fn ask_fork(&mut self, branch: Option<&str>, at: u64, text: String, before: Option<String>) {
+        let Some(snapshot) = &self.snapshot else {
+            self.set_notice(t("No active session"));
+            return;
+        };
+        if branch.unwrap_or(&snapshot.focus) != ROOT_BRANCH_ID {
+            self.set_notice(t("A fork copies main; b opens a line here"));
+            return;
         }
+        let timeline = match self.prompt.take() {
+            Some(Prompt::Timeline(panel)) => Some(panel),
+            prompt => {
+                self.prompt = prompt;
+                None
+            }
+        };
+        self.open_prompt(Prompt::Fork(ForkAsk {
+            at,
+            text,
+            before,
+            create: false,
+            timeline,
+        }));
     }
 
     fn fork(&mut self, at: u64, text: String) {
@@ -5972,7 +5980,7 @@ impl App {
                         self.set_notice("Finish the current draft before retrying the branch");
                     } else {
                         let title = failed.title.clone();
-                        self.draft_line(at, "");
+                        self.draft_line(None, at, "");
                         if self.line_draft.is_some() {
                             if let Some(title) = title
                                 && self.branch_create_title_supported()
@@ -6555,6 +6563,7 @@ impl App {
                             branch_id: side.id.clone(),
                             event_id: detail.event_id.clone(),
                             sequence: detail.sequence,
+                            inherited: false,
                         });
                     }
                 }
@@ -6631,9 +6640,13 @@ impl App {
                     self.host.send(Command::ToolOrigin {
                         session_id: snapshot.session_id.clone(),
                         projection_id: snapshot.projection_id,
-                        branch_id: snapshot.focus.clone(),
+                        branch_id: call
+                            .branch_id
+                            .clone()
+                            .unwrap_or_else(|| snapshot.focus.clone()),
                         request_id: request_id.clone(),
                         call_id: call_id.clone(),
+                        inherited: call.branch_id.is_some(),
                     });
                 }
             }
@@ -6726,18 +6739,24 @@ impl App {
             else {
                 continue;
             };
-            if target.session_id != snapshot.session_id || target.branch_id != snapshot.focus {
-                continue;
-            }
-            let view = snapshot
-                .rows
-                .iter()
-                .filter_map(|row| row.compaction.as_ref())
-                .find(|view| {
-                    view.detail.as_ref().is_some_and(|at| {
-                        at.event_id == target.event_id && at.sequence == target.sequence
+            let view = if target.session_id == snapshot.session_id {
+                snapshot
+                    .rows
+                    .iter()
+                    .find(|row| {
+                        target.inherited == row.branch_id.is_some()
+                            && target.branch_id
+                                == row.branch_id.as_deref().unwrap_or(&snapshot.focus)
+                            && row.compaction.as_ref().is_some_and(|view| {
+                                view.detail.as_ref().is_some_and(|at| {
+                                    at.event_id == target.event_id && at.sequence == target.sequence
+                                })
+                            })
                     })
-                });
+                    .and_then(|row| row.compaction.as_ref())
+            } else {
+                None
+            };
             let Some(view) = view else { continue };
             if *detail != view.detail || (*expanded && !std::sync::Arc::ptr_eq(text, &view.text)) {
                 *detail = view.detail.clone();
@@ -7656,7 +7675,7 @@ impl App {
             "branch" => self.open_branch_command(args, None),
             "fork" => {
                 if let Some(at) = self.head_cut() {
-                    self.ask_fork(at, args.to_owned(), None);
+                    self.ask_fork(None, at, args.to_owned(), None);
                 }
                 Outcome::Continue
             }
@@ -9488,7 +9507,10 @@ impl App {
 
         let markdown = &self.markdown;
         let render = |source: &str, width: usize| markdown.render(source, width, 0);
-        let fresh = self.commits.plan(&settled_ids).fresh;
+        let commit_plan = self.commits.plan(&settled_ids, || {
+            rows_view.iter().any(|row| row.branch_id.is_some())
+        });
+        let fresh = commit_plan.fresh;
         settled_assistant.retain(|b| fresh.iter().any(|id| id == b.id));
         let mut plan = self.planner.plan(
             self.stream_seed,
@@ -9773,7 +9795,7 @@ impl App {
         self.awaiting_window = true;
     }
 
-    fn switch_line(&mut self, line: String) {
+    fn switch_line(&mut self, line: String, manual: bool) {
         self.release_compaction_details();
         self.planner.reset();
         self.thoughts.clear();
@@ -9789,10 +9811,12 @@ impl App {
         self.history_request = None;
         self.awaiting_window = true;
         self.pending_line = Some(line);
-        self.line_draft = None;
-        self.line_title.clear();
-        if let Some((opening, _)) = &mut self.palette_line_stash {
-            *opening = None;
+        if manual {
+            self.line_draft = None;
+            self.line_title.clear();
+            if let Some((opening, _)) = &mut self.palette_line_stash {
+                *opening = None;
+            }
         }
         if matches!(self.prompt, Some(Prompt::Fork(_))) {
             self.prompt = None;
@@ -9925,19 +9949,23 @@ impl App {
         let Some(index) = snapshot.rows.iter().position(|row| row.row_id == row_id) else {
             return;
         };
-        let (text, cut) = (snapshot.rows[index].text.clone(), snapshot.rows[index].cut);
+        let (text, cut, branch) = (
+            snapshot.rows[index].text.clone(),
+            snapshot.rows[index].cut,
+            snapshot.rows[index].branch_id.clone(),
+        );
         match action {
             TimelineAction::Jump => self.jump_to(index),
             TimelineAction::Edit => self.set_draft(&text),
             TimelineAction::Quote => self.quote_into_composer(&text),
             TimelineAction::Branch => {
                 if let Some(at) = cut {
-                    self.draft_line(at, &text);
+                    self.draft_line(branch.as_deref(), at, &text);
                 }
             }
             TimelineAction::Fork => {
                 if let Some(at) = cut {
-                    self.ask_fork(at, text.clone(), Some(text));
+                    self.ask_fork(branch.as_deref(), at, text.clone(), Some(text));
                 }
             }
         }
@@ -9969,7 +9997,15 @@ impl App {
         };
         let floor = self.history_floor.min(snapshot.rows.len());
         if floor == 0 {
-            return false;
+            if !self.commits.inherited_reordered() {
+                return false;
+            }
+            self.rebuild_window(0);
+            if !self.fullscreen {
+                self.banner_committed = false;
+                self.request_reflow();
+            }
+            return true;
         }
         let start = snapshot.rows[..floor]
             .iter()
@@ -10103,7 +10139,8 @@ impl App {
             .rposition(|block| {
                 matches!(
                     block,
-                    Block::User { text, cut, .. } if *cut == row.cut && *text == row.text
+                    Block::User { text, cut, branch, .. }
+                        if *cut == row.cut && *text == row.text && branch == &row.branch_id
                 )
             })
             .map(|index| self.dropped + index)
@@ -10125,15 +10162,18 @@ impl App {
         if let Block::Compaction {
             target,
             detail: Some(detail),
+            branch,
             ..
         } = &mut source
             && let Some(snapshot) = &self.snapshot
         {
+            let branch = branch.clone();
             *target = Some(crate::model::view::CompactionTarget {
                 session_id: snapshot.session_id.clone(),
-                branch_id: snapshot.focus.clone(),
+                branch_id: branch.clone().unwrap_or_else(|| snapshot.focus.clone()),
                 event_id: detail.event_id.clone(),
                 sequence: detail.sequence,
+                inherited: branch.is_some(),
             });
         }
         self.history.push_back(source);
@@ -10464,7 +10504,11 @@ impl App {
                 continue;
             };
             let Some(Block::User {
-                text, display, cut, ..
+                text,
+                display,
+                cut,
+                branch,
+                ..
             }) = self.history.get(at).cloned()
             else {
                 continue;
@@ -10473,6 +10517,7 @@ impl App {
                 text,
                 display,
                 cut,
+                branch,
                 pending: false,
             };
         }
@@ -10505,6 +10550,7 @@ impl App {
                 let Some(Block::User {
                     text,
                     cut,
+                    branch,
                     pending: true,
                     ..
                 }) = index
@@ -10517,6 +10563,7 @@ impl App {
                     row.kind == RowKind::UserMessage
                         && row.cut == *cut
                         && row.text == *text
+                        && &row.branch_id == branch
                         && !row.pending
                 })
             })
@@ -11465,6 +11512,16 @@ impl Document for App {
         }
         match &self.history[index] {
             Block::User { cut, .. } => *cut,
+            _ => None,
+        }
+    }
+
+    fn branch(&self, index: usize) -> Option<&str> {
+        if self.shows_member() {
+            return None;
+        }
+        match &self.history[index] {
+            Block::User { branch, .. } => branch.as_deref(),
             _ => None,
         }
     }
@@ -18171,7 +18228,7 @@ mod tests {
         };
         let key = |code| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, Modifiers::NONE));
         app.apply(snapshot("main"));
-        app.draft_line(4, "try RwLock");
+        app.draft_line(None, 4, "try RwLock");
         assert!(app.place_label(80).contains("new line from main"));
         app.handle_input(key(KeyCode::Char('!')));
         app.handle_input(key(KeyCode::Enter));
@@ -18196,18 +18253,18 @@ mod tests {
             _ => panic!("the submit opens the line"),
         }
         assert!(app.line_draft.is_none(), "one submit opens one line");
-        app.draft_line(4, "again");
+        app.draft_line(None, 4, "again");
         app.handle_input(key(KeyCode::Esc));
         assert!(app.line_draft.is_none() && app.composer.is_empty());
 
         app.apply(snapshot("b-7c"));
-        app.ask_fork(4, "from a line".into(), Some("try RwLock".into()));
+        app.ask_fork(None, 4, "from a line".into(), Some("try RwLock".into()));
         assert!(
             !matches!(app.prompt, Some(Prompt::Fork(_))),
             "a fork copies main only"
         );
         app.apply(snapshot("main"));
-        app.ask_fork(4, String::new(), None);
+        app.ask_fork(None, 4, String::new(), None);
         assert!(
             app.frame((80, 30))
                 .live
@@ -18215,7 +18272,7 @@ mod tests {
                 .contains("after the last turn")
         );
         app.handle_input(key(KeyCode::Char('n')));
-        app.ask_fork(4, "try RwLock".into(), Some("try RwLock".into()));
+        app.ask_fork(None, 4, "try RwLock".into(), Some("try RwLock".into()));
         assert!(
             app.frame((80, 30))
                 .live
@@ -18226,7 +18283,7 @@ mod tests {
         app.handle_input(key(KeyCode::Char('n')));
         assert!(app.prompt.is_none());
         let count = sent.borrow().len();
-        app.ask_fork(4, "try RwLock".into(), Some("try RwLock".into()));
+        app.ask_fork(None, 4, "try RwLock".into(), Some("try RwLock".into()));
         app.handle_input(key(KeyCode::Char('y')));
         assert!(matches!(
             sent.borrow()[count..],
@@ -18328,6 +18385,7 @@ mod tests {
                 reportable: false,
                 review: None,
                 row_id: text.into(),
+                branch_id: None,
                 provisional_id: None,
                 kind,
                 text: text.into(),
@@ -18725,6 +18783,7 @@ mod tests {
                         reportable: false,
                         review: None,
                         row_id: (*id).into(),
+                        branch_id: None,
                         provisional_id: None,
                         kind: RowKind::AssistantMessage,
                         text: (*text).into(),
@@ -18762,6 +18821,83 @@ mod tests {
                 ..ViewSnapshot::default()
             })));
             self.draw();
+        }
+    }
+
+    struct Rendered {
+        app: App,
+        screen: Screen,
+        full: Option<FullScreen>,
+        emu: crate::ui::render::testterm::Emu,
+        size: (u16, u16),
+        written: Vec<Vec<u8>>,
+        _home: tempfile::TempDir,
+    }
+
+    impl Rendered {
+        fn new(size: (u16, u16), fullscreen: bool) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let theme = test_theme();
+            let mut app = App::new(
+                Box::new(Idle),
+                MarkdownRenderer::new(&theme),
+                theme.palette.clone(),
+                home.path().to_path_buf(),
+                "/work".into(),
+            );
+            app.fullscreen = fullscreen;
+            Self {
+                app,
+                screen: Screen::new(size, true),
+                full: fullscreen.then(|| FullScreen::new(size, false)),
+                emu: crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize),
+                size,
+                written: Vec::new(),
+                _home: home,
+            }
+        }
+
+        fn draw(&mut self) {
+            let reflow = self.app.take_reflow_request();
+            let bytes = if let Some(full) = &mut self.full {
+                if reflow {
+                    full.relayout(self.size.0);
+                }
+                let frame = self.app.frame(self.size);
+                full.render(&frame, self.size, &self.app.palette, &self.app)
+            } else if reflow {
+                let rows = self.app.reflow_history(self.size.0 as usize);
+                let frame = self.app.frame(self.size);
+                let wanted = self.screen.wanted_for(self.size, frame.live.len());
+                let mut bytes = self.screen.rewrite(self.size, &rows, wanted);
+                bytes.extend(self.screen.render(&frame, self.size));
+                bytes
+            } else {
+                let frame = self.app.frame(self.size);
+                self.screen.render(&frame, self.size)
+            };
+            self.emu.feed(&bytes);
+            self.written.push(bytes);
+        }
+
+        fn clears(&self) -> usize {
+            self.written
+                .iter()
+                .map(|bytes| {
+                    bytes
+                        .windows(4)
+                        .filter(|window| *window == b"\x1b[3J")
+                        .count()
+                })
+                .sum()
+        }
+
+        fn screen_rows(&self) -> Vec<String> {
+            self.emu.rows_text()
+        }
+
+        fn transcript(&self) -> String {
+            self.emu.transcript().join("\n")
         }
     }
 
@@ -19527,6 +19663,7 @@ mod tests {
                 reportable: false,
                 review: None,
                 row_id: "r1".into(),
+                branch_id: None,
                 provisional_id: None,
                 kind: RowKind::UserMessage,
                 text: "line work".into(),
@@ -19764,6 +19901,7 @@ mod tests {
                     reportable: false,
                     review: None,
                     row_id: format!("u{n}"),
+                    branch_id: None,
                     provisional_id: None,
                     kind: RowKind::UserMessage,
                     text: format!("ask {n}"),
@@ -19810,6 +19948,7 @@ mod tests {
             review: None,
             display: None,
             row_id: "u1".into(),
+            branch_id: None,
             provisional_id: None,
             kind: RowKind::UserMessage,
             text: "find the leak".into(),
@@ -19845,6 +19984,7 @@ mod tests {
             review: None,
             display: None,
             row_id: "stopped-1".into(),
+            branch_id: None,
             provisional_id: None,
             kind: RowKind::Status,
             text: "stopped".into(),
@@ -30557,6 +30697,63 @@ mod tests {
     }
 
     #[test]
+    fn an_inherited_compaction_card_shows_its_loaded_body() {
+        use crate::model::view::CompactionDetailState;
+        for fullscreen in [false, true] {
+            let commands = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut drawn = Drawn::new((100, 32), None, true);
+            drawn.app.host = Box::new(Recorder(commands.clone()));
+            drawn.app.fullscreen = fullscreen;
+            let mut projection = crate::projection::Projection::for_branch("main");
+            let event = serde_json::from_value(serde_json::json!({"id":"compact-7","sequence":7,"create_at":1,"type":"display","name":"compaction","data":{"strategy":"summary"}})).unwrap();
+            projection.apply("main", &event);
+            let mut snapshot = projection.snapshot();
+            snapshot.session_id = "source".into();
+            snapshot.focus = "child".into();
+            snapshot.default_branch_id = "child".into();
+            snapshot.history_complete = true;
+            std::sync::Arc::make_mut(&mut snapshot.rows[0]).branch_id = Some("main".into());
+            drawn
+                .app
+                .apply(Update::Snapshot(Box::new(snapshot.clone())));
+            drawn.draw();
+            let block = drawn.app.dropped
+                + drawn
+                    .app
+                    .history
+                    .iter()
+                    .position(|block| matches!(block, Block::Compaction { .. }))
+                    .unwrap();
+            assert!(drawn.app.click(Some(block), 1, 100));
+            assert!(matches!(
+                commands.borrow().last(),
+                Some(Command::CompactionDetails { targets, .. })
+                    if targets.len() == 1 && targets.first().unwrap().branch_id == "main"
+            ));
+            let mut loaded = snapshot.clone();
+            std::sync::Arc::make_mut(&mut loaded.rows[0])
+                .compaction
+                .as_mut()
+                .unwrap()
+                .text = "Inherited compaction body".into();
+            std::sync::Arc::make_mut(&mut loaded.rows[0])
+                .compaction
+                .as_mut()
+                .unwrap()
+                .detail
+                .as_mut()
+                .unwrap()
+                .state = CompactionDetailState::Loaded;
+            drawn.app.apply(Update::Snapshot(Box::new(loaded)));
+            drawn.draw();
+            assert!(
+                drawn_text(&mut drawn).contains("Inherited compaction body"),
+                "the inherited card shows its body"
+            );
+        }
+    }
+
+    #[test]
     fn compaction_disclosure_shares_body_releases_it_and_keeps_attachment_identity() {
         use crate::model::view::CompactionDetailState;
         for fullscreen in [false, true] {
@@ -31314,6 +31511,7 @@ mod tests {
             .map(|n| {
                 std::sync::Arc::new(ViewRow {
                     row_id: format!("u{n}"),
+                    branch_id: None,
                     provisional_id: None,
                     kind: RowKind::UserMessage,
                     display: None,
@@ -31621,6 +31819,476 @@ mod tests {
         );
     }
 
+    fn row_with(
+        id: &str,
+        text: &str,
+        kind: RowKind,
+        branch: Option<&str>,
+    ) -> std::sync::Arc<ViewRow> {
+        let mut row = (*window_rows(1)[0]).clone();
+        row.row_id = id.into();
+        row.text = text.into();
+        row.kind = kind;
+        row.branch_id = branch.map(str::to_owned);
+        std::sync::Arc::new(row)
+    }
+
+    fn child_snapshot(rows: Vec<std::sync::Arc<ViewRow>>, earlier: Earlier) -> ViewSnapshot {
+        ViewSnapshot {
+            session_id: "s1".into(),
+            rows,
+            focus: "child".into(),
+            default_branch_id: "child".into(),
+            history_complete: true,
+            earlier,
+            ..ViewSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn revealing_earlier_on_main_at_the_top_draws_nothing() {
+        let mut drawn = Rendered::new((100, 40), true);
+        drawn.app.snapshot = Some(ViewSnapshot {
+            session_id: "s1".into(),
+            rows: window_rows(HISTORY_WINDOW),
+            focus: "main".into(),
+            default_branch_id: "main".into(),
+            history_complete: true,
+            earlier: Earlier::AtStart,
+            ..ViewSnapshot::default()
+        });
+        drawn.app.history_floor = 0;
+        drawn.app.window_floor = 0;
+        drawn.draw();
+        let dropped = drawn.app.dropped;
+        let len = drawn.app.history.len();
+        let floors = (drawn.app.window_floor, drawn.app.history_floor);
+        let screen = drawn.screen_rows();
+        let text = drawn.transcript();
+        assert!(!drawn.app.reveal_earlier());
+        assert_eq!((drawn.app.dropped, drawn.app.history.len()), (dropped, len));
+        assert_eq!((drawn.app.window_floor, drawn.app.history_floor), floors);
+        assert_eq!(drawn.screen_rows(), screen);
+        assert_eq!(drawn.transcript(), text);
+    }
+
+    #[test]
+    fn a_same_batch_tool_does_not_block_the_earlier_request() {
+        for fullscreen in [false, true] {
+            let mut drawn = Rendered::new((100, 40), fullscreen);
+            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            drawn.app.host = Box::new(Recorder(sent.clone()));
+            let tool = |id: &str, call: &str| {
+                let mut row = (*window_rows(1)[0]).clone();
+                row.row_id = id.into();
+                row.kind = RowKind::ToolCall;
+                row.branch_id = Some("main".into());
+                row.batch = Some("r1".into());
+                row.call_id = Some(call.into());
+                row.tool_name = Some("read".into());
+                std::sync::Arc::new(row)
+            };
+            let rows = vec![
+                row_with("old", "older page", RowKind::UserMessage, Some("main")),
+                tool("main:r1:c1", "c1"),
+                tool("main:r1:c2", "c2"),
+            ];
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                rows.clone(),
+                Earlier::Unread,
+            ))));
+            drawn.app.awaiting_window = true;
+            drawn.app.history_floor = 0;
+            drawn.app.window_floor = 0;
+            drawn.draw();
+            drawn.app.show_earlier(false);
+            assert!(
+                sent.borrow()
+                    .iter()
+                    .any(|command| matches!(command, Command::Earlier { .. })),
+                "the second tool of the batch still asks for the earlier page"
+            );
+
+            let mut drawn = Rendered::new((100, 40), fullscreen);
+            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            drawn.app.host = Box::new(Recorder(sent.clone()));
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                rows,
+                Earlier::AtStart,
+            ))));
+            drawn.app.awaiting_window = true;
+            drawn.app.history_floor = 0;
+            drawn.app.window_floor = 0;
+            drawn.draw();
+            drawn.app.show_earlier(true);
+            drawn.draw();
+            assert!(drawn.transcript().contains("Beginning of conversation"));
+        }
+    }
+
+    #[test]
+    fn a_reordered_child_does_not_consume_the_next_main_scroll() {
+        fn reordered(drawn: &mut Rendered) {
+            drawn.app.awaiting_window = true;
+            let first = vec![
+                row_with("r1", "row-one", RowKind::AssistantMessage, Some("main")),
+                row_with("c", "child-row", RowKind::UserMessage, None),
+            ];
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                first,
+                Earlier::Unread,
+            ))));
+            drawn.draw();
+            let second = vec![
+                row_with("r1", "row-one", RowKind::AssistantMessage, Some("main")),
+                row_with("q2", "queued-q2", RowKind::UserMessage, Some("main")),
+                row_with("c", "child-row", RowKind::UserMessage, None),
+            ];
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                second,
+                Earlier::AtStart,
+            ))));
+            drawn.draw();
+        }
+        let main_rows = || {
+            vec![row_with(
+                "main-old",
+                "main question",
+                RowKind::UserMessage,
+                Some("main"),
+            )]
+        };
+        for fullscreen in [false, true] {
+            for line_switch in [false, true] {
+                for at_start in [false, true] {
+                    let mut drawn = Rendered::new((100, 40), fullscreen);
+                    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                    drawn.app.host = Box::new(Recorder(sent.clone()));
+                    reordered(&mut drawn);
+                    if line_switch {
+                        drawn.app.switch_line("main".into(), true);
+                    } else {
+                        drawn.app.switch_session("s2".into(), SwitchKind::Resumed);
+                    }
+                    let session_id = if line_switch { "s1" } else { "s2" };
+                    drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                        session_id: session_id.into(),
+                        rows: main_rows(),
+                        focus: "main".into(),
+                        default_branch_id: "main".into(),
+                        history_complete: true,
+                        earlier: if at_start {
+                            Earlier::AtStart
+                        } else {
+                            Earlier::Unread
+                        },
+                        ..ViewSnapshot::default()
+                    })));
+                    drawn.app.history_floor = 0;
+                    drawn.app.window_floor = 0;
+                    drawn.draw();
+                    let dropped = drawn.app.dropped;
+                    let len = drawn.app.history.len();
+                    let screen = drawn.screen_rows();
+                    let clears = drawn.clears();
+                    drawn.app.show_earlier(true);
+                    assert_eq!(
+                        (drawn.app.dropped, drawn.app.history.len()),
+                        (dropped, len),
+                        "the stale reorder marker does not rebuild the window"
+                    );
+                    assert_eq!(drawn.screen_rows(), screen);
+                    assert_eq!(drawn.clears(), clears);
+                    assert!(!drawn.app.take_reflow_request());
+                    if at_start {
+                        assert!(sent.borrow().is_empty());
+                        drawn.draw();
+                        assert!(drawn.transcript().contains("Beginning of conversation"));
+                    } else {
+                        assert!(
+                            sent.borrow()
+                                .iter()
+                                .any(|command| matches!(command, Command::Earlier { .. })),
+                            "the first scroll asks for the main page"
+                        );
+                    }
+                }
+            }
+        }
+
+        for fullscreen in [false, true] {
+            let mut drawn = Rendered::new((100, 40), fullscreen);
+            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            drawn.app.host = Box::new(Recorder(sent.clone()));
+            reordered(&mut drawn);
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                vec![row_with("c", "child-row", RowKind::UserMessage, None)],
+                Earlier::Unread,
+            ))));
+            drawn.app.awaiting_window = true;
+            drawn.app.history_floor = 0;
+            drawn.app.window_floor = 0;
+            drawn.draw();
+            drawn.app.show_earlier(false);
+            assert!(
+                sent.borrow()
+                    .iter()
+                    .any(|command| matches!(command, Command::Earlier { .. })),
+                "losing the parent rows clears the stale marker on the same focus"
+            );
+            assert!(!drawn.app.take_reflow_request());
+        }
+    }
+
+    #[test]
+    fn an_inserted_parent_input_rewrites_the_visible_order_after_a_scroll_up() {
+        for fullscreen in [false, true] {
+            let mut drawn = Rendered::new((100, 40), fullscreen);
+            drawn.app.awaiting_window = true;
+            drawn.app.pending_boundary = Some(SwitchKind::Resumed);
+            let first = vec![
+                row_with("r1", "row-one", RowKind::AssistantMessage, Some("main")),
+                row_with("r2", "row-two", RowKind::AssistantMessage, Some("main")),
+                row_with("c", "child-row", RowKind::UserMessage, None),
+            ];
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                first,
+                Earlier::Unread,
+            ))));
+            drawn.draw();
+            let second = vec![
+                row_with("r1", "row-one", RowKind::AssistantMessage, Some("main")),
+                row_with("q2", "queued-q2", RowKind::UserMessage, Some("main")),
+                row_with("r2", "row-two", RowKind::AssistantMessage, Some("main")),
+                row_with("c", "child-row", RowKind::UserMessage, None),
+            ];
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                second,
+                Earlier::AtStart,
+            ))));
+            assert!(
+                !drawn.app.take_reflow_request(),
+                "a late parent row does not rewrite on its own"
+            );
+            drawn.draw();
+            drawn.app.show_earlier(true);
+            drawn.draw();
+            let text =
+                crate::ui::render::panel::strip_escapes(&drawn.app.reflow_history(100).join("\n"));
+            let r1 = text.find("row-one").unwrap();
+            let q2 = text.find("queued-q2").unwrap();
+            let r2 = text.find("row-two").unwrap();
+            let c = text.find("child-row").unwrap();
+            assert!(r1 < q2 && q2 < r2 && r2 < c, "{text}");
+            assert_eq!(text.matches("queued-q2").count(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_late_parent_page_waits_for_the_user_to_scroll_up() {
+        for fullscreen in [false, true] {
+            let mut drawn = Rendered::new((100, 40), fullscreen);
+            drawn.app.awaiting_window = true;
+            let child = vec![
+                row_with("u0", "ask 0", RowKind::UserMessage, None),
+                row_with("live", "live row", RowKind::AssistantMessage, None),
+            ];
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                child.clone(),
+                Earlier::Unread,
+            ))));
+            drawn.draw();
+            let dropped = drawn.app.dropped;
+            let len = drawn.app.history.len();
+            let clears = drawn.clears();
+            let screen = drawn.screen_rows();
+            let mut rows = vec![
+                row_with("main:old1", "older 1", RowKind::UserMessage, Some("main")),
+                row_with("main:old0", "older 0", RowKind::UserMessage, Some("main")),
+            ];
+            rows.extend(child);
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                rows,
+                Earlier::AtStart,
+            ))));
+            assert!(
+                !drawn.app.take_reflow_request(),
+                "a late parent page does not redraw on its own"
+            );
+            drawn.draw();
+            assert_eq!((drawn.app.dropped, drawn.app.history.len()), (dropped, len));
+            assert_eq!(drawn.clears(), clears, "the scrollback is not cleared");
+            assert_eq!(drawn.screen_rows(), screen, "the viewport is unchanged");
+            assert!(!drawn.transcript().contains("older 0"));
+            drawn.app.show_earlier(true);
+            drawn.draw();
+            let text = drawn.transcript();
+            let one = text.find("older 1").unwrap();
+            let zero = text.find("older 0").unwrap();
+            let ask = text.find("ask 0").unwrap();
+            let live = text.find("live row").unwrap();
+            assert!(one < zero && zero < ask && ask < live, "{text}");
+            assert_eq!(text.matches("older 0").count(), 1, "{text}");
+            assert_eq!(text.matches("live row").count(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_scrolled_up_window_keeps_its_top_row_when_a_parent_page_arrives() {
+        for fullscreen in [false, true] {
+            let mut drawn = Rendered::new((100, 40), fullscreen);
+            drawn.app.awaiting_window = true;
+            let child = window_rows(HISTORY_WINDOW + 2);
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                child.clone(),
+                Earlier::Unread,
+            ))));
+            drawn.draw();
+            drawn.app.window_floor = 5;
+            drawn.app.history_floor = 5;
+            if let Some(full) = &mut drawn.full {
+                full.scroll(-7);
+            }
+            drawn.draw();
+            let screen = drawn.screen_rows();
+            let clears = drawn.clears();
+            let mut rows = vec![
+                row_with("main:old1", "older 1", RowKind::UserMessage, Some("main")),
+                row_with("main:old0", "older 0", RowKind::UserMessage, Some("main")),
+            ];
+            rows.extend(child);
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                rows,
+                Earlier::AtStart,
+            ))));
+            assert!(!drawn.app.take_reflow_request());
+            drawn.draw();
+            assert_eq!(drawn.clears(), clears);
+            assert_eq!(drawn.screen_rows(), screen, "the anchor stays put");
+            assert!(
+                !drawn.transcript().contains("older 0"),
+                "the new prefix stays above"
+            );
+            drawn.app.show_earlier(true);
+            drawn.draw();
+            let text = drawn.transcript();
+            let one = text.find("older 1").unwrap();
+            let zero = text.find("older 0").unwrap();
+            let ask = text.find("ask 5").unwrap();
+            assert!(one < zero && zero < ask, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_new_line_title_counts_only_the_current_lines_messages() {
+        let mut line = line_view("b-1", LineState::Working, Some(false));
+        line.cut = Some(crate::model::view::LineCut {
+            sequence: 9,
+            messages: 1,
+        });
+        let mut snapshot = session_snapshot("b-1", vec![line]);
+        let mut inherited = (*window_rows(1)[0]).clone();
+        inherited.branch_id = Some("main".into());
+        inherited.text = "inherited".into();
+        inherited.cut = Some(2);
+        let mut own = (*window_rows(1)[0]).clone();
+        own.row_id = "own".into();
+        own.text = "own".into();
+        own.cut = Some(4);
+        snapshot.rows = vec![std::sync::Arc::new(inherited), std::sync::Arc::new(own)];
+        snapshot.default_branch_id = "b-1".into();
+        snapshot.history_complete = true;
+        let mut app = App::new(
+            Box::new(Idle),
+            MarkdownRenderer::new(&test_theme()),
+            test_theme().palette.clone(),
+            std::path::PathBuf::from("/tmp"),
+            "/work".into(),
+        );
+        app.snapshot = Some(snapshot);
+        assert_eq!(app.cut_message_count(6), Some(2));
+    }
+
+    #[test]
+    fn a_main_snapshot_on_reconnect_keeps_the_drawn_window() {
+        for fullscreen in [false, true] {
+            let mut drawn = Rendered::new((100, 40), fullscreen);
+            drawn.app.awaiting_window = true;
+            let rows = window_rows(HISTORY_WINDOW);
+            let snapshot = ViewSnapshot {
+                session_id: "s1".into(),
+                rows,
+                focus: "main".into(),
+                default_branch_id: "main".into(),
+                history_complete: true,
+                earlier: Earlier::Unread,
+                ..ViewSnapshot::default()
+            };
+            drawn
+                .app
+                .apply(Update::Snapshot(Box::new(snapshot.clone())));
+            drawn.draw();
+            drawn.app.set_notice("a local note");
+            drawn.draw();
+            let dropped = drawn.app.dropped;
+            let len = drawn.app.history.len();
+            let floors = (drawn.app.window_floor, drawn.app.history_floor);
+            let screen = drawn.screen_rows();
+            let clears = drawn.clears();
+            drawn.app.apply(Update::Snapshot(Box::new(snapshot)));
+            assert!(
+                !drawn.app.take_reflow_request(),
+                "a reconnect snapshot does not rewrite on its own"
+            );
+            drawn.draw();
+            assert_eq!((drawn.app.dropped, drawn.app.history.len()), (dropped, len));
+            assert_eq!((drawn.app.window_floor, drawn.app.history_floor), floors);
+            assert_eq!(drawn.screen_rows(), screen);
+            assert_eq!(drawn.clears(), clears);
+            assert!(drawn.transcript().contains("a local note"));
+        }
+    }
+
+    #[test]
+    fn the_first_frame_can_hold_the_parent_the_child_and_the_resumed_line() {
+        for fullscreen in [false, true] {
+            let mut drawn = Rendered::new((100, 40), fullscreen);
+            drawn.app.awaiting_window = true;
+            drawn.app.pending_boundary = Some(SwitchKind::Resumed);
+            let rows = vec![
+                row_with(
+                    "main:q1",
+                    "first question",
+                    RowKind::UserMessage,
+                    Some("main"),
+                ),
+                row_with(
+                    "main:a1",
+                    "first answer",
+                    RowKind::AssistantMessage,
+                    Some("main"),
+                ),
+                row_with("child:q2", "edited question", RowKind::UserMessage, None),
+                row_with("child:a2", "edited answer", RowKind::AssistantMessage, None),
+            ];
+            drawn.app.apply(Update::Snapshot(Box::new(child_snapshot(
+                rows,
+                Earlier::AtStart,
+            ))));
+            drawn.draw();
+            let text = drawn.transcript();
+            let question = text.find("first question").unwrap();
+            let answer = text.find("first answer").unwrap();
+            let edited = text.find("edited question").unwrap();
+            let reply = text.find("edited answer").unwrap();
+            assert!(
+                question < answer && answer < edited && edited < reply,
+                "{text}"
+            );
+            assert!(text.contains("resumed"), "{text}");
+        }
+    }
+
     #[test]
     fn a_page_longer_than_one_window_leaves_the_rest_behind_the_load_more_row() {
         let (mut app, sent) = fullscreen_app();
@@ -31729,6 +32397,7 @@ mod tests {
             rows: vec![
                 std::sync::Arc::new(ViewRow {
                     row_id: "u1".into(),
+                    branch_id: None,
                     provisional_id: None,
                     kind: RowKind::UserMessage,
                     display: None,
@@ -31761,6 +32430,7 @@ mod tests {
                 }),
                 std::sync::Arc::new(ViewRow {
                     row_id: "u2".into(),
+                    branch_id: None,
                     provisional_id: None,
                     kind: RowKind::UserMessage,
                     display: None,
@@ -31929,7 +32599,7 @@ mod tests {
             );
             app.apply(Update::Snapshot(Box::new(make_snapshot(true))));
 
-            app.draft_line(4, "Compare the two parser versions.");
+            app.draft_line(None, 4, "Compare the two parser versions.");
             let shown = screen(&mut app, (100, 32));
             assert!(
                 shown.contains("new line from main · after message 1"),
@@ -32033,7 +32703,7 @@ mod tests {
             }
             assert!(app.line_draft.is_none() && app.line_title.is_empty());
 
-            app.draft_line(4, "cancel me");
+            app.draft_line(None, 4, "cancel me");
             app.handle(plain(KeyCode::Tab));
             type_text(&mut app, "Abandoned title");
             let count = sent.borrow().len();
@@ -32129,7 +32799,7 @@ mod tests {
                 let (mut app, sent, _home) = isolated_line_app(fullscreen);
                 app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
                 if via_b {
-                    app.draft_line(4, "Compare versions");
+                    app.draft_line(None, 4, "Compare versions");
                 } else {
                     type_text(&mut app, "/branch Compare versions");
                 }
@@ -32191,7 +32861,7 @@ mod tests {
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = isolated_line_app(fullscreen);
             app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
-            app.draft_line(4, "initial");
+            app.draft_line(None, 4, "initial");
             for _ in 0.."initial".len() {
                 app.handle(plain(KeyCode::Backspace));
             }
@@ -32255,7 +32925,7 @@ mod tests {
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = isolated_line_app(fullscreen);
             app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
-            app.draft_line(4, "Keep this task body");
+            app.draft_line(None, 4, "Keep this task body");
             app.handle(plain(KeyCode::Tab));
             app.handle(InputEvent::Paste("Bad\nTitle".into()));
             app.handle(plain(KeyCode::Tab));
@@ -32298,7 +32968,7 @@ mod tests {
             ));
 
             app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
-            app.draft_line(4, "Check ");
+            app.draft_line(None, 4, "Check ");
             app.handle(plain(KeyCode::Tab));
             app.handle(InputEvent::Paste("Multi\nLine".into()));
             app.handle(plain(KeyCode::Tab));
@@ -32416,7 +33086,7 @@ mod tests {
         app.handle(plain(KeyCode::Esc));
 
         app.terminal_clipboard = true;
-        app.draft_line(4, "Prompt ");
+        app.draft_line(None, 4, "Prompt ");
         assert!(!app.line_title_focused());
         app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
         let task_read = format!("dim-{}", app.clipboard_reads);
@@ -32435,7 +33105,7 @@ mod tests {
         app.handle(plain(KeyCode::Esc));
 
         app.terminal_clipboard = false;
-        app.draft_line(4, "Native ");
+        app.draft_line(None, 4, "Native ");
         let (send, receive) = std::sync::mpsc::channel();
         app.clipboard = Some(ClipboardRead::Native(receive));
         app.handle(plain(KeyCode::Tab));
@@ -32509,7 +33179,7 @@ mod tests {
                 if prompt == "stashed task" && title.as_deref() == Some("Title A")
         ));
 
-        app.draft_line(4, "from cut");
+        app.draft_line(None, 4, "from cut");
         app.handle(plain(KeyCode::Tab));
         type_text(&mut app, "Title B");
         app.handle(plain(KeyCode::Tab));
@@ -32697,7 +33367,7 @@ mod tests {
             );
 
             resumed.composer.clear();
-            resumed.draft_line(4, "cut task");
+            resumed.draft_line(None, 4, "cut task");
             resumed.handle(plain(KeyCode::Tab));
             type_text(&mut resumed, "Cut title");
             resumed.handle(plain(KeyCode::Tab));
@@ -32728,7 +33398,7 @@ mod tests {
         std::fs::write(docs.join("readme.md"), "hello").unwrap();
         app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
 
-        app.draft_line(4, "Review ");
+        app.draft_line(None, 4, "Review ");
         app.handle(InputEvent::Paste("line1\nline2\nline3\nline4".into()));
         let expected_body = app.composer.expanded_text();
         assert!(expected_body.contains("line1\nline2\nline3\nline4"));
@@ -32765,7 +33435,7 @@ mod tests {
 
         app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
         app.composer.set_root(docs);
-        app.draft_line(4, "See ");
+        app.draft_line(None, 4, "See ");
         app.handle(plain(KeyCode::Tab));
         app.handle(InputEvent::Paste("Bad\nTitle".into()));
         app.handle(plain(KeyCode::Tab));
@@ -32862,7 +33532,7 @@ mod tests {
             });
             app.composer
                 .set_remote(target, work.to_string_lossy().into_owned());
-            app.draft_line(4, "Inspect ");
+            app.draft_line(None, 4, "Inspect ");
             app.handle(plain(KeyCode::Tab));
             app.handle(InputEvent::Paste("Bad\nTitle".into()));
             app.handle(plain(KeyCode::Tab));
@@ -33036,7 +33706,7 @@ mod tests {
             )]))));
             type_text(&mut app, "origin b");
             app.handle(key(KeyCode::Enter, Modifiers::CTRL));
-            app.draft_line(4, "cut task");
+            app.draft_line(None, 4, "cut task");
             app.handle(plain(KeyCode::Tab));
             type_text(&mut app, "Cut title");
             let before_title_enter = sent.borrow().len();
@@ -34294,7 +34964,7 @@ mod tests {
         for fullscreen in [false, true] {
             let (mut app, _sent, _home) = isolated_line_app(fullscreen);
             app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
-            app.draft_line(4, "");
+            app.draft_line(None, 4, "");
             app.apply(Update::Reconnecting);
             type_text(&mut app, "/kept");
             assert!(
@@ -34482,7 +35152,7 @@ mod tests {
             app.handle(key(KeyCode::Enter, Modifiers::CTRL));
             assert!(app.detach_send_now_for_overlay());
             app.composer.clear();
-            app.draft_line(4, "branch task");
+            app.draft_line(None, 4, "branch task");
             app.apply(Update::Stopped {
                 error: Some("stopped".into()),
             });
@@ -34539,7 +35209,7 @@ mod tests {
             // Case 2: Ctrl+P -> /update while drafting a branch line with title.
             let (mut app, _sent, _home) = isolated_line_app(fullscreen);
             app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
-            app.draft_line(4, "stashed line task");
+            app.draft_line(None, 4, "stashed line task");
             app.handle(plain(KeyCode::Tab));
             type_text(&mut app, "Palette Title");
             app.handle(plain(KeyCode::Tab));
@@ -34615,5 +35285,75 @@ mod tests {
                 }] if prompt == "stashed line task"
             ));
         }
+    }
+
+    fn focus_snapshot(focus: &str, revision: u64, projection_id: u64) -> ViewSnapshot {
+        ViewSnapshot {
+            session_id: "s1".into(),
+            projection_id,
+            focus: focus.into(),
+            focus_reset_revision: revision,
+            branch_create_title: true,
+            ..ViewSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn automatic_default_follow_keeps_an_open_line_draft_and_other_focus_changes_clear_it() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let (mut app, sent, _home) = isolated_line_app(true);
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-1", 0, 7))));
+        app.draft_line(None, 4, "task body");
+        app.line_title.paste("Title");
+
+        app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-2", 0, 8))));
+        app.handle(plain(KeyCode::Esc));
+        let before = sent.borrow().len();
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            &sent.borrow()[before..],
+            [Command::OpenLine {
+                parent,
+                at,
+                prompt,
+                title,
+                ..
+            }] if parent == "line-1"
+                && *at == 4
+                && prompt == "task body"
+                && title.as_deref() == Some("Title")
+        ));
+
+        app.draft_line(None, 4, "manual body");
+        app.line_title.paste("Manual");
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-3", 1, 9))));
+        assert!(app.line_draft.is_none());
+        assert!(app.line_title.is_empty());
+
+        app.draft_line(None, 4, "kept body");
+        app.line_title.paste("Kept");
+        app.apply(Update::LineRefusal {
+            projection_id: 9,
+            branch_id: "line-2".into(),
+            text: "already default".into(),
+        });
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-2", 1, 9))));
+        assert_eq!(app.line_draft.as_ref().map(|draft| draft.at), Some(4));
+        assert_eq!(app.line_title.text(), "Kept");
+        let before = sent.borrow().len();
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            &sent.borrow()[before..],
+            [Command::OpenLine { prompt, title, .. }]
+                if prompt == "kept body" && title.as_deref() == Some("Kept")
+        ));
+
+        app.draft_line(None, 4, "fallback body");
+        app.line_title.paste("Fallback");
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-1", 2, 10))));
+        assert!(app.line_draft.is_none());
+        assert!(app.line_title.is_empty());
     }
 }

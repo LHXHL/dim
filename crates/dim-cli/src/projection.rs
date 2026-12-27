@@ -117,6 +117,26 @@ impl Projection {
             }
     }
 
+    pub fn reset_root_transcript(&mut self) {
+        *self = Self {
+            owner: self.owner.clone(),
+            lines: std::mem::take(&mut self.lines),
+            creation_failed: std::mem::take(&mut self.creation_failed),
+            messages: std::mem::take(&mut self.messages),
+            withdrawals: std::mem::take(&mut self.withdrawals),
+            incomplete: std::mem::take(&mut self.incomplete),
+            cuts: std::mem::take(&mut self.cuts),
+            approvals: std::mem::take(&mut self.approvals),
+            questions: std::mem::take(&mut self.questions),
+            tasks: std::mem::take(&mut self.tasks),
+            call_positions: std::mem::take(&mut self.call_positions),
+            background: std::mem::take(&mut self.background),
+            agent_names: std::mem::take(&mut self.agent_names),
+            agents_read: std::mem::take(&mut self.agents_read),
+            ..Self::default()
+        };
+    }
+
     pub fn line_event(&mut self, parent: &str, event: &Event) {
         match &event.content {
             EventContent::Input(data) if data.user.is_some() => {
@@ -1038,11 +1058,19 @@ impl Projection {
         sequence: u64,
         started_at: u64,
     ) {
+        let target = TaskTarget {
+            branch_id: branch_id.to_owned(),
+            task_id: data.task_id.clone(),
+        };
         if self
             .tasks
             .iter()
             .any(|task| task.branch_id == branch_id && task.id == event_id)
         {
+            if self.owns(branch_id) {
+                self.background
+                    .insert(target, (data.request_id.clone(), data.call_id.clone()));
+            }
             return;
         }
 
@@ -1057,10 +1085,6 @@ impl Projection {
             .filter(|command| !command.is_empty())
             .unwrap_or(data.description.as_str())
             .to_owned();
-        let target = TaskTarget {
-            branch_id: branch_id.to_owned(),
-            task_id: data.task_id.clone(),
-        };
         self.tasks.push(TaskView {
             id: event_id.to_owned(),
             branch_id: branch_id.to_owned(),
@@ -1090,9 +1114,7 @@ impl Projection {
         started_at: u64,
         position: Option<u32>,
     ) {
-        if self.adopt_position(branch_id, event_id, position) {
-            return;
-        }
+        self.adopt_position(branch_id, event_id, position);
 
         let (agent, agent_id) = match &data.target {
             CollaborationTarget::Agent { agent_id }
@@ -1102,7 +1124,8 @@ impl Projection {
             ),
             CollaborationTarget::Temporary { profile } => (profile.name.clone(), None),
         };
-        let task = TaskView {
+        let position = position.or_else(|| self.call_position(&data.request_id, &data.call_id));
+        let starting = || TaskView {
             id: event_id.to_owned(),
             branch_id: branch_id.to_owned(),
             kind: TaskKind::Member(MemberTarget::Starting),
@@ -1111,17 +1134,21 @@ impl Projection {
                 .clone()
                 .unwrap_or_else(|| data.prompt.lines().next().unwrap_or("").to_owned()),
             command: None,
-            agent: Some(agent),
-            agent_id,
+            agent: Some(agent.clone()),
+            agent_id: agent_id.clone(),
             started_at,
             dispatch: Some(Dispatch {
-                position: position.or_else(|| self.call_position(&data.request_id, &data.call_id)),
+                position,
                 request_id: data.request_id.clone(),
                 call_id: data.call_id.clone(),
                 sequence,
             }),
             finished: None,
         };
+        let known = self
+            .tasks
+            .iter()
+            .position(|task| task.branch_id == branch_id && task.id == event_id);
         if self.owns(branch_id)
             && let Some(index) = self
                 .tool_rows
@@ -1130,8 +1157,11 @@ impl Projection {
             && self.rows[index].batch.as_deref() == Some(data.request_id.as_str())
             && self.rows[index].member.is_none()
         {
+            let task = known
+                .map(|index| self.tasks[index].clone())
+                .unwrap_or_else(&starting);
             self.row(index).member = Some(Box::new(MemberCard {
-                task: task.clone(),
+                task,
                 prompt: data.prompt.clone(),
                 model: None,
                 activity: None,
@@ -1139,7 +1169,9 @@ impl Projection {
             }));
             self.cards.insert(event_id.to_owned(), index);
         }
-        self.tasks.push(task);
+        if known.is_none() {
+            self.tasks.push(starting());
+        }
         self.retain_tasks();
     }
     fn exec_ended(
@@ -1802,6 +1834,22 @@ impl Projection {
         }
     }
 
+    pub fn tag_inherited(&mut self, branch: &str) {
+        let prefix = format!("{branch}:");
+        for row in &mut self.rows {
+            let row = std::sync::Arc::make_mut(row);
+            row.row_id = format!("{prefix}{}", row.row_id);
+            row.provisional_id = row
+                .provisional_id
+                .as_ref()
+                .map(|id| format!("{prefix}{id}"));
+            row.parent_row = row.parent_row.as_ref().map(|id| format!("{prefix}{id}"));
+            row.branch_id = Some(branch.to_owned());
+            row.pending = false;
+            row.streaming = false;
+        }
+    }
+
     pub fn rows(&self) -> &[Arc<ViewRow>] {
         &self.rows
     }
@@ -2245,6 +2293,7 @@ impl Projection {
     fn blank_row(row_id: String, kind: RowKind, text: String) -> ViewRow {
         ViewRow {
             row_id,
+            branch_id: None,
             provisional_id: None,
             kind,
             text,

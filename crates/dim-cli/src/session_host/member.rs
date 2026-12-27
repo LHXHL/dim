@@ -1684,4 +1684,219 @@ mod tests {
         .await
         .expect("the reset observation refetches its window");
     }
+    #[tokio::test]
+    async fn collapsing_a_member_compaction_clears_its_loading_and_reopens_it() {
+        let features = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.history.detail",
+        ];
+        let (mut worker, _receiver, _sent) = crate::session_host::test_worker(&features).await;
+        worker.session_id = "s1".into();
+        select(&mut worker, observation(None, None));
+        let event = serde_json::from_value(serde_json::json!({
+            "id": "compact-7",
+            "sequence": 7,
+            "create_at": 1,
+            "type": "display",
+            "name": "compaction",
+            "data": {"strategy": "summary"}
+        }))
+        .unwrap();
+        worker
+            .member_projection("member")
+            .unwrap()
+            .apply(ROOT_BRANCH_ID, &event);
+        let (event_id, sequence) = {
+            let view = worker
+                .member_projection("member")
+                .unwrap()
+                .rows()
+                .iter()
+                .find_map(|row| row.compaction.as_ref())
+                .and_then(|view| view.detail.as_ref())
+                .expect("a compaction detail");
+            (view.event_id.clone(), view.sequence)
+        };
+        let target = crate::model::view::CompactionTarget {
+            session_id: "member".into(),
+            branch_id: ROOT_BRANCH_ID.into(),
+            event_id,
+            sequence,
+            inherited: false,
+        };
+        worker.compaction_targets(std::collections::BTreeSet::from([target.clone()]));
+        worker.poll_compaction().await;
+        let loading = worker
+            .member_projection("member")
+            .unwrap()
+            .rows()
+            .iter()
+            .find_map(|row| row.compaction.as_ref())
+            .and_then(|view| view.detail.as_ref())
+            .map(|view| view.state.clone());
+        assert_eq!(
+            loading,
+            Some(crate::model::view::CompactionDetailState::Loading)
+        );
+        assert!(worker.compaction_in_flight());
+        worker.compaction_targets(Default::default());
+        worker.compaction_reply(Err(crate::client::RpcError {
+            code: -32603,
+            message: "late".into(),
+            data: None,
+        }));
+        let unloaded = worker
+            .member_projection("member")
+            .unwrap()
+            .rows()
+            .iter()
+            .find_map(|row| row.compaction.as_ref())
+            .and_then(|view| view.detail.as_ref())
+            .map(|view| view.state.clone());
+        assert_eq!(
+            unloaded,
+            Some(crate::model::view::CompactionDetailState::Unloaded)
+        );
+        assert!(!worker.compaction_in_flight(), "the late reply is ignored");
+        worker.compaction_targets(std::collections::BTreeSet::from([target]));
+        worker.poll_compaction().await;
+        assert!(worker.compaction_in_flight(), "reopening asks again");
+    }
+
+    #[tokio::test]
+    async fn a_member_compaction_does_not_write_the_host_inherited_segment() {
+        let features = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.history.detail",
+            "session.branches",
+        ];
+        let (mut worker, _receiver, _sent) = crate::session_host::test_worker(&features).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.reset_inherited();
+        worker.directory = Some(serde_json::from_value(serde_json::json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        }))
+        .unwrap());
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window_complete = true;
+            history.window.through = Some(2);
+        }
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        let id = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.request.as_ref())
+            .expect("the parent read")
+            .id;
+        let parent = serde_json::json!({
+            "events": [
+                {"id":"compact-6","sequence":6,"create_at":1,"type":"context","name":"compaction-start","data":{"through":2,"trigger":"threshold","strategy":"summary"}},
+                {"id":"compact-7","sequence":7,"create_at":1,"type":"display","name":"compaction","data":{"start":6,"strategy":"summary"}}
+            ],
+            "through": 8,
+            "nextBefore": 1,
+            "nextAfter": 7
+        });
+        worker
+            .message(Message::Response {
+                id,
+                result: Ok(parent),
+            })
+            .await
+            .unwrap();
+        select(&mut worker, observation(None, None));
+        let event = serde_json::from_value(serde_json::json!({
+            "id": "member-compact-7",
+            "sequence": 7,
+            "create_at": 1,
+            "type": "display",
+            "name": "compaction",
+            "data": {"strategy": "summary"}
+        }))
+        .unwrap();
+        worker
+            .member_projection("member")
+            .unwrap()
+            .apply(ROOT_BRANCH_ID, &event);
+        let (event_id, sequence) = {
+            let view = worker
+                .member_projection("member")
+                .unwrap()
+                .rows()
+                .iter()
+                .find_map(|row| row.compaction.as_ref())
+                .and_then(|view| view.detail.as_ref())
+                .expect("a member compaction detail");
+            (view.event_id.clone(), view.sequence)
+        };
+        let target = crate::model::view::CompactionTarget {
+            session_id: "member".into(),
+            branch_id: ROOT_BRANCH_ID.into(),
+            event_id,
+            sequence,
+            inherited: false,
+        };
+        worker.compaction_targets(std::collections::BTreeSet::from([target]));
+        worker.poll_compaction().await;
+        assert!(worker.compaction_in_flight());
+        worker.compaction_reply(Ok(serde_json::json!({
+            "eventId": "member-compact-7",
+            "sequence": 7,
+            "data": {
+                "through": 8,
+                "status": "completed",
+                "retain_from": "member-compact-7",
+                "replacement": [],
+                "strategy": "summary",
+                "diagnostics": {
+                    "reason": "auto",
+                    "trigger": "threshold",
+                    "estimatedInputTokens": 300.0,
+                    "entriesReplaced": 3,
+                    "modelCallCount": 1,
+                    "durationMs": 10,
+                    "strategy": {"kind": "summary"}
+                }
+            }
+        })));
+        let member_state = worker
+            .member_projection("member")
+            .unwrap()
+            .rows()
+            .iter()
+            .find_map(|row| row.compaction.as_ref()?.detail.as_ref())
+            .map(|detail| detail.state.clone());
+        assert_eq!(
+            member_state,
+            Some(crate::model::view::CompactionDetailState::Loaded)
+        );
+        let host_state = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .rows()
+            .find_map(|row| row.compaction.as_ref()?.detail.as_ref())
+            .map(|detail| detail.state.clone());
+        assert_eq!(
+            host_state,
+            Some(crate::model::view::CompactionDetailState::Unloaded),
+            "the member detail does not land in the host's inherited copy"
+        );
+    }
 }

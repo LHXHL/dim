@@ -965,6 +965,16 @@ impl Terminal {
             None
         });
     }
+    pub fn screen_text(&self) -> String {
+        let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
+        let fd = self.master.as_ref().unwrap().as_raw_fd();
+        assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) }, 0);
+        let rows = if size.ws_row == 0 { 24 } else { size.ws_row };
+        let cols = if size.ws_col == 0 { 80 } else { size.ws_col };
+        let mut parser = vt100::Parser::new(rows, cols, 0);
+        parser.process(&self.transcript.as_bytes()[..self.consumed]);
+        parser.screen().contents()
+    }
     pub fn until_plain(&mut self, expected: &str) {
         let wanted = expected.to_owned();
         self.wait_for(expected, move |tail| {

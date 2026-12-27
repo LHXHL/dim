@@ -47,7 +47,7 @@ mod report;
 mod tasks;
 mod workflow;
 use member::Members;
-use tasks::{BranchHistory, HistoryRequest, StopBatch};
+use tasks::{BranchHistory, HistoryRequest, INHERITED_TIMEOUT, InheritedHistory, StopBatch};
 use workflow::WorkflowReads;
 
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(16);
@@ -276,6 +276,18 @@ fn transcript_mut<'a>(
     (branch == ROOT_BRANCH_ID).then_some(main)
 }
 
+fn next_default_branch(
+    attached: &Attached,
+    directory: Option<&dim_client::wire::BranchDirectory>,
+) -> String {
+    attached
+        .default_branch
+        .as_ref()
+        .map(|cursor| cursor.branch_id.clone())
+        .or_else(|| directory.and_then(|directory| directory.default_branch_id.clone()))
+        .unwrap_or_else(|| ROOT_BRANCH_ID.into())
+}
+
 struct Worker {
     options: Options,
     client: Client,
@@ -301,11 +313,17 @@ struct Worker {
     stream_revision: u64,
     default_branch: String,
     focus: String,
+    following_default: bool,
+    focus_reset_revision: u64,
+    permissions_pending: bool,
     side: Option<String>,
     lines: std::collections::BTreeMap<String, LineProjection>,
     task_history: std::collections::HashMap<String, BranchHistory>,
     task_history_queue: std::collections::VecDeque<String>,
     task_history_request: Option<HistoryRequest>,
+    directory: Option<dim_client::wire::BranchDirectory>,
+    directory_request: Option<u64>,
+    inherited: Option<InheritedHistory>,
     methods: std::collections::HashSet<String>,
     report_generations: std::collections::HashMap<u64, u64>,
     model_through: u64,
@@ -693,6 +711,7 @@ async fn run(
         worker.poll_context().await;
         worker.poll_compaction().await;
         let workflow_poll = worker.workflow.next_at.filter(|_| worker.workflow_ready());
+        let inherited_poll = worker.inherited_deadline();
         let login_poll = worker.login.as_ref().and_then(|login| login.poll_at);
         let shell_poll = worker.shell_poll_at();
         let output_poll = worker
@@ -1006,6 +1025,10 @@ async fn run(
                 if login_poll.is_some() => worker.poll_login().await,
             _ = tokio::time::sleep_until(workflow_poll.unwrap_or_else(tokio::time::Instant::now)),
                 if workflow_poll.is_some() => {},
+            _ = tokio::time::sleep_until(
+                inherited_poll.unwrap_or_else(tokio::time::Instant::now),
+            ),
+                if inherited_poll.is_some() => worker.inherited_timed_out(),
             _ = tokio::time::sleep_until(
                 worker.publish_at.unwrap_or_else(tokio::time::Instant::now),
             ),
@@ -1464,11 +1487,17 @@ impl Worker {
             stream_revision: 0,
             default_branch: ROOT_BRANCH_ID.into(),
             focus: DEFAULT_BRANCH_ID.into(),
+            following_default: true,
+            focus_reset_revision: 0,
+            permissions_pending: false,
             side: None,
             lines: Default::default(),
             task_history: Default::default(),
             task_history_queue: Default::default(),
             task_history_request: None,
+            directory: None,
+            directory_request: None,
+            inherited: None,
             methods: Default::default(),
             report_generations: Default::default(),
             model_through: 0,
@@ -1846,24 +1875,22 @@ impl Worker {
             if attached.default_branch.is_none() {
                 self.default_branch = directory
                     .default_branch_id
+                    .clone()
                     .unwrap_or_else(|| ROOT_BRANCH_ID.into());
             }
-            for entry in directory.branches {
-                self.projection.directory(&entry);
-                if entry.state == "ended" {
-                    let history = self.task_history.entry(entry.branch_id).or_default();
-                    history.ended = true;
-                    history.done = true;
-                } else {
-                    self.discover_branch(&entry.branch_id);
-                }
-            }
+            self.register_directory(directory);
+            self.directory_request = None;
         }
+        self.reset_inherited();
         self.moves += 1;
         self.focus = self.default_branch.clone();
+        self.following_default = true;
         self.reset_loops();
         let conversation_line = self.focus.clone();
         self.discover_branch(&conversation_line);
+        if conversation_line != ROOT_BRANCH_ID {
+            self.line_projection(&conversation_line);
+        }
         let conversation_cursor = dim_client::wire::resume_cursor(
             attached.default_branch.as_ref(),
             attached.sequence,
@@ -1911,6 +1938,7 @@ impl Worker {
         }
         if self.client.supports(&permission::PRESET_METHODS) {
             self.send(Update::PermissionsUnknown);
+            self.permissions_pending = self.default_branch != ROOT_BRANCH_ID;
             reads.push((
                 "session.permission.get",
                 json!({"sessionId":session_id,"branchId":self.default_branch}),
@@ -1984,6 +2012,9 @@ impl Worker {
                     })
                     .map(|state| state.policy)
                     .map_err(|error| format!("permission: unavailable ({error})"));
+                if policy.is_ok() {
+                    self.permissions_pending = false;
+                }
                 self.send(Update::Permissions(policy));
             }
             OpeningRead::Skills => {
@@ -2128,6 +2159,7 @@ impl Worker {
             && (self.projection.running()
                 || self.lines.values().any(|line| line.projection.running()));
         let was_interrupted = std::mem::take(&mut self.shutdown_interrupted);
+        let focus_before = self.focus.clone();
         let old_instance = self.client.instance_id().to_owned();
         let config = self.client.connection_config().clone();
         preparation.abort_all();
@@ -2200,6 +2232,7 @@ impl Worker {
                             let restored = self
                                 .restore_after_reconnect(
                                     &old_instance,
+                                    &focus_before,
                                     was_running,
                                     was_interrupted,
                                 )
@@ -2229,6 +2262,7 @@ impl Worker {
     async fn restore_after_reconnect(
         &mut self,
         old_instance: &str,
+        focus_before: &str,
         was_running: bool,
         was_interrupted: bool,
     ) -> crate::Result<()> {
@@ -2237,6 +2271,11 @@ impl Worker {
         self.catalog_request = None;
         self.active_sessions_request = None;
         self.task_history_request = None;
+        if let Some(inherited) = &mut self.inherited {
+            inherited.request = None;
+            inherited.tool_request = None;
+        }
+        self.directory_request = None;
         self.context_request = None;
         self.output_request = None;
         self.shell_list_request = None;
@@ -2299,6 +2338,7 @@ impl Worker {
         self.send(Update::Reconnected {
             same_instance,
             interrupted: !same_instance
+                && self.focus == focus_before
                 && (was_interrupted
                     || caught.turn_interrupted
                     || (was_running && !caught.turn_completed)),
@@ -2386,6 +2426,113 @@ impl Worker {
         Ok(())
     }
 
+    fn adopt_default(
+        &mut self,
+        branch: String,
+        root_configuration: Option<Configuration>,
+        attached_has_default: bool,
+    ) {
+        if let Some(configuration) = &root_configuration {
+            self.line_configurations.insert(
+                ROOT_BRANCH_ID.into(),
+                LineConfiguration {
+                    sequence: 0,
+                    configuration: configuration.clone(),
+                },
+            );
+        }
+        let seeded_root = !attached_has_default || branch == ROOT_BRANCH_ID;
+        if self.default_branch == branch {
+            if seeded_root && let Some(configuration) = root_configuration {
+                self.model = Some(configuration);
+            }
+            return;
+        }
+        self.default_branch = branch;
+        self.moves += 1;
+        self.reset_inherited();
+        self.directory_request = None;
+        self.last_usage = None;
+        self.context_request = None;
+        self.context_stale = true;
+        if self.default_branch != ROOT_BRANCH_ID {
+            self.line_configurations.remove(&self.default_branch);
+        }
+        self.model_through = 0;
+        self.unreadable_line = None;
+        self.opening_reads
+            .retain(|(_, read)| !matches!(read, OpeningRead::Permissions { .. }));
+        if seeded_root && let Some(configuration) = root_configuration {
+            self.model = Some(configuration.clone());
+            self.send(Update::Ready(configuration));
+        } else {
+            self.model = None;
+            self.send(Update::NoModel);
+        }
+        if self.client.supports(&permission::PRESET_METHODS) {
+            self.permissions_pending = true;
+            self.send(Update::PermissionsUnknown);
+        }
+    }
+
+    async fn adopt_default_model(&mut self) {
+        let line = self.default_branch.clone();
+        let mut adopted = self
+            .line_configurations
+            .get(&line)
+            .map(|adopted| (adopted.sequence, Some(adopted.configuration.clone())));
+        if adopted.is_none() && line != ROOT_BRANCH_ID {
+            let through = self
+                .task_history
+                .get(&line)
+                .and_then(|history| history.window.through)
+                .into_iter()
+                .chain(self.cursors.get(&line).copied())
+                .max();
+            adopted = self.line_configuration(&line, through).await;
+        }
+        if let Some((cutoff, configuration)) = adopted
+            && line == self.default_branch
+            && (self.model.is_none() || cutoff > self.model_through)
+        {
+            self.model_through = cutoff;
+            if let Some(configuration) = configuration {
+                self.model = Some(configuration.clone());
+                self.line_configurations.insert(
+                    line,
+                    LineConfiguration {
+                        sequence: cutoff,
+                        configuration: configuration.clone(),
+                    },
+                );
+                self.send(Update::Ready(configuration));
+            }
+        }
+        if self.model.is_none() {
+            self.send(Update::NoModel);
+        }
+    }
+
+    async fn request_default_permissions(&mut self, report_error: bool) {
+        if !self.client.supports(&permission::PRESET_METHODS) {
+            return;
+        }
+        self.opening_reads
+            .retain(|(_, read)| !matches!(read, OpeningRead::Permissions { .. }));
+        let params = json!({"sessionId": self.session_id, "branchId": self.default_branch});
+        match self.client.send("session.permission.get", params).await {
+            Ok(id) => self.opening_reads.push((
+                id,
+                OpeningRead::Permissions {
+                    line: self.default_branch.clone(),
+                    generation: self.moves,
+                },
+            )),
+            Err(error) if report_error => self.send(Update::Notice(format!("permission: {error}"))),
+            Err(_) => {}
+        }
+    }
+
     async fn reattach_after_reconnect(&mut self, same_instance: bool) -> crate::Result<CatchUp> {
         if self.cursors.is_empty() {
             self.resync_session().await?;
@@ -2407,48 +2554,43 @@ impl Worker {
         let configuration = attached.configuration();
         self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
         self.title_revision = attached.title_revision;
-        self.session_cwd = attached.cwd;
         self.model_session = Some(session_id.clone());
-        self.default_branch = attached
-            .default_branch
-            .as_ref()
-            .map(|cursor| cursor.branch_id.clone())
-            .unwrap_or_else(|| ROOT_BRANCH_ID.into());
-        if let Some(configuration) = configuration {
-            self.line_configurations.insert(
-                ROOT_BRANCH_ID.into(),
-                LineConfiguration {
-                    sequence: 0,
-                    configuration: configuration.clone(),
-                },
-            );
-            self.model = Some(configuration);
-        }
         self.methods.clear();
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
         self.report_command_boundary().await;
         self.read_session_envs().await;
+        let mut directory = None;
         if self.client.supports(&["session.branches"]) {
-            let directory: dim_client::wire::BranchDirectory = self
-                .client
-                .typed("session.branches", json!({"sessionId": session_id}))
-                .await?;
-            if attached.default_branch.is_none() {
-                self.default_branch = directory
-                    .default_branch_id
-                    .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+            directory = Some(
+                self.client
+                    .typed("session.branches", json!({"sessionId": session_id}))
+                    .await?,
+            );
+        }
+        let next_default = next_default_branch(&attached, directory.as_ref());
+        self.session_cwd = attached.cwd;
+        let attached_has_default = attached.default_branch.is_some();
+        self.adopt_default(next_default, configuration, attached_has_default);
+        let mut chain = None;
+        if let Some(directory) = directory {
+            if self.default_branch != ROOT_BRANCH_ID {
+                chain = Some(dim_client::window::ancestor_segments(
+                    &directory,
+                    &self.default_branch,
+                ));
             }
-            for entry in directory.branches {
-                self.projection.directory(&entry);
-                if entry.state == "ended" {
-                    let history = self.task_history.entry(entry.branch_id).or_default();
-                    history.ended = true;
-                    history.done = true;
-                } else {
-                    self.discover_branch(&entry.branch_id);
-                }
+            self.register_directory(directory);
+        }
+        if self.default_branch == ROOT_BRANCH_ID {
+            self.reset_inherited();
+        } else if let Some((segments, reaches_root)) = chain {
+            if self.inherited.is_none() {
+                self.reset_inherited();
+            }
+            if let Some(inherited) = &mut self.inherited {
+                inherited.apply_chain(segments, reaches_root);
             }
         }
         let mut branches: Vec<String> = self.cursors.keys().cloned().collect();
@@ -2465,6 +2607,7 @@ impl Worker {
             }
         }
         let mut summary = CatchUp::default();
+        let mut caught_through = std::collections::BTreeMap::new();
         for branch in branches {
             let last_seq = self.cursors.get(&branch).copied().unwrap_or(0);
             if last_seq == 0 {
@@ -2481,6 +2624,7 @@ impl Worker {
             };
             summary.turn_completed |= caught.turn_completed;
             summary.turn_interrupted |= caught.turn_interrupted;
+            caught_through.insert(branch.clone(), caught.through);
             self.refresh_branch_inventory(&session_id, &branch, caught.through, same_instance)
                 .await?;
             if !same_instance && branch == self.default_branch && attached.turn_id.is_none() {
@@ -2494,24 +2638,50 @@ impl Worker {
                 }
             }
         }
-        if self.client.supports(&permission::PRESET_METHODS)
-            && let Ok(id) = self
-                .client
-                .send(
-                    "session.permission.get",
-                    json!({"sessionId": session_id, "branchId": self.default_branch}),
-                )
-                .await
-        {
-            self.opening_reads.push((
-                id,
-                OpeningRead::Permissions {
-                    line: self.default_branch.clone(),
-                    generation: self.moves,
-                },
-            ));
+        let followed = self.following_default && self.focus != self.default_branch;
+        if followed {
+            self.focus = self.default_branch.clone();
+            self.side = self.side.take().filter(|side| side != &self.focus);
         }
+        let mut reread = Vec::new();
+        for line in std::iter::once(&self.focus).chain(self.side.as_ref()) {
+            let complete = self
+                .task_history
+                .get(line)
+                .is_some_and(|history| history.window_complete);
+            if (followed && line == &self.focus) || !complete {
+                reread.push(line.clone());
+            }
+        }
+        self.read_lines_from_start(&reread);
+        for line in &reread {
+            let through = caught_through.get(line).copied().or_else(|| {
+                dim_client::wire::resume_cursor(
+                    attached.default_branch.as_ref(),
+                    attached.sequence,
+                    line,
+                )
+                .filter(|_| line == &self.default_branch)
+            });
+            if let Some(through) = through
+                && let Some(history) = self.task_history.get_mut(line)
+            {
+                history.window.through = Some(through);
+            }
+        }
+        if self.model.is_none()
+            && self.default_branch != ROOT_BRANCH_ID
+            && (self.focus != self.default_branch
+                || self
+                    .task_history
+                    .get(&self.default_branch)
+                    .is_some_and(|history| history.window_complete))
+        {
+            self.adopt_default_model().await;
+        }
+        self.request_default_permissions(false).await;
         self.reset_loops();
+        self.begin_inherited();
         self.changed();
         Ok(summary)
     }
@@ -2633,8 +2803,6 @@ impl Worker {
         if self.session_id.is_empty() {
             return Ok(());
         }
-        let focus = self.focus.clone();
-        let side = self.side.clone();
         let session_id = self.session_id.clone();
         let mut params = json!({"sessionId": session_id});
         if self
@@ -2645,16 +2813,38 @@ impl Worker {
         }
         let attached: Attached = self.client.typed("session.attach", params).await?;
         self.discard_stale_session_notices(&session_id);
+        if self.methods.is_empty() {
+            let offered = self.suggestion_offered().await;
+            self.suggestion_methods = Some(offered);
+            self.send(Update::SuggestionMethods(offered));
+        }
+        let directory: Option<dim_client::wire::BranchDirectory> =
+            if self.client.supports(&["session.branches"]) {
+                Some(
+                    self.client
+                        .typed("session.branches", json!({"sessionId": session_id}))
+                        .await?,
+                )
+            } else {
+                None
+            };
+        self.apply_resync(attached, directory).await
+    }
+
+    async fn apply_resync(
+        &mut self,
+        attached: Attached,
+        directory: Option<dim_client::wire::BranchDirectory>,
+    ) -> crate::Result<()> {
+        let focus = self.focus.clone();
+        let side = self.side.clone();
         let configuration = attached.configuration();
+        let attached_has_default = attached.default_branch.is_some();
+        let next_default = next_default_branch(&attached, directory.as_ref());
         self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
         self.title_revision = attached.title_revision;
         self.session_cwd = attached.cwd;
-        self.model_session = Some(session_id.clone());
-        self.default_branch = attached
-            .default_branch
-            .as_ref()
-            .map(|cursor| cursor.branch_id.clone())
-            .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+        self.model_session = Some(self.session_id.clone());
         self.projection = Projection::default();
         self.lines.clear();
         self.task_history.clear();
@@ -2665,54 +2855,32 @@ impl Worker {
         self.line_configurations.clear();
         self.watch_task_output(None);
         self.unreadable_line = None;
-        if let Some(configuration) = configuration {
-            self.line_configurations.insert(
-                ROOT_BRANCH_ID.into(),
-                LineConfiguration {
-                    sequence: 0,
-                    configuration: configuration.clone(),
-                },
-            );
-            self.model = Some(configuration);
+        self.adopt_default(next_default, configuration, attached_has_default);
+        if let Some(directory) = directory {
+            self.register_directory(directory);
         }
-        if self.methods.is_empty() {
-            let offered = self.suggestion_offered().await;
-            self.suggestion_methods = Some(offered);
-            self.send(Update::SuggestionMethods(offered));
-        }
-        if self.client.supports(&["session.branches"]) {
-            let directory: dim_client::wire::BranchDirectory = self
-                .client
-                .typed("session.branches", json!({"sessionId": session_id}))
-                .await?;
-            if attached.default_branch.is_none() {
-                self.default_branch = directory
-                    .default_branch_id
-                    .unwrap_or_else(|| ROOT_BRANCH_ID.into());
-            }
-            for entry in directory.branches {
-                self.projection.directory(&entry);
-                if entry.state == "ended" {
-                    let history = self.task_history.entry(entry.branch_id).or_default();
-                    history.ended = true;
-                    history.done = true;
-                } else {
-                    self.discover_branch(&entry.branch_id);
-                }
-            }
-        }
+        self.directory_request = None;
         let default_branch = self.default_branch.clone();
         self.discover_branch(&default_branch);
-        self.focus = if focus == self.default_branch
-            || focus == ROOT_BRANCH_ID
-            || self.task_history.contains_key(&focus)
+        self.focus = if !self.following_default
+            && (focus == ROOT_BRANCH_ID || self.task_history.contains_key(&focus))
         {
             focus
         } else {
+            if !self.following_default {
+                self.focus_reset_revision += 1;
+            }
+            self.following_default = true;
             self.default_branch.clone()
         };
         self.side = side
+            .filter(|side| side != &self.focus)
             .filter(|side| side == &self.default_branch || self.task_history.contains_key(side));
+        self.reset_inherited();
+        let visible: Vec<String> = std::iter::once(self.focus.clone())
+            .chain(self.side.clone().filter(|side| side != &self.focus))
+            .collect();
+        self.read_lines_from_start(&visible);
         if let Some(cursor) = dim_client::wire::resume_cursor(
             attached.default_branch.as_ref(),
             attached.sequence,
@@ -2721,9 +2889,17 @@ impl Worker {
         {
             history.window.through = Some(cursor);
         }
-        self.task_history_queue
-            .retain(|branch| branch != &self.focus);
-        self.task_history_queue.push_front(self.focus.clone());
+        if self.permissions_pending
+            && !self.opening_reads.iter().any(|(_, read)| {
+                matches!(
+                    read,
+                    OpeningRead::Permissions { line, generation }
+                        if line == &self.default_branch && *generation == self.moves
+                )
+            })
+        {
+            self.request_default_permissions(false).await;
+        }
         self.reset_loops();
         self.poll_task_history().await?;
         self.changed();
@@ -3367,7 +3543,7 @@ impl Worker {
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
                         .map(str::to_owned);
-                    self.projection.directory(&dim_client::wire::BranchEntry {
+                    let entry = dim_client::wire::BranchEntry {
                         title: reply_title.or_else(|| title.map(str::to_owned)),
                         purpose: (!purpose.is_empty()).then_some(purpose),
                         cut_messages: None,
@@ -3381,7 +3557,11 @@ impl Worker {
                         branch_point: opened.branch.branch_point.or(Some(at)),
                         state: "open".into(),
                         head: 0,
-                    });
+                    };
+                    self.projection.directory(&entry);
+                    if let Some(directory) = &mut self.directory {
+                        directory.branches.push(entry);
+                    }
                     self.discover_branch(&opened.branch.branch_id);
                     self.line_projection(&opened.branch.branch_id);
                     self.side = Some(opened.branch.branch_id.clone());
@@ -4330,6 +4510,7 @@ impl Worker {
                     self.options.permission = Some(policy.preset);
                     self.send(Update::PermissionSelected(policy.preset));
                 }
+                self.permissions_pending = false;
                 self.send(Update::Permissions(result));
             }
             Command::ListProviders => {
@@ -4638,26 +4819,24 @@ impl Worker {
                 branch_id,
                 request_id,
                 call_id,
+                inherited,
             } => {
                 if session_id == self.session_id
                     && projection_id == self.projection_id
                     && self.methods.contains("session.tool.get")
                 {
-                    let key = (branch_id.clone(), request_id.clone(), call_id.clone());
-                    let queued = self.tool_origins.contains(&key)
-                        || self.task_history_request.as_ref().is_some_and(|read| {
-                            read.is_tool_origin(&branch_id, &request_id, &call_id)
-                        });
-                    let needed = transcript_mut(&mut self.projection, &mut self.lines, &branch_id)
-                        .is_some_and(|projection| {
-                            projection.rows().iter().any(|row| {
-                                row.batch.as_deref() == Some(&request_id)
-                                    && row.call_id.as_deref() == Some(&call_id)
-                                    && !row.tool_lookup_done
-                            })
-                        });
-                    if needed && !queued {
-                        self.tool_origins.push_back(key);
+                    if inherited {
+                        self.enqueue_inherited_tool(&branch_id, &request_id, &call_id);
+                    } else {
+                        let key = (branch_id.clone(), request_id.clone(), call_id.clone());
+                        let queued = self.tool_origins.contains(&key)
+                            || self.task_history_request.as_ref().is_some_and(|read| {
+                                read.is_tool_origin(&branch_id, &request_id, &call_id)
+                            });
+                        let needed = self.tool_origin_needed(&branch_id, &request_id, &call_id);
+                        if needed && !queued {
+                            self.tool_origins.push_back(key);
+                        }
                     }
                 }
             }
@@ -5136,6 +5315,27 @@ impl Worker {
                 if let Some(read) = self.approval_details.remove(&id) {
                     self.member_approval_reply(read, result).await?;
                     return Ok(());
+                }
+                if self.directory_request == Some(id) {
+                    self.directory_reply(result);
+                    return Ok(());
+                }
+                if self
+                    .inherited
+                    .as_ref()
+                    .and_then(|inherited| inherited.tool_request.as_ref())
+                    .is_some_and(|tool| tool.id == id)
+                {
+                    self.inherited_tool_reply(result);
+                    return Ok(());
+                }
+                if self
+                    .inherited
+                    .as_ref()
+                    .and_then(|inherited| inherited.request.as_ref())
+                    .is_some_and(|request| request.id == id)
+                {
+                    return self.inherited_reply(result);
                 }
                 self.reply(id, result).await?;
                 return Ok(());
@@ -7470,6 +7670,12 @@ impl Worker {
     }
 
     fn fold(&mut self, branch_id: &str, event: Event, replayed: bool) {
+        if let EventContent::InputConsumed(data) = &event.content
+            && branch_id != ROOT_BRANCH_ID
+            && let Some(history) = self.task_history.get_mut(branch_id)
+        {
+            history.consumed.insert(data.input_id.clone());
+        }
         if let EventContent::Configuration(configuration) = &event.content {
             if self
                 .line_configurations
@@ -7527,6 +7733,7 @@ impl Worker {
         {
             self.opening_reads
                 .retain(|(_, kind)| !matches!(kind, OpeningRead::Permissions { .. }));
+            self.permissions_pending = false;
             self.send(Update::Permissions(Ok(data.policy.clone())));
         }
         if branch_id == self.default_branch
@@ -7735,55 +7942,18 @@ impl Worker {
 
     async fn continue_on_line(&mut self) {
         self.side = None;
+        self.reset_inherited();
+        self.directory_request = None;
         self.last_usage = None;
         self.context_request = None;
         self.model_through = 0;
         self.model = None;
         self.unreadable_line = None;
-        let line = self.default_branch.clone();
-        let mut adopted = self
-            .line_configurations
-            .get(&line)
-            .map(|adopted| (adopted.sequence, Some(adopted.configuration.clone())));
-        if adopted.is_none() && line != ROOT_BRANCH_ID {
-            let through = self
-                .task_history
-                .get(&line)
-                .and_then(|history| history.window.through);
-            adopted = self.line_configuration(&line, through).await;
-        }
-        if let Some((cutoff, configuration)) = adopted {
-            self.model_through = cutoff;
-            if let Some(configuration) = configuration {
-                self.model = Some(configuration.clone());
-                self.line_configurations.insert(
-                    line.clone(),
-                    LineConfiguration {
-                        sequence: cutoff,
-                        configuration: configuration.clone(),
-                    },
-                );
-                self.send(Update::Ready(configuration));
-            }
-        }
-        if self.model.is_none() {
-            self.send(Update::NoModel);
-        }
+        self.adopt_default_model().await;
         self.send(Update::PermissionsUnknown);
-        self.focus_line(line).await;
-        if self.client.supports(&permission::PRESET_METHODS) {
-            let params = json!({"sessionId":self.session_id,"branchId":self.default_branch});
-            match self.client.send("session.permission.get", params).await {
-                Ok(id) => self.opening_reads.push((
-                    id,
-                    OpeningRead::Permissions {
-                        line: self.default_branch.clone(),
-                        generation: self.moves,
-                    },
-                )),
-                Err(error) => self.send(Update::Notice(format!("permission: {error}"))),
-            }
-        }
+        self.permissions_pending = self.client.supports(&permission::PRESET_METHODS);
+        self.focus_line(self.default_branch.clone()).await;
+        self.request_default_permissions(true).await;
         let line = self.default_branch.clone();
         self.request_context(false, &line).await;
     }
@@ -7826,6 +7996,8 @@ impl Worker {
             self.send(Update::Notice(format!("Line creation failed: {line}")));
             return;
         }
+        self.following_default = line == self.default_branch;
+        self.focus_reset_revision += 1;
         if line != ROOT_BRANCH_ID {
             self.line_projection(&line);
         }
@@ -7834,6 +8006,7 @@ impl Worker {
             self.reset_loops();
         }
         self.side = None;
+        self.begin_inherited();
         self.publish();
         if self.focus != ROOT_BRANCH_ID && self.client.supports(&["session.branch.get"]) {
             match self
@@ -7854,28 +8027,74 @@ impl Worker {
     }
 
     async fn last_assistant_message(&mut self) -> crate::Result<Option<String>> {
-        let branch = &self.focus;
-        let mut window = dim_client::window::Window::default();
-        let display = self
-            .client
-            .supports(&["session.history.display", "session.history.detail"]);
-        let mode =
-            match dim_client::window::DisplayMode::negotiate(|feature| self.client.offers(feature))
+        let branch = self.focus.clone();
+        if let Some(text) = self.assistant_message_in(&branch, None, None).await? {
+            return Ok(Some(text));
+        }
+        if self.focus != self.default_branch || self.default_branch == ROOT_BRANCH_ID {
+            return Ok(None);
+        }
+        let (segments, reaches_root) = self.ancestor_chain().unwrap_or_default();
+        let deadline = Instant::now() + INHERITED_TIMEOUT;
+        for spec in segments {
+            if let Some(text) = self
+                .assistant_message_in(&spec.branch_id, Some(spec.cut), Some(deadline))
+                .await?
             {
-                dim_client::window::DisplayMode::Tail => dim_client::window::DisplayMode::Legacy,
-                mode => mode,
-            };
+                return Ok(Some(text));
+            }
+        }
+        if !reaches_root {
+            return Err("Could not copy: earlier branch history is incomplete.".into());
+        }
+        Ok(None)
+    }
+
+    async fn assistant_message_in(
+        &mut self,
+        branch: &str,
+        through: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> crate::Result<Option<String>> {
+        let mut window = match through {
+            Some(cut) => dim_client::window::Window::through(cut),
+            None => dim_client::window::Window::default(),
+        };
+        let (display, mode) = self.history_read();
+        let mode = match mode {
+            dim_client::window::DisplayMode::Tail => dim_client::window::DisplayMode::Legacy,
+            mode => mode,
+        };
         let indexed = mode.is_transcript();
         let mut turn = Vec::new();
         loop {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err("Could not copy: earlier history read timed out.".into());
+            }
             let params = window.params_with_display(&self.session_id, branch, mode);
+            let method = if display {
+                "session.history.display"
+            } else {
+                "session.history"
+            };
+            let id = self.client.send(method, params).await?;
+            let value = match deadline {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, self.client.response(id)).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            return Err("Could not copy: earlier history read timed out.".into());
+                        }
+                    }
+                }
+                None => self.client.response(id).await?,
+            };
             let (page, at_start): (dim_client::wire::HistoryWindow, bool) = if display {
-                let page: dim_client::wire::DisplayPage =
-                    self.client.typed("session.history.display", params).await?;
+                let page: dim_client::wire::DisplayPage = serde_json::from_value(value)?;
                 let at_start = indexed && page.done();
                 (page.into(), at_start)
             } else {
-                (self.client.typed("session.history", params).await?, false)
+                (serde_json::from_value(value)?, false)
             };
             let before = page.next(window.before, window.through)?;
             for value in page.events.into_iter().rev() {
@@ -7968,7 +8187,22 @@ impl Worker {
         });
         snapshot.default_branch_id = self.default_branch.clone();
         snapshot.focus = self.focus.clone();
+        snapshot.focus_reset_revision = self.focus_reset_revision;
         snapshot.main_topic = self.projection.first_message();
+        if self.focus == self.default_branch
+            && let Some(inherited) = &self.inherited
+        {
+            let mut rows: Vec<_> = inherited.rows().cloned().collect();
+            if !rows.is_empty() {
+                rows.append(&mut snapshot.rows);
+                snapshot.rows = rows;
+                snapshot.main_topic = inherited
+                    .rows()
+                    .find(|row| row.kind == crate::model::view::RowKind::UserMessage)
+                    .map(|row| row.text.clone())
+                    .or(snapshot.main_topic);
+            }
+        }
         snapshot.session_title = self.session_title.clone();
         if self.focus != ROOT_BRANCH_ID {
             snapshot.approvals = self.projection.approvals();
@@ -7979,7 +8213,20 @@ impl Worker {
         snapshot.projection_id = self.projection_id;
         snapshot.stream_revision = self.stream_revision;
         let shown = self.task_history.get(&self.focus);
-        snapshot.history_complete = shown.is_some_and(|branch| branch.window_complete);
+        let window_complete = shown.is_some_and(|branch| branch.window_complete);
+        let holding = self.focus == self.default_branch
+            && self
+                .inherited
+                .as_mut()
+                .is_some_and(InheritedHistory::hold_history);
+        snapshot.history_complete = window_complete && !holding;
+        if window_complete
+            && !holding
+            && self.focus == self.default_branch
+            && let Some(inherited) = &mut self.inherited
+        {
+            inherited.settle_first_frame();
+        }
         snapshot.window_error = shown.and_then(|branch| branch.window_error.clone());
         snapshot.earlier = self.earlier_view();
         snapshot.task_history_loading = self
@@ -8450,7 +8697,30 @@ async fn test_worker(
     mpsc::Receiver<Update>,
     std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 ) {
-    test_worker_answering(features, false, None).await
+    test_worker_answering(features, false, None, None, None, None, false).await
+}
+
+#[cfg(all(test, unix))]
+async fn test_worker_with_history(
+    features: &[&str],
+    pages: Vec<serde_json::Value>,
+) -> (
+    Worker,
+    mpsc::Receiver<Update>,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    test_worker_answering(
+        features,
+        false,
+        None,
+        Some(std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::from(pages),
+        ))),
+        None,
+        None,
+        false,
+    )
+    .await
 }
 
 #[cfg(all(test, unix))]
@@ -8458,6 +8728,12 @@ async fn test_worker_answering(
     features: &[&str],
     fail_fork: bool,
     refuse_attach: Option<&str>,
+    history: Option<
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>>,
+    >,
+    branches: Option<serde_json::Value>,
+    attach_default: Option<serde_json::Value>,
+    fail_branches_once: bool,
 ) -> (
     Worker,
     mpsc::Receiver<Update>,
@@ -8481,6 +8757,7 @@ async fn test_worker_answering(
     let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = std::sync::Arc::clone(&sent);
     let refuse_attach = refuse_attach.map(str::to_owned);
+    let mut fail_branches_once = fail_branches_once;
     tokio::spawn(async move {
         let _home = home;
         let Ok((stream, _)) = listener.accept().await else {
@@ -8494,6 +8771,22 @@ async fn test_worker_answering(
             };
             if request["method"] != "hello" {
                 recorded.lock().unwrap().push(request.clone());
+                if (request["method"] == "session.history"
+                    || request["method"] == "session.history.display")
+                    && let Some(page) = history
+                        .as_ref()
+                        .and_then(|history| history.lock().unwrap().pop_front())
+                {
+                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":page});
+                    if writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 if request["method"] == "session.fork" && fail_fork {
                     let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{
                         "code":-32603,"message":"the test daemon refuses the fork"
@@ -8535,6 +8828,26 @@ async fn test_worker_answering(
                         return;
                     }
                 }
+                if request["method"] == "session.branches"
+                    && let Some(branches) = &branches
+                {
+                    let reply = if fail_branches_once {
+                        fail_branches_once = false;
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                            "code":-32000,"message":"the test daemon lost the directory"
+                        }})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":branches})
+                    };
+                    if writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 if request["method"] == "session.attach" {
                     let refused = refuse_attach
                         .as_deref()
@@ -8544,9 +8857,12 @@ async fn test_worker_answering(
                             "code":-32603,"message":"the test daemon refuses the attach"
                         }})
                     } else {
-                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
-                            "sequence":1,"model":{"providerId":"test","modelId":"test"}
-                        }})
+                        let mut result =
+                            json!({"sequence":1,"model":{"providerId":"test","modelId":"test"}});
+                        if let Some(default) = &attach_default {
+                            result["defaultBranch"] = default.clone();
+                        }
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":result})
                     };
                     if writer
                         .write_all(format!("{reply}\n").as_bytes())
@@ -9204,7 +9520,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_refused_fork_ends_with_fork_failed() {
-        let (mut worker, receiver, _sent) = test_worker_answering(&TEST_FEATURES, true, None).await;
+        let (mut worker, receiver, _sent) =
+            test_worker_answering(&TEST_FEATURES, true, None, None, None, None, false).await;
         worker
             .attach("s2".into(), SwitchKind::Resumed, true)
             .await
@@ -9239,7 +9556,7 @@ mod tests {
         let mut features = TEST_FEATURES.to_vec();
         features.push("report.prepare");
         let (mut worker, receiver, _sent) =
-            test_worker_answering(&features, false, Some("refused")).await;
+            test_worker_answering(&features, false, Some("refused"), None, None, None, false).await;
         worker
             .attach("s1".into(), SwitchKind::Resumed, true)
             .await

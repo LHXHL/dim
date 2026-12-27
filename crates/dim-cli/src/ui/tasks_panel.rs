@@ -506,6 +506,7 @@ impl TasksPanel {
                     branch_id: ROOT_BRANCH_ID.into(),
                     event_id: detail.event_id.clone(),
                     sequence: detail.sequence,
+                    inherited: false,
                 })
             })
             .collect()
