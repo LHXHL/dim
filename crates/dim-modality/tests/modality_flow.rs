@@ -3134,6 +3134,11 @@ async fn the_fifth_task_of_a_category_waits_queued() {
         || fixture.submits() >= 4,
     )
     .await;
+    assert_eq!(
+        state_of(&task_status(&mut client, &ids[4]).await),
+        "queued",
+        "the fifth task must still be queued after four adapter submissions"
+    );
     assert_eq!(fixture.submits(), 4);
     gate.cancel();
     for id in &ids {
