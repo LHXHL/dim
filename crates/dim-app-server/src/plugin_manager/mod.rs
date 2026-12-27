@@ -2421,6 +2421,15 @@ fn object(value: Value) -> Map<String, Value> {
 
 const CONTENT: [Kind; 4] = [Kind::Skills, Kind::Mcp, Kind::Hooks, Kind::Ui];
 
+fn unresolved_message(error: &LoaderError) -> String {
+    match error {
+        LoaderError::OutsideInstance { name, group } => format!(
+            "{error}: dim-plugin.json code.entry runs in \"process\" scope while {name:?} belongs to \"{group}\" scope; inject \"partRegistry\" in code.inject and call partRegistry.registerDefinition(\"{group}\", ...)"
+        ),
+        _ => error.to_string(),
+    }
+}
+
 fn status_value(loader: &Loader, entry: &EntryInfo) -> Value {
     let pending = || {
         let waiting: Vec<_> = loader
@@ -2433,7 +2442,9 @@ fn status_value(loader: &Loader, entry: &EntryInfo) -> Value {
     match &entry.status {
         EntryStatus::Disabled => json!({"status": "off"}),
         EntryStatus::Inactive => pending(),
-        EntryStatus::Unresolved(error) => json!({"status": "failed", "error": error.to_string()}),
+        EntryStatus::Unresolved(error) => {
+            json!({"status": "failed", "error": unresolved_message(error)})
+        }
         EntryStatus::Running(snapshot) => match snapshot.state {
             rutis::host::FiberState::Active => json!({"status": "running"}),
             rutis::host::FiberState::Failed => json!({
@@ -2732,5 +2743,21 @@ mod tests {
         stop.cancel();
         root.shutdown().await.unwrap();
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn outside_instance_diagnostic_explains_part_registry_registration() {
+        let message = unresolved_message(&LoaderError::OutsideInstance {
+            name: "toolRegistry".into(),
+            group: "session".into(),
+        });
+        assert!(message.contains("\"process\" scope"), "{message}");
+        assert!(message.contains("\"toolRegistry\""), "{message}");
+        assert!(message.contains("\"session\" scope"), "{message}");
+        assert!(message.contains("\"partRegistry\""), "{message}");
+        assert!(
+            message.contains("partRegistry.registerDefinition(\"session\", ...)"),
+            "{message}"
+        );
     }
 }

@@ -959,8 +959,7 @@ export interface HostPlatform {
   persistentShell(): Promise<ShellStatus>
 }
 
-export type Empty = {
-}
+export type Empty = Record<string, never>
 
 export type ShellChoice = {
   executablePath: string
@@ -1808,8 +1807,7 @@ export type PreferencesRequest = {
   update: ModelPreferenceUpdate
 }
 
-export type SelectableRequest = {
-}
+export type SelectableRequest = Record<string, never>
 
 export type ModalityModelSnapshot = {
   target: ModelId
@@ -2693,8 +2691,7 @@ export type SessionFilePath = {
   path: string
 }
 
-export type SessionFileRegistered = {
-}
+export type SessionFileRegistered = Record<string, never>
 
 export type SessionFileOwns = {
   owned: boolean
@@ -2809,8 +2806,7 @@ export type SessionFault =
   | { framework: string }
   | { multiple: SessionFault[] }
 
-export type FaultQuery = {
-}
+export type FaultQuery = Record<string, never>
 
 export interface SessionLifecycle {
   unloading(): Promise<boolean>
@@ -3168,8 +3164,7 @@ export interface TimelineStoreFace {
   setBranchTitle(request: SetBranchTitle): Promise<void>
 }
 
-export type JobListRequest = {
-}
+export type JobListRequest = Record<string, never>
 
 export type CronSchedule = {
   cron: string
@@ -3692,8 +3687,7 @@ export type EmitProgressRequest = {
   delta: string
 }
 
-export type EmitProgressReply = {
-}
+export type EmitProgressReply = Record<string, never>
 
 export type ExternalAgentError =
   | { code: "not_installed"; message: string }
@@ -3726,8 +3720,7 @@ export type CommitBatchRequest = {
   events: ExternalStepFact[]
 }
 
-export type CommitBatchReply = {
-}
+export type CommitBatchReply = Record<string, never>
 
 export type RequestApprovalRequest = {
   turnId: string
@@ -3940,8 +3933,7 @@ export type SetTitleRequest = {
   title?: Title | null
 }
 
-export type EmptyRequest = {
-}
+export type EmptyRequest = Record<string, never>
 
 export type StorageReport = {
   databaseBytes: number | bigint
@@ -4132,8 +4124,7 @@ export type WorktreeServiceError =
   | { code: "worktree_interrupted"; message: string }
   | { code: "start_failed"; message: string }
 
-export type Empty2 = {
-}
+export type Empty2 = Record<string, never>
 
 export type WorktreeView = {
   taskId: string
@@ -4959,6 +4950,97 @@ export interface Services {
   modalityTasks: ModalityTasks
   modalityTargets: ModalityTargets
   workflowRuns: WorkflowRuns
+}
+
+/** Services available in process scope. */
+export type ProcessServices = {
+  callChannel: CallChannel
+  codeModeSlots: CodeModeSlots
+  collaborationMember: PeerMemberService
+  collaborationMembers: CollaborationMembers
+  connection: Connection
+  credentialVariables: CredentialVariables
+  dimAccount: DimAccount
+  envManifest: EnvManifestService
+  environmentWake: EnvironmentWake
+  eventHub: EventHub
+  execShellSettings: ExecShellSettingsService
+  executionSettings: ExecutionSettings
+  externalTurnSink: ExternalTurnSink
+  fileStorage: FileStorage
+  hooksService: HooksService
+  hostPlatform: HostPlatform
+  listenAddresses: ListenAddresses
+  managedWorktrees: ManagedWorktreesService
+  managementMethods: ManagementMethods
+  mcpService: McpService
+  modalityTargets: ModalityTargets
+  modalityTasks: ModalityTasks
+  partRegistry: PartRegistry
+  pluginFiles: PluginFiles
+  processActivity: ProcessActivity
+  promptSettings: PromptSettings
+  promptSuggestionSettings: PromptSuggestionSettings
+  providerService: ProviderService
+  reservedMethods: ReservedMethods
+  scheduleJobs: ScheduleJobs
+  sessionFiles: SessionFiles
+  sessionPermissions: SessionPermissions
+  sessions: Sessions
+  settings: Settings
+  skillsCatalog: SkillsCatalog
+  store: StoreService
+  toolchains: Toolchains
+  uiExtensions: UiExtensions
+  workflowRuns: WorkflowRuns
+  worktreeAssociations: WorktreeAssociations
+}
+
+/** Services available in Session scope. */
+export type SessionServices = {
+  collaborationSession: CollaborationSession
+  guideEntries: GuideEntries
+  hookSources: HookSources
+  mcpSession: McpSession
+  permissionRules: PermissionRules
+  promptSources: PromptSources
+  questions: Questions
+  sessionEnvironments: SessionEnvironments
+  sessionGrants: SessionGrants
+  sessionLanguage: SessionLanguage
+  sessionLifecycle: SessionLifecycle
+  sessionLoader: SessionLoader
+  sessionMethods: SessionMethods
+  sessionScope: SessionScope
+  submitChecks: SubmitChecks
+  timelineStore: TimelineStoreFace
+  timelineTree: TimelineTree
+  toolHost: ToolHost
+  toolRegistry: ToolRegistry
+  toolSourcesView: ToolSourcesView
+  uiResources: UiResources
+}
+
+/** Services available in branch scope. */
+export type BranchServices = {
+  agentLoop: AgentLoop
+  approval: Approval
+  backgroundExec: BackgroundExec
+  branchLifecycle: BranchLifecycle
+  branchLine: BranchLine
+  codeModeLine: CodeModeLine
+  contextPreparation: ContextPreparation
+  dispatcher: Dispatcher
+  goalLine: GoalLine
+  inputQueue: InputQueue
+  modelProvider: ModelProvider
+  permission: Permission
+  prompt: Prompt
+  shellSession: ShellSession
+  skillsBranch: SkillsBranch
+  timeline: Timeline
+  timelineContext: TimelineContext
+  wait: Wait
 }
 
 /** The data faces a line reaches. */

@@ -76,7 +76,7 @@ test('packed plugin service types compile the fixtures and enforce the public ca
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, ToolSourcesView, ToolSourcesState, ToolSourcesObserveErrorThrown, ToolErrorThrown, ToolMode, Declarations, GuideEntries, GuideEntryErrorThrown, GuideObserveErrorThrown, SubmitChecks, SubmitCheckAnswer, SubmitCheckErrorThrown, SubmitCheckRegistrationErrorThrown, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubError, EventHubErrorThrown, EventHubFailedCode, EventHubGoneCode, EventHubPublishReply, EventHubSourcesReply, EventHubSubscribeReply, EventHubSubscriptionsReply, ScheduleDelivery, ScheduleJobDeleteReply, ScheduleJobHistoryReply, ScheduleJobListReply, ScheduleJobReply, ScheduleJobs, SchedulerError, SchedulerErrorThrown, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, ToolSourcesView, ToolSourcesState, ToolSourcesObserveErrorThrown, ToolErrorThrown, ToolMode, Declarations, GuideEntries, GuideEntryErrorThrown, GuideObserveErrorThrown, SubmitChecks, SubmitCheckAnswer, SubmitCheckErrorThrown, SubmitCheckRegistrationErrorThrown, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, ProcessServices, SessionServices, BranchServices, ProcessContext, SessionContext, BranchContext, ProcessPluginSpec, SessionPluginSpec, BranchPluginSpec, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubError, EventHubErrorThrown, EventHubFailedCode, EventHubGoneCode, EventHubPublishReply, EventHubSourcesReply, EventHubSubscribeReply, EventHubSubscriptionsReply, ScheduleDelivery, ScheduleJobDeleteReply, ScheduleJobHistoryReply, ScheduleJobListReply, ScheduleJobReply, ScheduleJobs, SchedulerError, SchedulerErrorThrown, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount, GoalLine, GoalRead, WorkflowRuns, SessionScope } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown, CodeModeLine, RunProgram, CodeModeErrorThrown, CodeModeSlots, CodeModeSlotsErrorThrown } from 'dimcode/plugin';
@@ -443,6 +443,51 @@ void store.catalog({ request: { limit: null }, agent: null, version: 3, hosts: [
 void store.metadata(at.sessionId);
 // @ts-expect-error store.storageReport takes an empty request object.
 void store.storageReport();
+// @ts-expect-error store.storageReport rejects non-object empty request.
+void store.storageReport(7);
+// @ts-expect-error store.storageReport rejects unexpected properties.
+void store.storageReport({ extra: 1 });
+const _processSpec: ProcessPluginSpec = {
+  name: 'ProcessCheck',
+  inject: ['settings', 'partRegistry'],
+  apply(ctx: ProcessContext) {
+    const _settings: Settings = ctx.use('settings');
+    // @ts-expect-error toolRegistry belongs to session scope, not process scope.
+    void ctx.use('toolRegistry');
+    void _settings;
+  },
+};
+const _sessionSpec: SessionPluginSpec = {
+  name: 'SessionCheck',
+  inject: ['toolRegistry', 'sessionMethods', 'settings'],
+  apply(ctx: SessionContext) {
+    const _tools: ToolRegistry = ctx.use('toolRegistry');
+    const _settings: Settings = ctx.use('settings');
+    // @ts-expect-error prompt belongs to branch scope, not session scope.
+    void ctx.use('prompt');
+    void [_tools, _settings];
+  },
+};
+const _branchSpec: BranchPluginSpec = {
+  name: 'BranchCheck',
+  inject: ['prompt', 'inputQueue', 'codeModeSlots', 'toolRegistry'],
+  apply(ctx: BranchContext) {
+    const _prompt: Prompt = ctx.use('prompt');
+    const _slots = ctx.use('codeModeSlots');
+    const _tools: ToolRegistry = ctx.use('toolRegistry');
+    void [_prompt, _slots, _tools];
+  },
+};
+const _branchBadInject: ProcessPluginSpec = {
+  name: 'ProcessBadInject',
+  // @ts-expect-error prompt belongs to branch scope, not process scope.
+  inject: ['prompt'],
+  apply() {},
+};
+void _branchBadInject;
+type _ScopedOverlap = keyof ProcessServices & keyof SessionServices & keyof BranchServices;
+const _emptyOverlap: _ScopedOverlap[] = [];
+void [_processSpec, _sessionSpec, _branchSpec, _emptyOverlap];
 declare const modality: ModalityTasks;
 void modality.list();
 void modality.list({ state: 'running', limit: 5 });
