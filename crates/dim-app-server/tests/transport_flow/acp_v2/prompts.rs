@@ -925,7 +925,7 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     let text = format!(
         "tool:exec {}",
         json!({
-            "command":r#"printf kept > "$TMPDIR/kept" && printf '%s' "$TMPDIR" > saved && mkfifo gate && cat gate"#,
+            "command":r#"test -n "$TMPDIR" && printf kept > "$TMPDIR/kept" && printf '%s' "$TMPDIR" > saved && mkfifo gate && cat gate"#,
             "runInBackground":true,"timeoutMs":-1
         })
     );

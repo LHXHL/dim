@@ -637,6 +637,16 @@ async fn failed_background_stop_keeps_the_session_attached_for_retry() {
         )
         .await;
         c.directory("main").await;
+        let goal = (id == 3)
+            .then(|| json!({"objective":"finish","status":{"kind":"active"},"evaluator":false}));
+        c.answer(
+            "session.goal.get",
+            json!({"branchId":"main","through":8,"goal":goal}),
+        )
+        .await;
+        if id == 3 {
+            c.answer("session.goal.pause", json!({"sequence":9})).await;
+        }
         c.answer("session.stop", json!({})).await;
         c.answer("session.idle", json!({})).await;
         c.answer("session.exec.pending", tasks("main", 10)).await;
@@ -656,10 +666,75 @@ async fn failed_background_stop_keeps_the_session_attached_for_retry() {
             );
         } else {
             c.reject(&stop, "exec_task_unknown");
+            c.answer("shell.list", json!({"runs":[{"runId":"shell"}]}))
+                .await;
+            let shell = c.call("shell.stop").await;
+            assert_eq!(
+                shell["params"],
+                json!({"sessionId":"session","runId":"shell"})
+            );
+            c.ok(&shell, json!({"stopped":true}));
             c.answer("session.idle", json!({})).await;
             assert_eq!(c.next_method().await, "session.detach");
             assert_eq!(h.frame().await["result"], json!({}));
         }
     }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn shared_close_ignores_earlier_inputs_and_filters_closed_sessions() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "earlier").await;
+    let submit = c.call("session.submit").await;
+    let earlier = input(&submit, "earlier", 9);
+    c.event("main", earlier.clone());
+    c.event("main", terminal("earlier", 10, "applied"));
+    c.ok(&submit, json!({"event":earlier}));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "earlier");
+    c.event("main", turn("mine", 11, None));
+    c.event("main", terminal("earlier", 12, "consumed"));
+    c.event("main", turn("mine", 13, Some("done")));
+    c.event("main", turn("other", 14, None));
+    h.state("running").await;
+    h.state("idle").await;
+    h.state("running").await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.answer(
+        "session.list",
+        json!([{"sessionId":"session","attachedClients":2}]),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":15,
+        "turn":{"turnId":"other","ended":false,"sequence":14}}),
+    )
+    .await;
+    let read = c.call("session.history").await;
+    assert_eq!(read["params"]["after"], 14);
+    c.ok(&read, page(15, json!([terminal("theirs", 15, "consumed")])));
+    timeout_at(c.deadline, async {
+        tokio::select! {
+            method=c.methods.recv()=>assert_eq!(method.as_deref(),Some("session.detach")),
+            call=c.native.recv()=>panic!("unexpected stop {call:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(h.frame().await["result"], json!({}));
+    h.request(5, "session/list", json!({})).await;
+    let list = c.call("session.list").await;
+    assert!(list["params"].get("includeClosed").is_none());
+    c.ok(
+        &list,
+        json!([{"sessionId":"session","cwd":"/tmp","closed":false},
+        {"sessionId":"gone","cwd":"/tmp","closed":true}]),
+    );
+    let listed = h.frame().await;
+    assert_eq!(listed["result"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["result"]["sessions"][0]["sessionId"], "session");
     h.finish().await;
 }

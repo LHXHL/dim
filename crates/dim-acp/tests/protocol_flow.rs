@@ -131,7 +131,11 @@ async fn greeted(
             features.push("mcp.temporary.capabilities");
             features.extend(["session.methods", "session.turn.get.inputId"]);
             if daemon == Daemon::CloseCommands {
-                features.push("session.exec.stop");
+                features.extend([
+                    "session.exec.stop",
+                    "session.permission.get",
+                    "session.permission.update",
+                ]);
             }
         }
         Daemon::V2Auth => {
@@ -201,8 +205,13 @@ async fn start_with(
                     line=lines.next_line()=>{
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
-                        if frame["method"]=="session.methods" && daemon == Daemon::CloseCommands {
-                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.exec.pending","mutating":false}]}})).await;
+                        if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
+                            let preset = if frame["params"]["branchId"]=="child" {"full-access"} else {"read-only"};
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":preset}}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::CloseCommands {
+                            let methods = ["session.exec.pending","session.goal.get","session.goal.pause","shell.list","shell.stop"]
+                                .map(|name|json!({"name":name,"mutating":name.ends_with("pause")||name.ends_with("stop")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true}]}})).await;
                         } else if frame["method"]=="session.detach" && !std::mem::take(&mut hold_detach) {

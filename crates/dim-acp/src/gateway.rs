@@ -2264,10 +2264,25 @@ impl Gateway {
                         } else {
                             "session.list"
                         };
-                        let mut sessions: Vec<SessionInfo> = rpc.typed(method, args).await?;
-                        if v2 {
-                            sessions.retain(|session| Path::new(&session.cwd).is_absolute());
-                        }
+                        let mut sessions: Vec<SessionInfo> = if v2 {
+                            #[derive(Deserialize)]
+                            struct Row {
+                                #[serde(flatten)]
+                                session: SessionInfo,
+                                closed: Option<bool>,
+                            }
+                            rpc.typed::<Vec<Row>>(method, args)
+                                .await?
+                                .into_iter()
+                                .filter(|r| {
+                                    r.closed != Some(true)
+                                        && Path::new(&r.session.cwd).is_absolute()
+                                })
+                                .map(|r| r.session)
+                                .collect()
+                        } else {
+                            rpc.typed(method, args).await?
+                        };
                         if let Some(cwd) = cwd {
                             let canonical = if v2 {
                                 tokio::fs::canonicalize(&cwd).await.ok()
@@ -3976,7 +3991,9 @@ impl Gateway {
             let closed: Closed = decode_native(params)?;
             if let Some(pending) = self.resumes.remove(&closed.session_id) {
                 pending.abort(self.missing(closed.session_id.clone()))?;
-                self.finish_close(&closed.session_id, Ok(()))?;
+                if let Some(close) = self.closing.get_mut(&closed.session_id) {
+                    close.acknowledged = true;
+                }
             }
             self.release_interactions(&closed.session_id);
             self.mcp.forget(&closed.session_id);
