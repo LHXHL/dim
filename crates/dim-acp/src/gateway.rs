@@ -3557,15 +3557,28 @@ impl Gateway {
                             previous_through
                         };
                         let branch = prepared.branch.clone();
+                        let moved_idle = if moved && v2 {
+                            session.switch_v2()
+                        } else {
+                            None
+                        };
+                        let announced = moved_idle.is_some();
+                        if let Some(update) = moved_idle {
+                            self.outbox.notify(
+                                &self.cx,
+                                "session/update",
+                                encode_native(v2::UpdateSessionNotification::new(
+                                    id.clone(),
+                                    update,
+                                ))?,
+                            )?;
+                        }
                         if !v2 || moved {
                             session.projection = Projection::new(
                                 branch.clone(),
                                 session.cwd.clone(),
                                 self.compaction_updates,
                             );
-                            if v2 {
-                                session.switch_v2();
-                            }
                         }
                         session.questions = dim_client::question::Pending::default();
                         session.question_through.clear();
@@ -3726,7 +3739,7 @@ impl Gateway {
                                     &prepared.tasks,
                                     &prepared.inputs,
                                     prepared.turn,
-                                    moved,
+                                    moved && !announced,
                                 ) {
                                     self.outbox.notify(
                                         &self.cx,

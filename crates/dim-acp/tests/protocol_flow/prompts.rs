@@ -1,6 +1,16 @@
 use super::*;
 
 impl Controls {
+    async fn recovered_input(&mut self, input: &str, through: u64) {
+        let read = self.call("session.turn.get").await;
+        assert_eq!(read["params"]["inputId"], input);
+        assert_eq!(read["params"]["through"], through);
+        self.ok(
+            &read,
+            json!({"branchId":"main","through":through,"turn":null}),
+        );
+    }
+
     async fn unseen(&mut self, branch: &str) {
         self.directory(branch).await;
         let lookup = self.call("session.input_lookup").await;
@@ -334,6 +344,7 @@ async fn submitted_or_held_prompts_reconcile_on_the_original_branch() {
                 &history,
                 page(11, json!([terminal("original", 11, "applied")])),
             );
+            c.recovered_input("original", 11).await;
         }
         assert_eq!(h.answer(3).await["result"]["messageId"], "original");
         h.prompt(4, "key").await;
@@ -366,6 +377,7 @@ async fn unknown_submission_waits_for_the_same_instance_and_resubmits_only_on_re
                 page(10, json!([terminal("one", 10, "applied")])),
             )
             .await;
+            c.recovered_input("one", 10).await;
         } else {
             let retry = c.call("session.submit").await;
             assert_eq!(
@@ -416,6 +428,7 @@ async fn interrupted_withdrawal_distinguishes_deletion_from_release_before_delet
                     ]),
                 ),
             );
+            c.recovered_input("old", 11).await;
             assert_eq!(h.answer(3).await["result"]["messageId"], "old");
         } else {
             c.ok(&history, page(10, json!([terminal("old", 10, "deleted")])));
@@ -888,6 +901,9 @@ async fn close_attempts_every_withdrawal_before_reporting_failure() {
     h.request(6, "session/close", json!({"sessionId":"session"}))
         .await;
     c.answer("session.close", json!({})).await;
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
+        .unwrap();
     assert_eq!(h.answer(6).await["result"], json!({}));
     h.finish().await;
 }

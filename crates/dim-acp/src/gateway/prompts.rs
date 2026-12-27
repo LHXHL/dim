@@ -61,6 +61,13 @@ struct Pending {
     destination: Option<String>,
 }
 impl Pending {
+    fn recovering(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Checking(Check::Recover(_) | Check::Reconcile)
+                | Stage::Reading(Check::Recover(_) | Check::Reconcile)
+        )
+    }
     fn holds(&self, input: &str) -> bool {
         self.input.as_ref().is_some_and(|(_, id)| id == input)
     }
@@ -81,6 +88,7 @@ enum Check {
     Redirect,
     Existing,
     Confirm,
+    Reconcile,
     Disconnected,
     Recover(Option<Instant>),
 }
@@ -95,7 +103,7 @@ pub(crate) enum Action {
 pub(crate) enum Receipt {
     Free(u32, String, Option<String>),
     Held(u32, String, String, String),
-    Applied(String, String),
+    Applied(String, String, Option<Box<TurnRead>>),
     Deleted,
 }
 
@@ -261,7 +269,31 @@ async fn lookup(
                     for raw in page.events {
                         match decode_native::<Event>(raw)?.content {
                             EventContent::InputApplied(d) if d.input_id == event.id => {
-                                return Ok(Receipt::Applied(branch.clone(), event.id));
+                                let turn = if matches!(check, Check::Recover(_) | Check::Reconcile)
+                                {
+                                    #[derive(Serialize)]
+                                    #[serde(rename_all = "camelCase")]
+                                    struct ByInput<'a> {
+                                        #[serde(flatten)]
+                                        target: Target<'a>,
+                                        input_id: &'a str,
+                                        through: u64,
+                                    }
+                                    Some(
+                                        rpc.typed(
+                                            "session.turn.get",
+                                            encode_native(ByInput {
+                                                target: target(),
+                                                input_id: &event.id,
+                                                through: page.through,
+                                            })?,
+                                        )
+                                        .await?,
+                                    )
+                                } else {
+                                    None
+                                };
+                                return Ok(Receipt::Applied(branch.clone(), event.id, turn));
                             }
                             EventContent::InputDeleted(d) if d.input_id == event.id => {
                                 let Some(key) = key.as_ref().filter(|_| check == Check::Cold)
@@ -294,7 +326,7 @@ async fn lookup(
                     tokio::time::sleep(RETRY).await;
                     continue 'retry;
                 }
-                Check::Recover(Some(_)) | Check::Existing | Check::Confirm => {
+                Check::Recover(Some(_)) | Check::Existing | Check::Reconcile | Check::Confirm => {
                     return Err(submission_unknown(id, &sid));
                 }
                 _ => return Ok(Receipt::Free(n, sid, tree.default_branch_id)),
@@ -310,6 +342,7 @@ struct SessionId<'a> {
 
 impl State {
     fn lost(&mut self, closing: bool) {
+        self.activity.recovered_ends.clear();
         for local in self.commands.drain(..) {
             local.cancel.cancel();
         }
@@ -322,7 +355,7 @@ impl State {
             p.stage = match &p.stage {
                 Stage::Sending(claimed) if !claimed.swap(true, Ordering::AcqRel) => Stage::Queued,
                 Stage::Sending(_) => Stage::Checking(Check::Disconnected),
-                Stage::Held | Stage::Withdrawing => Stage::Checking(Check::Confirm),
+                Stage::Held | Stage::Withdrawing => Stage::Checking(Check::Reconcile),
                 Stage::Reading(check) => Stage::Checking(*check),
                 _ => continue,
             };
@@ -389,7 +422,11 @@ impl State {
             EventContent::InputDeleted(d) => (&d.input_id, true),
             _ => return Ok(()),
         };
-        if let Some(i) = self.pending.iter().position(|p| p.holds(input)) {
+        if let Some(i) = self
+            .pending
+            .iter()
+            .position(|p| p.holds(input) && !p.recovering())
+        {
             let result = if deleted {
                 Err(Error::request_cancelled())
             } else {
@@ -909,10 +946,20 @@ impl Gateway {
                                 && let Some(branch) = default
                                 && branch != s.projection.branch
                             {
-                                v.activity = Default::default();
+                                if let Some(update) = s.switch_v2() {
+                                    self.outbox.notify(
+                                        &self.cx,
+                                        "session/update",
+                                        encode_native(v2::UpdateSessionNotification::new(
+                                            id.clone(),
+                                            update,
+                                        ))?,
+                                    )?;
+                                }
                                 s.projection.enter_branch(branch);
                                 s.projection.through = 0;
                             }
+                            let p = &mut s.v2.pending[i];
                             p.early.clear();
                             p.attempt = n;
                             p.submission = sid;
@@ -923,9 +970,11 @@ impl Gateway {
                             p.submission = sid;
                             v.bind(i, branch, input)?;
                         }
-                        Ok(Receipt::Applied(branch, input)) => {
-                            if matches!(check, Check::Confirm | Check::Recover(_))
-                                && branch == s.projection.branch
+                        Ok(Receipt::Applied(branch, input, turn)) => {
+                            if matches!(
+                                check,
+                                Check::Confirm | Check::Reconcile | Check::Recover(_)
+                            ) && branch == s.projection.branch
                                 && !p.early.contains_key(&input)
                             {
                                 let echo = v2::SessionUpdate::UserMessage(
@@ -945,7 +994,13 @@ impl Gateway {
                                     v.activity.released.insert(input.clone());
                                 }
                             }
-                            v.finish(i, Ok(input), false)?
+                            v.finish(i, Ok(input), false)?;
+                            if branch == s.projection.branch
+                                && let Some(turn) = turn
+                                && let Some(update) = s.recovered_turn(*turn)
+                            {
+                                self.update_v2(&id, update)?;
+                            }
                         }
                         Ok(Receipt::Deleted) => {
                             v.finish(i, Err(Error::request_cancelled()), true)?
