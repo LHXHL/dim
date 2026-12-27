@@ -182,74 +182,94 @@ pub(crate) async fn approval(
             && approval.grant.is_some()
             && (resource_request || (file_session_grant && grantable));
         let allow_once = can_allow && !resource_request;
-        let mut fields = acp::ToolCallUpdateFields::new()
-            .kind(kind)
-            .status(acp::ToolCallStatus::Pending)
-            .title(title);
-        if !locations.is_empty() {
-            fields = fields.locations(locations);
+        macro_rules! options {
+            ($wire:ident) => {{
+                let mut options = Vec::new();
+                if allow_once {
+                    options.push($wire::PermissionOption::new(
+                        "allow_once",
+                        "Allow once",
+                        $wire::PermissionOptionKind::AllowOnce,
+                    ));
+                }
+                if session_grant {
+                    options.push($wire::PermissionOption::new(
+                        ALLOW_SESSION,
+                        "Allow for this session",
+                        $wire::PermissionOptionKind::AllowAlways,
+                    ));
+                }
+                options.push($wire::PermissionOption::new(
+                    "reject_once",
+                    "Reject once",
+                    $wire::PermissionOptionKind::RejectOnce,
+                ));
+
+                options
+            }};
         }
-        let content = if member {
-            let detail = serde_json::to_string_pretty(&input).ok()?;
-            Some(match approval.env.as_deref() {
-                Some(env) => format!("Target environment: {env}\n{detail}"),
-                None => detail,
-            })
-        } else if let Some(error) = &retry {
-            Some(error.clone())
-        } else if session_grant && file_session_grant && !approval.reason.trim().is_empty() {
-            Some(approval.reason.clone())
+        let params = if cx.protocol_version()
+            == Some(agent_client_protocol::schema::ProtocolVersion::V2)
+        {
+            use agent_client_protocol::v2::schema as v2;
+            serde_json::to_value(
+                v2::RequestPermissionRequest::new(
+                    approval.session_id.as_str(),
+                    title,
+                    options!(v2),
+                )
+                .description(serde_json::to_string_pretty(&input).ok()?),
+            )
         } else {
-            None
-        };
-        if let Some(text) = content {
-            fields = fields.content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(
-                acp::TextContent::new(text),
-            ))]);
+            let mut fields = acp::ToolCallUpdateFields::new()
+                .kind(kind)
+                .status(acp::ToolCallStatus::Pending)
+                .title(title);
+            if !locations.is_empty() {
+                fields = fields.locations(locations);
+            }
+            let content = if member {
+                let detail = serde_json::to_string_pretty(&input).ok()?;
+                Some(match approval.env.as_deref() {
+                    Some(env) => format!("Target environment: {env}\n{detail}"),
+                    None => detail,
+                })
+            } else if let Some(error) = &retry {
+                Some(error.clone())
+            } else if session_grant && file_session_grant && !approval.reason.trim().is_empty() {
+                Some(approval.reason.clone())
+            } else {
+                None
+            };
+            if let Some(text) = content {
+                fields = fields.content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(
+                    acp::TextContent::new(text),
+                ))]);
+            }
+            let call = if retry.is_some() {
+                format!("retry:{}", uuid::Uuid::new_v4())
+            } else if session_grant {
+                format!("session:{}", uuid::Uuid::new_v4())
+            } else {
+                String::new()
+            };
+            let tool_call = acp::ToolCallUpdate::new(
+                key(
+                    "approval",
+                    &approval.session_id,
+                    &approval.branch_id,
+                    &approval.request_id,
+                    &call,
+                ),
+                fields.raw_input(input),
+            )
+            .meta(permission_meta(&approval.call.name, approval.tool.as_ref()));
+            serde_json::to_value(acp::RequestPermissionRequest::new(
+                acp::SessionId::new(approval.session_id.as_str()),
+                tool_call,
+                options!(acp),
+            ))
         }
-        let call = if retry.is_some() {
-            format!("retry:{}", uuid::Uuid::new_v4())
-        } else if session_grant {
-            format!("session:{}", uuid::Uuid::new_v4())
-        } else {
-            String::new()
-        };
-        let tool_call = acp::ToolCallUpdate::new(
-            key(
-                "approval",
-                &approval.session_id,
-                &approval.branch_id,
-                &approval.request_id,
-                &call,
-            ),
-            fields.raw_input(input),
-        )
-        .meta(permission_meta(&approval.call.name, approval.tool.as_ref()));
-        let mut options = Vec::new();
-        if allow_once {
-            options.push(acp::PermissionOption::new(
-                "allow_once",
-                "Allow once",
-                acp::PermissionOptionKind::AllowOnce,
-            ));
-        }
-        if session_grant {
-            options.push(acp::PermissionOption::new(
-                ALLOW_SESSION,
-                "Allow for this session",
-                acp::PermissionOptionKind::AllowAlways,
-            ));
-        }
-        options.push(acp::PermissionOption::new(
-            "reject_once",
-            "Reject once",
-            acp::PermissionOptionKind::RejectOnce,
-        ));
-        let params = serde_json::to_value(acp::RequestPermissionRequest::new(
-            acp::SessionId::new(approval.session_id.as_str()),
-            tool_call,
-            options,
-        ))
         .ok()?;
         let result = tokio::select! {
             () = stop.cancelled() => return None,

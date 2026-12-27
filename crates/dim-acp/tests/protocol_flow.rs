@@ -884,24 +884,48 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
         );
         assert_eq!(
             reply["result"]["capabilities"],
-            json!({}),
+            json!({"session":{}}),
             "{name}: {reply}"
         );
         assert!(
             reply["result"].get("authMethods").is_none(),
             "{name}: {reply}"
         );
-        send(
-            &mut harness.writer,
-            json!({"jsonrpc":"2.0","id":201,"method":"providers/list","params":{}}),
-        )
-        .await;
-        let unlisted = harness.reply(201).await;
+        let again = json!({"protocolVersion":2,"info":{"name":"again","version":"1"}});
         assert_eq!(
-            unlisted["error"]["code"],
-            json!(-32601),
-            "{name}: {unlisted}"
+            harness.initialize(49, again.clone()).await["result"],
+            reply["result"]
         );
+        for method in [
+            "session/load",
+            "session/set_mode",
+            "session/resume",
+            "session/prompt",
+            "session/fork",
+            "authenticate",
+            "auth/login",
+            "auth/logout",
+            "session/delete",
+            "session/options",
+            "session/set_title",
+            "tool_call/cancel",
+            "terminal/cancel",
+            "_lody/session/goal",
+            "_lody/rate_limits/get",
+            "_missing",
+        ] {
+            send(
+                &mut harness.writer,
+                json!({"jsonrpc":"2.0","id":201,"method":method,"params":{"sessionId":"missing"}}),
+            )
+            .await;
+            assert_eq!(
+                harness.reply(201).await["error"]["code"],
+                -32601,
+                "{method}"
+            );
+        }
+        assert_eq!(harness.initialize(50, again).await["error"]["code"], -32600);
         let lowered = harness
             .initialize(51, json!({"protocolVersion": 1, "clientCapabilities": {}}))
             .await;

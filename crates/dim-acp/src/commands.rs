@@ -19,6 +19,29 @@ pub(crate) fn parse(prompt: &[acp::ContentBlock]) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn available(config: &Config) -> Vec<acp::AvailableCommand> {
+    commands(config, |name, description, hint| {
+        let mut command = acp::AvailableCommand::new(name, description);
+        if let Some(hint) = hint {
+            command = command.input(acp::AvailableCommandInput::Unstructured(
+                acp::UnstructuredCommandInput::new(hint),
+            ));
+        }
+        command
+    })
+}
+
+pub(crate) fn v2_commands(
+    config: &Config,
+) -> Vec<agent_client_protocol::v2::schema::AvailableCommand> {
+    use agent_client_protocol::v2::schema as v2;
+    commands(config, |name, description, hint| {
+        v2::AvailableCommand::Command(v2::Command::new(name, description).input(
+            hint.map(|hint| v2::AvailableCommandInput::Text(v2::TextCommandInput::new(hint))),
+        ))
+    })
+}
+
+fn commands<T>(config: &Config, command: impl Fn(&str, &str, Option<&str>) -> T) -> Vec<T> {
     let mut commands = Vec::new();
     for (name, description, hint, methods) in [
         (
@@ -55,13 +78,7 @@ pub(crate) fn available(config: &Config) -> Vec<acp::AvailableCommand> {
             .iter()
             .all(|method| config.methods.contains(*method))
         {
-            let mut command = acp::AvailableCommand::new(name, description);
-            if let Some(hint) = hint {
-                command = command.input(acp::AvailableCommandInput::Unstructured(
-                    acp::UnstructuredCommandInput::new(hint),
-                ));
-            }
-            commands.push(command);
+            commands.push(command(name, description, hint));
         }
     }
     if config
@@ -69,9 +86,10 @@ pub(crate) fn available(config: &Config) -> Vec<acp::AvailableCommand> {
         .as_ref()
         .is_some_and(|model| config.usage_providers.contains(&model.provider_id))
     {
-        commands.push(acp::AvailableCommand::new(
+        commands.push(command(
             "usage",
             "Show subscription quotas and reset windows for the selected provider",
+            None,
         ));
     }
     commands

@@ -1,7 +1,8 @@
 use crate::rpc::Rpc;
-use agent_client_protocol::{Error, v1::schema as acp};
+use agent_client_protocol::{Error, v1::schema as acp, v2::schema as v2};
 use dim_agent_types::{
-    ModelId, ModelReasoning, PermissionPolicy, PermissionPreset, ROOT_BRANCH_ID,
+    ModelId, ModelReasoning, PermissionPolicy, PermissionPreset, PreferenceUpdate, ROOT_BRANCH_ID,
+    SessionConfigExpectation,
 };
 use dim_client::wire::{AdoptedConfiguration, Configuration, Event, EventContent};
 use serde::Deserialize;
@@ -67,7 +68,7 @@ struct ModelUpdate {
 pub(crate) struct Config {
     pub methods: HashSet<String>,
     pub usage_providers: HashSet<String>,
-    pub policy: Option<Policy>,
+    pub preset: Option<PermissionPreset>,
     pub model: Option<Configuration>,
     pub models: Vec<Model>,
     pub catalog: bool,
@@ -160,6 +161,57 @@ pub(crate) async fn adopted(
     Ok((reply.through, reply.configuration.map(Configuration::from)))
 }
 
+macro_rules! options {
+    ($name:ident, $wire:ident, $fallback:literal) => {
+        pub(crate) fn $name(&self) -> Vec<$wire::SessionConfigOption> {
+            use $wire::{
+                SessionConfigOption as OptionSpec, SessionConfigOptionCategory as Category,
+                SessionConfigSelectOption as Choice,
+            };
+            let mut options = Vec::new();
+            let choice = |value: &str| Choice::new(value.to_owned(), value);
+            if let Some(preset) = self.preset {
+                let choices = MODES.into_iter().map(choice).collect::<Vec<_>>();
+                options.push(
+                    OptionSpec::select("mode", "Permission mode", mode(preset), choices)
+                        .category(Category::Mode),
+                );
+            }
+            if let Some(current) = self.selected() {
+                let choices = self
+                    .models
+                    .iter()
+                    .map(|m| Choice::new(m.id.clone(), m.name.clone()))
+                    .collect::<Vec<_>>();
+                options.push(
+                    OptionSpec::select("model", "Model", current.id.clone(), choices)
+                        .category(Category::Model),
+                );
+            }
+            if let Some((mut values, current)) = self.effort($fallback) {
+                let current = current.unwrap_or(PROVIDER_DEFAULT);
+                if !values.iter().any(|value| value == current) {
+                    values.push(current.to_owned());
+                }
+                let choices = values.iter().map(|v| choice(v)).collect::<Vec<_>>();
+                options.push(
+                    OptionSpec::select("effort", "Reasoning effort", current.to_owned(), choices)
+                        .category(Category::ThoughtLevel),
+                );
+            }
+            options
+        }
+    };
+}
+
+pub(crate) async fn permission(rpc: &Rpc, id: &str, branch: &str) -> Result<Policy, Error> {
+    rpc.typed(
+        "session.permission.get",
+        json!({"sessionId":id,"branchId":branch}),
+    )
+    .await
+}
+
 impl Config {
     pub(crate) async fn read(
         rpc: &Rpc,
@@ -194,13 +246,7 @@ impl Config {
         if config.methods.contains("session.permission.get")
             && config.methods.contains("session.permission.update")
         {
-            config.policy = Some(
-                rpc.typed(
-                    "session.permission.get",
-                    json!({"sessionId":id,"branchId":branch}),
-                )
-                .await?,
-            );
+            config.preset = Some(permission(rpc, id, branch).await?.policy.preset);
         }
         if config.methods.contains("session.model.update") && rpc.supports("provider.models.query")
         {
@@ -226,8 +272,8 @@ impl Config {
         match &event.content {
             EventContent::Configuration(model) => self.model = Some(model.clone()),
             EventContent::PermissionChanged(data) => {
-                if let Some(policy) = &mut self.policy {
-                    policy.policy = data.policy.clone();
+                if let Some(preset) = &mut self.preset {
+                    *preset = data.policy.preset;
                 }
             }
             _ => {}
@@ -235,9 +281,9 @@ impl Config {
     }
 
     pub(crate) fn response(&self) -> ConfigResponse {
-        let modes = self.policy.as_ref().map(|policy| {
+        let modes = self.preset.map(|preset| {
             acp::SessionModeState::new(
-                mode(policy.policy.preset),
+                mode(preset),
                 MODES
                     .iter()
                     .map(|mode| acp::SessionMode::new(*mode, *mode))
@@ -259,79 +305,32 @@ impl Config {
         })
     }
 
-    pub(crate) fn options(&self) -> Vec<acp::SessionConfigOption> {
-        fn choice(value: &str, name: &str) -> acp::SessionConfigSelectOption {
-            acp::SessionConfigSelectOption::new(value.to_owned(), name.to_owned())
-        }
-        fn select(
-            id: &str,
-            name: &str,
-            category: acp::SessionConfigOptionCategory,
-            current: &str,
-            choices: Vec<acp::SessionConfigSelectOption>,
-        ) -> acp::SessionConfigOption {
-            acp::SessionConfigOption::select(
-                id.to_owned(),
-                name.to_owned(),
-                current.to_owned(),
-                choices,
-            )
-            .category(category)
-        }
-        let mut options = Vec::new();
-        if let Some(policy) = &self.policy {
-            options.push(select(
-                "mode",
-                "Permission mode",
-                acp::SessionConfigOptionCategory::Mode,
-                mode(policy.policy.preset),
-                MODES.iter().map(|mode| choice(mode, mode)).collect(),
-            ));
-        }
-        if let Some(current) = &self.model
-            && self.models.iter().any(|model| {
-                model.id == current.model_id
-                    && model.provider
-                        == current
-                            .catalog_provider_id
-                            .as_deref()
-                            .unwrap_or(&current.provider_id)
-            })
-        {
-            options.push(select(
-                "model",
-                "Model",
-                acp::SessionConfigOptionCategory::Model,
-                &current.model_id,
-                self.models
-                    .iter()
-                    .map(|model| choice(&model.id, &model.name))
-                    .collect(),
-            ));
-        }
-        if let Some((mut values, current)) = self.effort() {
-            let current = current.unwrap_or(PROVIDER_DEFAULT);
-            if !values.iter().any(|value| value == current) {
-                values.push(current.to_owned());
-            }
-            options.push(select(
-                "effort",
-                "Reasoning effort",
-                acp::SessionConfigOptionCategory::ThoughtLevel,
-                current,
-                values.iter().map(|value| choice(value, value)).collect(),
-            ));
-        }
-        options
+    fn selected(&self) -> Option<&Model> {
+        let model = self.model.as_ref()?;
+        let provider = model
+            .catalog_provider_id
+            .as_ref()
+            .unwrap_or(&model.provider_id);
+        self.models
+            .iter()
+            .find(|m| m.id == model.model_id && m.provider == *provider)
     }
 
-    fn effort(&self) -> Option<(Vec<String>, Option<&str>)> {
+    options!(options, acp, false);
+    options!(v2_options, v2, true);
+
+    fn effort(&self, fallback: bool) -> Option<(Vec<String>, Option<&str>)> {
         let current = self.model.as_ref()?;
         if !self.catalog {
             return None;
         }
-        let snapshot = current.capability_snapshot.as_ref()?;
-        let values = effort_values(snapshot.capabilities.reasoning, snapshot.reasoning.as_ref())?;
+        let values = match current.capability_snapshot.as_ref() {
+            Some(snapshot) => {
+                effort_values(snapshot.capabilities.reasoning, snapshot.reasoning.as_ref())?
+            }
+            None if fallback => self.selected()?.efforts.clone()?,
+            None => return None,
+        };
         if values.is_empty() {
             return None;
         }
@@ -340,6 +339,72 @@ impl Config {
             .as_ref()
             .and_then(|preferences| preferences.reasoning_effort.as_deref());
         Some((values, adopted))
+    }
+
+    pub(crate) async fn preview(rpc: &Rpc, cwd: &str, agent: Option<&str>) -> Result<Self, Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Preview {
+            #[serde(flatten)]
+            selection: dim_client::wire::AdoptedModel,
+            permission_preset: Option<PermissionPreset>,
+        }
+        let mut args = json!({"cwd":cwd});
+        if let Some(agent) = agent {
+            args["agentId"] = json!(agent);
+        }
+        let preview: Preview = rpc.typed("session.model.preview", args).await?;
+        let preset = preview.permission_preset.filter(|_| {
+            rpc.supports("session.permission.get") && rpc.supports("session.permission.update")
+        });
+        Ok(Self {
+            model: Some(preview.selection.into()),
+            preset,
+            catalog: true,
+            models: models(rpc).await?,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn initial(
+        &self,
+        rpc: &Rpc,
+        options: Vec<v2::InitialSessionConfigOption>,
+    ) -> SessionConfigExpectation {
+        let mut result = SessionConfigExpectation::default();
+        let mut model = self.selected();
+        for option in options {
+            let Some(value) = option.value.as_id() else {
+                continue;
+            };
+            let value = value.0.as_ref();
+            match option.config_id.0.as_ref() {
+                "mode" if self.preset.is_some() && MODES.contains(&value) => {
+                    result.permission_preset = serde_json::from_value(json!(value)).ok()
+                }
+                "model" => {
+                    if let Some(selected) = self.models.iter().find(|row| row.id == value) {
+                        model = Some(selected);
+                        result.model_id = Some(value.to_owned());
+                        result.reasoning_effort = None;
+                    }
+                }
+                "effort"
+                    if model
+                        .and_then(|m| m.efforts.as_ref())
+                        .is_some_and(|values| values.iter().any(|v| v == value)) =>
+                {
+                    result.reasoning_effort = if value == PROVIDER_DEFAULT {
+                        rpc.supports("session.create.clearModelPreferences")
+                            .then_some(PreferenceUpdate::CLEAR)
+                    } else {
+                        Some(PreferenceUpdate::Value(value.to_owned()))
+                    };
+                }
+                _ => {}
+            }
+        }
+        result
     }
 
     pub(crate) async fn recover_model(rpc: &Rpc, id: &str, value: &str) -> Result<Self, Error> {
@@ -428,34 +493,24 @@ impl Config {
         branch: &str,
         key: &str,
         value: &str,
+        catalog_fallback: bool,
     ) -> Result<UpdatedConfig, Error> {
         let mut model_through = None;
         match key {
-            "mode" if self.policy.is_some() && MODES.contains(&value) => {
-                let current: Policy = rpc
-                    .typed(
-                        "session.permission.get",
-                        json!({"sessionId":id,"branchId":branch}),
-                    )
-                    .await?;
+            "mode" if self.preset.is_some() && MODES.contains(&value) => {
+                let current = permission(rpc, id, branch).await?;
                 let mut policy = current.policy;
                 policy.preset =
                     serde_json::from_value(json!(value)).map_err(|_| Error::invalid_params())?;
                 rpc.call("session.permission.update",json!({"sessionId":id,"branchId":branch,"expectedVersion":current.version,"policy":policy})).await?;
-                self.policy = Some(
-                    rpc.typed(
-                        "session.permission.get",
-                        json!({"sessionId":id,"branchId":branch}),
-                    )
-                    .await?,
-                );
+                self.preset = Some(permission(rpc, id, branch).await?.policy.preset);
             }
             "effort" => {
                 #[derive(Deserialize)]
                 struct Adopted {
                     outcome: String,
                 }
-                let Some((values, _)) = self.effort() else {
+                let Some((values, _)) = self.effort(catalog_fallback) else {
                     return Err(Error::invalid_params());
                 };
                 let patch = if value == PROVIDER_DEFAULT {

@@ -142,14 +142,18 @@ enum Protocols {
 
 impl Protocols {
     fn router(self, v1: Side) -> agent_client_protocol::AgentProtocolRouter {
-        let router = Agent.protocol_router().with_v1(v1);
+        let router = Agent.protocol_router();
         #[cfg(feature = "testing")]
         {
             if matches!(self, Self::V1WithV2) {
-                return router.with_v2(v2_side());
+                let v2 = Side {
+                    protocol: ProtocolVersion::V2,
+                    ..v1.clone()
+                };
+                return router.with_v1(v1).with_v2(v2);
             }
         }
-        router
+        router.with_v1(v1)
     }
 }
 
@@ -172,6 +176,10 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for Side {
         self,
         client: impl agent_client_protocol::ConnectTo<agent_client_protocol::Agent>,
     ) -> Result<(), Error> {
+        #[cfg(feature = "testing")]
+        if self.protocol == ProtocolVersion::V2 {
+            return self.connect(Agent.v2(), client).await;
+        }
         self.connect(Agent.v1(), client).await
     }
 }
@@ -349,18 +357,4 @@ async fn drain_connection(
 ) -> dim_client::Result<()> {
     let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection).await;
     Ok(())
-}
-
-#[cfg(feature = "testing")]
-fn v2_side() -> impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> {
-    use agent_client_protocol::v2;
-    Agent.v2().name("Dim ACP Gateway").on_receive_request(
-        async |request: v2::schema::InitializeRequest, responder, _cx| {
-            responder.respond(v2::schema::InitializeResponse::new(
-                request.protocol_version,
-                v2::schema::Implementation::new("dimcode", env!("CARGO_PKG_VERSION")),
-            ))
-        },
-        agent_client_protocol::on_receive_request!(),
-    )
 }
