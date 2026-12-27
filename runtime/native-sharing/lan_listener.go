@@ -35,7 +35,7 @@ type lanSharingListener struct {
 	listener         *lanListener
 	generation       string
 	announcedName    string
-	announcedRoutes  []string
+	announcedRoutes  []routeStatus
 	stopAnnouncement func()
 }
 
@@ -51,7 +51,7 @@ func (l *lanSharingListener) close() {
 }
 
 func (l *lanSharingListener) refresh(s settings) linkTypeStatus {
-	st := linkTypeStatus{ID: l.host.id, State: "unavailable", Routes: []string{}, Config: json.RawMessage("{}")}
+	st := linkTypeStatus{ID: l.host.id, State: "unavailable", Routes: []routeStatus{}, Config: json.RawMessage("{}")}
 	bind := os.Getenv("DIMCODE_SHARING_LISTEN")
 	if bind == "" {
 		bind = ":" + strconv.Itoa(defaultLANPort)
@@ -110,11 +110,11 @@ func (l *lanSharingListener) refresh(s settings) linkTypeStatus {
 	return st.withConfig(lanPorts{Port: bound.Port, TerminalPort: l.listener.terminalPort})
 }
 
-func addresses(bound *net.TCPAddr) []string {
+func addresses(bound *net.TCPAddr) []routeStatus {
 	if !bound.IP.IsUnspecified() {
-		return []string{bound.String()}
+		return []routeStatus{{Address: bound.String()}}
 	}
-	result := []string{}
+	result := []routeStatus{}
 	ifaces, _ := net.Interfaces()
 	for _, i := range ifaces {
 		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
@@ -125,7 +125,7 @@ func addresses(bound *net.TCPAddr) []string {
 			ip, _, err := net.ParseCIDR(a.String())
 			addr, _ := netip.AddrFromSlice(ip)
 			if err == nil && ip.IsGlobalUnicast() && !tsaddr.IsTailscaleIP(addr.Unmap()) {
-				result = append(result, net.JoinHostPort(ip.String(), strconv.Itoa(bound.Port)))
+				result = append(result, routeStatus{Address: net.JoinHostPort(ip.String(), strconv.Itoa(bound.Port)), Interface: i.Name})
 			}
 		}
 	}

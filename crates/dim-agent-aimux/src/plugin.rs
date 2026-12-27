@@ -69,7 +69,7 @@ impl Plugin for ConfiguredModelsPlugin {
         });
         ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
         ctx.provide(ModalityConnectionHost(resolver.clone()))?;
-        let face = dim_agent_capabilities::provider_service::ProviderService::new(Arc::new(
+        let face = dim_agent_capabilities::model_provider::service::ProviderService::new(Arc::new(
             crate::face::ConfiguredFace {
                 models: self.0.clone(),
                 connection: resolver,
@@ -88,7 +88,7 @@ pub(crate) struct ConfiguredConnection {
 impl ConfiguredConnection {
     pub(crate) fn resolve(
         &self,
-        request: dim_agent_capabilities::provider_service::ResolveRequest,
+        request: dim_agent_capabilities::model_provider::service::ResolveRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'static, dim_agent_types::ModelSelection> {
         let models = self.models.clone();

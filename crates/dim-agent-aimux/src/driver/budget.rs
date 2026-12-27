@@ -4,8 +4,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+use dim_agent_capabilities::file_storage::images::MAX_BASE64_BYTES;
 use dim_agent_capabilities::host::{HostError, HostErrorKind, ModelDecisionRequest};
-use dim_agent_capabilities::images::MAX_BASE64_BYTES;
 use dim_agent_types::{
     ImageSource, ImageSourceType, MessageContent, MessagePart, ModelRequest, SystemPrompt,
     SystemPromptPart, ToolContent, ToolContentBlock,

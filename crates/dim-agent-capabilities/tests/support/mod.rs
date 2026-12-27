@@ -1,4 +1,4 @@
-use dim_agent_capabilities::session_broadcast::{
+use dim_agent_capabilities::host::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
 };
 use dim_agent_runtime::Session;

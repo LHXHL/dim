@@ -1,6 +1,6 @@
 use super::{PostgresStorage, db_error};
 use crate::{
-    agent_records::{AgentDeleteOutcome, AgentRecord, SessionOwner, UnfinishedOwned},
+    agents::agent_records::{AgentDeleteOutcome, AgentRecord, SessionOwner, UnfinishedOwned},
     protocol::PROTOCOL_VERSION,
     storage::{
         LaunchKeyInput, LaunchKeyLookup, LaunchKeyRecord, SessionStore, timeline::SessionBackend,

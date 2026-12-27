@@ -1,8 +1,8 @@
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     context::model::ProductContextModel,
     context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     history::HistoryRenderer,
     host::*,
 };
@@ -95,7 +95,7 @@ pub fn product(builder: &mut AgentBuilder) -> std::result::Result<(), Error> {
     }))?;
     defaults::install_with_prompt(
         builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(ModelSelection {

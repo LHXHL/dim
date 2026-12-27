@@ -1,7 +1,7 @@
 mod sources;
 
 use dim_agent_capabilities::{
-    host::{SessionFileError, SessionFileErrorCode, SessionFiles},
+    host::{SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService},
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
     timeline_tree::TimelineTree,
 };
@@ -73,7 +73,7 @@ fn put_error(error: SessionFileError) -> RpcError {
 
 fn prepare_image(
     path: String,
-    decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
+    decode_budget: Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(tempfile::NamedTempFile, &'static str), RpcError> {
     use std::io::{BufReader, Write};
@@ -103,13 +103,15 @@ fn prepare_image(
             "Image source exceeds 16 MiB",
         ));
     }
-    let image = dim_agent_capabilities::images::scale_image_with_budget(
+    let image = dim_agent_capabilities::file_storage::images::scale_image_with_budget(
         BufReader::new(file),
         &decode_budget,
         &cancel,
     )
     .map_err(|error| match error {
-        dim_agent_capabilities::images::ImageRefusal::Cancelled => RpcError::reloading(),
+        dim_agent_capabilities::file_storage::images::ImageRefusal::Cancelled => {
+            RpcError::reloading()
+        }
         other => RpcError::invalid(format!("Invalid image: {other:?}")),
     })?;
     let mut temporary =
@@ -183,7 +185,7 @@ impl DynPlugin for AttachmentsPlugin {
                 }),
             )?;
             let decode_budget = ctx
-                .get::<dim_agent_capabilities::images::ImageDecodeBudget>()
+                .get::<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>()
                 .unwrap_or_default();
             SessionMethods::register_handler(
                 &methods,
@@ -209,8 +211,7 @@ impl DynPlugin for AttachmentsPlugin {
                             if input.session_id != session_id {
                                 return Err(RpcError::invalid("Session identity mismatch"));
                             }
-                            let bytes = files
-                                .0
+                            let bytes = AsRef::<dyn SessionFilesService>::as_ref(&*files)
                                 .read(session_id, input.file_id, input.offset, cancel)
                                 .await
                                 .map_err(put_error)?;
@@ -245,8 +246,7 @@ impl DynPlugin for AttachmentsPlugin {
                                 .as_ref()
                                 .map(|(file, _)| file.path().to_string_lossy().into_owned())
                                 .unwrap_or(input.path);
-                            let stored = files
-                                .0
+                            let stored = AsRef::<dyn SessionFilesService>::as_ref(&*files)
                                 .import(session_id.clone(), name, path, cancel.clone())
                                 .await
                                 .map_err(put_error)?;
@@ -282,8 +282,7 @@ impl DynPlugin for AttachmentsPlugin {
                                 "Attachment text exceeds 10 MiB",
                             ));
                         }
-                        let stored = files
-                            .0
+                        let stored = AsRef::<dyn SessionFilesService>::as_ref(&*files)
                             .put(
                                 session_id,
                                 name.unwrap_or_else(|| "paste.txt".into()),

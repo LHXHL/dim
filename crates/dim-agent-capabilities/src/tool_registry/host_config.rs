@@ -1,9 +1,9 @@
 #[cfg(feature = "testing")]
 use crate::prompt::testing::{Stage, member_order_blocked};
 use crate::{
+    prompt::sources::{self as prompt_sources, BASE, SESSION, sha256_version},
+    prompt::state::PromptSnapshot,
     prompt::{Prompt, PromptConfigure, PromptSourceAdoption},
-    prompt_sources::{self, BASE, SESSION, sha256_version},
-    prompt_state::PromptSnapshot,
     skills::{INSTRUCTIONS_SOURCE, LIST},
     tool_registry::{Adoption, Declarations, ToolError, ToolRegistry},
 };

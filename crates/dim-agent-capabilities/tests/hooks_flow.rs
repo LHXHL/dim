@@ -1,9 +1,9 @@
 use dim_agent_capabilities::{
-    approval::DecideRequest,
+    agent_loop::input_queue::{Withdrawal, WithdrawalOutcome},
     defaults,
     history::HistoryRenderer,
     hooks::{
-        HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost, HookSourcesSnapshot,
+        HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesSnapshot,
         HooksBranchPlugin, HooksDocument, HooksSessionPlugin, ReadHookSources,
         testing::watch_settled,
     },
@@ -12,9 +12,9 @@ use dim_agent_capabilities::{
         ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
         ShellStatus, testing,
     },
-    input_queue::{Withdrawal, WithdrawalOutcome},
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
+    permission::approval::DecideRequest,
     permission::{PermissionRules, ReadCommandRules},
     skills::SkillsCatalogPlugin,
     tool_registry::{ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet},
@@ -224,7 +224,7 @@ impl ModelDriver for Model {
                         _ = receiver => {}
                         _ = cancel.cancelled() => {}
                     }
-                    dim_agent_capabilities::adapters::EchoModel
+                    dim_agent_capabilities::defaults::adapters::EchoModel
                         .invoke(request, connection, cancel)
                         .await
                 });
@@ -267,7 +267,7 @@ impl ModelDriver for Model {
                 Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
             });
         }
-        dim_agent_capabilities::adapters::EchoModel.invoke(request, connection, cancel)
+        dim_agent_capabilities::defaults::adapters::EchoModel.invoke(request, connection, cancel)
     }
 }
 
@@ -547,7 +547,7 @@ impl DynPlugin for NarrowTools {
 }
 
 fn squatter_name() -> String {
-    dim_agent_capabilities::mcp_names::legacy("server", "lookup_item")
+    dim_agent_capabilities::tool_registry::mcp_names::legacy("server", "lookup_item")
 }
 
 struct Squatter;
@@ -611,7 +611,7 @@ enum CodeModeProgram {
 }
 
 struct CodeModeChild {
-    executor: Arc<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    executor: Arc<dim_agent_capabilities::workspace_tools::tool_executor::ToolExecutor>,
     control: Arc<CodeModeControl>,
     note: PathBuf,
     mark: PathBuf,
@@ -627,7 +627,7 @@ impl ToolHandler for CodeModeChild {
         Box::pin(async move {
             self.control.started.notify_one();
             self.control.release.notified().await;
-            let gate = dim_agent_capabilities::tool_executor::ToolExecutor::open(
+            let gate = dim_agent_capabilities::workspace_tools::tool_executor::ToolExecutor::open(
                 &self.executor,
                 call.id.clone(),
                 context,
@@ -690,7 +690,7 @@ impl ToolHandler for CodeModeChild {
 }
 
 struct CodeModeChildTool {
-    executor: Key<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    executor: Key<dim_agent_capabilities::workspace_tools::tool_executor::ToolExecutor>,
     registry: Key<ToolRegistry>,
     control: Arc<CodeModeControl>,
     note: PathBuf,
@@ -838,9 +838,10 @@ impl Env {
         }))
         .unwrap();
         facts.home = dir.join("home");
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            dim_agent_capabilities::execution_settings::Switches::unsandboxed(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                dim_agent_capabilities::host_platform::execution_settings::Switches::unsandboxed(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
@@ -857,12 +858,14 @@ impl Env {
             .session_value(Arc::new(ContextModelHost(context_model)))
             .session_value(Arc::new(PermissionRules::new(rules.clone())))
             .session_value(Arc::new(CompactionStrategyHost(compaction)))
-            .session_value(Arc::new(HookSourcesHost(sources.clone())))
+            .session_value(Arc::new(HookSources::new(sources.clone())))
             .require_feature(Feature::new("PrepareModelHost").session(
                 "PrepareModelHost",
                 |names| {
                     Ok(Box::new(
-                        dim_agent_capabilities::adapters::DefaultPrepareModelPlugin::new(names)?,
+                        dim_agent_capabilities::defaults::adapters::DefaultPrepareModelPlugin::new(
+                            names,
+                        )?,
                     ))
                 },
             ));
@@ -2209,7 +2212,7 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
     wait_file(&pid, "the PermissionRequest hook did not start").await;
     session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap()
         .decide(DecideRequest::new(
             approval_id.to_owned(),
@@ -2316,7 +2319,7 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
     );
     session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap()
         .decide(DecideRequest::new(
             approval_id.to_owned(),
@@ -2366,7 +2369,7 @@ async fn notification_runs_on_an_approval_and_writes_nothing() {
     wait_file(&seen, "Notification did not run").await;
     session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap()
         .decide(DecideRequest::new(
             approval_id.to_owned(),
@@ -3281,8 +3284,10 @@ async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_entry_serves_the_current_check_table() {
     use dim_agent_capabilities::{
+        agent_loop::input_queue::{
+            SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
+        },
         host::cancelled_on,
-        input_queue::{SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry},
     };
     let env = Env::new().await;
     let session = env.session().await;
@@ -4357,7 +4362,7 @@ async fn approval_request_count(session: &Session) -> usize {
 async fn answer(session: &Session, approval_id: &str, decision: ApprovalDecision) {
     session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap()
         .decide(DecideRequest::new(approval_id.to_owned(), decision))
         .await
@@ -4898,7 +4903,7 @@ async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
 async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
     let claude = "mcp__server__lookup_item";
-    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let former = dim_agent_capabilities::tool_registry::mcp_names::legacy("server", "lookup_item");
     let (pre, permission, post) = (
         [env.path("pre-claude"), env.path("pre-former")],
         [env.path("permission-claude"), env.path("permission-former")],
@@ -4978,7 +4983,7 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
 async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
     let claude = "mcp__server__lookup_item";
-    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let former = dim_agent_capabilities::tool_registry::mcp_names::legacy("server", "lookup_item");
     let (permission, failure) = (
         [env.path("permission-claude"), env.path("permission-former")],
         [env.path("failure-claude"), env.path("failure-former")],
@@ -5070,12 +5075,16 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
         asked.push(request.clone());
         let answered = session
             .line("main")
-            .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
+            .and_then(|line| {
+                line.service::<dim_agent_capabilities::permission::approval::Approval>()
+            })
             .unwrap()
-            .decide(dim_agent_capabilities::approval::DecideRequest::new(
-                &request,
-                ApprovalDecision::Allow,
-            ))
+            .decide(
+                dim_agent_capabilities::permission::approval::DecideRequest::new(
+                    &request,
+                    ApprovalDecision::Allow,
+                ),
+            )
             .await;
         assert!(
             answered.is_ok(),
@@ -5178,7 +5187,7 @@ async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bo
 async fn a_host_approval_reads_the_configuration_at_its_trigger() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
     let claude = "mcp__server__lookup_item";
-    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let former = dim_agent_capabilities::tool_registry::mcp_names::legacy("server", "lookup_item");
     let (claude_ran, former_ran) = (env.path("claude-ran"), env.path("former-ran"));
     let marked = |matcher: &str, command: String| {
         serde_json::json!({

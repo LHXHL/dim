@@ -1,5 +1,5 @@
 use super::{deletion::Store, *};
-use dim_agent_capabilities::prompt_state::PromptSnapshot;
+use dim_agent_capabilities::prompt::state::PromptSnapshot;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_append_survives_profile_changes_and_create_replay() {
@@ -213,7 +213,7 @@ mod skills;
 #[path = "host_config/turns.rs"]
 mod turns;
 use dim_agent_capabilities::{
-    adapters::EchoModel,
+    defaults::adapters::EchoModel,
     history::HistoryRenderer,
     host::{ModelChunk, ModelConnection, ModelDriver, ModelStream},
     model_provider::ModelProviderPlugin,
@@ -303,7 +303,7 @@ async fn product_with_defaults(
         },
         Default::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);

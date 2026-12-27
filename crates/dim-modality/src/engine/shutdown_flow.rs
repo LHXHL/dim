@@ -3,7 +3,7 @@ use crate::understand_tests::DeclaredCategories;
 use dim_agent_capabilities::{
     file_storage::{FileStoragePlugin, plugin_files::PluginFilesPlugin},
     host::{HostError, HostFuture, ResolveModalityConnection},
-    provider_service::{
+    model_provider::service::{
         InvokeReply, InvokeRequest, PreferencesRequest, ProviderOperations, ProviderService,
         ResolveRequest, SelectableReply, SelectableRequest,
     },

@@ -1,12 +1,12 @@
 use super::*;
 use dim_agent_capabilities::{
-    adapters::{EchoModel, MockTools},
+    agent_loop::narrative::recall::{self, testing::Narrative},
     defaults,
+    defaults::adapters::{EchoModel, MockTools},
     host::{
         HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStream, ToolDriver,
         ToolExecutionContext,
     },
-    narrative::recall::{self, testing::Narrative},
 };
 use dim_agent_runtime::SessionLines;
 use futures_util::StreamExt;

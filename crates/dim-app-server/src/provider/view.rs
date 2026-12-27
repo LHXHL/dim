@@ -294,7 +294,7 @@ impl ProviderService {
     }
 
     pub(super) fn managed_management_info(
-        descriptor: crate::managed_provider::ProviderDescriptor,
+        descriptor: crate::provider::managed_provider::ProviderDescriptor,
         account: AccountSnapshot,
         record: Option<&ProviderRecord>,
     ) -> ManagementInfo {
@@ -321,13 +321,13 @@ impl ProviderService {
             ]);
         }
         let version = record.as_ref().map(|record| record.version);
-        if descriptor.provider_id == crate::managed_oauth::google::ID {
+        if descriptor.provider_id == crate::provider::managed_oauth::google::ID {
             actions.retain(|action| *action != "usage");
         }
-        let namespace = if descriptor.provider_id == crate::managed_oauth::google::ID {
-            crate::managed_oauth::google::NAMESPACE
-        } else if descriptor.provider_id == crate::managed_provider::chatgpt::ID {
-            crate::managed_provider::chatgpt::NAMESPACE
+        let namespace = if descriptor.provider_id == crate::provider::managed_oauth::google::ID {
+            crate::provider::managed_oauth::google::NAMESPACE
+        } else if descriptor.provider_id == crate::provider::managed_provider::chatgpt::ID {
+            crate::provider::managed_provider::chatgpt::NAMESPACE
         } else {
             "account"
         };
@@ -349,7 +349,7 @@ impl ProviderService {
     }
 
     pub(super) fn managed_management(
-        descriptor: crate::managed_provider::ProviderDescriptor,
+        descriptor: crate::provider::managed_provider::ProviderDescriptor,
         account: AccountSnapshot,
         record: Option<ProviderRecord>,
         bundled: &BundledCatalog,

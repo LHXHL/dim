@@ -4,6 +4,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_app_server::{
+    methods::settings::SettingsMethodsPlugin,
     methods::{ManagementMethods, ManagementMethodsPlugin},
     settings::{
         AuthorizeProject, Change, ProjectAuthorized, ReadSettings, ReadUser, ReplaceUser, Result,
@@ -11,7 +12,6 @@ use dim_app_server::{
         SettingsSnapshot, SourceDeclaration, project_authorizations, register_declared_checked,
         settings_changes,
     },
-    settings_methods::SettingsMethodsPlugin,
     storage::SqliteStoragePlugin,
 };
 use rutis::Ctx;
@@ -1633,7 +1633,7 @@ async fn model_log_switch_starts_the_recorder() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(settings_part(0, vec![])),
         root.plugin(
-            dim_app_server::model_log::ModelLogPlugin::new(
+            dim_app_server::provider::model_log::ModelLogPlugin::new(
                 &Names::copy(&dim_app_server::catalog(), &Build::default()),
                 0,
             )
@@ -1703,7 +1703,7 @@ async fn provider_identity_override_comes_from_the_settings_source() {
                 .unwrap(),
         ),
         root.plugin(
-            dim_app_server::provider_settings::ProviderSettingsPlugin::new(
+            dim_app_server::provider::settings::ProviderSettingsPlugin::new(
                 &Names::copy(&dim_app_server::catalog(), &Build::default()),
                 identity.clone(),
             )

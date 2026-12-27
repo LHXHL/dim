@@ -82,7 +82,7 @@ async fn legacy_session(database: &Path) -> String {
 async fn resume(
     database: &Path,
     id: &str,
-) -> dim_agent_runtime::Result<dim_agent_capabilities::prompt_state::PromptSnapshot> {
+) -> dim_agent_runtime::Result<dim_agent_capabilities::prompt::state::PromptSnapshot> {
     let db = SqliteStorage::open(database.to_owned()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     let agent = MinimalHost::start(&builder(&store)).await.unwrap();
@@ -94,7 +94,7 @@ async fn resume(
     let snapshot = match result {
         Ok(session) => session
             .line("main")
-            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
             .unwrap(),
         Err(error) => {
             let _ = agent.close().await;

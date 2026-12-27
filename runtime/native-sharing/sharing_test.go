@@ -61,6 +61,42 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	}
 }
 
+func TestLANRoutesNameTheInterfaceThatOwnsThem(t *testing.T) {
+	owners := map[string]map[string]bool{}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range ifaces {
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			if ip, _, err := net.ParseCIDR(a.String()); err == nil {
+				if owners[ip.String()] == nil {
+					owners[ip.String()] = map[string]bool{}
+				}
+				owners[ip.String()][i.Name] = true
+			}
+		}
+	}
+	routes := addresses(&net.TCPAddr{IP: net.IPv4zero, Port: 7443})
+	if len(routes) == 0 {
+		t.Skip("no interface publishes a global unicast address")
+	}
+	for _, route := range routes {
+		host, port, err := net.SplitHostPort(route.Address)
+		if err != nil || port != "7443" {
+			t.Fatalf("route %q is not host:port", route.Address)
+		}
+		if route.Interface == "" || !owners[host][route.Interface] {
+			t.Fatalf("route %q names %q, which owns it: %v", route.Address, route.Interface, owners[host])
+		}
+	}
+	loopback := addresses(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7443})
+	if len(loopback) != 1 || loopback[0].Address != "127.0.0.1:7443" || loopback[0].Interface != "" {
+		t.Fatalf("a bound loopback address must stay unnamed: %+v", loopback)
+	}
+}
+
 func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
 	dir := t.TempDir()
 	r := route{"lan", "desk:7443"}

@@ -5,7 +5,7 @@ use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     host::{AuxiliaryErrorCode, AuxiliaryReply, AuxiliaryRequest, ModelPortError},
     model_provider::ModelProviderPlugin,
-    provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
+    model_provider::service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
     timeline_tree::BranchToolConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
@@ -114,7 +114,7 @@ async fn launch_configured_with(
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_agent_capabilities::defaults::install_compaction(
         &mut builder,
         models.clone(),

@@ -3,25 +3,25 @@
 mod oauth;
 
 use dim_agent_capabilities::{
-    adapters::EchoModel,
     defaults,
+    defaults::adapters::EchoModel,
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::{
         HostError, HostFuture, ModalityConnectionHost, ModalityTarget, ModelConnection,
         ModelDriver, ModelHost, ModelProtocol, ModelStream, ProviderConnectionResolver,
     },
-    provider_service::ProviderService as ProviderFace,
-    provider_service::SelectableRequest,
+    model_provider::service::ProviderService as ProviderFace,
+    model_provider::service::SelectableRequest,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_agent_types::{
     Message, ModelCapabilities, ModelCapabilitySnapshot, ModelId, ModelRequest, Role,
 };
-use dim_app_server::managed_provider::dim_oauth::{ClientIds, DimOAuthPlugin};
+use dim_app_server::provider::managed_provider::dim_oauth::{ClientIds, DimOAuthPlugin};
 use dim_app_server::{
     RunningServer, ServerConfig,
-    managed_provider::{
+    provider::managed_provider::{
         AccountSnapshot, ExecutionAuthorization, ManagedError, ManagedModel, ManagedProvider,
         ManagedProviderBinding, ManagedProviders, ManagedProvidersPlugin,
         management::{
@@ -30,7 +30,7 @@ use dim_app_server::{
         },
         owner_key,
     },
-    model_catalog::{BundledCatalog, ProviderProjection, raw_kind},
+    provider::model_catalog::{BundledCatalog, ProviderProjection, raw_kind},
     provider::{ProviderError, ProviderPlugin, ProviderService},
     serve,
     storage::SqliteStoragePlugin,
@@ -260,7 +260,7 @@ async fn store_server(
             product_home: Some(home.to_path_buf()),
             database_path: Some(home.join("native.sqlite")),
             unix_path: Some(home.join("store-flow.sock")),
-            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(
+            managed_provider: Some(dim_app_server::provider::managed_provider::dim_oauth::row(
                 ClientIds {
                     global: "global-client".into(),
                     cn: "cn-client".into(),
@@ -851,11 +851,11 @@ async fn title_call(
     root: &Ctx,
     provider: &str,
     cancel: CancellationToken,
-) -> dim_app_server::account::TitleReply {
-    root.get::<dim_app_server::account::DimAccount>()
+) -> dim_app_server::provider::account::TitleReply {
+    root.get::<dim_app_server::provider::account::DimAccount>()
         .unwrap()
         .title(
-            dim_app_server::account::TitleRequest {
+            dim_app_server::provider::account::TitleRequest {
                 provider_id: provider.into(),
                 text: "the opening user request".into(),
             },
@@ -867,7 +867,9 @@ async fn title_call(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn optional_title_service_owns_authentication_rejection_and_cancellation() {
-    use dim_app_server::account::{TitleReply as Reply, TitleUnavailableReason as Reason};
+    use dim_app_server::provider::account::{
+        TitleReply as Reply, TitleUnavailableReason as Reason,
+    };
     let fixture = oauth::start().await;
     let home = home();
     let Process { root, providers } = process(&home).await;
@@ -884,11 +886,13 @@ async fn optional_title_service_owns_authentication_rejection_and_cancellation()
         }
     );
     assert_eq!(fixture.service.calls("POST /v1/session/rename"), 0);
-    let account = root.get::<dim_app_server::account::DimAccount>().unwrap();
+    let account = root
+        .get::<dim_app_server::provider::account::DimAccount>()
+        .unwrap();
     for text in ["".to_owned(), "a".repeat(2001)] {
         let error = account
             .title(
-                dim_app_server::account::TitleRequest {
+                dim_app_server::provider::account::TitleRequest {
                     provider_id: PROVIDER.into(),
                     text,
                 },
@@ -898,7 +902,7 @@ async fn optional_title_service_owns_authentication_rejection_and_cancellation()
             .unwrap_err();
         assert!(matches!(
             error,
-            dim_app_server::account::AccountError::InvalidRequest { .. }
+            dim_app_server::provider::account::AccountError::InvalidRequest { .. }
         ));
     }
     let service = root
@@ -1189,10 +1193,10 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     assert!(bucketed.credits.is_none());
 
     let searched = root
-        .get::<dim_app_server::account::DimAccount>()
+        .get::<dim_app_server::provider::account::DimAccount>()
         .unwrap()
         .search(
-            dim_app_server::managed_provider::WebSearchRequest {
+            dim_app_server::provider::managed_provider::WebSearchRequest {
                 query: "dim query".into(),
                 count: 5,
             },
@@ -1409,7 +1413,9 @@ async fn a_new_session_sees_an_account_change_another_server_wrote() {
             product_home: Some(home.clone()),
             database_path: Some(second_home.join("dimcode.sqlite")),
             unix_path: Some(second_home.join("second.sock")),
-            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(ids())),
+            managed_provider: Some(dim_app_server::provider::managed_provider::dim_oauth::row(
+                ids(),
+            )),
             startup_timeout: Duration::from_secs(60),
             ..Default::default()
         },
@@ -1439,7 +1445,9 @@ async fn a_new_session_sees_an_account_change_another_server_wrote() {
             product_home: Some(home.clone()),
             database_path: Some(first_home.join("dimcode.sqlite")),
             unix_path: Some(first_home.join("first.sock")),
-            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(ids())),
+            managed_provider: Some(dim_app_server::provider::managed_provider::dim_oauth::row(
+                ids(),
+            )),
             startup_timeout: Duration::from_secs(60),
             ..Default::default()
         },
@@ -1510,7 +1518,7 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
             product_home: Some(home.clone()),
             database_path: Some(state.join("dimcode.sqlite")),
             unix_path: Some(state.join("server.sock")),
-            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(
+            managed_provider: Some(dim_app_server::provider::managed_provider::dim_oauth::row(
                 ClientIds {
                     global: "global-client".into(),
                     cn: "cn-client".into(),
@@ -1539,7 +1547,8 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
     let switched = Instant::now();
     assert!(providers.refresh_usable(&cancel()).await);
     assert!(
-        switched.elapsed() < dim_app_server::managed_provider::ACCOUNT_OBSERVATION_TIMEOUT,
+        switched.elapsed()
+            < dim_app_server::provider::managed_provider::ACCOUNT_OBSERVATION_TIMEOUT,
         "a search switch waited for the renewal's account lease"
     );
 
@@ -1549,7 +1558,7 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
     let id = create_web_session(&mut client, &home).await;
     let tools = submit_and_record(&mut client, &id, "unchanged account", &mut requests).await;
     assert!(
-        started.elapsed() < dim_app_server::managed_provider::ACCOUNT_OBSERVATION_TIMEOUT,
+        started.elapsed() < dim_app_server::provider::managed_provider::ACCOUNT_OBSERVATION_TIMEOUT,
         "a new Session waited for the renewal's account lease"
     );
     assert!(
@@ -1659,7 +1668,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
             product_home: Some(home.clone()),
             database_path: Some(home.join("dimcode.sqlite")),
             unix_path: Some(home.join("preview.sock")),
-            managed_provider: Some(dim_app_server::managed_provider::dim_oauth::row(
+            managed_provider: Some(dim_app_server::provider::managed_provider::dim_oauth::row(
                 ClientIds {
                     global: "global-client".into(),
                     cn: "cn-client".into(),
@@ -2014,7 +2023,7 @@ async fn a_read_waiting_for_the_store_does_not_reopen_search_after_a_logout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn account_referrals_and_credit_resets_stay_with_the_authenticated_owner() {
-    use dim_app_server::managed_provider::management::{ApplyReset, ResetType};
+    use dim_app_server::provider::managed_provider::management::{ApplyReset, ResetType};
 
     let fixture = oauth::start().await;
     let home = home();
@@ -2866,12 +2875,12 @@ async fn provider_process(home: &Path) -> Process {
         process
             .root
             .plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
+        process.root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap(),
+        ),
         process
             .root
-            .plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap()),
-        process
-            .root
-            .plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap()),
+            .plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap()),
         process.root.plugin(ModelHostFixture),
         process.root.plugin(ProviderPlugin::new(&names).unwrap()),
     ];
@@ -3252,10 +3261,10 @@ async fn directory_reads_share_only_in_flight_work_and_cancel_independently() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dim_account_credentials_issue_over_1024_times_and_settle_cancel_and_reject_statelessly() {
     use dim_agent_capabilities::host::cancelled_on;
-    use dim_app_server::account::{
+    use dim_app_server::provider::account::{
         AccountError, CredentialRequest, DimAccount, RejectedRequest, TitleRequest,
     };
-    use dim_app_server::managed_provider::WebSearchRequest;
+    use dim_app_server::provider::managed_provider::WebSearchRequest;
     use rutis_bridge::session::{HostDispatch, Value as RpcValue, host_key, settle};
 
     fn never_callback() -> RpcValue {

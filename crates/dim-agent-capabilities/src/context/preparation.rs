@@ -1,10 +1,10 @@
 use crate::{
+    agent_loop::steer::{REPLACED_BY_STEER, SteerMark},
     context::policy::ContextPolicy,
     history::{HistoryRenderer, StreamedContext},
     host::*,
-    prompt_guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
-    prompt_state::{PromptSnapshot, scope_is_visible},
-    steer::{REPLACED_BY_STEER, SteerMark},
+    prompt::guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
+    prompt::state::{PromptSnapshot, scope_is_visible},
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Names,
@@ -420,6 +420,20 @@ struct PreparedProjection {
     context: StreamedContext,
 }
 
+pub(super) fn without_model_failure(mut error: HostError) -> HostError {
+    if let HostError::Failed { model, .. } = &mut error {
+        *model = None;
+    }
+    error
+}
+
+struct PreparedReference {
+    request: std::sync::Weak<ModelRequest>,
+    estimate: crate::context::usage::PreparedEstimate,
+    model: Arc<dyn ContextModel>,
+    recovered: bool,
+}
+
 pub use ContextPreparationOwner as ContextPreparation;
 
 pub struct ContextPreparationOwner {
@@ -430,15 +444,7 @@ pub struct ContextPreparationOwner {
     host: Arc<PrepareContextHost>,
     policy: Option<ContextPolicy>,
     usage: Arc<crate::context::usage::ContextUsage>,
-    references: Mutex<
-        std::collections::HashMap<
-            String,
-            (
-                std::sync::Weak<ModelRequest>,
-                crate::context::usage::PreparedEstimate,
-            ),
-        >,
-    >,
+    references: Mutex<std::collections::HashMap<String, PreparedReference>>,
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
     plugin_lifecycle: CancellationToken,
@@ -758,12 +764,20 @@ impl ContextPreparationOwner {
                         message,
                         budget,
                         presentation,
+                        model,
                         ..
                     } => ModelOutputOutcome::Failed {
                         error: message,
-                        budget,
+                        budget: budget
+                            .filter(|_| self.policy.is_some() && source.recovery.is_none()),
                         presentation: presentation.map(|value| *value),
-                        failure: None,
+                        failure: model.map(|mut facts| {
+                            if let Some(chain) = source.failure_chain {
+                                facts.attempts = chain.attempts;
+                                facts.waited = std::time::Duration::from_millis(chain.waited_ms);
+                            }
+                            Box::new(crate::model_provider::model_failure(*facts, false, None))
+                        }),
                     },
                 },
             }),
@@ -843,6 +857,24 @@ impl ContextPreparationOwner {
         self.usage.exclude_calibration(request_id);
     }
 
+    pub(crate) fn recovery_budget(&self, request_id: &str) -> Option<ProviderOutputBudgetFacts> {
+        let references = self.references.lock().unwrap();
+        let prepared = references.get(request_id)?;
+        (!prepared.recovered).then(|| prepared.estimate.budget_facts())
+    }
+
+    pub(crate) fn overflow_note(&self, call: &ModelCallData) -> Option<String> {
+        let model = self
+            .references
+            .lock()
+            .unwrap()
+            .get(&call.request_id)
+            .filter(|prepared| prepared.recovered)?
+            .model
+            .clone();
+        crate::context::policy::estimated_parts(&call.request, model.as_ref())
+    }
+
     pub async fn validate(
         &self,
         request_id: &str,
@@ -852,14 +884,18 @@ impl ContextPreparationOwner {
         validate_capability_snapshot(&request)?;
         match &self.policy {
             Some(policy) => {
-                let reference = self.references.lock().unwrap().get(request_id).and_then(
-                    |(expected, evidence)| {
-                        expected
-                            .upgrade()
-                            .filter(|expected| Arc::ptr_eq(expected, &request))
-                            .map(|_| evidence.clone())
-                    },
-                );
+                let reference =
+                    self.references
+                        .lock()
+                        .unwrap()
+                        .get(request_id)
+                        .and_then(|prepared| {
+                            prepared
+                                .request
+                                .upgrade()
+                                .filter(|expected| Arc::ptr_eq(expected, &request))
+                                .map(|_| prepared.estimate.clone())
+                        });
                 policy.validate(request, reference.as_ref(), cancel).await
             }
             None => Ok(()),
@@ -923,7 +959,8 @@ impl ContextPreparationOwner {
                 },
                 cancel.clone(),
             )
-            .await?;
+            .await
+            .map_err(without_model_failure)?;
         validate_capability_snapshot(&request)?;
         crate::context::policy::check_cancel(&cancel)?;
         if request.messages.len() < source.request.messages.len()
@@ -955,31 +992,34 @@ impl ContextPreparationOwner {
                 })
                 .unwrap_or_else(|| "Operation cancelled".to_owned())
         };
-        let prepared = match &self.policy {
-            Some(policy) => {
-                policy
-                    .prepare(
-                        request,
-                        &source,
-                        projection,
-                        exact_prefix.then_some(self.usage.as_ref()),
-                        cancel.clone(),
-                        &cancelled,
-                    )
-                    .await
-            }
-            None => Ok(crate::context::policy::PreparedRequest {
+        let Some(policy) = &self.policy else {
+            return Ok(request);
+        };
+        let crate::context::policy::PreparedRequest {
+            request,
+            estimate,
+            model,
+            recovered,
+        } = policy
+            .prepare(
                 request,
-                estimate: None,
-            }),
-        }?;
-        if let Some(estimate) = prepared.estimate {
-            self.references.lock().unwrap().insert(
-                source.request_id,
-                (Arc::downgrade(&prepared.request), estimate),
-            );
-        }
-        Ok(prepared.request)
+                &source,
+                projection,
+                exact_prefix.then_some(self.usage.as_ref()),
+                cancel,
+                &cancelled,
+            )
+            .await?;
+        self.references.lock().unwrap().insert(
+            source.request_id,
+            PreparedReference {
+                request: Arc::downgrade(&request),
+                estimate: crate::context::usage::PreparedEstimate::new(estimate, model.as_ref()),
+                model,
+                recovered,
+            },
+        );
+        Ok(request)
     }
 }
 

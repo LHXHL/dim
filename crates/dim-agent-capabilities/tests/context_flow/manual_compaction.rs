@@ -217,7 +217,7 @@ fn builder_with_strategy(
     }
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(ModelSelection {
@@ -246,7 +246,7 @@ async fn turns(session: &Session, texts: &[&str]) {
     }
 }
 
-async fn until(
+pub(super) async fn until(
     session: &Session,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
@@ -286,7 +286,7 @@ fn results_of(events: &[Arc<AgentEvent>], command: u64) -> usize {
         .count()
 }
 
-async fn consumed(session: &Session, sequence: u64) {
+pub(super) async fn consumed(session: &Session, sequence: u64) {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     while dispatch.borrow().sequence < sequence {
         dispatch.changed().await.unwrap();
@@ -651,7 +651,7 @@ pub(crate) fn assert_paired(events: &[Arc<AgentEvent>]) {
     }
 }
 
-async fn projected(timeline_session: &Session, branch: &str) -> Vec<Message> {
+pub(super) async fn projected(timeline_session: &Session, branch: &str) -> Vec<Message> {
     let through = timeline_session.sequence(branch).unwrap();
     let context = dim_agent_capabilities::history::HistoryRenderer::default()
         .context(
@@ -1805,5 +1805,327 @@ async fn budget_recovery_keeps_the_physical_scale_under_a_narrow_window() {
         )),
         "no automatic compaction ran: the tail's size is the recovery step's"
     );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_idle_manual_compaction_delivers_queued_inputs_in_order_and_accepts_later_ones() {
+    let strategy = Scripted::new(Mode::Cut);
+    let agent = MinimalHost::start(&builder_with_strategy(
+        Arc::new(EchoModel),
+        HistoryRenderer::default(),
+        strategy.clone(),
+        None,
+    ))
+    .await
+    .unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    turns(&session, &[first().as_str(), "second", "third"]).await;
+    strategy.hold.store(true, Ordering::SeqCst);
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
+    strategy.entered.notified().await;
+    let first_queued = session
+        .submit("QUEUED-ONE".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let second_queued = session
+        .submit("QUEUED-TWO".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    consumed(&session, second_queued.sequence).await;
+    let held = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !held.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputApplied(data)
+                if data.input_id == first_queued.id || data.input_id == second_queued.id
+        )),
+        "queued inputs stay held while idle manual compaction runs"
+    );
+    assert_eq!(
+        session
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
+            .unwrap()
+            .unwrap()
+            .queued,
+        2
+    );
+    session.stop("main", "user stop".into()).await.unwrap();
+    until(&session, |events| result_for(events, command).is_some()).await;
+    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let compaction = events
+        .iter()
+        .find(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ContextCompaction(data) if data.command == Some(command)
+            )
+        })
+        .unwrap();
+    let EventKind::ContextCompaction(compaction_data) = &compaction.kind else {
+        unreachable!()
+    };
+    assert!(matches!(
+        &compaction_data.outcome,
+        ContextCompactionResult::Cancelled { reason } if reason == "user stop"
+    ));
+    let applied_one = events
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == first_queued.id)
+        })
+        .expect("first queued input is applied after cancelled compaction")
+        .sequence;
+    let applied_two = events
+        .iter()
+        .find(|event| {
+            matches!(
+                &event.kind,
+                EventKind::InputApplied(data) if data.input_id == second_queued.id
+            )
+        })
+        .expect("second queued input is applied after first turn ends")
+        .sequence;
+    let completed_after: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.sequence > compaction.sequence
+                && matches!(
+                    &event.kind,
+                    EventKind::TurnEnd(TurnEndData {
+                        outcome: TurnOutcome::Completed { .. },
+                        ..
+                    })
+                )
+        })
+        .map(|event| event.sequence)
+        .collect();
+    assert_eq!(completed_after.len(), 2, "{events:#?}");
+    assert!(
+        compaction.sequence < applied_one
+            && applied_one < completed_after[0]
+            && completed_after[0] < applied_two
+            && applied_two < completed_after[1]
+    );
+    let texts_after: Vec<_> = events
+        .iter()
+        .filter(|event| event.sequence > compaction.sequence)
+        .filter_map(|event| match &event.kind {
+            EventKind::Text(data) => Some(data.delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts_after, ["Echo: QUEUED-ONE", "Echo: QUEUED-TWO"]);
+    assert_eq!(
+        session
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
+            .unwrap()
+            .unwrap()
+            .queued,
+        0
+    );
+    let third_queued = session
+        .submit("QUEUED-THREE".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    let final_events = chain_events(&session, "main", ..).await.unwrap();
+    let applied_three = final_events
+        .iter()
+        .find(|event| {
+            matches!(
+                &event.kind,
+                EventKind::InputApplied(data) if data.input_id == third_queued.id
+            )
+        })
+        .expect("third queued input is applied")
+        .sequence;
+    assert!(applied_three > completed_after[1]);
+    let final_texts: Vec<_> = final_events
+        .iter()
+        .filter(|event| event.sequence > compaction.sequence)
+        .filter_map(|event| match &event.kind {
+            EventKind::Text(data) => Some(data.delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        final_texts,
+        ["Echo: QUEUED-ONE", "Echo: QUEUED-TWO", "Echo: QUEUED-THREE"]
+    );
+    assert_eq!(
+        session
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
+            .unwrap()
+            .unwrap()
+            .queued,
+        0
+    );
+    assert_paired(&final_events);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_or_reloading_idle_manual_compaction_delivers_single_and_reloaded_queues() {
+    let strategy = Scripted::new(Mode::Cut);
+    let reload = StrategyReload::default();
+    let agent = MinimalHost::start(&builder_with_strategy(
+        Arc::new(EchoModel),
+        HistoryRenderer::default(),
+        strategy.clone(),
+        Some(&reload),
+    ))
+    .await
+    .unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    turns(&session, &[first().as_str(), "second", "third"]).await;
+
+    strategy.hold.store(true, Ordering::SeqCst);
+    let single_command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
+    strategy.entered.notified().await;
+    let single = session
+        .submit("SINGLE-QUEUED".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    consumed(&session, single.sequence).await;
+    session.stop("main", "user stop".into()).await.unwrap();
+    until(&session, |events| {
+        result_for(events, single_command).is_some()
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    let after_single = chain_events(&session, "main", ..).await.unwrap();
+    assert!(matches!(
+        &result_for(&after_single, single_command).unwrap().outcome,
+        ContextCompactionResult::Cancelled { reason } if reason == "user stop"
+    ));
+    assert!(after_single.iter().any(|event| {
+        event.sequence > single_command
+            && matches!(&event.kind, EventKind::Text(data) if data.delta == "Echo: SINGLE-QUEUED")
+    }));
+    assert_eq!(
+        session
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
+            .unwrap()
+            .unwrap()
+            .queued,
+        0
+    );
+
+    strategy.hold.store(true, Ordering::SeqCst);
+    let reload_command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
+    strategy.entered.notified().await;
+    let first_reload = session
+        .submit("RELOAD-ONE".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let second_reload = session
+        .submit("RELOAD-TWO".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    consumed(&session, second_reload.sequence).await;
+    let view = reload.0.lock().unwrap().last().cloned().unwrap();
+    view.restart().await.unwrap();
+    until(&session, |events| {
+        result_for(events, reload_command).is_some()
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    session
+        .submit("RELOAD-THREE".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    let final_events = chain_events(&session, "main", ..).await.unwrap();
+    let reload_compaction = final_events
+        .iter()
+        .find(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ContextCompaction(data) if data.command == Some(reload_command)
+            )
+        })
+        .unwrap();
+    let EventKind::ContextCompaction(reload_data) = &reload_compaction.kind else {
+        unreachable!()
+    };
+    assert!(matches!(
+        &reload_data.outcome,
+        ContextCompactionResult::Cancelled { reason } if reason == CAPABILITY_RELOADING
+    ));
+    let applied_first = final_events
+        .iter()
+        .find(|event| {
+            matches!(
+                &event.kind,
+                EventKind::InputApplied(data) if data.input_id == first_reload.id
+            )
+        })
+        .expect("first reloaded queued input is applied")
+        .sequence;
+    assert!(applied_first > reload_compaction.sequence);
+    let reload_texts: Vec<_> = final_events
+        .iter()
+        .filter(|event| event.sequence > reload_compaction.sequence)
+        .filter_map(|event| match &event.kind {
+            EventKind::Text(data) => Some(data.delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reload_texts,
+        ["Echo: RELOAD-ONE", "Echo: RELOAD-TWO", "Echo: RELOAD-THREE"]
+    );
+    assert_eq!(
+        session
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
+            .unwrap()
+            .unwrap()
+            .queued,
+        0
+    );
+    assert_paired(&final_events);
     agent.close().await.unwrap();
 }

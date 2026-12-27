@@ -1,17 +1,17 @@
 use super::{
     ConnectionUse, CredentialAuthority, ProductResolver, ProviderService, managed_authority,
 };
-use dim_agent_capabilities::auxiliary_model::{self, Collected};
 use dim_agent_capabilities::host::{
     HostError, HostErrorKind, ModelConnection, ModelDecisionReply, ModelDecisionRequest,
     ModelFailurePolicy, ModelPortError, ResolveModelConnection, ResolvedModelConnection,
 };
-use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
-use dim_agent_capabilities::provider_service::{
+use dim_agent_capabilities::model_provider::auxiliary::{self as auxiliary_model, Collected};
+use dim_agent_capabilities::model_provider::service::{
     AdoptStartupFn, AdoptStartupReply, AdoptStartupRequest, CredentialReply, CredentialRequest,
     InvokeMode, InvokeReply, InvokeRequest, MediaRouteReply, MediaRouteRequest, PreferencesRequest,
     ProviderOperations, ResolveRequest, RetainStartupRequest, SelectableReply, SelectableRequest,
 };
+use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_types::{ModelId, ModelSelection};
 use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;

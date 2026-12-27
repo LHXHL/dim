@@ -1,7 +1,7 @@
 use super::*;
 use dim_agent_capabilities::{
+    prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
     prompt::testing::{HeldRead, hold_first_preparation, instruction_reads},
-    prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
 };
 
 const FEATURE: &str = "session.host_config.instructions";
@@ -1794,7 +1794,7 @@ pub(super) async fn product_with_poll(
     product_with_poll_and_clock(
         home,
         every,
-        Arc::new(dim_agent_capabilities::prompt_sources::local_today),
+        Arc::new(dim_agent_capabilities::prompt::sources::local_today),
     )
     .await
 }
@@ -1802,7 +1802,7 @@ pub(super) async fn product_with_poll(
 async fn product_with_poll_and_clock(
     home: &Path,
     every: Duration,
-    today: dim_agent_capabilities::prompt_sources::Today,
+    today: dim_agent_capabilities::prompt::sources::Today,
 ) -> (RunningServer, Client, Arc<Recorder>) {
     let native = home.join("native");
     std::fs::create_dir_all(home.join("user")).unwrap();
@@ -1818,8 +1818,8 @@ async fn product_with_poll_and_clock(
         },
         Default::default(),
     );
-    dim_agent_capabilities::prompt_sources::install_with_clock(&mut builder, today, every);
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_with_clock(&mut builder, today, every);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
@@ -1842,9 +1842,9 @@ async fn product_with_poll_and_clock(
 
 async fn product_with_compaction(home: &Path) -> (RunningServer, Client, Arc<Recorder>) {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
         context::methods::ContextMethodsPlugin,
         context::model::window_facts,
+        defaults::adapters::DefaultPrepareModelPlugin,
         host::{
             CompactionInput, CompactionStrategy, CompactionStrategyHost, ContextModel,
             ContextModelHost, IdentityContext, ModelHost, PrepareContextHost, ResolveContextModel,
@@ -1913,7 +1913,7 @@ async fn product_with_compaction(home: &Path) -> (RunningServer, Client, Arc<Rec
         },
         Default::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
@@ -4466,7 +4466,7 @@ async fn product_with_write_gate(
         },
         Default::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
@@ -5233,8 +5233,8 @@ async fn periodic_check_during_child_env_switch_user_read_applies_revoke_and_use
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn periodic_check_applies_user_revoke_and_date_when_single_source_project_read_fails() {
     use dim_agent_capabilities::{
+        prompt::sources::DATE,
         prompt::{Prompt, PromptConfigure, testing::hold_read_after_check},
-        prompt_sources::DATE,
     };
     use dim_agent_runtime::PromptSourceTarget;
     use dim_agent_types::PromptScope;

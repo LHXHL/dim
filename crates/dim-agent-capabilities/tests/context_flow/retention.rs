@@ -647,6 +647,24 @@ async fn a_summary_that_overshoots_the_budget_fails_the_recovery_request() {
         error.contains(&format!("summary {tokens:.0} tokens")),
         "{error}"
     );
+    let kept = manual_compaction::projected(&session, "main").await;
+    let messages = serde_json::to_vec(&kept).unwrap().len() - 2;
+    assert!(
+        error.contains(&format!("messages {messages} tokens")),
+        "{error}"
+    );
+    let failure = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelOutputEnd(data) => match &data.outcome {
+                ModelOutputOutcome::Failed { failure, .. } => failure.as_deref(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a local overflow has a safe display reason");
+    assert_eq!(failure.kind, ModelFailureKind::ContextTooLong);
+    assert_eq!((failure.attempts, failure.waited_ms), (0, 0));
     let (failed, facts) = events
         .iter()
         .rev()

@@ -884,9 +884,10 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
     case "step/model-output-end": {
       const status = str(data, "status", at)
       const failed = status === "failed"
-      const error = failed ? str(data, "error", at) : undefined
-      const presentation = failed ? readPresentation(data.presentation, `${at}.presentation`) : undefined
-      const failure = failed ? readModelFailure(data.failure, `${at}.failure`) : undefined
+      const recovering = failed && data.budget !== undefined && data.budget !== null
+      const error = failed && !recovering ? str(data, "error", at) : undefined
+      const presentation = failed && !recovering ? readPresentation(data.presentation, `${at}.presentation`) : undefined
+      const failure = failed && !recovering ? readModelFailure(data.failure, `${at}.failure`) : undefined
       const cancelled = status === "cancelled" ? str(data, "reason", at) : undefined
       return {
         kind: "model-end",

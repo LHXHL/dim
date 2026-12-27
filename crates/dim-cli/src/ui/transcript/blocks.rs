@@ -778,7 +778,7 @@ pub(crate) fn render_block(
             if *reportable {
                 rows.extend(gutter_text(
                     STATUS_MARK,
-                    t(crate::report::HINT),
+                    t(crate::projection::report::HINT),
                     width,
                     &p.muted,
                 ));

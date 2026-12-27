@@ -1044,3 +1044,85 @@ async fn a_replacement_under_compaction_keeps_the_replaced_turn_out() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_summary_overflow_splits_and_the_next_turn_completes() {
+    let provider = Arc::new(Provider::default());
+    let limit = Arc::new(AtomicUsize::new(1_000_000));
+    let cap = limit.clone();
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                move |state: State<Arc<Provider>>, Json(body): Json<Value>| async move {
+                    if serde_json::to_vec(&body).unwrap().len() > cap.load(Ordering::SeqCst) * 4 {
+                        state.0.requests.lock().unwrap().push(body);
+                        return Err((
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(json!({"error": {
+                                "code":"context_length_exceeded", "type":"invalid_request_error",
+                                "message":"Input exceeds the provider window"
+                            }})),
+                        ));
+                    }
+                    Ok(completion(state, Json(body)).await)
+                },
+            ),
+        )
+        .with_state(provider.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let directory = private_temp_dir("dim-summary-");
+    std::fs::create_dir(directory.path().join("home")).unwrap();
+    launch_server::socket_dir_in(&directory.path().join("home"));
+    let mut server = launch_binary(directory.path()).await;
+    let mut client = connect(&server).await;
+    let created = client.rpc("session.create", json!({
+        "cwd": directory.path(), "model":{"modelId":"startup-fixture"},
+        "startup":{
+            "connection":{"baseUrl":format!("http://{endpoint}/v1"),"apiFormat":"openai-compatible","apiKey":"fixture"},
+            "contextWindow":1_000_000, "maxOutputTokens":8_000
+        }
+    })).await;
+    assert_ok(&created);
+    let sid = &created["result"]["sessionId"];
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    for i in 0..6 {
+        turn(&mut client, sid, &big(i, 8_000.)).await;
+    }
+    assert_eq!(provider.summaries(), 0);
+    limit.store(30_000, Ordering::SeqCst);
+    let result = client
+        .rpc(
+            "session.context.compact",
+            json!({"sessionId":sid,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&result);
+    assert_eq!(result["result"]["status"], "completed");
+    turn(&mut client, sid, "continue").await;
+    let events = history(&mut client, sid).await;
+    let end = events.iter().rfind(|e| is(e, "turn/end")).unwrap();
+    assert_eq!(end["data"]["status"], "completed");
+    {
+        let requests = provider.requests.lock().unwrap();
+        let sizes: Vec<_> = requests
+            .iter()
+            .map(|r| serde_json::to_vec(r).unwrap().len().div_ceil(4))
+            .collect();
+        assert_eq!(sizes.len(), 10, "{sizes:?}");
+        assert!(sizes[5] > 30_000 && sizes[6] > 30_000, "{sizes:?}");
+        assert!(sizes[7..].iter().all(|&size| size <= 30_000), "{sizes:?}");
+        assert!(
+            requests.last().unwrap()["messages"]
+                .to_string()
+                .contains("SUMMARY OF EARLIER TURNS")
+        );
+    }
+    assert_ok(&client.rpc("daemon.shutdown", json!({"force":true})).await);
+    settled("server shutdown", server.child.wait())
+        .await
+        .unwrap();
+    http.abort();
+}

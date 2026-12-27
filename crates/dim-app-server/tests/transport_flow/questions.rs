@@ -516,7 +516,7 @@ impl ModelDriver for ReusedCallIds {
     ) -> HostFuture<'_, ModelStream> {
         self.0.lock().unwrap().push(request.clone());
         Box::pin(async move {
-            let stream = dim_agent_capabilities::adapters::EchoModel
+            let stream = dim_agent_capabilities::defaults::adapters::EchoModel
                 .invoke(request, connection, cancel)
                 .await?;
             Ok(Box::pin(stream.map(|chunk| {
@@ -539,7 +539,7 @@ impl ModelDriver for ReusedCallIds {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_answer_from_another_client_never_reaches_a_reused_call_id() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,

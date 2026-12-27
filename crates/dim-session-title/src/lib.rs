@@ -1,8 +1,8 @@
 use dim_agent_capabilities::{
     MetadataError, Title, TitleReply, TitleRequest, TitleSource,
+    host::session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
-    provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
-    session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
+    model_provider::service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
     settings::{ReadUser, Settings, SettingsScope, SourceDeclaration},
     timeline_tree::TimelineTree,
 };
