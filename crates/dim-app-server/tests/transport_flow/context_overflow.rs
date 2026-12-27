@@ -410,9 +410,9 @@ fn stream(frames: &[Value]) -> Response {
         .unwrap()
 }
 
-async fn overflow_turn(format: &str, response: Response) -> (Vec<Value>, usize) {
+async fn overflow_turn(format: &str, responses: Vec<Response>) -> (Vec<Value>, usize) {
     use axum::http::Uri;
-    let requests = Arc::new(std::sync::Mutex::new((0, Some(response))));
+    let requests = Arc::new(std::sync::Mutex::new((0, responses.into_iter())));
     let app = Router::new().fallback(post({
         let requests = requests.clone();
         move |uri: Uri, Json(body): Json<Value>| {
@@ -422,7 +422,7 @@ async fn overflow_turn(format: &str, response: Response) -> (Vec<Value>, usize) 
                     None
                 } else {
                     state.0 += 1;
-                    if state.0 == 3 { state.1.take() } else { None }
+                    if state.0 >= 3 { state.1.next() } else { None }
                 }
             };
             async move {
@@ -449,7 +449,7 @@ async fn overflow_turn(format: &str, response: Response) -> (Vec<Value>, usize) 
 }
 
 async fn assert_recovery(format: &str, response: Response) {
-    let (events, requests) = overflow_turn(format, response).await;
+    let (events, requests) = overflow_turn(format, vec![response]).await;
     let failures = failed_outputs(&events);
     assert_eq!(failures.len(), 1, "{format}: {failures:?}");
     let data = &failures[0]["data"];
@@ -518,7 +518,7 @@ async fn a_full_window_without_output_or_usage_recovers_once() {
 }
 
 async fn assert_window_stop(format: &str, frames: &[Value], text: &str) {
-    let (events, requests) = overflow_turn(format, stream(frames)).await;
+    let (events, requests) = overflow_turn(format, vec![stream(frames)]).await;
     let end = last_turn_end(&events);
     assert_eq!(end["data"]["status"], "completed", "{end}");
     assert_eq!(end["data"]["reason"], "output_limit", "{end}");
@@ -569,4 +569,89 @@ async fn anthropic_keeps_the_reply_when_the_window_fills() {
         json!({"type":"message_delta","delta":{"stop_reason":FULL,"stop_sequence":null},"usage":{"output_tokens":3}}),
         json!({"type":"message_stop"}),
     ], "partial").await;
+}
+
+async fn assert_tool_window_stop(arguments: &str, after_recovery: bool) {
+    use axum::response::IntoResponse;
+    let rejection = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"code":"1261","message":"rejected"}})),
+        )
+            .into_response()
+    };
+    let reply = stream(&[
+        json!({"id":"x","choices":[{"index":0,"delta":{"content":"partial"}}]}),
+        json!({"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":"call-read","type":"function",
+            "function":{"name":"read","arguments":arguments}
+        }]}}]}),
+        json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":FULL}]}),
+    ]);
+    let responses = if after_recovery {
+        vec![rejection(), reply, rejection()]
+    } else {
+        vec![reply]
+    };
+    let (events, requests) = overflow_turn(CHAT, responses).await;
+    let compactions = usize::from(after_recovery);
+    let failures = failed_outputs(&events);
+    if after_recovery {
+        assert_eq!(failures[0]["data"]["failure"]["kind"], "context_too_long");
+    }
+    let stop = &failures[compactions]["data"];
+    assert_eq!(stop["failure"]["providerCode"], FULL, "{failures:?}");
+    assert_eq!(stop["failure"]["kind"], "output_limit");
+    assert_eq!(stop["failure"]["attempts"], 1 + compactions);
+    assert!(events.iter().any(|event| is(event, "step/text")
+        && event["data"]["request_id"] == stop["request_id"]
+        && event["data"]["delta"] == "partial"));
+    assert!(!events.iter().any(|event| is(event, "step/tool-call")));
+    let results: Vec<_> = events
+        .iter()
+        .filter(|event| is(event, "step/tool-result"))
+        .collect();
+    assert_eq!(results.len(), 1);
+    let closed = &results[0]["data"];
+    assert_eq!(closed["request_id"], stop["request_id"]);
+    assert!(closed["call_event_id"].is_null());
+    assert_eq!(closed["results"].as_array().unwrap().len(), 1);
+    assert_eq!(closed["results"][0]["call_id"], "call-read");
+    let result = &closed["results"][0]["result"];
+    assert_eq!(result["isError"], true, "{result}");
+    let expected = if arguments.ends_with('}') {
+        "Tool was not executed: the model output ended"
+    } else {
+        "Tool was not executed: the model output ended before its arguments were complete"
+    };
+    assert_eq!(result["content"], expected);
+    assert_eq!(
+        compaction_starts(&events).len(),
+        compactions,
+        "{requests} requests"
+    );
+    assert_eq!(completed_compactions(&events), compactions);
+    assert_eq!(
+        requests,
+        3 + compactions,
+        "no continuation after the window fills"
+    );
+    let end = last_turn_end(&events);
+    assert_eq!(end["data"]["status"], "completed");
+    assert_eq!(end["data"]["reason"], "output_limit");
+}
+
+#[tokio::test]
+async fn window_stop_closes_a_cut_call_after_recovery() {
+    assert_tool_window_stop(r#"{"path":"note"#, true).await;
+}
+
+#[tokio::test]
+async fn window_stop_closes_a_cut_call_without_recovery() {
+    assert_tool_window_stop(r#"{"path":"note"#, false).await;
+}
+
+#[tokio::test]
+async fn window_stop_closes_a_complete_call_without_execution() {
+    assert_tool_window_stop(r#"{"path":"note.txt"}"#, false).await;
 }

@@ -2204,7 +2204,7 @@ impl NativeAgentLoop {
                             .as_deref()
                             .is_some_and(|failure| failure.kind == ModelFailureKind::OutputLimit);
                         let continues = failure.as_deref().is_some_and(|failure| {
-                            !failure.retry_forbidden && a_new_request_can_help(failure.kind)
+                            !failure.retry_forbidden && a_new_request_can_help(failure)
                         });
                         let chain = failure.as_deref().map(|failure| FailureChain {
                             from_request_id: request.id.clone(),
@@ -2510,13 +2510,15 @@ impl DynPlugin for LoopPlugin {
     }
 }
 
-fn a_new_request_can_help(kind: ModelFailureKind) -> bool {
-    match kind {
+fn a_new_request_can_help(failure: &ModelFailure) -> bool {
+    match failure.kind {
+        ModelFailureKind::OutputLimit => {
+            failure.provider_code.as_deref() != Some("model_context_window_exceeded")
+        }
         ModelFailureKind::Network
         | ModelFailureKind::RateLimited
         | ModelFailureKind::ServerError
         | ModelFailureKind::MalformedResponse
-        | ModelFailureKind::OutputLimit
         | ModelFailureKind::Unknown => true,
         ModelFailureKind::AuthRejected
         | ModelFailureKind::QuotaExhausted
