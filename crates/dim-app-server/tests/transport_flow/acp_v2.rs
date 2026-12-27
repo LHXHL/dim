@@ -964,6 +964,12 @@ async fn routed_model_id_keeps_its_provider_at_creation_and_on_reselection() {
             "{before} {selected} {updated}"
         );
     }
+    peer.ok("session/close", json!({"sessionId":opened["sessionId"]}))
+        .await;
+    for update in &peer.updates {
+        assert_eq!(update["sessionUpdate"], "config_option_update");
+        assert_eq!(update["configOptions"], opened["configOptions"]);
+    }
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
