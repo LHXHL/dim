@@ -7938,6 +7938,160 @@ fn replayed_text(updates: &[Value]) -> Vec<(String, String)> {
         .collect()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_acp_prompt_waits_for_its_turn_after_an_earlier_queued_message_is_edited() {
+    use dim_agent_capabilities::{defaults, prompt::testing::hold_first_preparation};
+    use dim_agent_runtime::{AgentBuilder, AgentConfig};
+    use dim_agent_types::ROOT_BRANCH_ID;
+    use dim_app_server::{ServerConfig, serve};
+
+    async fn next_tests_input(client: &mut dim_client::Client) -> String {
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                if let dim_client::Message::Notice { method, params } = client.next().await.unwrap()
+                    && method == "session.event"
+                {
+                    let event = &params["event"];
+                    if event["type"] == "input"
+                        && event["name"] == "message"
+                        && event["data"]["user"]["content"][0]["text"] == "run tests"
+                    {
+                        return event["id"].as_str().unwrap().to_owned();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the other client sees the queued run tests message")
+    }
+
+    let home = Home::new();
+    let project = home.0.join("work");
+    fs::create_dir(&project).unwrap();
+    let project = fs::canonicalize(project).unwrap();
+    let socket = home.0.join("rust/daemon.sock");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::mock_hosts(&mut builder);
+    defaults::install(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(socket.clone()),
+            database_path: Some(home.0.join("rust/dimcode.sqlite")),
+            daemon_profile: dim_app_server::protocol::DaemonProfile::Product,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+        endpoint: socket,
+        server: dim_client::Server {
+            program: std::env::current_exe().unwrap(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "cli",
+        client_name: "dim-acp-queue-test",
+        protocol_version: 3,
+    })
+    .await
+    .unwrap();
+    let created = client
+        .rpc("session.create", json!({"cwd":project}))
+        .await
+        .unwrap();
+    let sid = created["sessionId"].as_str().unwrap();
+    client
+        .rpc("session.attach", json!({"sessionId":sid}))
+        .await
+        .unwrap();
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":sid,"cwd":project,"mcpServers":[]}),
+    );
+    let loaded = peer.response(2);
+    assert!(loaded.get("error").is_none(), "{loaded}");
+
+    let queued =
+        |text: &str| json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID,"mode":"queue","text":text});
+    let mut running = hold_first_preparation(sid, ROOT_BRANCH_ID);
+    client
+        .rpc("session.submit", queued("in progress"))
+        .await
+        .unwrap();
+    tokio::time::timeout(HANG_GUARD, running.arrived())
+        .await
+        .unwrap();
+    let first = client.rpc("session.submit", queued("first")).await.unwrap();
+    peer.send(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId":sid,"prompt":[{"type":"text","text":"run tests"}]
+        }),
+    );
+    let old = next_tests_input(&mut client).await;
+    let edit = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":first["event"]["id"],
+                "user":{"content":[{"type":"text","text":"edited first"}]}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit["status"], "updated", "{edit}");
+    let replacement = next_tests_input(&mut client).await;
+    assert_ne!(old, replacement);
+    running.release();
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID}),
+        )
+        .await
+        .unwrap();
+    let executed = client
+        .rpc(
+            "session.turn.get",
+            json!({
+                "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":replacement
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        executed["turn"]["outcome"]["status"], "completed",
+        "{executed}"
+    );
+    let reply = peer.response(3);
+    let before_reply = replayed_text(&peer.updates);
+    peer.close();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        reply["result"]["stopReason"], "end_turn",
+        "the replacement ran in {executed}, but ACP replied {reply} after {before_reply:?}"
+    );
+    assert!(
+        before_reply
+            .iter()
+            .any(|(role, text)| role == "agent" && text == "Echo: run tests"),
+        "the prompt must wait for its own response: {before_reply:?}"
+    );
+    assert!(
+        !before_reply
+            .iter()
+            .any(|(role, text)| role == "user" && text == "run tests"),
+        "the replacement must stay silent for its sender: {before_reply:?}"
+    );
+}
+
 #[test]
 fn real_acp_load_replays_the_turns_before_an_edited_default_branch() {
     use dim_agent_capabilities::defaults;
