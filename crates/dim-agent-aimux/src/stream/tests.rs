@@ -1923,6 +1923,34 @@ fn a_stream_event_status_written_as_a_number_is_a_class_label() {
 }
 
 #[test]
+fn numeric_provider_codes_classify_without_changing_http_details() {
+    use aimux_provider::ApiCallErrorOrigin::{HttpResponse, StreamEvent};
+
+    for (origin, code, expected) in [
+        (HttpResponse, 1210, ModelFailureKind::InvalidRequest),
+        (HttpResponse, 1261, ModelFailureKind::ContextTooLong),
+        (StreamEvent, 1261, ModelFailureKind::ContextTooLong),
+    ] {
+        let (kind, facts) = classified(call_failure(
+            origin,
+            Some(400),
+            json!({"error": {"code": code, "type": "invalid_request_error"}}),
+            None,
+        ));
+        assert_eq!(facts.kind, expected, "{origin:?} {code}");
+        assert_eq!(facts.status, Some(400));
+        assert_eq!(facts.provider_code, None);
+        assert_eq!(
+            kind,
+            HostErrorKind::Http {
+                status: Some(400),
+                code: None
+            }
+        );
+    }
+}
+
+#[test]
 fn a_response_status_outranks_the_status_code_in_its_body() {
     use aimux_provider::ApiCallErrorOrigin::HttpResponse as Http;
 

@@ -797,6 +797,7 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                 Some(Value::String(text)) => normalize(text),
                 _ => code_status.map(|code| code.to_string()),
             };
+            let numeric_code = raw_code.and_then(Value::as_u64).map(|n| n.to_string());
             let error_type = field("type").and_then(normalize);
             let typed_code = detail.data.as_ref().and_then(|data| {
                 let error = view?;
@@ -816,7 +817,7 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                 .and_then(normalize)
                 .and_then(|code| one_line(&code, FAILURE_CAUSE_CHARS));
             let codes = [
-                code.as_deref(),
+                code.as_deref().or(numeric_code.as_deref()),
                 error_type.as_deref(),
                 provider_code.as_deref(),
                 typed_code.as_deref(),
