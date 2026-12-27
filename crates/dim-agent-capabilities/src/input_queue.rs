@@ -432,6 +432,15 @@ impl InputQueue {
         Ok(PendingReply { pending })
     }
 
+    fn holds_for_steer(&self, id: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.ending
+            && state
+                .entries
+                .iter()
+                .any(|e| e.id == id && !matches!(e.kind, EntryKind::Input { released: true, .. }))
+    }
+
     async fn wait_dispatched(&self, through: u64) -> Result<()> {
         let short = || {
             self.dispatcher
@@ -683,6 +692,7 @@ impl InputQueue {
         origin: SteerOrigin,
     ) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
+        let mut verify_skills = false;
         if let Some(steer) = request.steer.as_mut() {
             if origin == SteerOrigin::Client
                 && steer
@@ -697,11 +707,19 @@ impl InputQueue {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-            if origin == SteerOrigin::Promoted
-                && self.ctx.get_at(&self.skills_config).is_some()
-                && let Some(user) = steer.user.as_ref()
-            {
-                crate::skills::reject_promoted_skills(&self.ctx, &self.skills_branch, user)?;
+            verify_skills =
+                origin == SteerOrigin::Promoted && self.ctx.get_at(&self.skills_config).is_some();
+            if verify_skills && crate::skills::carries_promoted_skill(steer.user.as_ref()) {
+                if !self.holds_for_steer(&request.input_id) {
+                    return Ok(WithdrawalOutcome {
+                        withdrawal: Withdrawal::NotHeld,
+                        replacement: None,
+                        warnings: Vec::new(),
+                    });
+                }
+                if let Some(user) = steer.user.as_ref() {
+                    crate::skills::reject_promoted_skills(&self.ctx, &self.skills_branch, user)?;
+                }
             }
             warnings = self
                 .run_submit_checks(
@@ -712,8 +730,9 @@ impl InputQueue {
                     origin == SteerOrigin::Client,
                 )
                 .await?;
+            verify_skills &= crate::skills::carries_promoted_skill(steer.user.as_ref());
         }
-        let (withdrawal, replacement) = self.withdraw_commit(request).await?;
+        let (withdrawal, replacement) = self.withdraw_commit(request, verify_skills).await?;
         let warnings = if replacement.is_some() {
             warnings
         } else {
@@ -725,18 +744,35 @@ impl InputQueue {
             warnings,
         })
     }
-    async fn withdraw_commit(&self, command: InputWithdrawData) -> Result<WithdrawalAnswer> {
+    async fn withdraw_commit(
+        &self,
+        command: InputWithdrawData,
+        verify_skills: bool,
+    ) -> Result<WithdrawalAnswer> {
         command
             .validate_external()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-        let drafts = vec![EventKind::InputWithdraw(command).into()];
-        let sequence = {
-            // The answer slot is added under the lock the dispatch handler
-            // takes, so the handler finds it once the withdrawal publishes.
+        let sequence = loop {
+            let through = verify_skills.then(|| self.timeline.committed());
+            if let Some(through) = through {
+                self.wait_dispatched(through).await?;
+                if !self.holds_for_steer(&command.input_id) {
+                    return Ok((Withdrawal::NotHeld, None));
+                }
+                if let Some(user) = command.steer.as_ref().and_then(|steer| steer.user.as_ref()) {
+                    crate::skills::reject_promoted_skills(&self.ctx, &self.skills_branch, user)?;
+                }
+            }
             let mut answers = self.answers.lock().unwrap();
-            let events = self.timeline.append_batch(drafts)?;
+            let drafts = vec![EventKind::InputWithdraw(command.clone()).into()];
+            let Some(events) = (match through {
+                Some(through) => self.timeline.append_at(through, drafts)?,
+                None => Some(self.timeline.append_batch(drafts)?),
+            }) else {
+                continue;
+            };
             answers.insert(events[0].sequence, None);
-            events[0].sequence
+            break events[0].sequence;
         };
         let _waiter = WithdrawalWaiter {
             queue: self,

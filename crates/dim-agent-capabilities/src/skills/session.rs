@@ -586,8 +586,8 @@ impl SkillSubmitCheck {
         let already: std::collections::BTreeSet<String> = user
             .content
             .iter()
-            .enumerate()
-            .filter_map(|(index, block)| skill_block_name(index, block).map(str::to_owned))
+            .skip(1)
+            .filter_map(|block| promoted_skill_name(block).map(str::to_owned))
             .collect();
         let mut seen = std::collections::BTreeSet::new();
         let mut blocks = Vec::new();
@@ -630,16 +630,21 @@ fn runtime_block(index: usize, block: &ContentBlock) -> bool {
     text.starts_with("<dim-")
 }
 
-fn skill_block_name(index: usize, block: &ContentBlock) -> Option<&str> {
-    if index == 0 {
-        return None;
-    }
+fn promoted_skill_name(block: &ContentBlock) -> Option<&str> {
     let ContentBlock::Text { text } = block else {
         return None;
     };
     let rest = text.strip_prefix("<dim-skill name=\"")?;
     let name = rest.split('"').next()?;
     (!name.is_empty()).then_some(name)
+}
+
+pub(crate) fn carries_promoted_skill(user: Option<&UserInput>) -> bool {
+    let content = user.map(|user| user.content.as_slice()).unwrap_or_default();
+    content
+        .iter()
+        .skip(1)
+        .any(|block| promoted_skill_name(block).is_some())
 }
 
 pub(crate) fn reject_promoted_skills(
@@ -650,8 +655,8 @@ pub(crate) fn reject_promoted_skills(
     let blocks: Vec<&str> = user
         .content
         .iter()
-        .enumerate()
-        .filter_map(|(index, block)| skill_block_name(index, block))
+        .skip(1)
+        .filter_map(promoted_skill_name)
         .collect();
     let selection = ctx.get_at(key).and_then(|branch| branch.selection().ok());
     if selection.is_none() && !blocks.is_empty() {
