@@ -3457,6 +3457,7 @@ impl Gateway {
                 }
             }
         }
+        self.outbox.close_inflight();
         Err(rpc::unavailable())
     }
 

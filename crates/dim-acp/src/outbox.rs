@@ -278,7 +278,7 @@ fn send(responder: Responder, result: Result<Value, Error>, outbox: &Outbox) -> 
     responder.respond_with_result(result)
 }
 fn send_closing(responder: Responder, outbox: &Outbox) -> Result<(), Error> {
-    let error = closing_error();
+    let error = outbox.failure().unwrap_or_else(closing_error);
     let frame = json!({"jsonrpc":"2.0","id":responder.id(),"error":error});
     let _ = outbox.reserve(&frame);
     responder.respond_with_result(Err(error))

@@ -6,7 +6,9 @@ use rutis::host::{CtxHost, FiberView};
 use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf},
+    io::{
+        AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf,
+    },
     net::{TcpListener, UnixListener},
     sync::{mpsc, oneshot},
     time::{Instant, timeout_at},
@@ -201,6 +203,9 @@ async fn start_with(
                             {"providerId":"fixture","displayName":"Fixture","loginMethods":["browser","device"]}
                         ]})).await,
                         "account.status" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":{"account":null}})).await,
+                        "provider.routes.list" | "session.list" if daemon == Daemon::DisconnectOnAttach => {
+                            method_sink.send(method.to_owned()).unwrap();
+                        }
                         "provider.routes.list" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":[]})).await,
                         "provider.routes.disable" if daemon == Daemon::DisconnectOnAttach => {
                             send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":true})).await;
@@ -987,11 +992,11 @@ async fn reconnect_expiry_before_the_first_packet_ends_the_gateway() {
     harness.server.await.unwrap();
 }
 
-async fn blocked_failure_reply() -> Harness {
-    let (mut harness, _) = start_with(
+async fn disable_provider(buffer_size: usize) -> (Harness, Controls) {
+    let (mut harness, controls) = start_with(
         Daemon::DisconnectOnAttach,
         false,
-        64,
+        buffer_size,
         "http://127.0.0.1:9/callback".into(),
     )
     .await;
@@ -1006,9 +1011,13 @@ async fn blocked_failure_reply() -> Harness {
     .await;
     let disabled = harness.reply(2).await;
     assert_eq!(disabled["result"], json!({}), "{disabled}");
+    (harness, controls)
+}
+
+async fn load_until_failure_stalls(harness: &mut Harness, id: Value) {
     send(
         &mut harness.writer,
-        json!({"jsonrpc":"2.0","id":3,"method":"session/load",
+        json!({"jsonrpc":"2.0","id":id,"method":"session/load",
             "params":{"sessionId":"session","cwd":"/tmp","mcpServers":[]}}),
     )
     .await;
@@ -1016,7 +1025,13 @@ async fn blocked_failure_reply() -> Harness {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(first.len(), 64);
+    assert!(!first.is_empty() && !first.contains(&b'\n'));
+}
+
+async fn blocked_failure_reply() -> Harness {
+    let (mut harness, _) = disable_provider(64).await;
+    load_until_failure_stalls(&mut harness, json!(3)).await;
+    assert_eq!(harness.peer.buffer().len(), 64);
     harness
 }
 
@@ -1087,4 +1102,97 @@ async fn client_eof_during_reconnect_ends_cleanly() {
 #[tokio::test]
 async fn unloading_during_reconnect_ends_cleanly() {
     close_during_reconnect(true).await;
+}
+
+enum Shutdown {
+    ClientEof,
+    Unload,
+    KeepReading,
+}
+
+async fn check_failure_replies(shutdown: Shutdown) {
+    for buffer_size in [64, 64 * 1024] {
+        let (mut harness, mut controls) = disable_provider(buffer_size).await;
+        for (id, method, native) in [
+            (10, "providers/list", "provider.routes.list"),
+            (11, "session/list", "session.list"),
+        ] {
+            send(
+                &mut harness.writer,
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}}),
+            )
+            .await;
+            assert_eq!(controls.next_method().await, native);
+        }
+        let load_id = json!("3".repeat(2 * buffer_size));
+        load_until_failure_stalls(&mut harness, load_id.clone()).await;
+        for id in 20..=22 {
+            send(
+                &mut harness.writer,
+                json!({"jsonrpc":"2.0","id":id,"method":"providers/list","params":{}}),
+            )
+            .await;
+        }
+
+        let close = async {
+            match shutdown {
+                Shutdown::ClientEof => harness.writer.shutdown().await.unwrap(),
+                Shutdown::Unload => harness.mounted.take().unwrap().dispose().await.unwrap(),
+                Shutdown::KeepReading => {}
+            }
+        };
+        let mut output = String::new();
+        let read = async {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), &mut harness.finished)
+                    .await
+                    .is_err(),
+                "the blocked failure reply must still be draining"
+            );
+            harness.peer.read_to_string(&mut output).await.unwrap();
+        };
+        timeout_at(harness.deadline, async {
+            tokio::join!(close, read);
+        })
+        .await
+        .unwrap();
+
+        let mut expected = vec![
+            load_id,
+            json!(10),
+            json!(11),
+            json!(20),
+            json!(21),
+            json!(22),
+        ];
+        for line in output.split_inclusive('\n') {
+            assert!(line.ends_with('\n'), "truncated reply: {line}");
+            let reply: Value = serde_json::from_str(line).unwrap();
+            let index = expected
+                .iter()
+                .position(|id| *id == reply["id"])
+                .unwrap_or_else(|| panic!("unexpected or duplicate reply: {reply}"));
+            expected.swap_remove(index);
+            assert!(reply.get("result").is_none());
+            assert_eq!(reply["error"]["code"], -32001);
+            assert_eq!(reply["error"]["data"]["code"], "daemon_unavailable");
+        }
+        assert!(expected.is_empty(), "missing replies: {expected:?}");
+        assert_connection_failed(harness).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failure_answers_pending_and_new_requests_on_client_eof() {
+    check_failure_replies(Shutdown::ClientEof).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failure_answers_pending_and_new_requests_on_unload() {
+    check_failure_replies(Shutdown::Unload).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failure_answers_pending_and_new_requests_while_reading() {
+    check_failure_replies(Shutdown::KeepReading).await;
 }
