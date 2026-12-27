@@ -593,3 +593,86 @@ async fn shutdown_after_native_close_reply_before_subscription_end_answers_once(
     peer.finish().await;
     server.join().await.unwrap();
 }
+
+async fn add_model_and_select(
+    native: &mut Client,
+    cwd: &std::path::Path,
+    name: &str,
+    selected: &str,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    assert_ok(&native.rpc("provider.create",json!({
+        "providerId":id, "displayName":"Plain", "enabled":true,
+        "models":[{"modelId":name,"displayName":name,"status":"active",
+            "capabilities":dim_agent_types::CatalogCapabilities::with_limits(64000,2048)}],
+        "connection":{"driverKind":"openai-compatible","baseUrl":ROUTE,"auth":{"type":"anonymous"}}
+    })).await);
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({"cwd":cwd,"providerId":selected,"modelId":"alpha"}),
+            )
+            .await,
+    );
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_model_ids_preserve_current_efforts_in_preview() {
+    let home = temp_dir("dim-acp-duplicate-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    add_model_and_select(&mut native, &cwd, "alpha", &provider).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
+    let opened = peer.ok("session/new", json!({"cwd":cwd})).await;
+    assert_eq!(preview["configOptions"], opened["configOptions"]);
+    assert_eq!(
+        option(&preview, "effort")["currentValue"],
+        "provider-default"
+    );
+    assert!(
+        preview["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["configId"] != "model")
+    );
+    peer.error(
+        "session/set_config_option",
+        json!({"sessionId":opened["sessionId"],"configId":"model","type":"id","value":"alpha"}),
+        -32602,
+    )
+    .await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_model_ids_preserve_initial_effort() {
+    let home = temp_dir("dim-acp-initial-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    add_model_and_select(&mut native, &cwd, "alpha", &provider).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let opened = peer
+        .ok(
+            "session/new",
+            json!({"cwd":cwd,"configOptions":[
+                {"configId":"effort","type":"id","value":"high"}
+            ]}),
+        )
+        .await;
+    assert_eq!(option(&opened, "effort")["currentValue"], "high");
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

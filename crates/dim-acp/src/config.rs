@@ -30,6 +30,7 @@ pub(crate) struct Model {
     pub provider: String,
     pub id: String,
     pub name: String,
+    pub unique_id: bool,
     efforts: Option<Vec<String>>,
 }
 fn effort_values(declared: bool, reasoning: Option<&ModelReasoning>) -> Option<Vec<String>> {
@@ -126,6 +127,7 @@ pub(crate) async fn models(rpc: &Rpc) -> Result<Vec<Model>, Error> {
                 .and_then(|metadata| metadata.reasoning.as_ref());
             Model {
                 provider: row.provider_id,
+                unique_id: false,
                 efforts: declared.and_then(|declared| effort_values(declared, reasoning)),
                 id: row.model.id,
                 name: row.model.name,
@@ -140,7 +142,9 @@ pub(crate) async fn models(rpc: &Rpc) -> Result<Vec<Model>, Error> {
     for choice in &choices {
         *counts.entry(choice.id.clone()).or_insert(0) += 1;
     }
-    choices.retain(|choice| counts[&choice.id] == 1);
+    for choice in &mut choices {
+        choice.unique_id = counts[&choice.id] == 1;
+    }
     Ok(choices)
 }
 
@@ -177,10 +181,11 @@ macro_rules! options {
                         .category(Category::Mode),
                 );
             }
-            if let Some(current) = self.selected() {
+            if let Some(current) = self.selected().filter(|m| m.unique_id) {
                 let choices = self
                     .models
                     .iter()
+                    .filter(|m| m.unique_id)
                     .map(|m| Choice::new(m.id.clone(), m.name.clone()))
                     .collect::<Vec<_>>();
                 options.push(
@@ -297,12 +302,15 @@ impl Config {
     }
 
     pub(crate) fn declared_efforts(&self) -> impl Iterator<Item = (&str, &[String])> {
-        self.models.iter().filter_map(|model| {
-            model
-                .efforts
-                .as_deref()
-                .map(|efforts| (model.id.as_str(), efforts))
-        })
+        self.models
+            .iter()
+            .filter(|m| m.unique_id)
+            .filter_map(|model| {
+                model
+                    .efforts
+                    .as_deref()
+                    .map(|efforts| (model.id.as_str(), efforts))
+            })
     }
 
     fn selected(&self) -> Option<&Model> {
@@ -383,7 +391,11 @@ impl Config {
                     result.permission_preset = serde_json::from_value(json!(value)).ok()
                 }
                 "model" => {
-                    if let Some(selected) = self.models.iter().find(|row| row.id == value) {
+                    if let Some(selected) = self
+                        .models
+                        .iter()
+                        .find(|row| row.unique_id && row.id == value)
+                    {
                         model = Some(selected);
                         result.model_id = Some(value.to_owned());
                         result.reasoning_effort = None;
@@ -465,7 +477,7 @@ impl Config {
         let model = self
             .models
             .iter()
-            .find(|model| model.id == value)
+            .find(|model| model.unique_id && model.id == value)
             .ok_or_else(Error::invalid_params)?;
         let params = serde_json::to_value(Select {
             session_id: id,

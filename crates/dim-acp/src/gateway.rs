@@ -1504,7 +1504,7 @@ impl Gateway {
                             };
                             let selected = choices
                                 .into_iter()
-                                .find(|choice| choice.id == model)
+                                .find(|choice| choice.unique_id && choice.id == model)
                                 .ok_or_else(Error::invalid_params)?;
                             crate::auth::ensure(&rpc, &selected.provider, &managed).await?;
                             Some(SelectedModel {
