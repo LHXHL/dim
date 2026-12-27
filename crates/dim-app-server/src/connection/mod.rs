@@ -918,6 +918,7 @@ impl Connection {
                                                 "session.stop",
                                                 "session.keys",
                                                 "session.input_lookup",
+                                                "session.input_lookup.ended",
                                                 "session.create",
                                                 "session.delete",
                                                 "session.archive",

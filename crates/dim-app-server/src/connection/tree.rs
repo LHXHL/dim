@@ -442,29 +442,72 @@ impl Connection {
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
-        Ok(Reply::InputLookup(
-            match self
-                .line_ended_aware(&session, branch)?
+        let id = params.submission_id;
+        let lookup = async {
+            self.line_ended_aware(&session, branch)?
                 .context()
-                .lookup(params.submission_id.clone())
+                .lookup(id.clone())
                 .await
-                .map_err(RpcError::from)?
-            {
-                Some(event) => InputLookupResult::Accepted {
-                    execution_authorized: matches!(
-                        &event.kind,
-                        EventKind::InputMessage(data) if data.handover.is_some()
-                    ),
-                    event: wire::ProductEvent::input_message(
-                        event,
-                        self.protocol_version(),
-                        self.web_search_input(),
-                        self.thread_ref_input(),
-                    ),
-                },
-                None => InputLookupResult::Unknown,
+                .map_err(RpcError::from)
+        }
+        .await;
+        let input = match lookup {
+            Err(_) if ended_head(&session, branch)?.is_some() => {
+                let conditions = [
+                    ("kind", "input/message"),
+                    ("data.submission_id", id.as_str()),
+                ]
+                .map(|(path, value)| QueryFilter::In {
+                    value: QueryOperand::Field { path: path.into() },
+                    values: vec![value.into()],
+                });
+                let query = TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: None,
+                    through: None,
+                    include_publishing: false,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: conditions.into(),
+                        }),
+                        select: QuerySelect::Events,
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: std::num::NonZeroU64::new(2).unwrap(),
+                        after: None,
+                    }),
+                };
+                let reply = crate::session_tree::tree(&session)?
+                    .read(branch.into(), query)
+                    .await?;
+                let QueryOutput::Events { events } = reply.result else {
+                    unreachable!()
+                };
+                if events.len() > 1 {
+                    return Err(AgentError::AmbiguousSubmission(id).into());
+                }
+                events.into_iter().next().map(|row| row.event)
+            }
+            result => result?,
+        };
+        Ok(Reply::InputLookup(match input {
+            Some(event) => InputLookupResult::Accepted {
+                execution_authorized: matches!(
+                    &event.kind,
+                    EventKind::InputMessage(data) if data.handover.is_some()
+                ),
+                event: wire::ProductEvent::input_message(
+                    event,
+                    self.protocol_version(),
+                    self.web_search_input(),
+                    self.thread_ref_input(),
+                ),
             },
-        ))
+            None => InputLookupResult::Unknown,
+        }))
     }
 
     #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.history", skip_all)]
