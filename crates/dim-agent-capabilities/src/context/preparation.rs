@@ -1,10 +1,10 @@
 use crate::{
+    agent_loop::steer::{REPLACED_BY_STEER, SteerMark},
     context::policy::ContextPolicy,
     history::{HistoryRenderer, StreamedContext},
     host::*,
-    prompt_guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
-    prompt_state::{PromptSnapshot, scope_is_visible},
-    steer::{REPLACED_BY_STEER, SteerMark},
+    prompt::guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
+    prompt::state::{PromptSnapshot, scope_is_visible},
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Names,

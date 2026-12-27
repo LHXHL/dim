@@ -655,12 +655,12 @@ async fn launch_server_with_options(
     if let Some(every) = prompt_check {
         defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
         dim_agent_capabilities::workspace_tools::install(&mut builder, workspace);
-        dim_agent_capabilities::wait::install(&mut builder);
-        dim_agent_capabilities::narrative::recall::install(&mut builder);
+        dim_agent_capabilities::agent_loop::wait::install(&mut builder);
+        dim_agent_capabilities::agent_loop::narrative::recall::install(&mut builder);
         dim_agent_capabilities::shell::input::install(&mut builder);
-        dim_agent_capabilities::prompt_sources::install_with_clock(
+        dim_agent_capabilities::prompt::sources::install_with_clock(
             &mut builder,
-            Arc::new(dim_agent_capabilities::prompt_sources::local_today),
+            Arc::new(dim_agent_capabilities::prompt::sources::local_today),
             every,
         );
         builder.require_feature(dim_agent_runtime::Feature::new("ShellSession").branch(
@@ -684,7 +684,7 @@ async fn launch_server_with_options(
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     if collaboration {
         dim_app_server::collaboration::install(&mut builder);
     }
@@ -9689,7 +9689,7 @@ async fn member_service_set_is_rejected_and_leaves_parent_environments_intact() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_restored_while_target_is_offline_refreshes_prompt_after_reconnect() {
-    use dim_agent_capabilities::prompt_sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS};
+    use dim_agent_capabilities::prompt::sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS};
 
     let home = Home::new();
     let (model, lead, members) = persisted_team_fixture(&home, 1).await;
@@ -10552,8 +10552,8 @@ async fn member_refresh_during_preparation_returns_unchanged_after_parent_switch
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_periodic_prompt_check_during_preparation_applies_on_next_step() {
+    use dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS;
     use dim_agent_capabilities::prompt::testing::hold_first_preparation;
-    use dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
 
     let home = Home::new();
     let (model, lead, members) = persisted_team_fixture(&home, 1).await;
@@ -11147,7 +11147,7 @@ async fn wait_for_prompt_change_applied(
 }
 
 async fn wait_for_project_rule(server: &RunningServer, session: &str, after: u64, needle: &str) {
-    let project_source = dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
+    let project_source = dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS;
     tokio::time::timeout(WAIT_TIMEOUT, async {
         loop {
             let events = session_events(server, session).await;
@@ -12274,7 +12274,7 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
             })
         })
     };
-    let (env_seq, active_env) = latest_prompt(dim_agent_capabilities::prompt_sources::ENVIRONMENT)
+    let (env_seq, active_env) = latest_prompt(dim_agent_capabilities::prompt::sources::ENVIRONMENT)
         .expect("environment prompt entry");
     let active_env = active_env.expect("environment entry must be active after detach");
     assert!(
@@ -12287,7 +12287,7 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
         "active environment must be local-only after detach: {active_env}"
     );
     let (rule_seq, active_rule) =
-        latest_prompt(dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS)
+        latest_prompt(dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS)
             .expect("project instructions entry");
     let active_rule = active_rule.expect("project instructions must be active after detach");
     assert!(
@@ -12391,7 +12391,7 @@ struct MockExternalApprovalState {
     turn_started: tokio::sync::Notify,
     send_first: tokio::sync::Notify,
     recorded_envs: Mutex<Vec<String>>,
-    approvals: Mutex<Vec<dim_agent_capabilities::external_agent::RequestApprovalReply>>,
+    approvals: Mutex<Vec<dim_agent_capabilities::agent_loop::external_agent::RequestApprovalReply>>,
     first_env: Option<String>,
     send_second_after_first: bool,
     hold_before_first: bool,
@@ -12404,7 +12404,7 @@ async fn mount_mock_external_approval_driver(
     send_second_after_first: bool,
     hold_before_first: bool,
 ) -> (FiberView, Arc<MockExternalApprovalState>) {
-    use dim_agent_capabilities::external_agent::{
+    use dim_agent_capabilities::agent_loop::external_agent::{
         CommitBatchReply, CommitBatchRequest, DescribeReply, ExternalAgentError,
         ExternalApprovalDecision, ExternalStepFact, PROTOCOL_VERSION, RequestApprovalReply,
         RequestApprovalRequest, SERVICE_EXTERNAL_TURN_SINK, SessionCloseReply, TurnOutcome,
@@ -12606,7 +12606,7 @@ async fn mount_mock_external_approval_driver(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_member_local_approval_is_denied_after_parent_detaches_local() {
-    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+    use dim_agent_capabilities::agent_loop::external_agent::ExternalApprovalDecision;
 
     let home = Home::new();
     std::fs::create_dir_all(home.0.join("user")).unwrap();
@@ -12768,7 +12768,7 @@ async fn external_member_local_approval_is_denied_after_parent_detaches_local() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_member_local_approval_is_allowed_after_parent_only_changes_default() {
-    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+    use dim_agent_capabilities::agent_loop::external_agent::ExternalApprovalDecision;
 
     let home = Home::new();
     std::fs::create_dir_all(home.0.join("user")).unwrap();
@@ -12972,7 +12972,7 @@ async fn fixed_and_empty_prompt_sources_omit_non_member_environments_while_membe
 
         let mut builder = AgentBuilder::new(AgentConfig::default());
         if empty_sources {
-            dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+            dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
             builder.session_value(Arc::new(
                 dim_agent_capabilities::permission::PermissionRules::empty(),
             ));
@@ -13045,7 +13045,7 @@ async fn fixed_and_empty_prompt_sources_omit_non_member_environments_while_membe
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_member_approval_rejects_conflicting_target_without_prompting() {
-    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+    use dim_agent_capabilities::agent_loop::external_agent::ExternalApprovalDecision;
 
     let home = Home::new();
     std::fs::create_dir_all(home.0.join("user")).unwrap();
@@ -13800,8 +13800,8 @@ async fn a_remote_read_started_before_a_disable_never_reaches_the_file_service()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_remote_disconnect_before_only_project_off() {
     use dim_agent_capabilities::{
-        prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
-        prompt_state::PromptSnapshot,
+        prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt::state::PromptSnapshot,
     };
     let home = Home::new();
     std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_PROJECT_R3").unwrap();
@@ -13871,8 +13871,8 @@ async fn r3_remote_disconnect_before_only_project_off() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_remote_disconnect_reopens_project_without_duplicating_shared_user() {
-    use dim_agent_capabilities::prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    use dim_agent_capabilities::prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
 
     let home = Home::new();
     std::fs::write(home.worker_b().join("AGENTS.md"), "REMOTE_SHARED_REOPEN").unwrap();
@@ -13989,9 +13989,9 @@ async fn r3_remote_disconnect_reopens_project_without_duplicating_shared_user() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_remote_connected_shared_reopen_keeps_one_copy() {
+    use dim_agent_capabilities::prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
     use dim_agent_capabilities::prompt::testing::hold_read_after_check;
-    use dim_agent_capabilities::prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
 
     let home = Home::new();
     std::fs::write(home.worker_b().join("AGENTS.md"), "REMOTE_CONNECTED_REOPEN").unwrap();
@@ -14191,9 +14191,9 @@ async fn r5_remote_shared_disconnected() {
 
 async fn r5_remote_shared(disconnect: bool) {
     use dim_agent_capabilities::{
+        prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt::state::PromptSnapshot,
         prompt::testing::instruction_reads,
-        prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
-        prompt_state::PromptSnapshot,
     };
     let home = Home::new();
     let file = home.worker_a().join("AGENTS.md");
@@ -14307,9 +14307,9 @@ async fn r5_remote_switch_project_disabled() {
 
 async fn r5_switch_user(disable: bool) {
     use dim_agent_capabilities::{
+        prompt::sources::USER_INSTRUCTIONS,
+        prompt::state::PromptSnapshot,
         prompt::testing::{hold_first_preparation, instruction_reads},
-        prompt_sources::USER_INSTRUCTIONS,
-        prompt_state::PromptSnapshot,
     };
     let home = Home::new();
     let first = home.worker_a();
@@ -14408,9 +14408,9 @@ async fn r5_switch_user(disable: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_offline_without_switches() {
     use dim_agent_capabilities::{
+        prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt::state::PromptSnapshot,
         prompt::testing::instruction_reads,
-        prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
-        prompt_state::PromptSnapshot,
     };
     let home = Home::new();
     let p = home.worker_a().join("AGENTS.md");
@@ -14486,9 +14486,9 @@ async fn r5_offline_without_switches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r7_switch_to_shared_home_drops_previous_user() {
     use dim_agent_capabilities::{
+        prompt::sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt::state::PromptSnapshot,
         prompt::testing::{hold_read_after_check, instruction_reads},
-        prompt_sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
-        prompt_state::PromptSnapshot,
     };
     for shared in [false, true] {
         let home = Home::new();

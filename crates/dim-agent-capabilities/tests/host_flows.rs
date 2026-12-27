@@ -1,8 +1,8 @@
 use crate::support;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoop,
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     host::*,
     model_provider::{ModelProgress, ToolProgress},
     tool_registry::definition,
@@ -1452,7 +1452,7 @@ async fn invalid_model_stream_is_cancelled_and_drained_before_settlement() {
 
 #[tokio::test]
 async fn mock_hosts_enforce_the_declared_output_byte_limit() {
-    use dim_agent_capabilities::adapters::MAX_MOCK_OUTPUT_BYTES;
+    use dim_agent_capabilities::defaults::adapters::MAX_MOCK_OUTPUT_BYTES;
     use futures_util::StreamExt;
     let request = Arc::new(ModelRequest::new(
         "mock",
@@ -3517,7 +3517,7 @@ async fn buffered_text_is_committed_once_a_second_old() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
-    use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
+    use dim_agent_capabilities::agent_loop::input_queue::{InputQueue, Withdrawal};
     tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
@@ -4140,7 +4140,7 @@ async fn a_handover_input_written_while_idle_starts_no_turn() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawn_handover_input_is_deleted_once() {
-    use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
+    use dim_agent_capabilities::agent_loop::input_queue::{InputQueue, Withdrawal};
     tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
@@ -4554,7 +4554,10 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
     }
     let mut large = bytes;
     large.resize(9 * 1024 * 1024, 0);
-    assert!(3 * dim_agent_capabilities::images::base64_len(large.len() as u64) > 32 * 1024 * 1024);
+    assert!(
+        3 * dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64)
+            > 32 * 1024 * 1024
+    );
     files
         .put(
             session.id().into(),
@@ -4792,8 +4795,14 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
         .unwrap();
     let mut large = bytes;
     large.resize(9 * 1024 * 1024, 0);
-    assert!(2 * dim_agent_capabilities::images::base64_len(large.len() as u64) <= 32 * 1024 * 1024);
-    assert!(3 * dim_agent_capabilities::images::base64_len(large.len() as u64) > 32 * 1024 * 1024);
+    assert!(
+        2 * dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64)
+            <= 32 * 1024 * 1024
+    );
+    assert!(
+        3 * dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64)
+            > 32 * 1024 * 1024
+    );
     for name in ["frame.gif", "one.png", "two.png"] {
         files
             .put(
@@ -4927,7 +4936,7 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
             .unwrap();
         let mut large = bytes;
         large.resize(9 * 1024 * 1024, 0);
-        let encoded = dim_agent_capabilities::images::base64_len(large.len() as u64);
+        let encoded = dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64);
         assert!(2 * encoded <= 32 * 1024 * 1024);
         assert!(3 * encoded > 32 * 1024 * 1024);
         for name in ["frame.gif", "photo.webp", "shot.png"] {
@@ -5065,7 +5074,7 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
         .unwrap();
     let mut large = bytes;
     large.resize(9 * 1024 * 1024, 0);
-    let encoded = dim_agent_capabilities::images::base64_len(large.len() as u64);
+    let encoded = dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64);
     assert!(2 * encoded <= 32 * 1024 * 1024);
     assert!(3 * encoded > 32 * 1024 * 1024);
     for name in ["frame.gif", "photo.webp", "shot.png"] {
@@ -5568,7 +5577,7 @@ async fn store_result_replaces_an_oversized_tool_image_with_its_size_and_limit()
         ]),
         ..Default::default()
     };
-    dim_agent_capabilities::session_files::store_result(
+    dim_agent_capabilities::file_storage::session_files::store_result(
         &SessionFiles::new(files.clone()),
         "session",
         &mut result,
@@ -5620,7 +5629,7 @@ async fn stored_blocks(blocks: Vec<ToolContentBlock>) -> (ToolResult, Arc<Stored
         content: ToolContent::Blocks(blocks),
         ..Default::default()
     };
-    dim_agent_capabilities::session_files::store_result(
+    dim_agent_capabilities::file_storage::session_files::store_result(
         &SessionFiles::new(files.clone()),
         "session",
         &mut result,
@@ -5683,7 +5692,8 @@ async fn store_result_replaces_an_image_two_bytes_above_the_limit() {
 async fn store_result_rejects_malformed_base64_at_the_encoded_limit() {
     let mut encoded = encoded_zeroes(IMAGE_LIMIT + 3);
     assert!(
-        encoded.len() as u64 > dim_agent_capabilities::images::base64_len(IMAGE_LIMIT as u64),
+        encoded.len() as u64
+            > dim_agent_capabilities::file_storage::images::base64_len(IMAGE_LIMIT as u64),
         "the encoding is above the limit's length, so only validation decides the outcome"
     );
     encoded.replace_range(8..9, "!");
@@ -5692,7 +5702,7 @@ async fn store_result_rejects_malformed_base64_at_the_encoded_limit() {
         content: ToolContent::Blocks(vec![image_block(encoded)]),
         ..Default::default()
     };
-    let error = dim_agent_capabilities::session_files::store_result(
+    let error = dim_agent_capabilities::file_storage::session_files::store_result(
         &SessionFiles::new(files.clone()),
         "session",
         &mut result,

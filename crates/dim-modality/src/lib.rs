@@ -15,7 +15,7 @@ use dim_agent_capabilities::{
     file_storage::plugin_files::PluginFiles,
     host::{HostError, HostErrorKind, ModelPortError},
     methods::{Interruption, ManagementMethods, MethodCall, MethodDecl, RpcError, params, reply},
-    provider_service::{ProviderService, ResolveRequest, SelectableRequest},
+    model_provider::service::{ProviderService, ResolveRequest, SelectableRequest},
     settings::{
         Settings, SettingsError, SettingsFaceError, SettingsScope, SourceDeclaration, read_private,
         register_private_checked, replace_private,

@@ -11,15 +11,15 @@ use crate::{
 };
 use axum::extract::ws::{Message, WebSocket};
 use dim_agent_capabilities::{
-    environment_clients::{ClientChannel, DeclaredClientKind},
-    external_agent::FEATURE_AGENT_DRIVERS_V1,
+    agent_loop::environment_clients::{ClientChannel, DeclaredClientKind},
+    agent_loop::external_agent::FEATURE_AGENT_DRIVERS_V1,
     host::{HostError, HostErrorKind, ModelPortError},
     methods::{Accepted, CallSite, CallerConnection, Callers, ErrorData, NotifyError, RpcError},
-    permission::{Permission, PermissionState, PermissionUpdateError},
-    provider_service::{
+    model_provider::service::{
         AdoptStartupAdopted, AdoptStartupRequest, PreferencesRequest,
         ProviderService as ProviderFace, ResolveRequest, RetainStartupRequest, StartupTarget,
     },
+    permission::{Permission, PermissionState, PermissionUpdateError},
     skills::SkillsBranch,
     workspace_tools::background::{BackgroundExec, TaskError},
 };
@@ -383,7 +383,7 @@ fn summary_record(
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClientIdentity {
-    pub channel: dim_agent_capabilities::environment_clients::ClientChannel,
+    pub channel: dim_agent_capabilities::agent_loop::environment_clients::ClientChannel,
     pub label: Option<String>,
 }
 
@@ -2352,7 +2352,7 @@ impl Connection {
                     }
                     let mut next = session
                         .line(&branch)?
-                        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        .get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
                         .and_then(|state| state.configuration)
                         .map_or_else(
                             || session.config().model.clone(),
@@ -2428,7 +2428,7 @@ impl Connection {
                 } else {
                     session
                         .line(&branch)?
-                        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        .get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
                         .and_then(|state| state.configuration)
                 };
                 let scoped_target = p.startup.is_none() && p.provider_id.is_some();
@@ -2489,7 +2489,7 @@ impl Connection {
                     let state = session
                         .line(&branch)
                         .map(|line| {
-                            line.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                            line.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
                         })?
                         .ok_or_else(RpcError::reloading)?;
                     let adopted_current = state
@@ -2534,7 +2534,7 @@ impl Connection {
                         let adopt_error = adopt_error.clone();
                         Box::pin(async move {
                             let agent_id = match session.line(&branch).map(|owner| {
-                                owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                                owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
                             }) {
                                 Ok(state) => state
                                     .and_then(|state| state.configuration)
@@ -2655,7 +2655,7 @@ impl Connection {
                         } else {
                             session
                                 .line(&branch)?
-                                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                                .get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
                                 .ok_or_else(RpcError::reloading)?
                                 .configuration
                         }
@@ -2706,7 +2706,7 @@ impl Connection {
                 if let Some(agent_id) = session
                     .line(&branch)
                     .map(|owner| {
-                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
                     })?
                     .and_then(|state| state.configuration)
                     .and_then(|configuration| configuration.metadata)
@@ -2775,7 +2775,7 @@ impl Connection {
                     rpc.index.as_ref(),
                     session.id(),
                     &branch,
-                    dim_agent_capabilities::prompt_sources::refresh(),
+                    dim_agent_capabilities::prompt::sources::refresh(),
                 )
                 .await
                 .map_err(|error| match error {
@@ -3195,7 +3195,7 @@ impl Connection {
                     .session
                     .line(ROOT_BRANCH_ID)
                     .map(|owner| {
-                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
                     })?
                     .and_then(|state| state.configuration.clone())
                     .ok_or_else(|| RpcError::invalid("Source Session has no adopted model"))?;
@@ -4425,8 +4425,10 @@ impl ConnectionHub {
     }
     pub(crate) fn notify_clients(&self, session: &str) {
         let _ = self.ctx.emit(
-            dim_agent_capabilities::environment_clients::ClientsChanged {
-                name: dim_agent_capabilities::environment_clients::clients_changes(session),
+            dim_agent_capabilities::agent_loop::environment_clients::ClientsChanged {
+                name: dim_agent_capabilities::agent_loop::environment_clients::clients_changes(
+                    session,
+                ),
                 session_id: session.to_owned(),
             },
         );
@@ -4434,8 +4436,8 @@ impl ConnectionHub {
     pub(crate) fn client_presences(
         &self,
         session: &str,
-    ) -> Vec<dim_agent_capabilities::environment_clients::ClientPresence> {
-        use dim_agent_capabilities::environment_clients::ClientPresence;
+    ) -> Vec<dim_agent_capabilities::agent_loop::environment_clients::ClientPresence> {
+        use dim_agent_capabilities::agent_loop::environment_clients::ClientPresence;
         let connections: Vec<_> = self
             .connections
             .lock()
@@ -4496,7 +4498,7 @@ pub(crate) struct ConnectionPlugin {
     config: Arc<ServerConfig>,
     control: Key<ProcessActivity>,
     ui: Key<crate::ui::host::UiHost>,
-    clients: Key<dim_agent_capabilities::environment_clients::Connection>,
+    clients: Key<dim_agent_capabilities::agent_loop::environment_clients::Connection>,
     parts: Key<dim_agent_runtime::PartRegistry>,
 }
 impl ConnectionPlugin {
@@ -4510,8 +4512,10 @@ impl ConnectionPlugin {
         })
     }
 }
-fn hub_clients(hub: Arc<ConnectionHub>) -> dim_agent_capabilities::environment_clients::Connection {
-    use dim_agent_capabilities::environment_clients::Connection;
+fn hub_clients(
+    hub: Arc<ConnectionHub>,
+) -> dim_agent_capabilities::agent_loop::environment_clients::Connection {
+    use dim_agent_capabilities::agent_loop::environment_clients::Connection;
     Connection::new(Arc::new(move |session_id| hub.client_presences(session_id)))
 }
 fn hub_elicitation_responders(hub: Arc<ConnectionHub>) -> crate::mcp::ElicitationResponders {
@@ -4558,7 +4562,7 @@ impl DynPlugin for ConnectionPlugin {
             ctx.provide_as::<crate::mcp::ElicitationResponders>(Arc::new(
                 hub_elicitation_responders(hub.clone()),
             ))?;
-            dim_agent_capabilities::environment_clients::register_parts(ctx, &parts)?;
+            dim_agent_capabilities::agent_loop::environment_clients::register_parts(ctx, &parts)?;
             ctx.provide_at(self.clients.clone(), Arc::new(hub_clients(hub)))?;
             Ok(Effect::Done)
         })
@@ -5412,10 +5416,10 @@ impl RpcService {
                                     archived_at: Some(archived_at),
                                 })
                                 .unwrap_or(serde_json::Value::Null);
-                                dim_agent_capabilities::session_broadcast::notify(
+                                dim_agent_capabilities::host::session_broadcast::notify(
                                     &self.ctx,
                                     &params.session_id,
-                                    dim_agent_capabilities::session_broadcast::SessionNotice {
+                                    dim_agent_capabilities::host::session_broadcast::SessionNotice {
                                         source: "SessionStore".into(),
                                         kind: "archive".into(),
                                         data,
@@ -5479,14 +5483,18 @@ impl RpcService {
                                     let data =
                                         serde_json::to_value(ArchiveNotice { archived_at: None })
                                             .unwrap_or(serde_json::Value::Null);
-                                    dim_agent_capabilities::session_broadcast::notify(
-                                        &self.ctx,
-                                        &params.session_id,
-                                        dim_agent_capabilities::session_broadcast::SessionNotice {
+                                    let broadcast = {
+                                        use dim_agent_capabilities::host::session_broadcast;
+                                        session_broadcast::SessionNotice {
                                             source: "SessionStore".into(),
                                             kind: "archive".into(),
                                             data,
-                                        },
+                                        }
+                                    };
+                                    dim_agent_capabilities::host::session_broadcast::notify(
+                                        &self.ctx,
+                                        &params.session_id,
+                                        broadcast,
                                     );
                                     let broadcast_version = match session_version {
                                         Some(version) => Some(version),

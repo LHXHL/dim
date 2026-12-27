@@ -809,7 +809,7 @@ impl ModelDriver for AimuxDriver {
                     HostErrorKind::OwnerClosed, "Aimux owner is closed",
                 )),
                 _ = cancel.cancelled() => return Err(HostError::Cancelled("Model invocation cancelled".into())),
-                result = dim_agent_capabilities::session_files::materialize(
+                result = dim_agent_capabilities::file_storage::session_files::materialize(
                     &request, self.files.as_deref(), &cancel,
                 ) => result?,
             };

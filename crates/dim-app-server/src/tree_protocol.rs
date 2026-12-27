@@ -1,5 +1,5 @@
+use dim_agent_capabilities::host::session_broadcast::SessionNotice;
 use dim_agent_capabilities::model_provider::ModelProgress;
-use dim_agent_capabilities::session_broadcast::SessionNotice;
 use dim_agent_runtime::{BranchDirectoryEntry, BranchDirectoryState, TimelineInfo};
 use dim_agent_types::{AgentEvent, ApprovalDecision, BranchSource, EventKind, ModelFailureKind};
 use serde::Serialize;

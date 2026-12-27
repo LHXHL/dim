@@ -975,10 +975,12 @@ async fn host_platform(ctx: &Ctx) {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     ctx.provide(
-        dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(Default::default()),
+        dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        ),
     )
     .unwrap();
-    ctx.provide(dim_agent_capabilities::toolchain::Toolchains::fixed(vec![]))
+    ctx.provide(dim_agent_capabilities::host_platform::toolchain::Toolchains::fixed(vec![]))
         .unwrap();
     let plugin = ctx.plugin(
         dim_agent_capabilities::host_platform::HostPlatformPlugin::new(

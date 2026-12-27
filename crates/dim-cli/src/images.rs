@@ -1,7 +1,7 @@
 use crate::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
-pub use dim_agent_capabilities::images::is_image;
-use dim_agent_capabilities::images::{
+pub use dim_agent_capabilities::file_storage::images::is_image;
+use dim_agent_capabilities::file_storage::images::{
     ImageRefusal, ImageSize, MAX_PIXELS, image_extension, image_header,
 };
 use dim_agent_types::{ContentBlock, ImageSource, ImageSourceType};
@@ -25,7 +25,7 @@ pub struct Attached {
 
 impl Attached {
     fn new(
-        image: dim_agent_capabilities::images::ScaledImage,
+        image: dim_agent_capabilities::file_storage::images::ScaledImage,
         source_media_type: Option<&'static str>,
     ) -> Self {
         Self {
@@ -137,7 +137,8 @@ pub fn from_bytes(bytes: Vec<u8>) -> Result<Attached> {
 
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 pub fn from_pixels(image: image::DynamicImage) -> Result<Attached> {
-    let image = dim_agent_capabilities::images::scale_pixels(image).map_err(refusal)?;
+    let image =
+        dim_agent_capabilities::file_storage::images::scale_pixels(image).map_err(refusal)?;
     attach(image, None)
 }
 
@@ -209,13 +210,14 @@ fn scaled_note(path: &Path, image: &Attached) -> Option<String> {
 }
 
 fn scale<R: BufRead + Seek>(source: R) -> Result<Attached> {
-    let image = dim_agent_capabilities::images::scale_image(source).map_err(refusal)?;
+    let image =
+        dim_agent_capabilities::file_storage::images::scale_image(source).map_err(refusal)?;
     let source_media_type = image.kind.media_type();
     attach(image, Some(source_media_type))
 }
 
 fn attach(
-    image: dim_agent_capabilities::images::ScaledImage,
+    image: dim_agent_capabilities::file_storage::images::ScaledImage,
     source_media_type: Option<&'static str>,
 ) -> Result<Attached> {
     if image.original.width == 0 || image.original.height == 0 {

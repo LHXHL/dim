@@ -681,7 +681,9 @@ async fn rpc_call(unix_path: &std::path::Path, method: &str, params: Value) -> V
 async fn all_three_image_decode_paths_share_process_decode_budget() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
-    use dim_agent_capabilities::images::{ImageDecodeBudget, MAX_EDGE, estimated_decode_bytes};
+    use dim_agent_capabilities::file_storage::images::{
+        ImageDecodeBudget, MAX_EDGE, estimated_decode_bytes,
+    };
     use dim_app_server::{ServerConfig, serve};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -703,13 +705,13 @@ async fn all_three_image_decode_paths_share_process_decode_budget() {
 
     let budget = Arc::new(ImageDecodeBudget::new(44_000_000, 4_000_000));
     assert!(
-        estimated_decode_bytes(dim_agent_capabilities::images::ImageSize {
+        estimated_decode_bytes(dim_agent_capabilities::file_storage::images::ImageSize {
             width: 2100,
             height: 2100,
         }) <= budget.large_capacity_bytes()
     );
     assert!(
-        estimated_decode_bytes(dim_agent_capabilities::images::ImageSize {
+        estimated_decode_bytes(dim_agent_capabilities::file_storage::images::ImageSize {
             width: 2100,
             height: 2100,
         }) * 2
@@ -853,7 +855,7 @@ async fn all_three_image_decode_paths_share_process_decode_budget() {
                 }]),
                 ..Default::default()
             };
-            dim_agent_capabilities::session_files::store_result(
+            dim_agent_capabilities::file_storage::session_files::store_result(
                 &files,
                 &session_a_id,
                 &mut result,
@@ -934,7 +936,7 @@ async fn all_three_image_decode_paths_share_process_decode_budget() {
     };
     tokio::time::timeout(
         Duration::from_secs(3),
-        dim_agent_capabilities::session_files::store_result(
+        dim_agent_capabilities::file_storage::session_files::store_result(
             &session_files,
             &session_a_id,
             &mut small_tool_result,
@@ -1093,7 +1095,7 @@ async fn all_three_image_decode_paths_share_process_decode_budget() {
                 }]),
                 ..Default::default()
             };
-            dim_agent_capabilities::session_files::store_result(
+            dim_agent_capabilities::file_storage::session_files::store_result(
                 &files,
                 &session_id,
                 &mut result,
@@ -1136,7 +1138,7 @@ async fn all_three_image_decode_paths_share_process_decode_budget() {
                 }]),
                 ..Default::default()
             };
-            dim_agent_capabilities::session_files::store_result(
+            dim_agent_capabilities::file_storage::session_files::store_result(
                 &files,
                 &session_a_id,
                 &mut result,

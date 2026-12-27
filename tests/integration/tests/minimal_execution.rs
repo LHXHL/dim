@@ -1,13 +1,13 @@
 use crate::compaction_support;
 use crate::process_support;
+use dim_agent_capabilities::host_platform::toolchain::Toolchains;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-use dim_agent_capabilities::toolchain::Toolchains;
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettings, Switches},
+    defaults::adapters::DefaultPrepareModelPlugin,
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
+    host_platform::execution_settings::{ExecutionSettings, Switches},
     host_platform::{
         ExecShellRuntime, HostFacts, HostPlatform, HostPlatformConfig, HostPlatformPlugin,
         OutputEncoding, ShellEdition, ShellSource, ShellStatus, resolve_shell, testing,
@@ -651,7 +651,7 @@ async fn new_persistent_shells_and_environment_refresh_use_current_preferences()
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
         .unwrap()
-        .configure(dim_agent_capabilities::prompt_sources::refresh())
+        .configure(dim_agent_capabilities::prompt::sources::refresh())
         .await
         .unwrap();
     harness

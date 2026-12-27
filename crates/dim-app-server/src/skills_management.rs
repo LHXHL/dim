@@ -20,7 +20,7 @@ use dim_agent_capabilities::skills::{
 };
 use dim_agent_capabilities::{
     host_platform::HostPlatform,
-    skill_settings::{
+    skills::settings::{
         SOURCE, SettingsVersion, SkillInstallSource, SkillInstallation, SkillSettings,
         SkillSettingsError, SkillSettingsSnapshot,
     },
@@ -668,7 +668,7 @@ pub struct SkillsCatalogPlugin {
     settings: Key<Settings>,
     methods: Key<ManagementMethods>,
     parts: Key<dim_agent_runtime::PartRegistry>,
-    instructions: Option<Key<dim_agent_capabilities::prompt_settings::PromptSettings>>,
+    instructions: Option<Key<dim_agent_capabilities::prompt::settings::PromptSettings>>,
 }
 impl SkillsCatalogPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -678,8 +678,8 @@ impl SkillsCatalogPlugin {
             methods: names.key()?,
             parts: names.key()?,
             instructions: names
-                .registered::<dim_agent_capabilities::prompt_settings::PromptSettings>()
-                .then(|| names.key::<dim_agent_capabilities::prompt_settings::PromptSettings>())
+                .registered::<dim_agent_capabilities::prompt::settings::PromptSettings>()
+                .then(|| names.key::<dim_agent_capabilities::prompt::settings::PromptSettings>())
                 .transpose()?,
         })
     }

@@ -1,10 +1,10 @@
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
 use crate::settings::{Settings, SourceDeclaration};
-use dim_agent_capabilities::execution_settings::{
+use dim_agent_capabilities::host::cancelled_on;
+use dim_agent_capabilities::host_platform::execution_settings::{
     ExecutionSettings, ExecutionSettingsError, SOURCE,
 };
-use dim_agent_capabilities::host::cancelled_on;
 use dim_agent_capabilities::host_platform::{
     HostPlatform, HostPlatformError, SandboxBackend, SandboxBackendRequest,
 };
@@ -71,7 +71,7 @@ impl DynPlugin for ExecutionSettingsPlugin {
             ctx.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::from_settings(
                 settings, source,
             )))?;
-            dim_agent_capabilities::execution_settings::prompt::register_parts(ctx, &parts)?;
+            dim_agent_capabilities::agent_loop::execution_prompt::register_parts(ctx, &parts)?;
             Ok(Effect::Done)
         })
     }
@@ -194,8 +194,10 @@ impl DynPlugin for ExecutionBackendPlugin {
 mod tests {
     use super::*;
     use crate::methods::ManagementMethodsPlugin;
-    use dim_agent_capabilities::execution_settings::{ExecutionSettingsRead, Switches};
     use dim_agent_capabilities::host::HostFuture;
+    use dim_agent_capabilities::host_platform::execution_settings::{
+        ExecutionSettingsRead, Switches,
+    };
     use dim_agent_capabilities::host_platform::{HostFacts, ShellStatus, testing};
     use dim_agent_runtime::wait_active;
     use rutis::Ctx;

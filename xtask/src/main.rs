@@ -176,7 +176,9 @@ async fn configured_agent()
         use dim_agent_aimux::{
             AimuxModels, AimuxPlugin, ConfiguredModelsPlugin, config::ModelConfigFile,
         };
-        use dim_agent_capabilities::{adapters::MockTools, history::HistoryRenderer, host::*};
+        use dim_agent_capabilities::{
+            defaults::adapters::MockTools, history::HistoryRenderer, host::*,
+        };
         use std::sync::Arc;
         let models = Arc::new(AimuxModels::from_config(ModelConfigFile::load(
             std::path::Path::new(path),

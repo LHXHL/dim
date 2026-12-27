@@ -98,7 +98,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    struct Wrapped(#[serde(with = "crate::timestamp")] Timestamp);
+    struct Wrapped(#[serde(with = "crate::host_platform::timestamp")] Timestamp);
 
     #[test]
     fn writes_the_chrono_fraction_groups() {

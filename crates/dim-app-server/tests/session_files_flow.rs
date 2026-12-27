@@ -611,7 +611,7 @@ async fn model_materializes_user_and_tool_images_without_mutating_history() {
     });
     let request = Arc::new(request);
     let original = serde_json::to_value(&request).unwrap();
-    let rendered = dim_agent_capabilities::session_files::materialize(
+    let rendered = dim_agent_capabilities::file_storage::session_files::materialize(
         &request,
         Some(&store.files),
         &CancellationToken::new(),
@@ -680,7 +680,7 @@ async fn model_materializes_user_and_tool_images_without_mutating_history() {
     }
     let restored = Store::mount(&restored_home, true).await;
     let request: Arc<ModelRequest> = serde_json::from_value(original).unwrap();
-    let recovered = dim_agent_capabilities::session_files::materialize(
+    let recovered = dim_agent_capabilities::file_storage::session_files::materialize(
         &request,
         Some(&restored.files),
         &CancellationToken::new(),
@@ -889,7 +889,7 @@ async fn model_file_budget_rejects_combined_user_and_tool_images() {
         ..Default::default()
     });
     let request = Arc::new(request);
-    let failure = dim_agent_capabilities::session_files::materialize(
+    let failure = dim_agent_capabilities::file_storage::session_files::materialize(
         &request,
         Some(&store.files),
         &CancellationToken::new(),
@@ -968,7 +968,7 @@ async fn materialize_leaves_a_lost_historical_image_as_placeholder_text() {
     });
     let request = Arc::new(request);
     std::fs::remove_dir_all(stored.path.parent().unwrap()).unwrap();
-    let rendered = dim_agent_capabilities::session_files::materialize(
+    let rendered = dim_agent_capabilities::file_storage::session_files::materialize(
         &request,
         Some(&store.files),
         &CancellationToken::new(),
@@ -980,7 +980,10 @@ async fn materialize_leaves_a_lost_historical_image_as_placeholder_text() {
     };
     match &parts[0] {
         MessagePart::Text { text, .. } => {
-            assert_eq!(text, dim_agent_capabilities::images::MISSING_STORED_FILE)
+            assert_eq!(
+                text,
+                dim_agent_capabilities::file_storage::images::MISSING_STORED_FILE
+            )
         }
         part => panic!("the lost image became {part:?}"),
     }
@@ -997,7 +1000,10 @@ async fn materialize_leaves_a_lost_historical_image_as_placeholder_text() {
     }
     match &blocks[1] {
         ToolContentBlock::Text { text } => {
-            assert_eq!(text, dim_agent_capabilities::images::MISSING_STORED_FILE)
+            assert_eq!(
+                text,
+                dim_agent_capabilities::file_storage::images::MISSING_STORED_FILE
+            )
         }
         block => panic!("the lost tool image became {block:?}"),
     }
@@ -1045,7 +1051,7 @@ async fn materialize_fails_a_lost_current_input_image_naming_the_attachment() {
     });
     let request = Arc::new(request);
     std::fs::remove_dir_all(stored.path.parent().unwrap()).unwrap();
-    let failure = dim_agent_capabilities::session_files::materialize(
+    let failure = dim_agent_capabilities::file_storage::session_files::materialize(
         &request,
         Some(&store.files),
         &CancellationToken::new(),
@@ -2101,7 +2107,7 @@ async fn materialize_turns_a_historical_image_lost_after_ownership_into_placehol
         stored.file_id.clone(),
         stored.path.parent().unwrap().to_path_buf(),
     );
-    let rendered = dim_agent_capabilities::session_files::materialize(
+    let rendered = dim_agent_capabilities::file_storage::session_files::materialize(
         &request,
         Some(&store.files),
         &CancellationToken::new(),
@@ -2174,7 +2180,7 @@ async fn materialize_fails_a_current_image_lost_after_ownership_naming_it() {
         stored.file_id.clone(),
         stored.path.parent().unwrap().to_path_buf(),
     );
-    let failure = dim_agent_capabilities::session_files::materialize(
+    let failure = dim_agent_capabilities::file_storage::session_files::materialize(
         &request,
         Some(&store.files),
         &CancellationToken::new(),

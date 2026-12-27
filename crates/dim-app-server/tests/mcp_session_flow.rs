@@ -5,15 +5,15 @@ use axum::{
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::post,
 };
-use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus, testing};
 #[cfg(unix)]
-use dim_agent_capabilities::toolchain::{InstalledToolchain, Toolchains};
+use dim_agent_capabilities::host_platform::toolchain::{InstalledToolchain, Toolchains};
+use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus, testing};
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, MockTools},
-    approval::{Approval, ApprovalToolMetas, DecideRequest},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, MockTools},
     history::HistoryRenderer,
     host::*,
+    permission::approval::{Approval, ApprovalToolMetas, DecideRequest},
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet, ToolSourcesView,
     },
@@ -2949,7 +2949,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
             &mut builder,
             dim_agent_capabilities::model_provider::ModelProviderPlugin::process,
         );
-        dim_agent_capabilities::prompt_sources::install_fixed(
+        dim_agent_capabilities::prompt::sources::install_fixed(
             &mut builder,
             Arc::new(EmptyPrompt),
             Some(ConfigureUpdate {
@@ -4515,7 +4515,7 @@ async fn contribution_names_carry_server_and_tool_within_limits() {
     let configured = declared(request.tools.as_deref().unwrap(), "lookup/item");
     assert_eq!(
         configured.name,
-        dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item"),
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item"),
         "the visible name is the deterministic mint of the identity"
     );
     assert!(configured.name.len() <= 64, "{}", configured.name);
@@ -4562,7 +4562,7 @@ async fn contribution_names_carry_server_and_tool_within_limits() {
         .expect("the bound tool");
     assert_eq!(
         bound.name,
-        dim_agent_capabilities::mcp_names::mint("client", &native_id, "lookup/item"),
+        dim_agent_capabilities::tool_registry::mcp_names::mint("client", &native_id, "lookup/item"),
         "{}",
         bound.name
     );
@@ -4601,7 +4601,11 @@ async fn a_configured_entry_that_looks_temporary_keeps_its_whole_display_name() 
         .clone();
     assert_eq!(
         configured.name,
-        dim_agent_capabilities::mcp_names::mint("temporary:x:y", "temporary:x:y", "ping"),
+        dim_agent_capabilities::tool_registry::mcp_names::mint(
+            "temporary:x:y",
+            "temporary:x:y",
+            "ping"
+        ),
         "the configured entry publishes its whole id"
     );
     assert!(
@@ -4636,7 +4640,7 @@ async fn a_configured_entry_that_looks_temporary_keeps_its_whole_display_name() 
         .clone();
     assert_eq!(
         bound.name,
-        dim_agent_capabilities::mcp_names::mint("y", &native_id, "ping"),
+        dim_agent_capabilities::tool_registry::mcp_names::mint("y", &native_id, "ping"),
         "the temporary binding publishes the client's server name"
     );
     assert!(bound.name.starts_with("mcp_y_ping_h"), "{}", bound.name);
@@ -4794,7 +4798,11 @@ async fn unsanitary_names_are_cleaned() {
     let cleaned = declared(tools, "read/page 页");
     assert_eq!(
         cleaned.name,
-        dim_agent_capabilities::mcp_names::mint("my server!", "my server!", "read/page 页"),
+        dim_agent_capabilities::tool_registry::mcp_names::mint(
+            "my server!",
+            "my server!",
+            "read/page 页"
+        ),
         "{}",
         cleaned.name
     );
@@ -4833,10 +4841,9 @@ async fn a_legacy_permission_rule_still_denies_the_same_tool() {
         .session_with(
             false,
             PermissionPreset::FullAccess,
-            Some(vec![dim_agent_capabilities::mcp_names::legacy(
-                "docs",
-                "lookup/item",
-            )]),
+            Some(vec![
+                dim_agent_capabilities::tool_registry::mcp_names::legacy("docs", "lookup/item"),
+            ]),
         )
         .await;
     ready(env.agent.root(), &session).await;
@@ -4887,7 +4894,7 @@ async fn a_legacy_allowed_rule_still_grants_the_same_tool() {
                 tools: Some(vec![]),
                 permission_policy: PermissionPolicy {
                     preset: PermissionPreset::ReadOnly,
-                    allowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+                    allowed_tools: vec![dim_agent_capabilities::tool_registry::mcp_names::legacy(
                         "docs",
                         "lookup/item",
                     )],
@@ -5006,7 +5013,7 @@ async fn a_widget_resolves_through_its_former_name() {
     ready(env.agent.root(), &session).await;
     let tools = offered(&env, &session).await;
     let chart = declared(&tools, "chart").name.clone();
-    let former = dim_agent_capabilities::mcp_names::legacy("docs", "chart");
+    let former = dim_agent_capabilities::tool_registry::mcp_names::legacy("docs", "chart");
     assert_ne!(
         former, chart,
         "the former spelling is no longer the published name"
@@ -5078,7 +5085,8 @@ impl DynPlugin for ImpostorTool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_deny_rule_decides_only_the_mcp_tool_its_registration_binds() {
-    let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let tail = &minted[minted.len() - 13..];
     assert!(
         tail.starts_with('h') && tail[1..].chars().all(|ch| ch.is_ascii_hexdigit()),
@@ -5110,10 +5118,12 @@ async fn a_legacy_deny_rule_decides_only_the_mcp_tool_its_registration_binds() {
                 tools: Some(vec![impostor.clone()]),
                 permission_policy: PermissionPolicy {
                     preset: PermissionPreset::FullAccess,
-                    disallowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
-                        "docs",
-                        "lookup/item",
-                    )],
+                    disallowed_tools: vec![
+                        dim_agent_capabilities::tool_registry::mcp_names::legacy(
+                            "docs",
+                            "lookup/item",
+                        ),
+                    ],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -5177,7 +5187,8 @@ async fn a_legacy_deny_rule_decides_only_the_mcp_tool_its_registration_binds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_allow_rule_rescues_only_the_mcp_tool_its_registration_binds() {
-    let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let tail = &minted[minted.len() - 13..];
     let impostor = format!("mcp_docs_lookup_item2_{tail}");
     assert_ne!(impostor, minted);
@@ -5205,7 +5216,7 @@ async fn a_legacy_allow_rule_rescues_only_the_mcp_tool_its_registration_binds() 
                 tools: Some(vec![impostor.clone()]),
                 permission_policy: PermissionPolicy {
                     preset: PermissionPreset::ReadOnly,
-                    allowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+                    allowed_tools: vec![dim_agent_capabilities::tool_registry::mcp_names::legacy(
                         "docs",
                         "lookup/item",
                     )],
@@ -5273,7 +5284,8 @@ async fn a_miscopied_minted_suffix_still_suggests_the_declared_name() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
     ready(env.agent.root(), &session).await;
-    let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let (readable, hex) = minted.rsplit_once('h').unwrap();
     let mut corrupted: Vec<char> = hex.chars().collect();
     corrupted[0] = match corrupted[0] {
@@ -5375,7 +5387,8 @@ async fn a_tool_the_hook_removed_is_not_suggested() {
             })
         }
     }
-    let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let removed = minted.clone();
     let env = Env::with(move |builder, _| {
         builder.require_feature(Feature::new("NarrowMinted").branch(
@@ -5446,7 +5459,7 @@ async fn a_tool_the_hook_removed_is_not_suggested() {
 async fn call(env: &Env, session: &Session, name: &str) -> usize {
     let approval = session
         .line("main")
-        .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|line| line.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap();
     let answered = Arc::new(Mutex::new(Vec::new()));
     let watcher = {
@@ -5514,7 +5527,7 @@ impl ToolProvider for RivalSource {
         }
         let (server, original) = &self.identity;
         let mut definition = dim_agent_capabilities::tool_registry::definition(
-            &dim_agent_capabilities::mcp_names::mint("rival", server, original),
+            &dim_agent_capabilities::tool_registry::mcp_names::mint("rival", server, original),
             "A second handler of one MCP identity",
             json!({"type": "object"}),
         );
@@ -5738,8 +5751,8 @@ impl DynPlugin for ColliderPlugin {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
-    use dim_agent_capabilities::mcp_names;
     use dim_agent_capabilities::permission::Permission;
+    use dim_agent_capabilities::tool_registry::mcp_names;
     use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
 
     let facts = HostFacts::from_process(ShellStatus::Available(
@@ -6466,8 +6479,8 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
-    use dim_agent_capabilities::mcp_names;
     use dim_agent_capabilities::permission::Permission;
+    use dim_agent_capabilities::tool_registry::mcp_names;
     use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
 
     let facts = HostFacts::from_process(ShellStatus::Available(
@@ -6745,7 +6758,7 @@ async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
-    use dim_agent_capabilities::mcp_names;
+    use dim_agent_capabilities::tool_registry::mcp_names;
     use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
 
     let facts = HostFacts::from_process(ShellStatus::Available(
@@ -6939,7 +6952,7 @@ async fn stored_configuration(store: &MemoryTimelineStore, session: &str) -> Con
 
 fn pre_rename_tool(server: &str, original: &str) -> ToolDefinition {
     ToolDefinition {
-        name: dim_agent_capabilities::mcp_names::legacy(server, original),
+        name: dim_agent_capabilities::tool_registry::mcp_names::legacy(server, original),
         description: format!("{original} before readable names"),
         input_schema: serde_json::from_value(json!({"type": "object"})).unwrap(),
         source: ToolSource::Dynamic,
@@ -7188,7 +7201,7 @@ async fn adopted_on(session: &Session, branch: &str, server: &str, version: &str
 async fn call_on(env: &Env, session: &Session, branch: &str, name: &str) -> usize {
     let approval = session
         .line(branch)
-        .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|line| line.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap();
     let answered = Arc::new(Mutex::new(Vec::new()));
     let watcher = {
@@ -7293,8 +7306,8 @@ async fn wait_hook_context_on(session: &Session, branch: &str, control: &str, at
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_rename_session_keeps_its_saved_rule_across_upgrade() {
-    use dim_agent_capabilities::mcp_names;
     use dim_agent_capabilities::permission::{Decision, Permission};
+    use dim_agent_capabilities::tool_registry::mcp_names;
 
     let facts = HostFacts::from_process(ShellStatus::Available(
         dim_agent_capabilities::host_platform::ExecShellRuntime {
@@ -7472,8 +7485,8 @@ async fn a_pre_rename_session_keeps_its_saved_rule_across_upgrade() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_rename_session_with_two_holders_keeps_its_saved_rule_inactive() {
-    use dim_agent_capabilities::mcp_names;
     use dim_agent_capabilities::permission::Permission;
+    use dim_agent_capabilities::tool_registry::mcp_names;
 
     let facts = HostFacts::from_process(ShellStatus::Available(
         dim_agent_capabilities::host_platform::ExecShellRuntime {
@@ -7638,8 +7651,8 @@ async fn a_pre_rename_session_with_two_holders_keeps_its_saved_rule_inactive() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_rename_session_with_a_later_source_keeps_the_earlier_holder_inactive() {
-    use dim_agent_capabilities::mcp_names;
     use dim_agent_capabilities::permission::Permission;
+    use dim_agent_capabilities::tool_registry::mcp_names;
 
     let facts = HostFacts::from_process(ShellStatus::Available(
         dim_agent_capabilities::host_platform::ExecShellRuntime {
@@ -7814,7 +7827,7 @@ async fn restored_siblings(temp_branch: &str, configured_branch: &str) -> Restor
     let binding = "c1f4a6d2-3e85-4b70-9a1c-6d2f8e5b4a37";
     let temporary = format!("temporary:{binding}:alpha");
     let store = Arc::new(MemoryTimelineStore::default());
-    let old = dim_agent_capabilities::mcp_names::legacy(&temporary, "lookup/item");
+    let old = dim_agent_capabilities::tool_registry::mcp_names::legacy(&temporary, "lookup/item");
     let policy = PermissionPolicy {
         preset: PermissionPreset::WorkspaceWrite,
         allowed_tools: vec![old.clone()],
@@ -7947,7 +7960,11 @@ async fn restored_siblings(temp_branch: &str, configured_branch: &str) -> Restor
         restored,
         project,
         old,
-        minted: dim_agent_capabilities::mcp_names::mint(&temporary, &temporary, "lookup/item"),
+        minted: dim_agent_capabilities::tool_registry::mcp_names::mint(
+            &temporary,
+            &temporary,
+            "lookup/item",
+        ),
     }
 }
 
@@ -8202,7 +8219,8 @@ async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
     for order in ["temporary first", "configured first"] {
         let binding = "e2a7c49b-6d18-4f30-b5c2-8a1d4e6f9c73";
         let temporary_id = format!("temporary:{binding}:alpha");
-        let old = dim_agent_capabilities::mcp_names::legacy(&temporary_id, "lookup/item");
+        let old =
+            dim_agent_capabilities::tool_registry::mcp_names::legacy(&temporary_id, "lookup/item");
         let policy = PermissionPolicy {
             preset: PermissionPreset::WorkspaceWrite,
             allowed_tools: vec![old.clone()],
@@ -8322,8 +8340,11 @@ async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
         .await
         .unwrap();
 
-        let minted =
-            dim_agent_capabilities::mcp_names::mint(&temporary_id, &temporary_id, "lookup/item");
+        let minted = dim_agent_capabilities::tool_registry::mcp_names::mint(
+            &temporary_id,
+            &temporary_id,
+            "lookup/item",
+        );
         let (pre, post_control, post_candidate) = (
             project.join(format!("{order}-pre")),
             format!("{order}-post-control"),
@@ -8500,8 +8521,8 @@ async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_origin_rebuild_is_retried_under_the_same_adoption() {
-    use dim_agent_capabilities::mcp_names;
     use dim_agent_capabilities::permission::{Decision, Permission};
+    use dim_agent_capabilities::tool_registry::mcp_names;
 
     let facts = HostFacts::from_process(ShellStatus::Available(
         dim_agent_capabilities::host_platform::ExecShellRuntime {

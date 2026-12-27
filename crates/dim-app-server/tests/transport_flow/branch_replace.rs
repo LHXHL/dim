@@ -1043,7 +1043,7 @@ impl CheckGate {
 }
 
 struct GatedCheck {
-    checks: rutis::host::Key<dim_agent_capabilities::input_queue::SubmitChecks>,
+    checks: rutis::host::Key<dim_agent_capabilities::agent_loop::input_queue::SubmitChecks>,
     gate: CheckGate,
 }
 
@@ -1059,7 +1059,7 @@ impl rutis::host::DynPlugin for GatedCheck {
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            use dim_agent_capabilities::input_queue::{SubmitCheckReply, SubmitChecks};
+            use dim_agent_capabilities::agent_loop::input_queue::{SubmitCheckReply, SubmitChecks};
             let checks = ctx.require_at(&self.checks)?;
             let gate = self.gate.clone();
             SubmitChecks::register(&checks, ctx, "gated".into(), move |_, _| {
@@ -1852,7 +1852,7 @@ async fn a_replacement_never_reports_the_line_it_replaced_to_recall() {
     let (server, agent) = launch_with(
         Arc::new(MockTools),
         store.config(),
-        dim_agent_capabilities::narrative::recall::install,
+        dim_agent_capabilities::agent_loop::narrative::recall::install,
     )
     .await;
     let mut client = Client::new_version(&server, false, 3).await;
@@ -2604,7 +2604,7 @@ async fn a_replacement_keeps_its_own_unfinished_turn_out_of_recall() {
     let (server, agent) = launch_with(
         Arc::new(MockTools),
         store.config(),
-        dim_agent_capabilities::narrative::recall::install,
+        dim_agent_capabilities::agent_loop::narrative::recall::install,
     )
     .await;
     let mut client = Client::new_version(&server, false, 3).await;

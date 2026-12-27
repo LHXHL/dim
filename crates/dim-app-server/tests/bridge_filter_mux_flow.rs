@@ -10,8 +10,8 @@ use dim_agent_capabilities::host::{
     HostError, HostFuture, ModelChunk, ModelConnection, ModelStopReason, ModelStream,
 };
 use dim_agent_capabilities::{
-    adapters::EchoModel,
     defaults,
+    defaults::adapters::EchoModel,
     environment::{EnvironmentManifest, MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM},
     file_storage::ReadReply,
     history::HistoryRenderer,
@@ -247,7 +247,7 @@ async fn try_start_bridge_server(
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     builder.catalog_mut().register_shared("bridgeProbe");
     builder.catalog_mut().register_shared("bridgeDeniedProbe");
     builder.catalog_mut().register_shared("swappableProbe");

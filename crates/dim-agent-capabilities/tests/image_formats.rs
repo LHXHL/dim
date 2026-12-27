@@ -1,4 +1,4 @@
-use dim_agent_capabilities::images::takes_image_format;
+use dim_agent_capabilities::file_storage::images::takes_image_format;
 use dim_agent_types::ModelProtocol;
 
 const REQUEST_FORMATS: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];

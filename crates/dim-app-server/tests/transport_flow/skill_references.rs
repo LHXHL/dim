@@ -1,9 +1,9 @@
 use super::*;
-use dim_agent_capabilities::adapters::EchoModel;
+use dim_agent_capabilities::defaults::adapters::EchoModel;
 use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
-    skill_settings::SkillSettings,
+    skills::settings::SkillSettings,
     skills::{self, MemorySkillSettings, SkillsCatalog, SkillsManagement},
 };
 use dim_agent_runtime::PartRegistry;
@@ -147,7 +147,7 @@ fn build(
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
-    dim_agent_capabilities::prompt_sources::install(&mut builder);
+    dim_agent_capabilities::prompt::sources::install(&mut builder);
     skills::install(&mut builder);
     let platform = Arc::new(
         dim_agent_capabilities::host_platform::testing::platform_with(

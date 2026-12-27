@@ -1,6 +1,6 @@
 use dim_agent_capabilities::{
-    adapters::EchoModel,
     defaults,
+    defaults::adapters::EchoModel,
     history::HistoryRenderer,
     host::{
         HostFuture, ModelConnection, ModelDriver, ModelStream, ToolDriver, ToolExecutionContext,
@@ -4424,7 +4424,7 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
     let stored_arc: Vec<Arc<AgentEvent>> = stored.iter().cloned().map(Arc::new).collect();
     let recall_t1 = serde_json::from_value(json!({ "open": "ts-1" })).unwrap();
     let ToolContent::Text(t1_text) =
-        dim_agent_capabilities::narrative::testing::Narrative::new(&stored_arc)
+        dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&stored_arc)
             .answer("later-turn", &recall_t1)
             .content
     else {
@@ -4436,7 +4436,7 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
     );
     let recall_t2 = serde_json::from_value(json!({ "open": "ts-2" })).unwrap();
     let ToolContent::Text(t2_text) =
-        dim_agent_capabilities::narrative::testing::Narrative::new(&stored_arc)
+        dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&stored_arc)
             .answer("later-turn", &recall_t2)
             .content
     else {
@@ -4501,7 +4501,7 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
     let re_stored = read_stored_main_events(&server, &re_imported.session_id).await;
     let re_stored_arc: Vec<Arc<AgentEvent>> = re_stored.iter().cloned().map(Arc::new).collect();
     let ToolContent::Text(re_t1_text) =
-        dim_agent_capabilities::narrative::testing::Narrative::new(&re_stored_arc)
+        dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&re_stored_arc)
             .answer("later-turn", &recall_t1)
             .content
     else {
@@ -4509,7 +4509,7 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
     };
     assert!(!re_t1_text.contains("rejected after stop"));
     let ToolContent::Text(re_t2_text) =
-        dim_agent_capabilities::narrative::testing::Narrative::new(&re_stored_arc)
+        dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&re_stored_arc)
             .answer("later-turn", &recall_t2)
             .content
     else {

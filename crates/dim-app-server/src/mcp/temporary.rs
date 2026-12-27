@@ -664,7 +664,7 @@ impl DynPlugin for BindingPlugin {
             );
             let owner = state.owner;
             let image_decode_budget = ctx
-                .get::<dim_agent_capabilities::images::ImageDecodeBudget>()
+                .get::<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>()
                 .unwrap_or_default();
             let session_id = self.session_id.clone();
             tasks.spawn(async move {

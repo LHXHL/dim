@@ -452,7 +452,7 @@ impl dim_agent_capabilities::host::ModelDriver for RecordingModel {
         cancel: CancellationToken,
     ) -> HostFuture<'_, dim_agent_capabilities::host::ModelStream> {
         self.0.lock().unwrap().push(request.clone());
-        dim_agent_capabilities::adapters::EchoModel.invoke(
+        dim_agent_capabilities::defaults::adapters::EchoModel.invoke(
             request,
             dim_agent_capabilities::host::ModelConnection::Local,
             cancel,
@@ -489,7 +489,7 @@ fn assert_composed_guide(system: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_profile_supplies_session_defaults() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
@@ -734,7 +734,7 @@ async fn product_session_model_priority_is_request_then_profile_then_default() {
 async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
     use super::deletion::Store;
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,

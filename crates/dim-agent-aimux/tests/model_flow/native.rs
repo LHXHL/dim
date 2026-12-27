@@ -4212,10 +4212,10 @@ async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
             let provider_id = provider_id.to_owned();
             let host = agent
                 .root()
-                .get::<dim_agent_capabilities::provider_service::ProviderService>()
+                .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
                 .unwrap();
             async move {
-                host.resolve(dim_agent_capabilities::provider_service::ResolveRequest {
+                host.resolve(dim_agent_capabilities::model_provider::service::ResolveRequest {
                     explicit: Some(ModelId {
                         provider_id,
                         model_id: "test-model".into(),

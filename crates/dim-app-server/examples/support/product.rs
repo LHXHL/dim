@@ -1,8 +1,8 @@
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     context::model::ProductContextModel,
     context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     history::HistoryRenderer,
     host::*,
 };

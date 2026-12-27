@@ -1,6 +1,5 @@
 use dim_agent_capabilities::{
     defaults,
-    execution_settings::ExecutionSettings,
     file_storage::FileStorage,
     file_storage::FileStoragePlugin,
     hooks::HookSources,
@@ -8,11 +7,12 @@ use dim_agent_capabilities::{
         SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService,
         StoredSessionFile,
     },
+    host_platform::execution_settings::ExecutionSettings,
+    host_platform::toolchain::Toolchains,
     host_platform::{HostFacts, HostPlatform, ShellStatus},
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
-    toolchain::Toolchains,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -171,7 +171,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_agent_capabilities::prompt_suggestion::install_local(&mut builder);
+    dim_agent_capabilities::agent_loop::prompt_suggestion::install_local(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     dim_agent_attachments::install(&mut builder);
     dim_agent_questions::install(&mut builder);

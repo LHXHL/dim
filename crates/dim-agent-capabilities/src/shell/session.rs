@@ -296,8 +296,8 @@ struct Inner {
 }
 
 pub struct ShellSession {
-    facts: Option<(Ctx, Key<crate::file_access::FileAccessFacts>)>,
-    grants: Option<(Ctx, Key<crate::session_grants::SessionGrants>)>,
+    facts: Option<(Ctx, Key<crate::permission::file_access::FileAccessFacts>)>,
+    grants: Option<(Ctx, Key<crate::permission::session_grants::SessionGrants>)>,
     permission: Option<(Ctx, Key<crate::permission::Permission>)>,
     env_routing: Option<(
         Ctx,
@@ -972,7 +972,9 @@ impl ShellSession {
         self.grants
             .as_ref()
             .and_then(|(ctx, key)| ctx.get_at(key))
-            .map_or(0, |grants| crate::session_grants::grants_revision(&grants))
+            .map_or(0, |grants| {
+                crate::permission::session_grants::grants_revision(&grants)
+            })
     }
 
     async fn local_sandbox_grants(
@@ -984,9 +986,10 @@ impl ShellSession {
         let Some(grants) = self.grants.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) else {
             return Ok((0, Vec::new()));
         };
-        let revision = crate::session_grants::grants_revision(&grants);
-        let active = crate::session_grants::read_grants(&grants, self.lifecycle.clone()).await?;
-        let entries = crate::session_grants::sandbox_grants(&active);
+        let revision = crate::permission::session_grants::grants_revision(&grants);
+        let active =
+            crate::permission::session_grants::read_grants(&grants, self.lifecycle.clone()).await?;
+        let entries = crate::permission::session_grants::sandbox_grants(&active);
         Ok((revision, entries))
     }
 
@@ -1250,7 +1253,7 @@ impl ShellSession {
         let mut launch_grants = sandbox_grants.clone();
         if self.host.is_local() && live_confine == crate::host_platform::SpawnConfine::Settings {
             launch_grants.extend(
-                crate::session_grants::session_file_grants(
+                crate::permission::session_grants::session_file_grants(
                     self.owner.as_deref(),
                     &self.session_id,
                     &self.config.output_dir,
@@ -2149,8 +2152,8 @@ impl ShellSession {
 
 pub struct ShellSessionPlugin {
     background: Key<BackgroundExec>,
-    facts: Key<crate::file_access::FileAccessFacts>,
-    grants: Option<Key<crate::session_grants::SessionGrants>>,
+    facts: Key<crate::permission::file_access::FileAccessFacts>,
+    grants: Option<Key<crate::permission::session_grants::SessionGrants>>,
     permission: Option<Key<crate::permission::Permission>>,
     environments: Option<Key<SessionEnvironments>>,
     session: Key<ShellSession>,
@@ -2173,8 +2176,8 @@ impl ShellSessionPlugin {
             background: names.key()?,
             facts: names.key()?,
             grants: names
-                .registered::<crate::session_grants::SessionGrants>()
-                .then(|| names.key::<crate::session_grants::SessionGrants>())
+                .registered::<crate::permission::session_grants::SessionGrants>()
+                .then(|| names.key::<crate::permission::session_grants::SessionGrants>())
                 .transpose()?,
             permission: names
                 .registered::<crate::permission::Permission>()

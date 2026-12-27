@@ -1,34 +1,27 @@
-pub mod adapters;
 pub mod agent_loop;
-pub mod approval;
-pub mod auxiliary_model;
-pub(crate) mod branch_input;
 pub mod build;
 pub mod context;
 pub mod defaults;
 pub mod environment;
-pub mod environment_clients;
-pub mod execution_settings;
-pub mod external_agent;
-pub mod file_access;
 pub mod file_storage;
 pub mod history;
 pub mod hooks;
 pub mod host;
 pub mod host_platform;
-pub mod images;
-pub mod input_queue;
-pub mod mcp_names;
 pub mod methods;
 pub mod model_provider;
-pub mod narrative;
-mod os_string;
-mod output;
 pub mod permission;
-mod port_faces;
+pub mod prompt;
+pub mod settings;
+pub mod shell;
+pub mod skills;
+pub mod timeline_tree;
+pub mod tool_registry;
+pub mod workspace_tools;
+
 #[cfg(feature = "testing")]
-pub use port_faces::process_activity_with_shutdown;
-pub use port_faces::{
+pub use host::port_faces::process_activity_with_shutdown;
+pub use host::port_faces::{
     CallRequest, CreateWorktree, CreatedWorktreeReply, DefaultBranchReply, Empty, ExistsReply,
     HistoryPage, HistoryRequest, LaunchModelRequest, LaunchOrigin, LaunchReply, LaunchRequest,
     MetadataError, ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication,
@@ -39,29 +32,7 @@ pub use port_faces::{
     make_session_permissions, make_sessions, open, optional_worktree, request_shutdown,
     settle_shutdown, settled, shutdown_requested, take_fault, try_pause,
 };
-pub mod prompt;
-pub mod prompt_guide;
-pub mod prompt_settings;
-pub mod prompt_sources;
-pub mod prompt_state;
-pub mod prompt_suggestion;
-pub mod provider_service;
-pub mod session_broadcast;
-pub mod session_grants;
-pub mod settings;
-pub mod shell;
-pub mod skill_settings;
-pub mod skills;
-pub mod steer;
-pub mod timeline_tree;
-pub mod timestamp;
-pub mod tool_binding;
-pub mod tool_executor;
-pub mod tool_registry;
 pub use tool_registry::host_config;
-pub mod toolchain;
-pub mod wait;
-pub mod workspace_tools;
 
 use dim_agent_runtime::PublicService;
 pub fn register_names(builder: &mut dim_agent_runtime::AgentBuilder) {
@@ -87,11 +58,11 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<tool_registry::ToolSourcesView>(catalog, session);
     catalog.register_shared_instance("toolSourcesView", SESSION_GROUP);
     register::<history::HistoryRenderer>(catalog, session);
-    register::<prompt_guide::GuideEntries>(catalog, session);
+    register::<prompt::guide::GuideEntries>(catalog, session);
     catalog.register_shared_instance("guideEntries", SESSION_GROUP);
-    register::<prompt_sources::PromptSources>(catalog, session);
+    register::<prompt::sources::PromptSources>(catalog, session);
     catalog.register_shared_instance("promptSources", SESSION_GROUP);
-    register::<prompt_sources::SessionLanguage>(catalog, session);
+    register::<prompt::sources::SessionLanguage>(catalog, session);
     catalog.register_shared_instance("sessionLanguage", SESSION_GROUP);
     register::<environment::SessionEnvironments>(catalog, session);
     catalog.register_shared_instance("sessionEnvironments", SESSION_GROUP);
@@ -103,21 +74,26 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared_instance("toolHost", SESSION_GROUP);
     register::<permission::PermissionRules>(catalog, session);
     catalog.register_shared_instance(name_of::<permission::PermissionRules>(), SESSION_GROUP);
-    register::<execution_settings::ExecutionSettings>(catalog, None);
-    catalog.register_shared(name_of::<execution_settings::ExecutionSettings>());
-    register::<prompt_settings::PromptSettings>(catalog, None);
-    catalog.register_shared(name_of::<prompt_settings::PromptSettings>());
+    register::<host_platform::execution_settings::ExecutionSettings>(catalog, None);
+    catalog.register_shared(name_of::<
+        host_platform::execution_settings::ExecutionSettings,
+    >());
+    register::<prompt::settings::PromptSettings>(catalog, None);
+    catalog.register_shared(name_of::<prompt::settings::PromptSettings>());
     register::<hooks::HookSources>(catalog, session);
     catalog.register_shared_instance(name_of::<hooks::HookSources>(), SESSION_GROUP);
     register::<hooks::HooksRuntime>(catalog, session);
-    register::<input_queue::SubmitChecks>(catalog, session);
+    register::<agent_loop::input_queue::SubmitChecks>(catalog, session);
     catalog.register_shared_instance("submitChecks", SESSION_GROUP);
-    register::<session_grants::SessionGrants>(catalog, session);
-    catalog.register_shared_instance(name_of::<session_grants::SessionGrants>(), SESSION_GROUP);
-    register::<session_grants::SessionGrantStore>(catalog, session);
-    register::<file_access::FileAccessFacts>(catalog, session);
+    register::<permission::session_grants::SessionGrants>(catalog, session);
+    catalog.register_shared_instance(
+        name_of::<permission::session_grants::SessionGrants>(),
+        SESSION_GROUP,
+    );
+    register::<permission::session_grants::SessionGrantStore>(catalog, session);
+    register::<permission::file_access::FileAccessFacts>(catalog, session);
     catalog.register_shared(dim_agent_runtime::names::name_of::<
-        file_access::WorktreeAssociations,
+        permission::file_access::WorktreeAssociations,
     >());
     register::<ProcessActivity>(catalog, None);
     register::<Sessions>(catalog, None);
@@ -129,7 +105,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared(name_of::<methods::ManagementMethods>());
     register::<methods::SessionMethods>(catalog, session);
     let branch = Some(BRANCH_GROUP);
-    register::<input_queue::InputQueue>(catalog, branch);
+    register::<agent_loop::input_queue::InputQueue>(catalog, branch);
     catalog.register_shared_instance("inputQueue", BRANCH_GROUP);
     register::<agent_loop::AgentLoop>(catalog, branch);
     register::<prompt::Prompt>(catalog, branch);
@@ -144,10 +120,10 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<model_provider::ModelProvider>(catalog, branch);
     catalog.register_shared_instance("modelProvider", BRANCH_GROUP);
     register::<context::preparation::ConfigurationPublisher>(catalog, branch);
-    register::<tool_executor::ToolExecutor>(catalog, branch);
-    register::<tool_binding::ToolBinding>(catalog, branch);
+    register::<workspace_tools::tool_executor::ToolExecutor>(catalog, branch);
+    register::<workspace_tools::tool_binding::ToolBinding>(catalog, branch);
     register::<permission::Permission>(catalog, branch);
-    register::<approval::Approval>(catalog, branch);
+    register::<permission::approval::Approval>(catalog, branch);
     catalog.register_shared_instance("approval", BRANCH_GROUP);
     register::<skills::SkillsBranch>(catalog, branch);
     catalog.register_shared_instance("skillsBranch", BRANCH_GROUP);
@@ -155,7 +131,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared_instance("backgroundExec", BRANCH_GROUP);
     register::<shell::session::ShellSession>(catalog, branch);
     catalog.register_shared_instance("shellSession", BRANCH_GROUP);
-    register::<wait::Wait>(catalog, branch);
+    register::<agent_loop::wait::Wait>(catalog, branch);
     catalog.register_shared_instance("wait", BRANCH_GROUP);
     register::<workspace_tools::file_reads::FileReads>(catalog, branch);
     catalog.register_shared_instance("branchLine", BRANCH_GROUP);
@@ -165,19 +141,19 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared("fileStorage");
     register::<host::ModelHost>(catalog, None);
     register::<host::ProviderConnectionResolver>(catalog, None);
-    register::<provider_service::ProviderService>(catalog, None);
+    register::<model_provider::service::ProviderService>(catalog, None);
     catalog.register_shared("providerService");
     catalog.register_shared(name_of::<host::CredentialVariables>());
     catalog.register_shared("sessionFiles");
     register::<workspace_tools::mentions::MentionIndex>(catalog, None);
     register::<skills::SkillsCatalog>(catalog, None);
-    catalog.register_shared(name_of::<environment_clients::Connection>());
-    catalog.register_shared(name_of::<toolchain::Toolchains>());
+    catalog.register_shared(name_of::<agent_loop::environment_clients::Connection>());
+    catalog.register_shared(name_of::<host_platform::toolchain::Toolchains>());
     catalog.register_shared("skillsCatalog");
 }
-impl PublicService for approval::Approval {}
-impl PublicService for input_queue::InputQueue {}
-impl PublicService for input_queue::SubmitChecks {}
+impl PublicService for permission::approval::Approval {}
+impl PublicService for agent_loop::input_queue::InputQueue {}
+impl PublicService for agent_loop::input_queue::SubmitChecks {}
 impl PublicService for permission::Permission {}
 impl PublicService for workspace_tools::background::BackgroundExec {}
 impl PublicService for shell::session::ShellSession {}
@@ -185,18 +161,16 @@ impl PublicService for workspace_tools::file_reads::FileReads {}
 impl PublicService for timeline_tree::BranchLine {}
 impl PublicService for tool_registry::ToolRegistry {}
 impl PublicService for timeline_tree::TimelineTree {}
-impl PublicService for wait::Wait {}
+impl PublicService for agent_loop::wait::Wait {}
 impl PublicService for skills::SkillsBranch {}
 impl PublicService for skills::SkillsCatalog {}
 impl PublicService for prompt::Prompt {}
-impl PublicService for prompt_guide::GuideEntries {}
-impl PublicService for prompt_sources::PromptSources {}
-impl PublicService for prompt_sources::SessionLanguage {}
+impl PublicService for prompt::guide::GuideEntries {}
+impl PublicService for prompt::sources::PromptSources {}
+impl PublicService for prompt::sources::SessionLanguage {}
 impl PublicService for environment::SessionEnvironments {}
 impl PublicService for tool_registry::ToolSourcesView {}
 impl PublicService for methods::SessionMethods {}
 impl PublicService for agent_loop::AgentLoop {}
 impl PublicService for context::preparation::ContextPreparation {}
 impl PublicService for model_provider::ModelProvider {}
-
-pub mod session_files;

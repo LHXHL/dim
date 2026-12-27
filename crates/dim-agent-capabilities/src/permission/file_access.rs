@@ -6,7 +6,7 @@ use crate::{
     },
     host::{HostError, HostFuture, SessionFiles},
     host_platform::{HostPlatform, canonical_prefix},
-    session_grants::SessionGrants,
+    permission::session_grants::SessionGrants,
 };
 use dim_agent_runtime::{
     AgentBuilder, Feature, Names, SessionConfig, SessionLifecycle, SessionPhase, SessionScope,
@@ -191,7 +191,9 @@ impl ReadFileAccessFacts for Facts {
                 .info()
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
-            let grants = crate::session_grants::read_grants(&self.grants, cancel.clone()).await?;
+            let grants =
+                crate::permission::session_grants::read_grants(&self.grants, cancel.clone())
+                    .await?;
             let path = PathBuf::from(&resolved.path);
             let mut facts = FileFacts {
                 workspace: resolved.workspace,

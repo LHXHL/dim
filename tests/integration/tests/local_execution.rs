@@ -1,14 +1,15 @@
 use crate::compaction_support;
 use crate::process_support;
 use crate::task_store;
+use dim_agent_capabilities::host_platform::toolchain::Toolchains;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-use dim_agent_capabilities::toolchain::Toolchains;
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettings, Switches},
+    agent_loop::wait,
+    defaults::adapters::DefaultPrepareModelPlugin,
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
+    host_platform::execution_settings::{ExecutionSettings, Switches},
     host_platform::{
         Decoder, EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostFacts,
         HostPlatform, HostPlatformConfig, HostPlatformPlugin, OutputEncoding, OutputPageError,
@@ -16,7 +17,6 @@ use dim_agent_capabilities::{
         truncate_preview,
     },
     timeline_tree::TimelineTree,
-    wait,
     workspace_tools::{
         self, WorkspaceToolsConfig,
         background::{BackgroundExec, WAKE_RESULT_TAG, WAKE_TASK_TAG, testing},

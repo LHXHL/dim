@@ -2856,7 +2856,7 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
         .unwrap()
         .get_session(&id)
         .unwrap()
-        .session_service::<dim_agent_capabilities::input_queue::SubmitChecks>()
+        .session_service::<dim_agent_capabilities::agent_loop::input_queue::SubmitChecks>()
         .unwrap();
     checks
         .register(server.root(), "a_hook_probe".to_owned(), {
@@ -2864,14 +2864,16 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
             move |request, _| {
                 let probed = probed.clone();
                 Box::pin(async move {
-                    if request.entry == dim_agent_capabilities::input_queue::SubmitEntry::Steer {
+                    if request.entry
+                        == dim_agent_capabilities::agent_loop::input_queue::SubmitEntry::Steer
+                    {
                         probed
                             .lock()
                             .unwrap()
                             .push(serde_json::to_string(&request.user).unwrap_or_default());
                     }
                     Ok(
-                        dim_agent_capabilities::input_queue::SubmitCheckReply::Proceed {
+                        dim_agent_capabilities::agent_loop::input_queue::SubmitCheckReply::Proceed {
                             blocks: Vec::new(),
                             warnings: Vec::new(),
                         },
@@ -3180,7 +3182,9 @@ impl Probe {
 }
 
 fn register_probes(server: &RunningServer, session: &Session, hook: &Probe, tail: &Probe) {
-    use dim_agent_capabilities::input_queue::{SubmitCheckReply, SubmitChecks, SubmitEntry};
+    use dim_agent_capabilities::agent_loop::input_queue::{
+        SubmitCheckReply, SubmitChecks, SubmitEntry,
+    };
 
     let checks = session.session_service::<SubmitChecks>().unwrap();
     for (name, probe) in [("a_hook_probe", hook.clone()), ("z_gate", tail.clone())] {
@@ -4674,7 +4678,7 @@ async fn an_instruction_adoption_during_a_skills_reload_still_runs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugins_load_the_skill_sources_with_the_committed_selection() {
-    use dim_agent_capabilities::prompt_sources::PromptSources;
+    use dim_agent_capabilities::prompt::sources::PromptSources;
     use dim_agent_runtime::cancelled_on;
     use tokio_util::sync::CancellationToken;
 
@@ -4754,7 +4758,7 @@ fn write_hidden_skill(home: &Path, name: &str, description: &str, body: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_explicit_selection_keeps_operator_only_skills_out_of_the_model_list() {
-    use dim_agent_capabilities::prompt_sources::PromptSources;
+    use dim_agent_capabilities::prompt::sources::PromptSources;
     use dim_agent_runtime::cancelled_on;
     use tokio_util::sync::CancellationToken;
 

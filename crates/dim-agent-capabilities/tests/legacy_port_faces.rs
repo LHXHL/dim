@@ -1,4 +1,4 @@
-use dim_agent_capabilities::environment_clients::{
+use dim_agent_capabilities::agent_loop::environment_clients::{
     ClientChannel, ClientPresence, Connection, SessionPresenceRequest, SessionPresencesReply,
 };
 use dim_agent_capabilities::host::{CredentialVariables, CredentialVariablesReply};

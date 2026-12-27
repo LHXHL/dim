@@ -752,13 +752,16 @@ impl<'a> Narrative<'a> {
                                 text: result_text(&item.result),
                                 error: item.result.is_error.unwrap_or(false),
                                 never_dispatched: data.call_event_id.is_none(),
-                                reloaded: matches!(
-                                    crate::tool_executor::SettlementDisposition::of(
-                                        event.tags.as_deref(),
-                                        &item.call_id,
-                                    ),
-                                    Some(crate::tool_executor::SettlementDisposition::Reload)
-                                ),
+                                reloaded: {
+                                    use crate::workspace_tools::tool_executor;
+                                    matches!(
+                                        tool_executor::SettlementDisposition::of(
+                                            event.tags.as_deref(),
+                                            &item.call_id,
+                                        ),
+                                        Some(tool_executor::SettlementDisposition::Reload)
+                                    )
+                                },
                                 effects: item.result.shortened_effects().unwrap_or_default(),
                             });
                             joined = true;

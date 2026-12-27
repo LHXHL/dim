@@ -1,4 +1,4 @@
-use crate::prompt_state::PromptSnapshot;
+use crate::prompt::state::PromptSnapshot;
 use dim_agent_runtime::{
     AgentError, ContextHistory, QueryCursor, QueryEvent, QueryFilter, QueryOperand, QueryOutput,
     QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline, TimelineQuery,

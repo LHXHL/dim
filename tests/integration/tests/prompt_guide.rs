@@ -4,15 +4,15 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use crate::compaction_support;
 
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel},
     history::HistoryRenderer,
     host::*,
     host_platform::{HostPlatform, testing},
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    prompt_sources,
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::sources as prompt_sources,
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet, definition,
     },

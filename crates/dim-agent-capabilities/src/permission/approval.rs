@@ -1,14 +1,14 @@
 use crate::{
+    host::session_broadcast::{AttentionSource, SessionBroadcast, SessionBroadcastEvent},
     host::{CancelledFn, call_until_cancelled},
     host_platform::HostPlatform,
-    mcp_names::LegacyAlias,
+    permission::session_grants::{BoundGrantTarget, SessionGrantStore},
     permission::{
         AdmitDecisionRequest, AdmittedTarget, Decision, DecisionError, GrantEligibility,
         Permission, PermissionState, target_changed_reason,
     },
-    session_broadcast::{AttentionSource, SessionBroadcast, SessionBroadcastEvent},
-    session_grants::{BoundGrantTarget, SessionGrantStore},
     tool_registry::McpBindingOwner,
+    tool_registry::mcp_names::LegacyAlias,
     workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{

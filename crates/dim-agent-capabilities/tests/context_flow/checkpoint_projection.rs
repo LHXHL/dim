@@ -4,7 +4,7 @@ use dim_agent_capabilities::{
     history::{
         context_configuration, context_messages, project_context_history, projection_checkpoint,
     },
-    prompt_state::PromptSnapshot,
+    prompt::state::PromptSnapshot,
 };
 use dim_agent_runtime::testing::chain_events;
 

@@ -381,7 +381,7 @@ impl dim_agent_capabilities::host::ModelDriver for GatedModel {
                 }
             }
             dim_agent_capabilities::host::ModelDriver::invoke(
-                &dim_agent_capabilities::adapters::EchoModel,
+                &dim_agent_capabilities::defaults::adapters::EchoModel,
                 request,
                 dim_agent_capabilities::host::ModelConnection::Local,
                 cancel,
@@ -479,7 +479,7 @@ async fn turn_result(session: &dim_agent_runtime::Session, line: &str, after: u6
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
@@ -593,7 +593,7 @@ impl dim_agent_capabilities::host::ModelDriver for DeclaredTools {
             .collect();
         self.0.lock().unwrap().push(names);
         dim_agent_capabilities::host::ModelDriver::invoke(
-            &dim_agent_capabilities::adapters::EchoModel,
+            &dim_agent_capabilities::defaults::adapters::EchoModel,
             request,
             dim_agent_capabilities::host::ModelConnection::Local,
             cancel,
@@ -652,7 +652,7 @@ impl rutis::host::DynPlugin for ProbeContributor {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contributed_tools_follow_session_config_and_survive_tool_host_reload() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
@@ -740,7 +740,7 @@ async fn contributed_tools_follow_session_config_and_survive_tool_host_reload() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_while_loop_reloads_waits_for_its_successor() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
@@ -842,7 +842,7 @@ async fn a_stop_while_loop_reloads_waits_for_its_successor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_notifications_follow_a_loop_reload() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
@@ -929,7 +929,7 @@ async fn state_notifications_follow_a_loop_reload() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_during_a_loop_reload_names_no_turn_and_the_successor_names_a_new_one() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,

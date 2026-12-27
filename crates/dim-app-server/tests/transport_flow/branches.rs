@@ -462,7 +462,7 @@ impl dim_agent_capabilities::host::ModelDriver for HoldModel {
         connection: dim_agent_capabilities::host::ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, dim_agent_capabilities::host::ModelStream> {
-        let holding = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
+        let holding = dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request)
             .is_some_and(|message| {
                 message.role == dim_agent_types::Role::User && Self::text(message).trim() == "hold"
             });
@@ -486,7 +486,7 @@ impl dim_agent_capabilities::host::ModelDriver for HoldModel {
                     as dim_agent_capabilities::host::ModelStream)
             });
         }
-        dim_agent_capabilities::adapters::EchoModel.invoke(request, connection, cancel)
+        dim_agent_capabilities::defaults::adapters::EchoModel.invoke(request, connection, cancel)
     }
 }
 
@@ -643,7 +643,7 @@ async fn launch_prompt_sources(
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
-    dim_agent_capabilities::prompt_sources::install_with_clock(
+    dim_agent_capabilities::prompt::sources::install_with_clock(
         &mut builder,
         Arc::new(move || today.lock().unwrap().clone()),
         Duration::from_millis(10),
@@ -2747,7 +2747,7 @@ async fn branch_rename_reloads_an_unloaded_session_and_persists() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_instruction_checks_only_read_enabled_sources() {
     use dim_agent_capabilities::{
-        prompt::testing::instruction_reads, prompt_state::PromptSnapshot,
+        prompt::state::PromptSnapshot, prompt::testing::instruction_reads,
     };
     use dim_agent_runtime::{InstructionMode, InstructionSources, SessionConfig};
     let store = Store::new();

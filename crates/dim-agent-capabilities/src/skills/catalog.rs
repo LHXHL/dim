@@ -8,7 +8,7 @@ use super::{
 use crate::{
     host_platform::HostPlatform,
     settings::{SettingsChanged, settings_changes},
-    skill_settings::{
+    skills::settings::{
         SOURCE, SettingsVersion, SkillInstallSource, SkillInstallation, SkillSettings,
         SkillSettingsError, SkillSettingsSnapshot,
     },
@@ -79,7 +79,7 @@ enum ProjectRoot {
 pub struct SkillsCatalog {
     user_root: PathBuf,
     settings: Arc<dyn SkillSettings>,
-    instructions: Option<Key<crate::prompt_settings::PromptSettings>>,
+    instructions: Option<Key<crate::prompt::settings::PromptSettings>>,
     state: Arc<tokio::sync::Mutex<CatalogState>>,
     runtime_disposers: Arc<Mutex<HashSet<InstanceId>>>,
     reloading: tokio::sync::Mutex<()>,
@@ -953,7 +953,7 @@ pub struct SkillsCatalogPlugin {
     platform: Key<HostPlatform>,
     parts: Key<PartRegistry>,
     settings: Option<Arc<dyn SkillSettings>>,
-    instructions: Option<Key<crate::prompt_settings::PromptSettings>>,
+    instructions: Option<Key<crate::prompt::settings::PromptSettings>>,
 }
 impl SkillsCatalogPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -962,8 +962,8 @@ impl SkillsCatalogPlugin {
             parts: names.key()?,
             settings: None,
             instructions: names
-                .registered::<crate::prompt_settings::PromptSettings>()
-                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
+                .registered::<crate::prompt::settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt::settings::PromptSettings>())
                 .transpose()?,
         })
     }
@@ -1009,7 +1009,7 @@ impl SkillsCatalogPlugin {
         ctx: &Ctx,
         platform: Arc<HostPlatform>,
         settings: Arc<dyn SkillSettings>,
-        instructions: Option<Key<crate::prompt_settings::PromptSettings>>,
+        instructions: Option<Key<crate::prompt::settings::PromptSettings>>,
     ) -> Result<Arc<SkillsCatalog>, Error> {
         let lifecycle = ctx.cancellation_token();
         let (wake, mut changes) = watch::channel(());

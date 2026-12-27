@@ -1,5 +1,5 @@
 use crate::settings::{Settings, SourceDeclaration};
-use dim_agent_capabilities::prompt_settings::PromptSettings;
+use dim_agent_capabilities::prompt::settings::PromptSettings;
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};

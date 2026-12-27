@@ -1,10 +1,12 @@
-use dim_agent_capabilities::adapters::MockTools;
-use dim_agent_capabilities::file_access::{FileAccessFacts, FileFacts, ReadFileAccessFacts};
+use dim_agent_capabilities::defaults::adapters::MockTools;
 use dim_agent_capabilities::host::{
     HostFuture, ModalityConnection, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
     ModelStream,
 };
-use dim_agent_capabilities::session_grants::SessionGrants;
+use dim_agent_capabilities::permission::file_access::{
+    FileAccessFacts, FileFacts, ReadFileAccessFacts,
+};
+use dim_agent_capabilities::permission::session_grants::SessionGrants;
 use dim_agent_capabilities::{defaults, host::ToolDriver};
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, Names, SessionConfig};
 use dim_agent_types::grant::GrantMode;

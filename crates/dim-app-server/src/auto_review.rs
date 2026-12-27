@@ -1,15 +1,15 @@
 use crate::settings::{ReadUser, Settings, SettingsFaceError, SettingsScope, SourceDeclaration};
 use dim_agent_capabilities::{
     environment::{LOCAL_TARGET, SessionEnvironments},
-    execution_settings::{ExecutionSettings, Switches},
     host::{
         DecisionChoiceAnswer, DecisionOption, DecisionQuestionSpec, HostError,
         ModelDecisionRequest, SessionFiles, cancelled_on,
     },
+    host_platform::execution_settings::{ExecutionSettings, Switches},
     host_platform::{HostPlatform, LaunchBoundary, SandboxBackendRequest, launch_boundary},
+    model_provider::service::{InvokeMode, InvokeRequest, ProviderService, SelectableRequest},
+    permission::session_grants::SessionGrants,
     permission::{AdviceReply, AdviceRequest, Decision, DecisionRequest, Permission},
-    provider_service::{InvokeMode, InvokeRequest, ProviderService, SelectableRequest},
-    session_grants::SessionGrants,
     workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{
@@ -1364,9 +1364,10 @@ async fn build_snapshot(
         if source.data.is_some() {
             images.push(source);
         } else if let Some(files) = files
-            && let Ok(loaded) =
-                dim_agent_capabilities::session_files::image(files, session_id, &source, cancel)
-                    .await
+            && let Ok(loaded) = dim_agent_capabilities::file_storage::session_files::image(
+                files, session_id, &source, cancel,
+            )
+            .await
         {
             images.push(loaded);
         }

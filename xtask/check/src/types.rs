@@ -933,11 +933,11 @@ fn declarations(
         )
         .declared("dim_agent_types::Usage", "import('./plugin.js').ProviderUsage")
         .declared(
-            "dim_agent_capabilities::provider_service::CompactPercent",
+            "dim_agent_capabilities::model_provider::service::CompactPercent",
             "string",
         )
         .declared(
-            "dim_agent_capabilities::input_queue::CheckCancelled",
+            "dim_agent_capabilities::agent_loop::input_queue::CheckCancelled",
             "() => Promise<void>",
         )
         .declared(

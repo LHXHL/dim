@@ -1,6 +1,6 @@
 use super::WorkspaceTools;
 use crate::{
-    host::HostError, session_grants::resolve_grant_path_with_home,
+    host::HostError, permission::session_grants::resolve_grant_path_with_home,
     tool_registry::definition as tool_definition,
 };
 use dim_agent_types::{
@@ -132,7 +132,7 @@ pub(super) async fn execute(
             "Session grants storage is unavailable; path access was not persisted.",
         ));
     };
-    let active = crate::session_grants::read_grants(&grants_host, cancel).await?;
+    let active = crate::permission::session_grants::read_grants(&grants_host, cancel).await?;
     let covered = active
         .iter()
         .any(|grant| grant.covers(&resolved, request.kind, request.mode));

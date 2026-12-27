@@ -4,15 +4,17 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use dim_agent_capabilities::approval::{AdmitError, Approval, PromptRequest, prompt_with_recheck};
-use dim_agent_capabilities::environment::{SessionEnvironments, managed_parent};
-use dim_agent_capabilities::external_agent::{
+use dim_agent_capabilities::agent_loop::external_agent::{
     CommitBatchReply, CommitBatchRequest, EmitProgressReply, EmitProgressRequest,
     ExternalAgentError, ExternalApprovalDecision, ExternalStepFact, ProgressKind,
     RequestApprovalReply, RequestApprovalRequest, RequestQuestionReply, RequestQuestionRequest,
 };
+use dim_agent_capabilities::environment::{SessionEnvironments, managed_parent};
 use dim_agent_capabilities::host::cancelled_on;
 use dim_agent_capabilities::model_provider::{ModelProgress, ToolProgress};
+use dim_agent_capabilities::permission::approval::{
+    AdmitError, Approval, PromptRequest, prompt_with_recheck,
+};
 use dim_agent_questions::{
     AskQuestionsError, AskQuestionsRequest, Questions, register_interactive_question,
 };

@@ -1,5 +1,5 @@
+use crate::host::port_faces::Empty;
 use crate::permission::PermissionState;
-use crate::port_faces::Empty;
 use dim_agent_runtime::AgentError;
 use dim_agent_types::{AgentEvent, ModelId, PermissionPolicy, optional_non_null};
 use rutis::Event;

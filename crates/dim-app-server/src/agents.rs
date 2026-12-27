@@ -10,11 +10,11 @@ use crate::{
     },
 };
 use dim_agent_capabilities::{
-    approval::Approval,
     host_config::{InheritanceSeed, SessionInstructionInheritance},
     methods::RpcError,
-    prompt_sources::{self, PromptSources},
-    provider_service::ProviderService,
+    model_provider::service::ProviderService,
+    permission::approval::Approval,
+    prompt::sources::{self as prompt_sources, PromptSources},
 };
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
@@ -286,7 +286,7 @@ pub struct AgentHost {
     pub default: bool,
     profile: Arc<std::sync::RwLock<AgentProfile>>,
     pub owner: Option<String>,
-    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
     pub driver_generation: Option<u64>,
     pub(crate) ctx: Ctx,
 }
@@ -1022,10 +1022,12 @@ impl Plugin for AgentDirectoryPlugin {
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         let (attention_changes, _) = tokio::sync::broadcast::channel(ATTENTION_CHANGE_CAPACITY);
         let changes = attention_changes.clone();
-        ctx.on::<dim_agent_capabilities::session_broadcast::AttentionChanged>(move |event, _| {
-            let _ = changes.send(event.session_id.clone());
-            async { Ok(None) }
-        })?;
+        ctx.on::<dim_agent_capabilities::host::session_broadcast::AttentionChanged>(
+            move |event, _| {
+                let _ = changes.send(event.session_id.clone());
+                async { Ok(None) }
+            },
+        )?;
         let family_environments =
             dim_agent_capabilities::environment::SessionEnvironmentResolver::new();
         ctx.provide_as::<dim_agent_capabilities::environment::SessionEnvironmentResolver>(
@@ -4075,7 +4077,7 @@ impl AgentIndex {
     pub(crate) async fn register_external(
         &self,
         binding: crate::external_agents::ExternalDriverBinding,
-        driver: dim_agent_capabilities::external_agent::DescribeReply,
+        driver: dim_agent_capabilities::agent_loop::external_agent::DescribeReply,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
         let agent_id = crate::external_agents::external_agent_id(&binding.driver_id);
         let generation = binding.generation;
@@ -4194,7 +4196,7 @@ impl AgentIndex {
         default: bool,
         profile: AgentProfile,
         owner: Option<String>,
-        driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+        driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
         driver_generation: Option<u64>,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
         let (loader, root) = self
@@ -4695,7 +4697,7 @@ struct AgentSpec {
     default: bool,
     profile: Arc<std::sync::RwLock<AgentProfile>>,
     owner: Option<String>,
-    driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
     driver_generation: Option<u64>,
 }
 

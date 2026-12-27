@@ -4,11 +4,11 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
-    tool_binding::ToolBinding,
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
         ToolSourceSet, ToolSourcesState, ToolSourcesView, definition, tool_provider_changes,
     },
+    workspace_tools::tool_binding::ToolBinding,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
@@ -223,7 +223,9 @@ async fn env_named(
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
                 Ok(Box::new(
-                    dim_agent_capabilities::adapters::DefaultPrepareModelPlugin::new(names)?,
+                    dim_agent_capabilities::defaults::adapters::DefaultPrepareModelPlugin::new(
+                        names,
+                    )?,
                 ))
             }),
         );
@@ -546,12 +548,12 @@ fn unconfigured_builder(prepare: Arc<dyn PrepareModel>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::tool_host(
         &mut builder,
-        Arc::new(dim_agent_capabilities::adapters::MockTools),
+        Arc::new(dim_agent_capabilities::defaults::adapters::MockTools),
     );
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(
-            dim_agent_capabilities::adapters::EchoModel,
+            dim_agent_capabilities::defaults::adapters::EchoModel,
         ))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
@@ -576,7 +578,7 @@ async fn a_preparing_request_keeps_its_contributor_generation() {
             history: &[Arc<Message>],
             available_tools: &[ToolDefinition],
         ) -> std::result::Result<ModelSettings, HostError> {
-            let settings = dim_agent_capabilities::adapters::DefaultPrepareModel {
+            let settings = dim_agent_capabilities::defaults::adapters::DefaultPrepareModel {
                 config: self.config.clone(),
             }
             .prepare(turn_id, request_id, history, available_tools)?;
@@ -709,7 +711,7 @@ async fn custom_preparation_keeps_none_empty_and_filtered_declarations() {
             Ok(settings)
         }
     }
-    let echo = dim_agent_capabilities::adapters::MockTools
+    let echo = dim_agent_capabilities::defaults::adapters::MockTools
         .definitions()
         .into_iter()
         .find(|tool| tool.name == "echo")
@@ -1370,7 +1372,9 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
                 "PrepareModelHost",
                 |names| {
                     Ok(Box::new(
-                        dim_agent_capabilities::adapters::DefaultPrepareModelPlugin::new(names)?,
+                        dim_agent_capabilities::defaults::adapters::DefaultPrepareModelPlugin::new(
+                            names,
+                        )?,
                     ))
                 },
             ));

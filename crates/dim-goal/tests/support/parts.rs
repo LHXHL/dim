@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
     defaults,
     file_storage::FileStoragePlugin,
     methods::SessionMethods,
-    prompt_guide::{GuideComposeRequest, GuideEntries, PromptGuidePlugin},
+    prompt::guide::{GuideComposeRequest, GuideEntries, PromptGuidePlugin},
     timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     tool_registry::{ToolRegistry, ToolRegistryPlugin},
 };
@@ -989,7 +989,7 @@ impl Env {
         }
         defaults::tool_host(
             &mut builder,
-            Arc::new(dim_agent_capabilities::adapters::MockTools),
+            Arc::new(dim_agent_capabilities::defaults::adapters::MockTools),
         );
         if let Some(store) = store {
             builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
