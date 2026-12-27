@@ -67,6 +67,7 @@ fn catalog_provider(model: &Configuration) -> &str {
         .unwrap_or(&model.provider_id)
 }
 fn v2_value(provider: &str, id: &str) -> String {
+    let provider = provider.replace('%', "%25").replace('/', "%2F");
     format!("{provider}/{id}")
 }
 struct ModelUpdate {

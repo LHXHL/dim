@@ -1363,3 +1363,131 @@ async fn bare_model_ids_are_ignored_on_v2_creation_and_still_selectable_in_v1() 
     server.shutdown();
     server.join().await.unwrap();
 }
+
+async fn managed_model_peer(
+    cwd: &std::path::Path,
+    providers: &[&str],
+) -> (RunningServer, Client, Peer) {
+    let row = super::managed_provider::provider_models(&[
+        ("acme", "team/fixture-model"),
+        ("acme/team", "fixture-model"),
+        ("acme%2Fteam", "fixture-model"),
+    ]);
+    let server = start_configured(
+        cwd,
+        false,
+        ServerConfig {
+            managed_provider: Some(row),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    for provider in providers {
+        assert_ok(
+            &native
+                .rpc("provider.refresh", json!({"providerId":provider}))
+                .await,
+        );
+    }
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({
+                    "cwd":cwd,"providerId":"acme/team","modelId":"fixture-model"
+                }),
+            )
+            .await,
+    );
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    (server, native, peer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_model_values_distinguish_slashes_and_literal_percent_escapes() {
+    let home = temp_dir("dim-acp-slashes-");
+    let cwd = home.path().canonicalize().unwrap();
+    let (server, mut native, mut peer) =
+        managed_model_peer(&cwd, &["acme", "acme/team", "acme%2Fteam"]).await;
+    let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
+    let models = option(&preview, "model");
+    let rows = models["options"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{models}");
+    let session = peer.ok("session/new", json!({"cwd":cwd})).await;
+    for (provider, model, expected) in [
+        ("acme", "team/fixture-model", "acme/team/fixture-model"),
+        ("acme/team", "fixture-model", "acme%2Fteam/fixture-model"),
+        (
+            "acme%2Fteam",
+            "fixture-model",
+            "acme%252Fteam/fixture-model",
+        ),
+    ] {
+        let name = format!("Fixture model ({provider})");
+        let row = rows
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("{models}"));
+        let value = &row["value"];
+        let opened = peer
+            .ok(
+                "session/new",
+                json!({"cwd":cwd,"configOptions":[
+                    {"configId":"model","type":"id","value":value}
+                ]}),
+            )
+            .await;
+        let changed = peer
+            .ok(
+                "session/set_config_option",
+                json!({
+                    "sessionId":session["sessionId"],"configId":"model","type":"id","value":value
+                }),
+            )
+            .await;
+        let created = adopted_model(&mut native, &opened).await;
+        let updated = adopted_model(&mut native, &session).await;
+        let target = json!({"providerId":provider,"modelId":model});
+        assert_eq!(created["model"], target, "{models} {updated}");
+        assert_eq!(updated["model"], target);
+        assert_eq!(value, expected);
+        assert_eq!(option(&opened, "model")["currentValue"], *value);
+        assert_eq!(option(&changed, "model")["currentValue"], *value);
+    }
+    peer.ok("session/close", json!({"sessionId":session["sessionId"]}))
+        .await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_model_values_survive_a_later_catalog_entry() {
+    let home = temp_dir("dim-acp-later-");
+    let cwd = home.path().canonicalize().unwrap();
+    let (server, mut native, mut peer) = managed_model_peer(&cwd, &["acme/team"]).await;
+    let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
+    let models = option(&preview, "model");
+    assert_eq!(models["options"].as_array().unwrap().len(), 1, "{models}");
+    let args = json!({"cwd":cwd,"configOptions":[
+        {"configId":"model","type":"id","value":models["currentValue"]}
+    ]});
+    let first = peer.ok("session/new", args.clone()).await;
+    let target = json!({"providerId":"acme/team","modelId":"fixture-model"});
+    assert_eq!(adopted_model(&mut native, &first).await["model"], target);
+    assert_ok(
+        &native
+            .rpc("provider.refresh", json!({"providerId":"acme"}))
+            .await,
+    );
+    let second = peer.ok("session/new", args).await;
+    assert_eq!(adopted_model(&mut native, &second).await["model"], target);
+    let current = option(&second, "model");
+    assert_eq!(current["options"].as_array().unwrap().len(), 2, "{current}");
+    assert_eq!(current["currentValue"], models["currentValue"]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

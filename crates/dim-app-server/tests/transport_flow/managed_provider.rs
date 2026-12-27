@@ -41,6 +41,7 @@ enum Limited {
     Stripped,
     Delisted,
     EmptyModalities,
+    ProviderModels(&'static [(&'static str, &'static str)]),
 }
 
 struct Fixture {
@@ -82,12 +83,16 @@ impl ManagedProvider for Provider {
         self.0.bound_writes && provider == "managed-fixture"
     }
     fn providers(&self) -> Vec<ProviderDescriptor> {
-        vec![ProviderDescriptor {
-            provider_id: "managed-fixture".into(),
+        let descriptor = |id: &str| ProviderDescriptor {
+            provider_id: id.into(),
             display_name: "Managed fixture".into(),
             login_methods: vec!["browser".into()],
             default_directory: Some("https://accounts.example".into()),
-        }]
+        };
+        match *self.0.limited.lock().unwrap() {
+            Limited::ProviderModels(rows) => rows.iter().map(|(id, _)| descriptor(id)).collect(),
+            _ => vec![descriptor("managed-fixture")],
+        }
     }
     fn status(&self, provider: &str) -> ManagedFuture<AccountSnapshot> {
         ready(match provider {
@@ -165,7 +170,7 @@ impl ManagedProvider for Provider {
     ) -> ManagedFuture<WebSearchResponse> {
         ready(Err(ManagedError::TokenMissing))
     }
-    fn catalog(&self, _: &str, _: CancellationToken) -> ManagedFuture<ManagedCatalog> {
+    fn catalog(&self, provider: &str, _: CancellationToken) -> ManagedFuture<ManagedCatalog> {
         let entry: ModelEntry = serde_json::from_value(json!({"modelId":"fixture-model",
         "displayName":"Fixture model","status":"active",
         "metadata":{"reasoning":{"supported":true,"effortOptions":["low","high"]},
@@ -210,6 +215,10 @@ impl ManagedProvider for Provider {
         }
         match *self.0.limited.lock().unwrap() {
             Limited::Absent | Limited::Evolved | Limited::Stripped => {}
+            Limited::ProviderModels(rows) => {
+                let (_, id) = rows.iter().find(|(name, _)| *name == provider).unwrap();
+                models[0].entry.model_id = (*id).to_owned();
+            }
             Limited::EmptyModalities => {
                 let empty = |id: &str, vision: bool| -> ManagedModel {
                     let entry: ModelEntry = serde_json::from_value(json!({
@@ -378,6 +387,12 @@ async fn open_local(server: &RunningServer) -> Client {
 
 pub(super) fn approval_provider() -> ManagedProviderRow {
     fixture_row(true).1
+}
+
+pub(super) fn provider_models(rows: &'static [(&'static str, &'static str)]) -> ManagedProviderRow {
+    let (fixture, row) = fixture_row(false);
+    *fixture.limited.lock().unwrap() = Limited::ProviderModels(rows);
+    row
 }
 
 pub(super) fn account_with_logout() -> (ManagedProviderRow, impl FnOnce()) {
