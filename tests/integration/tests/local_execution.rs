@@ -2428,8 +2428,10 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
 async fn a_failed_exec_started_commit_releases_its_session_hold() {
     use dim_agent_capabilities::workspace_tools::background::{AdoptError, AdoptRequest};
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
+
     let session = harness.session().await;
     session.idle("main").await.unwrap();
+    let close_hold = dim_agent_runtime::testing::hold_close(session.id(), "main");
     harness
         .store
         .fail_next_exec_started
@@ -2463,6 +2465,57 @@ async fn a_failed_exec_started_commit_releases_its_session_hold() {
             AdoptError::Timeline { reason } if reason.contains("injected exec/started failure")
         ),
         "expected injected exec/started failure, got {err:?}"
+    );
+    assert_eq!(
+        session.in_use(),
+        None,
+        "a failed exec/started commit must release its Session hold before branch teardown"
+    );
+    drop(close_hold);
+
+    let session = harness.session().await;
+    session.idle("main").await.unwrap();
+    let mut held = testing::hold_failed_commit(&harness.output_root.join(session.id()));
+    harness
+        .store
+        .fail_next_exec_started
+        .store(true, Ordering::SeqCst);
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
+    let adopt_background = Arc::clone(&background);
+    let output_path = harness
+        .output_root
+        .join(session.id())
+        .join("failed-closing.log")
+        .to_string_lossy()
+        .into_owned();
+    let adopt = tokio::spawn(async move {
+        adopt_background
+            .adopt(AdoptRequest {
+                turn_id: "t".into(),
+                request_id: "r".into(),
+                call_id: "c".into(),
+                task_id: "exec-failed-commit-closing".into(),
+                host_task_id: "host-failed-commit-closing".into(),
+                description: "failed commit while closing".into(),
+                title: None,
+                output_path,
+                env: None,
+            })
+            .await
+    });
+    held.arrived().await;
+    testing::closing(&background).await;
+    drop(held);
+    let err = adopt.await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            AdoptError::Timeline { reason } if reason.contains("injected exec/started failure")
+        ),
+        "expected injected exec/started failure even after fault-triggered close started, got {err:?}"
     );
     assert_eq!(
         session.in_use(),

@@ -1278,13 +1278,14 @@ impl BackgroundExec {
                 let stop = stop_owner(&exec_platform, &host_task_id).await;
                 drop(release_hold);
                 let _ = hold_task.await;
-                return Err(if self.inner.state.lock().unwrap().closing {
-                    AdoptRefusal::Closing { stop }
-                } else {
-                    AdoptRefusal::Timeline {
+                #[cfg(feature = "testing")]
+                testing::pause_failed_commit(&request.output_path).await;
+                return Err(match error {
+                    AgentError::Closed(_) => AdoptRefusal::Closing { stop },
+                    error => AdoptRefusal::Timeline {
                         reason: error.to_string(),
                         stop,
-                    }
+                    },
                 });
             }
         };
@@ -1874,6 +1875,7 @@ pub mod testing {
 
     type Hold = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
+    static FAILED_COMMIT_HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
     type RetainHold = (String, oneshot::Sender<()>, oneshot::Receiver<()>);
     static RETAIN_HOLDS: Mutex<Vec<RetainHold>> = Mutex::new(Vec::new());
@@ -1888,10 +1890,10 @@ pub mod testing {
         }
     }
 
-    pub fn hold_start(dir: &Path) -> HeldStart {
+    fn hold_in(holds: &Mutex<Vec<Hold>>, dir: &Path) -> HeldStart {
         let (arrive, arrived) = oneshot::channel();
         let (release, released) = oneshot::channel();
-        HOLDS
+        holds
             .lock()
             .unwrap()
             .push((dir.to_owned(), arrive, released));
@@ -1901,9 +1903,9 @@ pub mod testing {
         }
     }
 
-    pub(super) async fn pause(output_path: &str) {
+    async fn pause_in(holds: &Mutex<Vec<Hold>>, output_path: &str) {
         let hold = {
-            let mut holds = HOLDS.lock().unwrap();
+            let mut holds = holds.lock().unwrap();
             let index = holds
                 .iter()
                 .position(|(dir, ..)| Path::new(output_path).starts_with(dir));
@@ -1913,6 +1915,26 @@ pub mod testing {
             let _ = arrive.send(());
             let _ = released.await;
         }
+    }
+
+    pub fn hold_start(dir: &Path) -> HeldStart {
+        hold_in(&HOLDS, dir)
+    }
+
+    pub(super) async fn pause(output_path: &str) {
+        pause_in(&HOLDS, output_path).await;
+    }
+
+    pub fn hold_failed_commit(dir: &Path) -> HeldStart {
+        hold_in(&FAILED_COMMIT_HOLDS, dir)
+    }
+
+    pub(super) async fn pause_failed_commit(output_path: &str) {
+        pause_in(&FAILED_COMMIT_HOLDS, output_path).await;
+    }
+
+    pub async fn closing(background: &super::BackgroundExec) {
+        background.inner.lifecycle.cancelled().await;
     }
 
     pub struct HeldRetain {
