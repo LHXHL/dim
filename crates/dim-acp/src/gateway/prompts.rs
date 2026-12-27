@@ -748,6 +748,9 @@ impl Gateway {
             let result = async {
                 if let Some(r) = recovery {
                     loop {
+                        if claim.get().is_some() {
+                            return Err(rpc::unavailable());
+                        }
                         let search = lookup(&rpc, &id, &sid).await?;
                         if let Some(receipt) = search.found {
                             return Ok(Delivery::Found(receipt, true));

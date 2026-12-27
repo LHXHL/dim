@@ -1416,3 +1416,32 @@ async fn close_can_finish_after_definitive_submit_rejection() {
     assert_eq!(h.answer(4).await["result"], json!({}));
     h.finish().await;
 }
+
+#[tokio::test]
+async fn second_disconnect_retires_the_previous_receipt_poll() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "first").await;
+    let first = c.call("session.submit").await;
+    for _ in 0..2 {
+        c.frames.send(json!("fixture")).unwrap();
+        c.attach("main").await;
+        c.unseen("main").await;
+    }
+    c.directory("main").await;
+    let q = c.call("session.input_lookup").await;
+    assert_eq!(first["params"]["submissionId"], q["params"]["submissionId"]);
+    c.ok(
+        &q,
+        json!({"status":"accepted","event":input(&first,"one",9)}),
+    );
+    c.answer(
+        "session.history",
+        page(10, json!([terminal("one", 10, "applied")])),
+    )
+    .await;
+    assert_eq!(h.answer(3).await["result"]["messageId"], "one");
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    h.answer(4).await;
+    h.finish().await;
+}
