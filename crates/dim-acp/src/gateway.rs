@@ -2742,7 +2742,7 @@ impl Gateway {
             }
         }
         match work {
-            Work::Frame(id, frame) => return self.deliver_frame(&id, frame),
+            Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
             Work::Switched(id, token, result) => return self.switched(id, token, result).await,
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,

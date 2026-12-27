@@ -20,7 +20,6 @@ pub(super) struct Pending {
     stop: CancellationToken,
     pub(super) held: Held,
     pub(super) actions: Vec<prompts::Action>,
-    image: Option<Frame>,
     replay: bool,
 }
 
@@ -52,11 +51,16 @@ impl Pending {
 
 #[derive(Default)]
 pub(super) struct Held {
+    images: Vec<(CancellationToken, Encoded)>,
     notices: Vec<(String, Value)>,
     bytes: usize,
 }
 
 impl Held {
+    fn fits(&self, bytes: usize, replacing: bool) -> bool {
+        bytes <= HELD_BYTES && (replacing || self.notices.len() + self.images.len() < 4096)
+    }
+
     pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
         let size = |value: &Value| {
             serde_json::to_vec(value)
@@ -74,7 +78,7 @@ impl Held {
         if replace {
             bytes -= size(&self.notices.last().unwrap().1)?;
         }
-        if bytes > HELD_BYTES || (!replace && self.notices.len() >= 4096) {
+        if !self.fits(bytes, replace) {
             return Ok(false);
         }
         if replace {
@@ -159,6 +163,7 @@ impl Session {
         self.v2.activity = session.v2.activity;
         self.v2.root_through = self.v2.root_through.max(session.v2.root_through);
         self.projection = session.projection;
+        self.images = session.images;
         self.config = session.config;
         self.model_through = session.model_through;
         self.question_through.extend(session.question_through);
@@ -649,23 +654,20 @@ enum Source {
 pub(crate) struct Frame {
     source: Source,
     position: Option<OutputPosition>,
+    data: Encoded,
+    ack: tokio::sync::oneshot::Sender<Result<Option<Encoded>, Error>>,
+}
+
+struct Encoded {
     params: Value,
     size: usize,
-    ack: tokio::sync::oneshot::Sender<Result<Option<Value>, Error>>,
+    input: Option<String>,
 }
 
+#[derive(Default)]
 pub(super) struct Images {
-    stop: tokio_util::sync::DropGuard,
+    reads: HashMap<String, tokio_util::sync::DropGuard>,
     serial: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl Default for Images {
-    fn default() -> Self {
-        Self {
-            stop: CancellationToken::new().drop_guard(),
-            serial: Default::default(),
-        }
-    }
 }
 
 fn replacement(request: &str, thought: bool, content: Vec<v2::ContentBlock>) -> Update {
@@ -755,7 +757,11 @@ impl Publisher {
         update: Update,
         position: Option<OutputPosition>,
     ) -> Result<(), Error> {
-        let mut params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
+        let input = match &update {
+            Update::UserMessage(message) => Some(message.message_id.to_string()),
+            _ => None,
+        };
+        let params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
         let size = serde_json::to_vec(&params)
             .map_err(|_| Error::internal_error())?
             .len()
@@ -766,6 +772,24 @@ impl Publisher {
                 "Session update exceeds the output frame limit",
             ));
         }
+        self.send(
+            id,
+            Encoded {
+                params,
+                size,
+                input,
+            },
+            position,
+        )
+        .await
+    }
+
+    async fn send(
+        &self,
+        id: &str,
+        mut data: Encoded,
+        position: Option<OutputPosition>,
+    ) -> Result<(), Error> {
         loop {
             let (ack, received) = tokio::sync::oneshot::channel();
             let frame = Work::Frame(
@@ -773,8 +797,7 @@ impl Publisher {
                 Frame {
                     source: self.source.clone(),
                     position: position.clone(),
-                    params,
-                    size,
+                    data,
                     ack,
                 },
             );
@@ -785,7 +808,7 @@ impl Publisher {
             let Some(retry) = received.await.map_err(|_| rpc::unavailable())?? else {
                 return Ok(());
             };
-            params = retry;
+            data = retry;
             match &self.source {
                 Source::Replay(_) => step(self.outbox.drained()).await?,
                 Source::Image(_) => self.outbox.drained().await?,
@@ -916,7 +939,7 @@ impl Gateway {
         }
     }
 
-    pub(super) fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
+    pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
         match &frame.source {
             Source::Replay(token) => {
                 let Some(pending) = self.resumes.get(id).filter(|p| p.preparing(*token)) else {
@@ -932,15 +955,33 @@ impl Gateway {
                     return Ok(());
                 }
                 if let Some(pending) = self.resumes.get_mut(id) {
-                    debug_assert!(pending.image.is_none());
-                    pending.image = Some(frame);
-                    return Ok(());
+                    if pending
+                        .held
+                        .fits(pending.held.bytes + frame.data.size, false)
+                    {
+                        pending.held.bytes += frame.data.size;
+                        pending.held.images.push((stop.clone(), frame.data));
+                        let _ = frame.ack.send(Ok(None));
+                        return Ok(());
+                    }
+                    let token = pending.token;
+                    self.finish_resume(id.to_owned(), token, Err(busy()))
+                        .await?;
+                    self.resume_cleaned(id, token).await?;
+                    if stop.is_cancelled() {
+                        return Ok(());
+                    }
                 }
             }
         }
-        let retry = if self.outbox.replay_fits(frame.size) {
+        let retry = if self.outbox.replay_fits(frame.data.size) {
             self.outbox
-                .notify(&self.cx, "session/update", frame.params)?;
+                .notify(&self.cx, "session/update", frame.data.params)?;
+            if let Some(input) = frame.data.input
+                && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+            {
+                s.images.reads.remove(&input);
+            }
             if let Some(position) = frame.position
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && position.branch == s.projection.branch
@@ -953,17 +994,41 @@ impl Gateway {
             }
             None
         } else {
-            Some(frame.params)
+            Some(frame.data)
         };
         let _ = frame.ack.send(Ok(retry));
         Ok(())
     }
 
-    pub(super) fn load_image(&self, id: String, input: String, user: UserInput) {
-        let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
+    fn release_images(&self, id: &str, images: Vec<(CancellationToken, Encoded)>) {
+        for (stop, data) in images {
+            if stop.is_cancelled() {
+                continue;
+            }
+            let id = id.to_owned();
+            let publisher = self.publisher(Source::Image(stop.clone()));
+            let shutdown = self.work_stop.clone();
+            self.tasks.spawn(async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => {},
+                    () = stop.cancelled() => {},
+                    _ = publisher.send(&id, data, None) => {},
+                }
+            });
+        }
+    }
+
+    pub(super) fn load_image(&mut self, id: String, input: String, user: UserInput) {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
-        let stop = s.images.stop.token().clone();
+        let stop = CancellationToken::new();
+        s.images
+            .reads
+            .retain(|_, read| !read.token().is_cancelled());
+        s.images
+            .reads
+            .insert(input.clone(), stop.clone().drop_guard());
         let serial = s.images.serial.clone();
         let rpc = self.rpc.clone();
         let publisher = self.publisher(Source::Image(stop.clone()));
@@ -979,7 +1044,9 @@ impl Gateway {
                         return;
                     }
                     let update=prompts::loaded_message(&rpc,&id,input,user).await;
-                    let _=publisher.emit(&id,update,None).await;
+                    if publisher.emit(&id,update,None).await.is_err() {
+                        stop.cancel();
+                    }
                 }=>{},
             }
         });
@@ -1159,7 +1226,6 @@ impl Gateway {
                 stop: stop.clone(),
                 held: Held::default(),
                 actions: Vec::new(),
-                image: None,
                 replay: args.replay_from.is_some(),
             },
         );
@@ -1211,6 +1277,7 @@ impl Gateway {
         {
             self.update_configured(id).await?;
         }
+        self.release_images(id, held.images);
         Ok(())
     }
 
@@ -1252,9 +1319,6 @@ impl Gateway {
             return self.finish_close(id, Ok(()));
         }
         self.release_held(id, pending.held).await?;
-        if let Some(frame) = pending.image {
-            self.deliver_frame(id, frame)?;
-        }
         for action in pending.actions {
             self.action_v2(id.into(), action)?;
         }
@@ -1392,9 +1456,6 @@ impl Gateway {
             self.update_v2(&id, update)?;
         }
         self.release_held(&id, pending.held).await?;
-        if let Some(frame) = pending.image {
-            self.deliver_frame(&id, frame)?;
-        }
         let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
             return pending.reply.respond_with_error(self.missing(id));
         };
