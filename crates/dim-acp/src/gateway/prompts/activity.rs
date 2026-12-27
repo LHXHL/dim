@@ -102,7 +102,13 @@ impl Session {
         }
     }
 
-    pub(super) fn recovered_turn(&mut self, read: TurnRead) -> Option<Update> {
+    pub(super) fn recovered_turn(&mut self, read: Result<Box<TurnRead>, Error>) -> Option<Update> {
+        let Ok(read) = read else {
+            return self.settle_v2(failure(
+                "Could not recover the accepted input's turn.",
+                false,
+            ));
+        };
         let turn = read.turn?;
         let id = turn.turn_id;
         if self.v2.activity.recovered_ends.contains(&id) {

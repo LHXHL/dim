@@ -1111,3 +1111,36 @@ async fn ended_destination_rules_out_a_late_write_on_the_same_instance() {
     assert_eq!(h.answer(3).await["result"]["messageId"], "new");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn receipt_read_failures_do_not_reject_an_accepted_input() {
+    for released in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        h.unkeyed(3, "pending").await;
+        let first = c.call("session.submit").await;
+        c.frames.send(json!("fixture")).unwrap();
+        c.attach("main").await;
+        c.directory("main").await;
+        c.answer(
+            "session.input_lookup",
+            json!({"status":"accepted","event":input(&first,"one",9)}),
+        )
+        .await;
+        let history = c.call("session.history").await;
+        if released {
+            c.ok(&history, page(10, json!([terminal("one", 10, "applied")])));
+            let turn = c.call("session.turn.get").await;
+            c.reject(&turn, "operation_interrupted");
+            assert_eq!(h.answer(3).await["result"]["messageId"], "one");
+            assert_eq!(h.state("idle").await["stopReason"], "error");
+        } else {
+            c.reject(&history, "operation_interrupted");
+            h.request(4, "session/list", json!({})).await;
+            c.answer("session.list", json!([])).await;
+            h.answer(4).await;
+            c.event("main", terminal("one", 10, "applied"));
+            assert_eq!(h.answer(3).await["result"]["messageId"], "one");
+        }
+        h.finish().await;
+    }
+}

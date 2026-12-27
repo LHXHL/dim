@@ -102,8 +102,8 @@ pub(crate) enum Action {
 }
 pub(crate) enum Receipt {
     Free(u32, String, Option<String>),
-    Held(u32, String, String, String),
-    Applied(String, String, Option<Box<TurnRead>>),
+    Pending(u32, String, String, String, Option<Error>),
+    Applied(String, String, Option<Result<Box<TurnRead>, Error>>),
     Deleted,
 }
 
@@ -152,7 +152,32 @@ struct Page<'a> {
     through: Option<u64>,
 }
 
+enum InputEnd {
+    Applied(u64),
+    Deleted,
+}
+
 impl Page<'_> {
+    async fn terminal(mut self, rpc: &Rpc, input: &str) -> Result<Option<InputEnd>, Error> {
+        loop {
+            let (page, next) = self.read(rpc).await?;
+            for raw in page.events {
+                match decode_native::<Event>(raw)?.content {
+                    EventContent::InputApplied(d) if d.input_id == input => {
+                        return Ok(Some(InputEnd::Applied(page.through)));
+                    }
+                    EventContent::InputDeleted(d) if d.input_id == input => {
+                        return Ok(Some(InputEnd::Deleted));
+                    }
+                    _ => {}
+                }
+            }
+            let Some(after) = next else { return Ok(None) };
+            self.after = after;
+            self.through = Some(page.through);
+        }
+    }
+
     async fn read(&self, rpc: &Rpc) -> Result<(dim_client::wire::History, Option<u64>), Error> {
         let page: dim_client::wire::History =
             rpc.typed("session.history", encode_native(self)?).await?;
@@ -256,62 +281,50 @@ async fn lookup(
                 else {
                     continue;
                 };
-                let mut after = event.sequence;
-                let mut through = None;
-                loop {
-                    let (page, next) = Page {
-                        target: target(),
-                        after,
-                        through,
-                    }
-                    .read(rpc)
-                    .await?;
-                    for raw in page.events {
-                        match decode_native::<Event>(raw)?.content {
-                            EventContent::InputApplied(d) if d.input_id == event.id => {
-                                let turn = if matches!(check, Check::Recover(_) | Check::Reconcile)
-                                {
-                                    #[derive(Serialize)]
-                                    #[serde(rename_all = "camelCase")]
-                                    struct ByInput<'a> {
-                                        #[serde(flatten)]
-                                        target: Target<'a>,
-                                        input_id: &'a str,
-                                        through: u64,
-                                    }
-                                    Some(
-                                        rpc.typed(
-                                            "session.turn.get",
-                                            encode_native(ByInput {
-                                                target: target(),
-                                                input_id: &event.id,
-                                                through: page.through,
-                                            })?,
-                                        )
-                                        .await?,
-                                    )
-                                } else {
-                                    None
-                                };
-                                return Ok(Receipt::Applied(branch.clone(), event.id, turn));
+                let history = Page {
+                    target: target(),
+                    after: event.sequence,
+                    through: None,
+                };
+                match history.terminal(rpc, &event.id).await {
+                    Ok(Some(InputEnd::Applied(through))) => {
+                        let turn = if matches!(check, Check::Recover(_) | Check::Reconcile) {
+                            #[derive(Serialize)]
+                            #[serde(rename_all = "camelCase")]
+                            struct ByInput<'a> {
+                                #[serde(flatten)]
+                                target: Target<'a>,
+                                input_id: &'a str,
+                                through: u64,
                             }
-                            EventContent::InputDeleted(d) if d.input_id == event.id => {
-                                let Some(key) = key.as_ref().filter(|_| check == Check::Cold)
-                                else {
-                                    return Ok(Receipt::Deleted);
-                                };
-                                n += 1;
-                                sid = submission(id, key, n);
-                                continue 'slot;
-                            }
-                            _ => {}
-                        }
+                            let args = encode_native(ByInput {
+                                target: target(),
+                                input_id: &event.id,
+                                through,
+                            })?;
+                            Some(rpc.typed("session.turn.get", args).await)
+                        } else {
+                            None
+                        };
+                        return Ok(Receipt::Applied(branch.clone(), event.id, turn));
                     }
-                    let Some(at) = next else {
-                        return Ok(Receipt::Held(n, sid, branch.clone(), event.id));
-                    };
-                    after = at;
-                    through = Some(page.through);
+                    Ok(Some(InputEnd::Deleted)) => {
+                        let Some(key) = key.as_ref().filter(|_| check == Check::Cold) else {
+                            return Ok(Receipt::Deleted);
+                        };
+                        n += 1;
+                        sid = submission(id, key, n);
+                        continue 'slot;
+                    }
+                    pending => {
+                        return Ok(Receipt::Pending(
+                            n,
+                            sid,
+                            branch.clone(),
+                            event.id,
+                            pending.err(),
+                        ));
+                    }
                 }
             }
             if matches!(check, Check::Recover(_))
@@ -355,7 +368,7 @@ impl State {
             p.stage = match &p.stage {
                 Stage::Sending(claimed) if !claimed.swap(true, Ordering::AcqRel) => Stage::Queued,
                 Stage::Sending(_) => Stage::Checking(Check::Disconnected),
-                Stage::Held | Stage::Withdrawing => Stage::Checking(Check::Reconcile),
+                _ if p.input.is_some() => Stage::Checking(Check::Reconcile),
                 Stage::Reading(check) => Stage::Checking(*check),
                 _ => continue,
             };
@@ -965,7 +978,12 @@ impl Gateway {
                             p.submission = sid;
                             p.stage = Stage::Queued;
                         }
-                        Ok(Receipt::Held(n, sid, branch, input)) => {
+                        Ok(Receipt::Pending(n, sid, branch, input, error)) => {
+                            if let Some(error) = error
+                                && matches!(p.withdrawal, Withdrawal::Retry)
+                            {
+                                p.withdrawal = Withdrawal::Failed(error);
+                            }
                             p.attempt = n;
                             p.submission = sid;
                             v.bind(i, branch, input)?;
@@ -997,7 +1015,7 @@ impl Gateway {
                             v.finish(i, Ok(input), false)?;
                             if branch == s.projection.branch
                                 && let Some(turn) = turn
-                                && let Some(update) = s.recovered_turn(*turn)
+                                && let Some(update) = s.recovered_turn(turn)
                             {
                                 self.update_v2(&id, update)?;
                             }
@@ -1006,10 +1024,11 @@ impl Gateway {
                             v.finish(i, Err(Error::request_cancelled()), true)?
                         }
                         Err(e) if p.input.is_some() => {
-                            p.stage = Stage::Held;
                             if p.cancelled.is_cancelled() {
                                 p.withdrawal = Withdrawal::Failed(e);
                             }
+                            let (branch, input) = p.input.take().unwrap();
+                            v.bind(i, branch, input)?;
                         }
                         Err(e) => {
                             let cancelling = p.cancelled.is_cancelled();
