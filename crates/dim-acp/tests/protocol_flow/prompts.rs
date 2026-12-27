@@ -276,7 +276,7 @@ async fn late_stop_and_old_end_do_not_finish_the_following_turn() {
         assert_eq!(h.answer(3).await["result"]["messageId"], "next");
         c.event("main", turn("b", 13, None));
         h.state("running").await;
-        c.event("main", turn("a", 14, Some("cancelled")));
+        c.event("main", turn("a", 10, Some("cancelled")));
         c.event("main", turn("b", 15, Some("output_limit")));
         assert_eq!(h.state("idle").await["stopReason"], "max_tokens");
         h.finish().await;
@@ -303,12 +303,22 @@ async fn submitted_or_held_prompts_reconcile_on_the_original_branch() {
             h.state("running").await;
         }
         c.frames.send(json!(instance)).unwrap();
-        c.attach(branch).await;
         if held && branch == "main" {
-            let read = c.call("session.turn.get").await;
-            assert_eq!(read["params"]["turnId"], "prior");
-            c.ok(&read,json!({"branchId":"main","through":10,"turn":{"turnId":"prior","sequence":10,"ended":true,"outcome":{"status":"completed","reason":"done"}}}));
+            c.answer(
+                "session.attach",
+                json!({"sequence":11,"model":{"providerId":"test","modelId":"model"}}),
+            )
+            .await;
+            c.directory(branch).await;
+            c.answer("session.history",json!({"through":11,"nextBefore":1,"nextAfter":11,"events":[turn("prior",11,Some("done"))]})).await;
+            c.answer(
+                "session.turn.get",
+                json!({"branchId":branch,"through":11,"turn":null}),
+            )
+            .await;
             assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+        } else {
+            c.attach(branch).await;
         }
         if branch == "other" {
             c.answer("session.branches",json!({"defaultBranchId":"other","branches":[{"branchId":"other","state":"open","head":8},{"branchId":"main","state":"open","head":11}]})).await;
@@ -1012,6 +1022,7 @@ async fn offline_release_recovers_failure_without_a_turn_start() {
     .await;
     let result = json!({"branchId":"main","through":80,"turn":{"turnId":"offline","sequence":80,"ended":true,"outcome":{"status":"failed","error":"offline failure"}}});
     c.answer("session.turn.get", result.clone()).await;
+    c.answer("session.history", page(16, json!([]))).await;
     c.directory("main").await;
     c.answer(
         "session.input_lookup",
@@ -1284,13 +1295,25 @@ async fn released_before_disconnect_reports_a_missing_start_or_a_whole_gap() {
         c.directory("main").await;
         let mut end = turn("offline", 79, Some("failed"));
         end["data"] = json!({"turn_id":"offline","status":"failed","error":"offline failure"});
-        let events = if end_visible { vec![end] } else { vec![] };
+        let events = if end_visible {
+            vec![end.clone()]
+        } else {
+            vec![]
+        };
         c.answer(
             "session.history",
             json!({"through":80,"nextBefore":1,"nextAfter":80,"events":events}),
         )
         .await;
         c.answer("session.turn.get",json!({"branchId":"main","through":80,"turn":{"turnId":"offline","sequence":79,"ended":true,"outcome":{"status":"failed","error":"offline failure"}}})).await;
+        let gap = c.call("session.history").await;
+        assert_eq!(gap["params"]["after"], 10);
+        let through = if end_visible { 78 } else { 80 };
+        assert_eq!(gap["params"]["through"], through);
+        c.ok(
+            &gap,
+            page(through, if end_visible { json!([]) } else { json!([end]) }),
+        );
         h.state("running").await;
         assert_eq!(h.state("idle").await["error"]["message"], "offline failure");
         h.finish().await;
@@ -1443,5 +1466,55 @@ async fn second_disconnect_retires_the_previous_receipt_poll() {
     h.request(4, "session/list", json!({})).await;
     c.answer("session.list", json!([])).await;
     h.answer(4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_replays_every_end_across_pages_without_replaying_gap_text() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("a", 9, None));
+    h.state("running").await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer(
+        "session.attach",
+        json!({"sequence":80,"model":{"providerId":"test","modelId":"model"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer(
+        "session.history",
+        json!({"through":80,"nextBefore":1,"nextAfter":80,
+        "events":[turn("c",79,None),turn("c",80,Some("done"))]}),
+    )
+    .await;
+    c.answer("session.turn.get",json!({"branchId":"main","through":80,"turn":{"turnId":"c","sequence":80,"ended":true,"outcome":{"status":"completed","reason":"done"}}})).await;
+    let first = c.call("session.history").await;
+    assert_eq!(first["params"]["after"], 9);
+    assert_eq!(first["params"]["through"], 78);
+    c.ok(
+        &first,
+        json!({"through":78,"nextAfter":40,"done":false,"events":[
+        turn("a",10,Some("done")),turn("b",11,None),
+        {"id":"text","sequence":12,"create_at":1,"type":"step","name":"text",
+         "data":{"turn_id":"b","request_id":"model","delta":"gap text"}}]}),
+    );
+    let next = c.call("session.history").await;
+    assert_eq!(next["params"]["after"], 40);
+    assert_eq!(next["params"]["through"], 78);
+    let mut failed = turn("b", 70, Some("failed"));
+    failed["data"] = json!({"turn_id":"b","status":"failed","error":"middle failure"});
+    c.ok(&next, page(78, json!([failed])));
+    for reason in ["end_turn", "", "error", "", "end_turn"] {
+        let expected = if reason.is_empty() { "running" } else { "idle" };
+        let f = h.frame().await;
+        let update = &f["params"]["update"];
+        assert_eq!(update["state"], expected, "{f}");
+        if expected == "idle" {
+            assert_eq!(update["stopReason"], reason);
+        }
+        if reason == "error" {
+            assert_eq!(update["error"]["message"], "middle failure");
+        }
+    }
     h.finish().await;
 }

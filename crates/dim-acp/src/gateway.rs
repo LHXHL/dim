@@ -222,7 +222,6 @@ pub(crate) struct Prepared {
     delegations: Vec<dim_agent_types::PendingDelegation>,
     inputs: Vec<dim_agent_types::PendingInput>,
     turn: Option<String>,
-    ended: Option<dim_client::wire::TurnBoundary>,
     output: Option<dim_agent_types::ActiveOutput>,
     model_through: u64,
     agent_id: Option<String>,
@@ -3679,36 +3678,6 @@ impl Gateway {
                                 ))?,
                             )?;
                         }
-                        if v2 && !moved {
-                            let latest = prepared.ended.filter(|t| {
-                                t.sequence > previous_through
-                                    && !child
-                                        .events
-                                        .iter()
-                                        .any(|event| event.sequence == t.sequence)
-                            });
-                            for turn in prompt_turn
-                                .as_ref()
-                                .and_then(|r| r.turn.as_ref())
-                                .into_iter()
-                                .chain(latest.as_ref())
-                            {
-                                if let Some(outcome) = &turn.outcome {
-                                    for update in
-                                        session.end_v2(turn.sequence, &turn.turn_id, outcome)
-                                    {
-                                        self.outbox.notify(
-                                            &self.cx,
-                                            "session/update",
-                                            encode_native(v2::UpdateSessionNotification::new(
-                                                id.clone(),
-                                                update,
-                                            ))?,
-                                        )?;
-                                    }
-                                }
-                            }
-                        }
                         if let Some(prompt) = &mut session.prompt
                             && let Some(read) = prompt_turn
                         {
@@ -4342,7 +4311,7 @@ impl Gateway {
                     id.clone(),
                     session.cwd.clone(),
                     session.projection.branch.clone(),
-                    session.pending_compactions(),
+                    v2.then(|| session.replay_from()),
                     session
                         .prompt
                         .as_ref()
@@ -4352,14 +4321,7 @@ impl Gateway {
                         .prompt
                         .as_ref()
                         .and_then(|prompt| prompt.input.clone()),
-                    if v2 {
-                        session.projection.turn.clone()
-                    } else {
-                        session
-                            .prompt
-                            .as_ref()
-                            .and_then(|prompt| prompt.turn.clone())
-                    },
+                    session.prompt.as_ref().and_then(|p| p.turn.clone()),
                     session
                         .prompt
                         .as_ref()
@@ -4417,32 +4379,14 @@ impl Gateway {
                     let mut prepared = history.await?;
                     let kept = conversation == prepared.branch;
                     let retired_compactions = if let Some(active) = compactions.filter(|_| kept) {
-                        prompts::recover_compactions(
-                            &rpc,
-                            &id,
-                            &mut prepared,
-                            active,
-                            same_instance,
-                        )
-                        .await?
+                        prompts::recover_gap(&rpc, &id, &mut prepared, active, same_instance)
+                            .await?
                     } else {
                         HashSet::new()
                     };
-                    let missing_turn = v2
-                        && turn_id.is_some()
-                        && turn_id != prepared.turn
-                        && prepared.ended.as_ref().map(|t| &t.turn_id) != turn_id.as_ref()
-                        && !prepared.history.last().is_some_and(|segment| {
-                            segment.events.iter().any(|event| {
-                                matches!(
-                                    &event.content,
-                                    EventContent::TurnEnd(d) if Some(&d.turn_id) == turn_id.as_ref()
-                                )
-                            })
-                        });
                     let prompt_turn = if !kept {
                         None
-                    } else if let Some(turn) = turn_id.filter(|_| !v2 || missing_turn) {
+                    } else if let Some(turn) = turn_id {
                         let query = json!({
                             "sessionId":id,"branchId":prepared.branch,
                             "through":prepared.through,"turnId":turn
@@ -5714,10 +5658,7 @@ async fn read_history(
         )
         .await?;
     let output = turn.output;
-    let (turn, ended) = match turn.turn {
-        Some(t) if !t.ended => (Some(t.turn_id), None),
-        end => (None, end),
-    };
+    let turn = turn.turn.filter(|t| !t.ended).map(|t| t.turn_id);
     let goal = if goals && config.methods.contains("session.goal.get") {
         read_goal(rpc, id, &conversation, through).await.ok()
     } else {
@@ -5741,7 +5682,6 @@ async fn read_history(
         delegations,
         inputs,
         turn,
-        ended,
         output,
         model_through,
         agent_id: attached.agent_id,

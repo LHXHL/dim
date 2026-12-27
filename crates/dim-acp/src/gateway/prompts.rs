@@ -185,7 +185,7 @@ impl Page<'_> {
     }
 }
 
-pub(super) async fn recover_compactions(
+pub(super) async fn recover_gap(
     rpc: &Rpc,
     session_id: &str,
     prepared: &mut Prepared,
@@ -202,20 +202,31 @@ pub(super) async fn recover_compactions(
         outstanding.remove(&sequence);
     }
     let original = child.events.len();
-    while !outstanding.is_empty() && after < prepared.through {
+    let through = child
+        .events
+        .first()
+        .map_or(prepared.through, |e| e.sequence.saturating_sub(1));
+    while after < through {
         let (page, next) = Page {
             target: Target {
                 session_id,
                 branch_id: &prepared.branch,
             },
             after,
-            through: Some(prepared.through),
+            through: Some(through),
         }
         .read(rpc)
         .await?;
         for raw in page.events {
             let event = decode_native::<Event>(raw)?;
-            if start(&event).is_some_and(|sequence| outstanding.remove(&sequence)) {
+            if start(&event).is_some_and(|sequence| outstanding.remove(&sequence))
+                || matches!(&event.content, EventContent::TurnEnd(_))
+                || matches!(
+                    &event.content,
+                    EventContent::ModelEnd(m)
+                        if matches!(&m.outcome, ModelOutputOutcome::Failed { .. })
+                )
+            {
                 child.events.push(event);
             }
         }

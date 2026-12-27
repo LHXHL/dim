@@ -83,13 +83,7 @@ impl Session {
         id: &str,
         outcome: &TurnOutcome,
     ) -> Vec<Update> {
-        if sequence <= self.v2.activity.ended_through
-            || self
-                .projection
-                .turn
-                .as_deref()
-                .is_some_and(|active| active != id)
-        {
+        if sequence <= self.v2.activity.ended_through {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
@@ -113,9 +107,8 @@ impl Session {
         updates
     }
 
-    pub(in crate::gateway) fn pending_compactions(&self) -> Option<(u64, HashSet<u64>)> {
-        let active = &self.v2.activity.compacting;
-        (!active.is_empty()).then(|| (self.projection.through, active.clone()))
+    pub(in crate::gateway) fn replay_from(&self) -> (u64, HashSet<u64>) {
+        (self.projection.through, self.v2.activity.compacting.clone())
     }
     pub(in crate::gateway) fn retire_compactions(
         &mut self,
@@ -212,9 +205,7 @@ impl Session {
         let mut settled = None;
         let activity = &mut self.v2.activity;
         let projection = &mut self.projection;
-        activity
-            .model
-            .event(&event.content, projection.turn.as_deref());
+        activity.model.event(&event.content, None);
         match &event.content {
             EventContent::Input(d) => {
                 if let Some(user) = &d.user {
