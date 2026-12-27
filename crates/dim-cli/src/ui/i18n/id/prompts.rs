@@ -188,6 +188,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Anggota baru dari main mewarisi kebijakan ini; anggota yang sudah ada tetap memakai miliknya."
         }
         "Subagent tool approval" => "Persetujuan tool subagen",
+        "Resolves to: {path}" => "Mengarah ke: {path}",
         _ => return None,
     })
 }

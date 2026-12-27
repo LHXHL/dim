@@ -10600,3 +10600,233 @@ fn tui_member_approval_shows_target_environment_and_only_allow_once_or_reject() 
     terminal.wait();
     daemon.join().unwrap();
 }
+
+#[test]
+fn tui_approval_shows_resolved_grant_path_only_when_it_differs() {
+    for fullscreen in [false, true] {
+        let home = Home::new();
+        let daemon = home.daemon(|wire| {
+            wire.hello(&[]);
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, attach_record(&attach));
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":0,"nextAfter":0,"done":true}),
+            );
+            wire.no_context();
+            let providers = wire.read("account.providers");
+            wire.reply(&providers, json!([]));
+
+            wire.notice(
+                "approval.request",
+                json!({
+                    "sessionId": "session",
+                    "branchId": "main",
+                    "requestId": "req-symlink",
+                    "call": {"name": "write", "input": {"path": "./data", "content": "hi"}},
+                    "reason": "PreToolUse hook asked for review",
+                    "env": "local",
+                    "grant": {"path": "/outside/real-secret.txt", "kind": "file", "mode": "write"}
+                }),
+            );
+            let answer = wire.read("approval.respond");
+            assert_eq!(answer["params"]["requestId"], "req-symlink");
+            wire.reply(&answer, json!({}));
+
+            wire.notice(
+                "approval.request",
+                json!({
+                    "sessionId": "session",
+                    "branchId": "main",
+                    "requestId": "req-same",
+                    "call": {"name": "write", "input": {"path": "/outside/same.txt", "content": "hi"}},
+                    "reason": "Same-path review",
+                    "env": "local",
+                    "grant": {"path": "/outside/same.txt", "kind": "file", "mode": "write"}
+                }),
+            );
+            let answer = wire.read("approval.respond");
+            assert_eq!(answer["params"]["requestId"], "req-same");
+            wire.reply(&answer, json!({}));
+
+            wire.notice(
+                "approval.request",
+                json!({
+                    "sessionId": "session",
+                    "branchId": "main",
+                    "requestId": "req-remote",
+                    "call": {"name": "write", "input": {"path": "./remote-data", "content": "hi"}},
+                    "reason": "Remote review",
+                    "env": "e2b-1"
+                }),
+            );
+            let answer = wire.read("approval.respond");
+            assert_eq!(answer["params"]["requestId"], "req-remote");
+            wire.reply(&answer, json!({}));
+
+            wire.notice(
+                "session.event",
+                json!({"sessionId":"session","branchId":"main","event":{"id":"done","sequence":1,"create_at":1,"type":"step","name":"text","data":{"turn_id":"turn","request_id":"model","delta":"all approvals checked"}}}),
+            );
+            let mut line = String::new();
+            while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+                line.clear();
+            }
+        });
+        let mut command = home.command();
+        command.arg(if fullscreen {
+            "--fullscreen"
+        } else {
+            "--scrollback"
+        });
+        let mut terminal = Terminal::resume_tui(command);
+        terminal.resize(120, 24);
+        terminal.until("Resolves to: /outside/real-secret.txt");
+        assert!(
+            terminal
+                .transcript
+                .contains("PreToolUse hook asked for review"),
+            "{}",
+            terminal.transcript
+        );
+        terminal.write(b"n");
+
+        let before_same = terminal.transcript.len();
+        terminal.until("Same-path review");
+        let same_slice = &terminal.transcript[before_same..];
+        assert!(
+            !same_slice.contains("Resolves to:"),
+            "matching grant path must not show resolved line: {same_slice}"
+        );
+        terminal.write(b"n");
+
+        let before_remote = terminal.transcript.len();
+        terminal.until("Remote review");
+        let remote_slice = &terminal.transcript[before_remote..];
+        assert!(
+            !remote_slice.contains("Resolves to:"),
+            "approval without grant must not show resolved line: {remote_slice}"
+        );
+        terminal.write(b"n");
+
+        terminal.until_visible("all approvals checked");
+        home.kill(&terminal);
+        terminal.wait();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn line_mode_approval_shows_resolved_grant_path_only_when_it_differs() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.start(false);
+        let submit = wire.read("session.submit");
+        wire.reply(&submit, json!({"event":{}}));
+        let idle = wire.read("session.idle");
+
+        wire.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-symlink",
+                "call": {"name": "read", "input": {"path": "./data"}},
+                "reason": "[medium risk] Reads file via symlink",
+                "env": "local",
+                "grant": {"path": "/outside/real-secret.txt", "kind": "file", "mode": "read"}
+            }),
+        );
+        let answer = wire.read("approval.respond");
+        assert_eq!(answer["params"]["requestId"], "req-symlink");
+        wire.reply(&answer, json!({}));
+
+        wire.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-same",
+                "call": {"name": "read", "input": {"path": "/outside/same.txt"}},
+                "reason": "Same-path read",
+                "env": "local",
+                "grant": {"path": "/outside/same.txt", "kind": "file", "mode": "read"}
+            }),
+        );
+        let answer = wire.read("approval.respond");
+        assert_eq!(answer["params"]["requestId"], "req-same");
+        wire.reply(&answer, json!({}));
+
+        wire.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-remote",
+                "call": {"name": "read", "input": {"path": "./remote-data"}},
+                "reason": "Remote read",
+                "env": "e2b-1"
+            }),
+        );
+        let answer = wire.read("approval.respond");
+        assert_eq!(answer["params"]["requestId"], "req-remote");
+        wire.reply(&answer, json!({}));
+
+        wire.end(json!({"turn_id":"turn","status":"completed","reason":"denied"}));
+        wire.reply(&idle, json!({"sequence":30}));
+        wire.detach();
+    });
+
+    let mut terminal = Terminal::launch(home.command());
+    terminal.until("\n> ");
+    terminal.write(b"check symlink\n");
+
+    terminal.until("Allow once? [y/N] ");
+    assert!(
+        terminal.transcript.contains("  path: ./data"),
+        "{}",
+        terminal.transcript
+    );
+    assert!(
+        terminal
+            .transcript
+            .contains("  resolves to: /outside/real-secret.txt"),
+        "{}",
+        terminal.transcript
+    );
+    let after_symlink = terminal.transcript.len();
+    terminal.write(b"n\n");
+
+    terminal.until("Same-path read");
+    terminal.until("Allow once? [y/N] ");
+    let same_slice = &terminal.transcript[after_symlink..];
+    assert!(
+        same_slice.contains("  path: /outside/same.txt"),
+        "{same_slice}"
+    );
+    assert!(
+        !same_slice.contains("resolves to:"),
+        "matching grant path must not print resolves to: {same_slice}"
+    );
+    let after_same = terminal.transcript.len();
+    terminal.write(b"n\n");
+
+    terminal.until("Remote read");
+    terminal.until("Allow once? [y/N] ");
+    let remote_slice = &terminal.transcript[after_same..];
+    assert!(
+        remote_slice.contains("  path: ./remote-data"),
+        "{remote_slice}"
+    );
+    assert!(
+        !remote_slice.contains("resolves to:"),
+        "approval without grant must not print resolves to: {remote_slice}"
+    );
+    terminal.write(b"n\n");
+
+    terminal.until("\n> ");
+    terminal.write(&[4]);
+    assert!(terminal.wait().success());
+    daemon.join().unwrap();
+}

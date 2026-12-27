@@ -380,6 +380,7 @@ const en = {
   "prompt.allowAlways": "Always allow",
   "prompt.allowSession": "Allow for this session",
   "prompt.allowWorkspace": "Allow for workspace",
+  "prompt.resolvesTo": "Resolves to: {path}",
   "prompt.fullAccess": "Full access…",
   "prompt.fullAccessConfirm": "Allow this request and switch this conversation line to Full access? Future tool actions will run without prompts or the local sandbox. Explicit denies still apply.",
   "prompt.enableFullAccessAndAllow": "Enable Full access and allow",

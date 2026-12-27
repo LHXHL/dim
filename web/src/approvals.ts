@@ -64,3 +64,18 @@ export function fileGrant(
   if (typeof path !== "string" || path.trim() === "") return undefined
   return { path, kind: "file", mode: tool === "read" ? "read" : "write" }
 }
+
+function sameDisplayPath(requested: string, resolved: string): boolean {
+  if (requested === resolved) return true
+  const strip = (value: string) =>
+    value.length > 1 && !/^[A-Za-z]:[\\/]+$/.test(value) ? value.replace(/[\\/]+$/, "") : value
+  return strip(requested) === strip(resolved)
+}
+
+export function resolvedGrantPath(request: ApprovalRequest): string | undefined {
+  const resolved = request.grant?.path
+  if (typeof resolved !== "string" || resolved.length === 0) return undefined
+  const raw = request.call.input.path ?? request.call.input.filePath
+  if (typeof raw === "string" && sameDisplayPath(raw, resolved)) return undefined
+  return resolved
+}

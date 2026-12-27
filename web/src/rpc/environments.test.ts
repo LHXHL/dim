@@ -1,5 +1,5 @@
 import { expect, it } from "vitest"
-import { fileGrant, isVerifiedLocalApproval } from "../approvals"
+import { fileGrant, isVerifiedLocalApproval, resolvedGrantPath } from "../approvals"
 import {
   buildLinkSetRequest,
   buildSandboxDocument,
@@ -71,6 +71,23 @@ it("gates local session file grants on verified local approval provenance", () =
     kind: "file",
     mode: "write",
   })
+
+  expect(resolvedGrantPath(makeApproval({
+    call: { name: "write", input: { path: "./data" } },
+    grant: { path: "/outside/real-secret.txt", kind: "file", mode: "write" },
+  }))).toBe("/outside/real-secret.txt")
+  expect(resolvedGrantPath(makeApproval({
+    call: { name: "write", input: { path: "/outside/same.txt" } },
+    grant: { path: "/outside/same.txt", kind: "file", mode: "write" },
+  }))).toBeUndefined()
+  expect(resolvedGrantPath(makeApproval({
+    call: { name: "request_resource_access", input: { path: "/outside/dir/", kind: "dir", mode: "read", reason: "inspect" } },
+    grant: { path: "/outside/dir", kind: "dir", mode: "read" },
+  }))).toBeUndefined()
+  expect(resolvedGrantPath(makeApproval({
+    call: { name: "write", input: { path: "./data" } },
+    grant: undefined,
+  }))).toBeUndefined()
 })
 
 it("decodes remote links list/install replies and builds link set requests", () => {

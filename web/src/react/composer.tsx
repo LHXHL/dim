@@ -1,7 +1,7 @@
 import { Button, Checkbox, CheckboxGroup, Disclosure, Dropdown, Input, Label, ProgressBar, Radio, RadioGroup } from "@heroui/react"
 import { ArrowUp, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
-import { alwaysCommand, fileGrant, isResourceAccessRequest } from "../approvals"
+import { alwaysCommand, fileGrant, isResourceAccessRequest, resolvedGrantPath } from "../approvals"
 import { RpcError } from "../rpc/client"
 import { moveImageOffsets, restoreQueuedContent, type RecalledImage } from "../features/chat/recall"
 import { translate } from "./i18n"
@@ -656,6 +656,7 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
     finally { setBusy(false) }
   }
   const call = member?.call ?? request.call
+  const resolvedPath = memberRequest ? undefined : resolvedGrantPath(request)
   return <section className={memberRequest ? "rw-prompt rw-approval rw-member-approval" : "rw-prompt rw-approval"} aria-label="Approval required">
     <div className="rw-approval-body" tabIndex={0}>
       <h2>
@@ -663,6 +664,7 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
         {request.env && <span className="rw-env-badge">[{request.env}]</span>}
       </h2>
       <p>{request.reason}</p>
+      {resolvedPath && <p className="rw-approval-resolved">{translate("prompt.resolvesTo", { path: resolvedPath })}</p>}
       {memberRequest && <p>Leader branch: {request.branchId}</p>}
       {member && <>
         <p>Member: {member.member.agentId} · Session: {member.member.sessionId} · Branch: {member.member.branchId}</p>

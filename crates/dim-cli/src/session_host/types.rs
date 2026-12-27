@@ -248,6 +248,8 @@ pub(super) struct ApprovalNotice {
     pub(super) reason: String,
     #[serde(default)]
     pub(super) env: Option<String>,
+    #[serde(default)]
+    pub(super) grant: Option<dim_agent_types::grant::SessionGrant>,
 }
 
 #[derive(Deserialize)]

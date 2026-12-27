@@ -255,6 +255,22 @@ pub struct ApprovalView {
     pub tool_input: serde_json::Value,
     pub always: Option<String>,
     pub env: Option<String>,
+    pub grant: Option<dim_agent_types::grant::SessionGrant>,
+}
+
+pub(crate) fn resolved_grant_path(
+    input_path: Option<&str>,
+    grant: Option<&dim_agent_types::grant::SessionGrant>,
+) -> Option<String> {
+    let grant = grant?;
+    let resolved = grant.path.to_string_lossy();
+    if resolved.is_empty() {
+        return None;
+    }
+    if input_path.is_some_and(|path| std::path::Path::new(path) == grant.path.as_path()) {
+        return None;
+    }
+    Some(resolved.into_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
