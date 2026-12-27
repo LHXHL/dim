@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "resume.rs"]
+mod resume;
+
 impl Controls {
     async fn call(&mut self, method: &str) -> Value {
         let f = timeout_at(self.deadline, self.native.recv())

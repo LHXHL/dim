@@ -96,14 +96,17 @@ impl Outbox {
             }
         }
     }
+    pub(crate) fn replay_fits(&self, size: usize) -> bool {
+        let pending = self.pending.lock().unwrap().bytes;
+        pending == 0 || pending + size <= super::FRAME_LIMIT - REPLAY_RESERVE
+    }
     pub(crate) async fn wait_for_room(&self, method: &str, params: &Value) -> Result<(), Error> {
         let size = serde_json::to_vec(params)
             .map_err(|_| Error::internal_error())?
             .len()
             + method.len()
             + 64;
-        let pending = self.pending.lock().unwrap().bytes;
-        if pending == 0 || pending + size <= super::FRAME_LIMIT - REPLAY_RESERVE {
+        if self.replay_fits(size) {
             return Ok(());
         }
         self.drained().await
@@ -125,7 +128,7 @@ impl Outbox {
             }
             pending.bytes -= size;
             if pending.bytes == 0 {
-                self.flushed.notify_one();
+                self.flushed.notify_waiters();
             }
         }
     }

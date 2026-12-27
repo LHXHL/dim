@@ -4,16 +4,24 @@ use prompts::SessionId;
 use std::time::Duration;
 use v2::SessionUpdate as Update;
 
+const HELD_BYTES: usize = 8 * 1024 * 1024;
+
 pub(super) struct Pending {
     pub(super) token: u64,
     reply: Responder,
     staged: crate::mcp::Bindings,
     stop: CancellationToken,
     held: Vec<(String, Value)>,
+    pub(super) actions: Vec<prompts::Action>,
     bytes: usize,
+    replay: bool,
 }
 
 impl Pending {
+    pub(super) fn cancelled(&self) -> bool {
+        self.reply.cancellation().is_cancelled()
+    }
+
     pub(super) fn abort(self, error: Error) -> Result<(), Error> {
         self.stop.cancel();
         self.reply.respond_with_error(error)
@@ -36,7 +44,7 @@ impl Pending {
         if replace {
             bytes -= size(&self.held.last().unwrap().1)?;
         }
-        if bytes > 8 * 1024 * 1024 || (!replace && self.held.len() >= 4096) {
+        if bytes > HELD_BYTES || (!replace && self.held.len() >= 4096) {
             return Ok(false);
         }
         if replace {
@@ -133,7 +141,12 @@ impl Read<'_> {
                 }
             }
         }
-        let updates = s.sync_v2(&tasks, &inputs, s.projection.turn.clone(), false);
+        let updates = if s.config.methods.contains("session.exec.pending") {
+            s.sync_v2(&tasks, &inputs, s.projection.turn.clone(), false)
+        } else {
+            s.v2.sync_inputs(&inputs, &s.config);
+            Vec::new()
+        };
         for input in inputs {
             s.projection.pending_input(input);
         }
@@ -174,7 +187,7 @@ impl Read<'_> {
                         | EventContent::ModelStart(_)
                         | EventContent::ModelEnd(_)
                 ) {
-                    s.project_v2(&event);
+                    let _ = s.project_v2(&event);
                 }
             }
             let Some(cursor) = next else { break };
@@ -195,7 +208,12 @@ async fn directory(rpc: &Rpc, id: &str) -> Result<BranchDirectory, Error> {
     .await
 }
 
-async fn prepare(rpc: &Rpc, id: &str, args: v2::ResumeSessionRequest) -> Result<Box<Ready>, Error> {
+async fn prepare(
+    rpc: &Rpc,
+    id: &str,
+    args: v2::ResumeSessionRequest,
+    replay: Option<Replay>,
+) -> Result<Box<Ready>, Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Attach<'a> {
@@ -287,9 +305,20 @@ async fn prepare(rpc: &Rpc, id: &str, args: v2::ResumeSessionRequest) -> Result<
         through: None,
         after: None,
     };
-    read.current(rpc, &mut session).await?;
+    if let Some(replay) = replay {
+        let chain = Chain::new(Some(&tree), branch);
+        if !chain.reaches_root {
+            return Err(Error::new(-32603, "Session ancestry is incomplete"));
+        }
+        read.through = Some(replay.history(rpc, id, &chain, &mut session).await?);
+    } else {
+        read.current(rpc, &mut session).await?;
+    }
     if rpc.supports("session.model.get") {
         let (cut, model) = step(crate::config::adopted(rpc, id, branch, read.through)).await?;
+        if Some(cut) != read.through {
+            return Err(Error::internal_error());
+        }
         session.model_through = cut;
         if model.is_some() {
             session.config.model = model;
@@ -311,6 +340,110 @@ async fn prepare(rpc: &Rpc, id: &str, args: v2::ResumeSessionRequest) -> Result<
     }))
 }
 
+struct Replay {
+    outbox: Outbox,
+    incoming: mpsc::Sender<Incoming>,
+    generation: u64,
+    token: u64,
+}
+
+impl Replay {
+    async fn emit(&self, id: &str, update: Update) -> Result<(), Error> {
+        let mut params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
+        let size = serde_json::to_vec(&params)
+            .map_err(|_| Error::internal_error())?
+            .len()
+            + 128;
+        if size > crate::FRAME_LIMIT {
+            return Err(Error::new(
+                -32001,
+                "Session update exceeds the output frame limit",
+            ));
+        }
+        loop {
+            let (ack, received) = tokio::sync::oneshot::channel();
+            let frame = Work::ReplayFrame(id.into(), self.token, params, size, ack);
+            self.incoming
+                .send(Incoming::Work(self.generation, Box::new(frame)))
+                .await
+                .map_err(|_| rpc::unavailable())?;
+            let Some(retry) = received.await.map_err(|_| rpc::unavailable())?? else {
+                return Ok(());
+            };
+            params = retry;
+            step(self.outbox.drained()).await?;
+        }
+    }
+
+    async fn history(
+        &self,
+        rpc: &Rpc,
+        id: &str,
+        chain: &Chain,
+        s: &mut Session,
+    ) -> Result<u64, Error> {
+        let mut seen = HashSet::new();
+        for index in 0..=chain.current() {
+            let branch = chain.branch(index);
+            s.projection.enter_branch(branch);
+            let mut after = 0;
+            let mut through = chain.cut(index);
+            loop {
+                let (page, next) = step(prompts::forward(rpc, id, branch, after, through)).await?;
+                through = Some(page.through);
+                for raw in page.events {
+                    let event: Event = decode_native(raw)?;
+                    if event.sequence <= after {
+                        return Err(Error::internal_error());
+                    }
+                    after = event.sequence;
+                    if index != chain.current()
+                        && matches!(event.content, EventContent::InputApplied(_))
+                    {
+                        continue;
+                    }
+                    step(s.hydrate_v2(rpc, id, &event, true)).await?;
+                    for update in s.project_v2(&event) {
+                        let update = match update {
+                            Update::StateUpdate(_) => continue,
+                            Update::AgentMessageChunk(c) if seen.insert(c.message_id.clone()) => {
+                                Update::AgentMessage(
+                                    v2::AgentMessage::new(c.message_id).content(vec![c.content]),
+                                )
+                            }
+                            Update::AgentThoughtChunk(c) if seen.insert(c.message_id.clone()) => {
+                                Update::AgentThought(
+                                    v2::AgentThought::new(c.message_id).content(vec![c.content]),
+                                )
+                            }
+                            other => other,
+                        };
+                        self.emit(id, update).await?;
+                    }
+                    if let EventContent::ModelEnd(end) = event.content {
+                        seen.remove(&v2::MessageId::new(end.request_id.clone()));
+                        seen.remove(&v2::MessageId::new(format!("thought:{}", end.request_id)));
+                    }
+                }
+                let Some(cursor) = next else {
+                    s.projection.through = page.through;
+                    break;
+                };
+                after = cursor;
+            }
+            if index != chain.current() {
+                for update in s.leave_ancestor() {
+                    self.emit(id, update).await?;
+                }
+            }
+        }
+        if !self.outbox.replay_fits(HELD_BYTES) {
+            step(self.outbox.drained()).await?;
+        }
+        Ok(s.projection.through)
+    }
+}
+
 impl Gateway {
     pub(super) fn resume_v2(
         &mut self,
@@ -319,7 +452,10 @@ impl Gateway {
     ) -> Result<(), Error> {
         let id = args.session_id.to_string();
         let mut ids = HashSet::new();
-        if args.replay_from.is_some()
+        if let Err(error) = establishment(&args.cwd.0, args.additional_directories.len()) {
+            return reply.respond_with_error(error);
+        }
+        if !matches!(args.replay_from, None | Some(v2::ReplayFrom::Start(_)))
             || args.system_prompt.is_some()
             || !args.config_options.is_empty() && !self.options_supported()
             || args.config_options.iter().any(|item| {
@@ -327,8 +463,6 @@ impl Gateway {
                     || matches!(item.value, v2::SessionConfigOptionValue::Other(_))
             })
             || !args.mcp_servers.is_empty() && !self.mcp.supported()
-            || !args.cwd.0.is_absolute()
-            || !args.additional_directories.is_empty()
         {
             return reply.respond_with_error(Error::invalid_params());
         }
@@ -365,17 +499,25 @@ impl Gateway {
                 staged: staged.clone(),
                 stop: stop.clone(),
                 held: Vec::new(),
+                actions: Vec::new(),
                 bytes: 0,
+                replay: args.replay_from.is_some(),
             },
         );
         let rpc = self.rpc.clone();
+        let replay = args.replay_from.is_some().then(|| Replay {
+            outbox: self.outbox.clone(),
+            incoming: self.incoming.clone(),
+            generation: rpc.generation(),
+            token,
+        });
         self.spawn(async move {
             let result = tokio::select! {
                 biased;
                 _=stop.cancelled()=>Err(rpc::unavailable()),
                 _=cancel.cancelled()=>Err(Error::request_cancelled()),
                 result=async {
-                    let ready=prepare(&rpc,&id,args).await?;
+                    let ready=prepare(&rpc,&id,args,replay).await?;
                     step(staged.ensure(&id)).await?;
                     Ok(ready)
                 }=>result,
@@ -407,8 +549,23 @@ impl Gateway {
         }
         let pending = self.resumes.remove(&id).unwrap();
         pending.stop.cancel();
-        let result = if pending.reply.cancellation().is_cancelled() {
+        let result = if !self.rpc.ready() {
+            Err(rpc::unavailable())
+        } else if pending.cancelled() {
             Err(Error::request_cancelled())
+        } else if pending.replay
+            && pending.held.iter().any(|(method, params)| {
+                let event = match method.as_str() {
+                    "session.event" => &params["event"],
+                    "session.display" => &params["item"],
+                    _ => return false,
+                };
+                params["branchId"] == ROOT_BRANCH_ID
+                    && event["type"] == "branch"
+                    && event["name"] == "default"
+            })
+        {
+            Err(busy())
         } else {
             result
         };
@@ -440,6 +597,9 @@ impl Gateway {
                 for (method, params) in pending.held {
                     self.deliver_notice(method, params).await?;
                 }
+                for action in pending.actions {
+                    self.action_v2(id.clone(), action)?;
+                }
                 return self.drive_v2(id);
             }
             Ok(ready) => ready,
@@ -462,6 +622,9 @@ impl Gateway {
             previous.title_revision = None;
         } else {
             self.sessions.insert(id.clone(), Slot::Ready(session));
+        }
+        if pending.replay {
+            self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
         for update in updates {
             self.update_v2(&id, update)?;
@@ -489,6 +652,9 @@ impl Gateway {
         }
         pending.reply.respond(response)?;
         self.questions(&id);
+        for action in pending.actions {
+            self.action_v2(id.clone(), action)?;
+        }
         self.drive_v2(id)
     }
 }

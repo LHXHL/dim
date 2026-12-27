@@ -54,6 +54,13 @@ pub(crate) struct Refreshed {
 
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
+    ReplayFrame(
+        String,
+        u64,
+        Value,
+        usize,
+        tokio::sync::oneshot::Sender<Result<Option<Value>, Error>>,
+    ),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     Response {
         reply: Responder,
@@ -1223,8 +1230,6 @@ impl Gateway {
                     "session.history",
                     "session.attach.expectedCwd",
                     "session.turn.get",
-                    "session.detach",
-                    "session.attach",
                     "session.history.latestTurn",
                     "session.input_lookup.ended",
                     "session.submit.requireDefault",
@@ -2661,8 +2666,35 @@ impl Gateway {
             }
         }
         match work {
+            Work::ReplayFrame(id, token, params, size, ack) => {
+                if let Some(pending) = self.resumes.get(&id)
+                    && pending.token == token
+                {
+                    let result = if pending.cancelled() {
+                        Err(Error::request_cancelled())
+                    } else if self.outbox.replay_fits(size) {
+                        self.outbox
+                            .notify(&self.cx, "session/update", params)
+                            .map(|()| None)
+                    } else {
+                        Ok(Some(params))
+                    };
+                    let _ = ack.send(result);
+                }
+            }
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
-            Work::PromptV2(id, action) => return self.action_v2(id, action),
+            Work::PromptV2(id, action) => {
+                if let Some(pending) = self.resumes.get_mut(&id)
+                    && matches!(
+                        action,
+                        prompts::Action::Command(..) | prompts::Action::Checked(..)
+                    )
+                {
+                    pending.actions.push(action);
+                } else {
+                    return self.action_v2(id, action);
+                }
+            }
             Work::Goal {
                 id,
                 owner,
@@ -4530,11 +4562,9 @@ impl Gateway {
             if config_update {
                 return self.update_configured(&notice.session_id).await;
             }
-            if let EventContent::InputApplied(input) = &notice.event.content {
-                session
-                    .hydrate_v2(&self.rpc, &notice.session_id, &input.input_id)
-                    .await?;
-            }
+            session
+                .hydrate_v2(&self.rpc, &notice.session_id, &notice.event, false)
+                .await?;
             let updates = session.project_v2(&notice.event);
             for update in updates {
                 if matches!(&update, v2::SessionUpdate::StateUpdate(_)) {

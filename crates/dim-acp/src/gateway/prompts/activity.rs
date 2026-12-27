@@ -44,6 +44,9 @@ fn external(user: UserInput) -> Vec<Block> {
             ContentBlock::Text { text: value } | ContentBlock::Attachment { text: value, .. } => {
                 Some(text(value))
             }
+            ContentBlock::Image { source } if source.url.is_some() => source
+                .url
+                .map(|url| Block::ResourceLink(v2::ResourceLink::new(source.media_type, url))),
             ContentBlock::Image { source } => source
                 .data
                 .map(|data| Block::Image(v2::ImageContent::new(data, source.media_type))),
@@ -60,13 +63,35 @@ fn started(id: String, title: String) -> Update {
     )
 }
 
+impl State {
+    pub(in crate::gateway) fn sync_inputs(
+        &mut self,
+        inputs: &[dim_agent_types::PendingInput],
+        config: &Config,
+    ) {
+        if config.methods.contains("session.input.pending") {
+            self.activity.released = inputs
+                .iter()
+                .filter(|i| i.applied)
+                .map(|i| i.input_id.clone())
+                .collect();
+        }
+    }
+}
+
 impl Session {
     pub(in crate::gateway) async fn hydrate_v2(
         &mut self,
         rpc: &Rpc,
         id: &str,
-        input: &str,
+        event: &Event,
+        replay: bool,
     ) -> Result<(), Error> {
+        let input = match &event.content {
+            EventContent::InputApplied(d) => &d.input_id,
+            EventContent::InputConsumed(d) => &d.input_id,
+            _ => return Ok(()),
+        };
         if self.v2.pending.iter().any(|p| p.holds(input)) {
             return Ok(());
         }
@@ -74,9 +99,21 @@ impl Session {
             for block in &mut user.content {
                 if let ContentBlock::Image { source } = block
                     && source.data.is_none()
-                    && let Some(file) = &source.file_id
+                    && source.url.is_none()
                 {
-                    source.data = Some(image_data(rpc, id, file).await?);
+                    let file = source
+                        .file_id
+                        .as_deref()
+                        .ok_or_else(Error::internal_error)?;
+                    match image_data(rpc, id, file).await {
+                        Ok(data) => source.data = Some(data),
+                        Err(e) if !replay && stored_file_unreadable(&e) => {
+                            *block = ContentBlock::Text {
+                                text: UNAVAILABLE_IMAGE.into(),
+                            };
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         }
@@ -144,13 +181,7 @@ impl Session {
     ) -> Vec<Update> {
         let active = self.active_v2();
         self.projection.turn = turn;
-        if self.config.methods.contains("session.input.pending") {
-            self.v2.activity.released = inputs
-                .iter()
-                .filter(|i| i.applied)
-                .map(|i| i.input_id.clone())
-                .collect();
-        }
+        self.v2.sync_inputs(inputs, &self.config);
         let mut updates = Vec::new();
         let mut current = BTreeSet::new();
         for task in tasks {
@@ -201,6 +232,14 @@ impl Session {
             )
         })
     }
+    pub(in crate::gateway) fn leave_ancestor(&mut self) -> Vec<Update> {
+        std::mem::take(&mut self.v2.activity)
+            .background
+            .into_iter()
+            .map(|id| Update::ToolCallUpdate(v2::ToolCallUpdate::new(id).status(Status::Cancelled)))
+            .collect()
+    }
+
     pub(in crate::gateway) fn project_v2(&mut self, event: &Event) -> Vec<Update> {
         let active = self.active_v2();
         let mut updates = Vec::new();
@@ -218,6 +257,16 @@ impl Session {
             }
             EventContent::InputConsumed(d) => {
                 activity.released.remove(&d.input_id);
+                if let Some(content) = projection
+                    .inputs
+                    .remove(&d.input_id)
+                    .map(external)
+                    .filter(|b| !b.is_empty())
+                {
+                    updates.push(Update::UserMessage(
+                        v2::UserMessage::new(d.input_id.clone()).content(content),
+                    ));
+                }
             }
             EventContent::InputDeleted(d) => {
                 activity.released.remove(&d.input_id);

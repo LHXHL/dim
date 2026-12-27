@@ -485,6 +485,23 @@ async fn background_tool_updates_precede_complete_snapshots_across_idle() {
     f.peer
         .wait_update(|u| u["background"][0]["type"] == "tool_call")
         .await;
+    let mut reader = Peer::connect(f.server()).await;
+    reader.initialize().await;
+    reader
+        .ok("session/resume", json!({"sessionId":f.id,"cwd":f.store.0}))
+        .await;
+    reader
+        .updates
+        .retain(|u| u["sessionUpdate"] != "session_info_update");
+    let [tool, state] = reader.updates.as_slice() else {
+        panic!("unexpected updates: {:?}", reader.updates);
+    };
+    assert_eq!(tool["sessionUpdate"], "tool_call_update");
+    assert_eq!(tool["status"], "in_progress");
+    assert_eq!(state["sessionUpdate"], "state_update");
+    assert_eq!(state["state"], "running");
+    assert_eq!(state["background"][0]["toolCallId"], tool["toolCallId"]);
+    reader.finish().await;
     call.send(Ok(())).unwrap();
     f.peer.ended(1).await;
     append(EventKind::ExecEnded(ExecEndedData {
@@ -566,5 +583,258 @@ async fn local_commands_are_immediate_and_their_keys_expire_on_disconnect() {
     assert_ne!(new["messageId"], mid);
     f.peer.ended(1).await;
     assert_eq!(f.inputs("main", 2).await, ids);
+    f.finish().await;
+}
+
+impl Fixture {
+    fn replay_request(&self) -> Value {
+        json!({"sessionId":self.id,"cwd":self.store.0,"replayFrom":{"type":"start"}})
+    }
+}
+
+fn history(updates: &[Value]) -> &[Value] {
+    let markers: Vec<_> = updates
+        .iter()
+        .enumerate()
+        .filter(|(_, u)| u["sessionUpdate"] == "replay_complete")
+        .collect();
+    assert_eq!(markers.len(), 1);
+    let cut = markers[0].0;
+    assert!(updates[..cut].iter().all(|u| matches!(
+        u["sessionUpdate"].as_str(),
+        Some(
+            "user_message"
+                | "agent_message"
+                | "agent_message_chunk"
+                | "agent_thought"
+                | "agent_thought_chunk"
+                | "tool_call_update"
+        )
+    )));
+    assert!(
+        updates[cut + 1..]
+            .iter()
+            .any(|u| u["sessionUpdate"] == "state_update")
+    );
+    &updates[..cut]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_from_start_keeps_all_released_messages_across_display_pages_and_compaction() {
+    use super::super::{
+        deletion::Store,
+        fork::{attachment_server, import_image},
+    };
+    use dim_agent_types::{InputMessageData, InputMode};
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let opened = peer.ok("session/new", json!({"cwd":store.0})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    let replay = || json!({"sessionId":id,"cwd":store.0,"replayFrom":{"type":"start"}});
+    let mut reader = Peer::connect(&server).await;
+    reader.initialize().await;
+    let mut invalid = replay();
+    invalid["replayFrom"] = json!({"type":"_cursor","offset":1});
+    reader.error("session/resume", invalid, -32602).await;
+    assert!(reader.updates.is_empty());
+    reader.ok("session/resume", replay()).await;
+    assert!(history(&reader.updates).is_empty());
+    reader.finish().await;
+
+    let session = agent.get_session(id).unwrap();
+    let line = session.line_of("main").unwrap();
+    let timeline = line.timeline();
+    let mut ids = Vec::new();
+    for batch in 0..22 {
+        let drafts = (0..25)
+            .map(|i| {
+                EventKind::InputMessage(InputMessageData::text(
+                    format!("note-{}", batch * 25 + i),
+                    Some(InputMode::Append),
+                ))
+                .into()
+            })
+            .collect();
+        let added = timeline.append_batch(drafts).unwrap();
+        ids.extend(added.iter().map(|event| event.id.clone()));
+        session.idle("main").await.unwrap();
+        peer.wait_update(|u| u["messageId"] == added.last().unwrap().id)
+            .await;
+    }
+    let mut native = Client::new_version(&server, false, 4).await;
+    let source = import_image(&mut native, id).await;
+    let stored = native
+        .rpc(
+            "attachment.read",
+            json!({
+                "sessionId":id, "fileId":source["fileId"], "offset":0
+            }),
+        )
+        .await;
+    assert_ok(&stored);
+    let png = stored["result"]["data"].as_str().unwrap();
+    assert!(!png.is_empty());
+    assert!(source["fileId"].is_string() && source.get("data").is_none());
+    let picture = timeline
+        .append(
+            EventKind::InputMessage(
+                serde_json::from_value(json!({
+                    "user":{"content":[{"type":"image","source":source}]},"mode":"append"
+                }))
+                .unwrap(),
+            )
+            .into(),
+        )
+        .unwrap();
+    session.idle("main").await.unwrap();
+    peer.wait_update(|u| u["messageId"] == picture.id).await;
+    let compact = serde_json::from_value(json!({
+        "through":timeline.sequence(),"status":"completed","retain_from":picture.id,
+        "replacement":[{"role":"user","content":"x".repeat(17*1024*1024)}],
+        "strategy":"summary","diagnostics":{"reason":"auto","trigger":"threshold",
+            "estimatedInputTokens":700000,"entriesReplaced":1,"modelCallCount":1,
+            "durationMs":1,"strategy":{"kind":"summary"}},"context_baseline":[]
+    }))
+    .unwrap();
+    timeline
+        .append(EventKind::ContextCompaction(compact).into())
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let mut reader = Peer::connect(&server).await;
+    reader.initialize().await;
+    reader.ok("session/resume", replay()).await;
+    let messages = history(&reader.updates);
+    assert_eq!(messages.len(), ids.len() + 1);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(messages[i]["messageId"], *id);
+        assert_eq!(messages[i]["content"][0]["text"], format!("note-{i}"));
+    }
+    assert_eq!(messages[ids.len()]["messageId"], picture.id);
+    assert_eq!(messages[ids.len()]["content"][0]["data"], png);
+    reader.finish().await;
+
+    let start = serde_json::from_value(json!({"trigger":"manual","strategy":"summary",
+        "through":timeline.sequence(),"command":timeline.sequence()}))
+    .unwrap();
+    timeline
+        .append(EventKind::ContextCompactionStart(start).into())
+        .unwrap();
+    for i in 0..31 {
+        timeline
+            .append(
+                EventKind::InputMessage(InputMessageData::text(
+                    format!("tail-{i}"),
+                    Some(InputMode::Append),
+                ))
+                .into(),
+            )
+            .unwrap();
+    }
+    session.idle("main").await.unwrap();
+    peer.wait_update(|u| u["content"][0]["text"] == "tail-30")
+        .await;
+    let mut reader = Peer::connect(&server).await;
+    reader.initialize().await;
+    reader
+        .ok("session/resume", json!({"sessionId":id,"cwd":store.0}))
+        .await;
+    reader
+        .updates
+        .retain(|u| u["sessionUpdate"] != "session_info_update");
+    assert_eq!(reader.updates.len(), 1);
+    assert_eq!(reader.updates[0]["sessionUpdate"], "state_update");
+    assert_eq!(reader.updates[0]["state"], "running");
+    reader.finish().await;
+    drop((native, line, session));
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_on_a_child_excludes_later_parent_inputs_and_replaces_existing_output() {
+    let mut f = Fixture::start().await;
+    f.model.1.store(false, Ordering::SeqCst);
+    let first = f.send("root").await;
+    let mid = f.peer.accepted(first).await;
+    f.peer.ended(1).await;
+    let session = f.session();
+    session.idle("main").await.unwrap();
+    let mut native = Client::new_version(f.server(), false, 3).await;
+    let created = native
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":f.id,"parentBranchId":"main",
+        "at":session.sequence("main").unwrap(),"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&created);
+    let child = created["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let late = f.send("outside").await;
+    let excluded = f.peer.accepted(late).await;
+    f.peer.ended(2).await;
+    assert_ok(
+        &native
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":f.id,"branchId":child}),
+            )
+            .await,
+    );
+    let mut reader = Peer::connect(f.server()).await;
+    reader.initialize().await;
+    let mut previous = None;
+    for _ in 0..2 {
+        reader.updates.clear();
+        reader.ok("session/resume", f.replay_request()).await;
+        let events = history(&reader.updates);
+        assert_eq!(events[0]["messageId"], mid);
+        assert!(events.iter().all(|u| u["messageId"] != excluded));
+        assert!(events.iter().any(|u| u["sessionUpdate"] == "agent_message"));
+        assert!(events.iter().any(|u|u["sessionUpdate"]=="user_message" && u["content"][0]["text"]=="child"));
+        if let Some(old) = previous.replace(events.to_vec()) {
+            assert_eq!(old, events);
+        }
+    }
+    reader.finish().await;
+    drop((native, session));
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_clients_work_remains_live_after_the_replay_marker() {
+    let mut f = Fixture::start().await;
+    let held = f.hold().await;
+    let mut reader = Peer::connect(f.server()).await;
+    reader.initialize().await;
+    let request = reader.send("session/resume", f.replay_request()).await;
+    reader
+        .wait_update(|u| u["sessionUpdate"] == "user_message")
+        .await;
+    let queued = f.send("second").await;
+    let ids = f.inputs("main", 2).await;
+    held.send(Ok(())).unwrap();
+    assert_eq!(f.peer.accepted(queued).await, ids[1]);
+    f.call().await.send(Ok(())).unwrap();
+    assert!(reader.reply(request).await["result"].is_object());
+    reader.ended(2).await;
+    let replayed = history(&reader.updates);
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0]["messageId"], ids[0]);
+    for id in ids {
+        assert_eq!(
+            reader
+                .updates
+                .iter()
+                .filter(|u| u["messageId"] == id)
+                .count(),
+            1
+        );
+    }
+    f.peer.ended(2).await;
+    reader.finish().await;
     f.finish().await;
 }

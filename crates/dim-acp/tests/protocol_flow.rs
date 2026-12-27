@@ -119,7 +119,10 @@ async fn greeted(
             features.extend(["session.branches", "session.turn.get"]);
             features.retain(|name| *name != "session.input_lookup.ended");
         }
-        Daemon::Script => features.retain(|name| name.starts_with("session.")),
+        Daemon::Script => {
+            features.retain(|name| name.starts_with("session."));
+            features.push("mcp.temporary.capabilities");
+        }
         Daemon::V2Auth => {
             features.retain(|name| !name.starts_with("provider.routes."));
             features.extend([
@@ -184,6 +187,7 @@ async fn start_with(
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
                         if frame["method"]=="session.detach" {
+                            let _=method_sink.send("session.detach".into());
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
                         } else {calls.send(frame).unwrap();}
                     }
@@ -193,6 +197,7 @@ async fn start_with(
                             drop((lines,write));
                             (read,write)=greeted(daemon,instance,&listener,deadline).await;
                             lines=read.lines();
+                            let _=method_sink.send("reconnected".into());
                         }else{send(&mut write,frame).await;}
                     }
                 }
