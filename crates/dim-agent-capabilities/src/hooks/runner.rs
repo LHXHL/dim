@@ -99,6 +99,19 @@ impl HooksRuntime {
         }
     }
 
+    async fn still_in_effect(
+        &self,
+        event: HookEvent,
+        tool: &str,
+        aliases: &[String],
+        answered: &[HookHandler],
+    ) -> bool {
+        self.snapshot().await.is_some_and(|snapshot| {
+            let current = handlers(&snapshot, event, Some(tool), aliases);
+            answered.iter().any(|handler| current.contains(handler))
+        })
+    }
+
     fn payload(&self, event: HookEvent, branch: &str) -> JsonObject {
         let preset = match self.config.permission_policy.preset {
             PermissionPreset::ReadOnly => "read-only",
@@ -2168,20 +2181,35 @@ impl Branch {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let decision = runs.iter().filter_map(permission_decision).fold(
-            None,
-            |acc: Option<ApprovalDecision>, next| match (acc, next) {
-                (_, ApprovalDecision::Deny) | (Some(ApprovalDecision::Deny), _) => {
-                    Some(ApprovalDecision::Deny)
-                }
-                (Some(ApprovalDecision::Allow), _) | (_, ApprovalDecision::Allow) => {
-                    Some(ApprovalDecision::Allow)
-                }
-            },
-        );
-        if let Some(decision) = decision
-            && !(decision == ApprovalDecision::Allow
-                && crate::workspace_tools::is_human_required_tool(&data.call.name))
+        let mut denied = false;
+        let mut allowed = Vec::new();
+        for (handler, run) in runs {
+            match permission_decision(&run) {
+                Some(ApprovalDecision::Deny) => denied = true,
+                Some(ApprovalDecision::Allow) => allowed.push(handler),
+                None => {}
+            }
+        }
+        let decision = if denied {
+            Some(ApprovalDecision::Deny)
+        } else if !allowed.is_empty()
+            && !crate::workspace_tools::is_human_required_tool(&data.call.name)
+            && self
+                .runtime
+                .still_in_effect(
+                    HookEvent::PermissionRequest,
+                    &data.call.name,
+                    &alias,
+                    &allowed,
+                )
+                .await
+        {
+            Some(ApprovalDecision::Allow)
+        } else {
+            None
+        };
+        if !cancel.is_cancelled()
+            && let Some(decision) = decision
         {
             let _ = self
                 .approval
@@ -2313,16 +2341,11 @@ impl Branch {
         let reply = match ask {
             Some(reason) => AdviceReply::Ask { reason },
             None if !allowed.is_empty() => {
-                let kept = self.runtime.snapshot().await.is_some_and(|snapshot| {
-                    let current = handlers(
-                        &snapshot,
-                        HookEvent::PreToolUse,
-                        Some(&request.call.name),
-                        &alias,
-                    );
-                    allowed.iter().any(|answered| current.contains(answered))
-                });
-                if kept {
+                if self
+                    .runtime
+                    .still_in_effect(HookEvent::PreToolUse, &request.call.name, &alias, &allowed)
+                    .await
+                {
                     AdviceReply::Allow
                 } else {
                     AdviceReply::None
@@ -2394,7 +2417,7 @@ async fn approval_point(
     data: &ApprovalRequestData,
     cancel: &CancellationToken,
     snapshot: &HookSourcesSnapshot,
-) -> Option<Vec<HookRun>> {
+) -> Option<Vec<(HookHandler, HookRun)>> {
     if cancel.is_cancelled() {
         return None;
     }
@@ -2445,7 +2468,15 @@ async fn approval_point(
     for (key, value) in fields {
         payload.insert(key, value);
     }
-    Some(runtime.run(&asking, &payload, cancel).await)
+    let runs = runtime.run(&asking, &payload, cancel).await;
+    let expected = runs.len();
+    let paired: Vec<(HookHandler, HookRun)> = asking
+        .into_iter()
+        .filter(|handler| !handler.asynchronous)
+        .zip(runs)
+        .collect();
+    debug_assert_eq!(paired.len(), expected);
+    Some(paired)
 }
 
 const FOLLOWED_EVENTS: [&str; 9] = [

@@ -110,6 +110,8 @@ struct Sources {
     project: Mutex<Option<(bool, HooksDocument)>>,
     plugins: Mutex<Vec<(String, PathBuf, HooksDocument)>>,
     home: Mutex<Option<PathBuf>>,
+    reads: AtomicUsize,
+    read: tokio::sync::Notify,
 }
 impl Sources {
     fn set(&self, document: HooksDocument) {
@@ -123,6 +125,26 @@ impl Sources {
             .lock()
             .unwrap()
             .push((id.to_owned(), dir.to_owned(), document));
+    }
+    fn remove_plugin(&self, id: &str) {
+        self.plugins
+            .lock()
+            .unwrap()
+            .retain(|(plugin, _, _)| plugin != id);
+    }
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+    async fn wait_reads(&self, min: usize) {
+        let mut notified = std::pin::pin!(self.read.notified());
+        loop {
+            notified.as_mut().enable();
+            if self.reads.load(Ordering::SeqCst) >= min {
+                return;
+            }
+            notified.as_mut().await;
+            notified.set(self.read.notified());
+        }
     }
 }
 impl ReadHookSources for Sources {
@@ -160,6 +182,8 @@ impl ReadHookSources for Sources {
                     document: Some(document),
                 });
             }
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.read.notify_waiters();
             Ok(HookSourcesSnapshot { sources })
         })
     }
@@ -6521,6 +6545,265 @@ async fn an_allow_after_its_hook_is_removed_is_ignored() {
                         case.label
                     );
                 }
+            }
+        }
+        env.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_request_allow_after_its_hook_is_removed_is_ignored() {
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Open { user_answer: ApprovalDecision },
+        HookApproved,
+        HookDenied,
+    }
+    #[derive(Clone, Copy)]
+    enum Source {
+        User,
+        Plugin,
+    }
+    struct Case {
+        label: &'static str,
+        source: Source,
+        answers: &'static [&'static str],
+        kept: &'static [usize],
+        outcome: Outcome,
+    }
+    const ALLOW: &str = "{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"allow\"}}}";
+    const DENY: &str = "{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"deny\"}}}";
+    let cases = [
+        Case {
+            label: "removed-allow",
+            source: Source::User,
+            answers: &[ALLOW],
+            kept: &[],
+            outcome: Outcome::Open {
+                user_answer: ApprovalDecision::Allow,
+            },
+        },
+        Case {
+            label: "plugin-removed-allow",
+            source: Source::Plugin,
+            answers: &[ALLOW],
+            kept: &[],
+            outcome: Outcome::Open {
+                user_answer: ApprovalDecision::Deny,
+            },
+        },
+        Case {
+            label: "allow-removed-noop-kept",
+            source: Source::User,
+            answers: &[ALLOW, ""],
+            kept: &[1],
+            outcome: Outcome::Open {
+                user_answer: ApprovalDecision::Allow,
+            },
+        },
+        Case {
+            label: "kept-allow",
+            source: Source::User,
+            answers: &[ALLOW],
+            kept: &[0],
+            outcome: Outcome::HookApproved,
+        },
+        Case {
+            label: "one-of-two-kept",
+            source: Source::User,
+            answers: &[ALLOW, ALLOW],
+            kept: &[0],
+            outcome: Outcome::HookApproved,
+        },
+        Case {
+            label: "removed-deny",
+            source: Source::User,
+            answers: &[DENY],
+            kept: &[],
+            outcome: Outcome::HookDenied,
+        },
+    ];
+    for case in cases {
+        let env = Env::new().await;
+        let ran = env.path(&format!("{}-ran", case.label));
+        let mut handlers = Vec::new();
+        let mut started = Vec::new();
+        let mut releases = Vec::new();
+        for (index, answer) in case.answers.iter().enumerate() {
+            let start = env.path(&format!("{}-started-{index}", case.label));
+            let release = env.path(&format!("{}-release-{index}", case.label));
+            handlers.push(serde_json::json!({
+                "type": "command",
+                "command": format!(
+                    "printf started > {}; while [ ! -f {} ]; do sleep 0.02; done; printf '%s' '{}'",
+                    start.display(),
+                    release.display(),
+                    answer,
+                ),
+            }));
+            started.push(start);
+            releases.push(release);
+        }
+        let all = handlers.iter().cloned().map(command).collect::<Vec<_>>();
+        let kept = case
+            .kept
+            .iter()
+            .map(|&index| command(handlers[index].clone()))
+            .collect::<Vec<_>>();
+        match case.source {
+            Source::User => env
+                .sources
+                .set(document(serde_json::json!({ "PermissionRequest": all }))),
+            Source::Plugin => {
+                let plugin_dir = env.path(&format!("{}-plugin", case.label));
+                std::fs::create_dir_all(&plugin_dir).unwrap();
+                env.sources.set_plugin(
+                    "allow-plugin",
+                    &plugin_dir,
+                    document(serde_json::json!({ "PermissionRequest": all })),
+                );
+            }
+        }
+        let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+        session
+            .submit(
+                format!(
+                    "tool:exec {{\"command\":\"printf ran >> {}\"}}",
+                    ran.display()
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        let approval_id = wait_event(&session, |kind| match kind {
+            EventKind::ApprovalRequest(data) => Some(data.approval_id.clone()),
+            _ => None,
+        })
+        .await;
+        for start in &started {
+            wait_file(start, "the PermissionRequest hook did not start").await;
+        }
+        let reads = env.sources.reads();
+        match case.source {
+            Source::User => env
+                .sources
+                .set(document(serde_json::json!({ "PermissionRequest": kept }))),
+            Source::Plugin => env.sources.remove_plugin("allow-plugin"),
+        }
+        for release in &releases {
+            std::fs::write(release, "").unwrap();
+        }
+        match case.outcome {
+            Outcome::Open { user_answer } => {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        decision = wait_event(&session, |kind| match kind {
+                            EventKind::ApprovalRespond(data) => Some(data.decision),
+                            _ => None,
+                        }) => panic!("{}: the removed hook answered {:?}", case.label, decision),
+                        _ = env.sources.wait_reads(reads + 1) => {}
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{}: the runner did not re-read hook sources after the hook settled",
+                        case.label
+                    )
+                });
+                let late = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    wait_event(&session, |kind| match kind {
+                        EventKind::ApprovalRespond(data) => Some(data.decision),
+                        _ => None,
+                    }),
+                )
+                .await;
+                assert!(
+                    late.is_err(),
+                    "{}: the removed hook answered {:?}",
+                    case.label,
+                    late.ok()
+                );
+                assert!(
+                    !ran.exists(),
+                    "{}: the call ran before the user answered",
+                    case.label
+                );
+                answer(&session, &approval_id, user_answer).await;
+                tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+                    .await
+                    .expect("the user-answered turn settled")
+                    .unwrap();
+                match user_answer {
+                    ApprovalDecision::Allow => {
+                        assert_eq!(
+                            std::fs::read_to_string(&ran).unwrap(),
+                            "ran",
+                            "{}",
+                            case.label
+                        );
+                        assert_eq!(last_result(&session).await.is_error, None, "{}", case.label);
+                    }
+                    ApprovalDecision::Deny => {
+                        assert!(!ran.exists(), "{}: the user-denied call ran", case.label);
+                        assert_eq!(
+                            last_result(&session).await.is_error,
+                            Some(true),
+                            "{}",
+                            case.label
+                        );
+                    }
+                }
+                assert_eq!(approval_request_count(&session).await, 1, "{}", case.label);
+            }
+            Outcome::HookApproved => {
+                tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+                    .await
+                    .expect("the hook-approved turn settled")
+                    .unwrap();
+                assert_eq!(
+                    wait_event(&session, |kind| match kind {
+                        EventKind::ApprovalRespond(data) => Some(data.decision),
+                        _ => None,
+                    })
+                    .await,
+                    ApprovalDecision::Allow,
+                    "{}",
+                    case.label
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&ran).unwrap(),
+                    "ran",
+                    "{}",
+                    case.label
+                );
+                assert_eq!(approval_request_count(&session).await, 1, "{}", case.label);
+            }
+            Outcome::HookDenied => {
+                tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+                    .await
+                    .expect("the hook-denied turn settled")
+                    .unwrap();
+                assert_eq!(
+                    wait_event(&session, |kind| match kind {
+                        EventKind::ApprovalRespond(data) => Some(data.decision),
+                        _ => None,
+                    })
+                    .await,
+                    ApprovalDecision::Deny,
+                    "{}",
+                    case.label
+                );
+                assert!(!ran.exists(), "{}: the denied call ran", case.label);
+                assert_eq!(
+                    last_result(&session).await.is_error,
+                    Some(true),
+                    "{}",
+                    case.label
+                );
+                assert_eq!(approval_request_count(&session).await, 1, "{}", case.label);
             }
         }
         env.close().await;
