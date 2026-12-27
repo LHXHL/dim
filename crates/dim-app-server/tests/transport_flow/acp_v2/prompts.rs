@@ -568,3 +568,50 @@ async fn local_commands_are_immediate_and_their_keys_expire_on_disconnect() {
     assert_eq!(f.inputs("main", 2).await, ids);
     f.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn creator_retries_another_gateways_key_across_default_branches() {
+    for moved in [true, false] {
+        let mut f = Fixture::start().await;
+        f.model.1.store(false, Ordering::SeqCst);
+        let mut native = Client::new_version(f.server(), false, 3).await;
+        let session = f.session();
+        let target = |branch: &str| json!({"sessionId":session.id(),"branchId":branch});
+        if moved {
+            let result=native.rpc("session.branch_create",json!({"sessionId":f.id,"parentBranchId":"main","at":session.sequence("main").unwrap(),"prompt":"branch"})).await;
+            let child = result["result"]["branch"]["branchId"].as_str().unwrap();
+            session.idle(child).await.unwrap();
+            assert_ok(
+                &native
+                    .rpc("session.branch_set_default", target(child))
+                    .await,
+            );
+        }
+        let mut other = Peer::connect(f.server()).await;
+        other.initialize().await;
+        other
+            .ok("_test/attach", json!({"sessionId":f.id,"cwd":f.store.0}))
+            .await;
+        let original = other.ok("session/prompt", prompt(&f.id, "shared")).await;
+        other.ended(1).await;
+        other.finish().await;
+        if moved {
+            assert_ok(
+                &native
+                    .rpc("session.branch_set_default", target("main"))
+                    .await,
+            );
+        } else {
+            f.peer.ended(1).await;
+        }
+        let retry = f.send("shared").await;
+        let next = f.send("next").await;
+        assert_eq!(f.peer.accepted(retry).await, original["messageId"]);
+        let new = f.peer.accepted(next).await;
+        f.peer.ended(if moved { 1 } else { 2 }).await;
+        let inputs = f.inputs("main", 1).await;
+        assert_eq!(inputs.last(), Some(&new));
+        assert_eq!(inputs.len(), if moved { 1 } else { 2 });
+        f.finish().await;
+    }
+}

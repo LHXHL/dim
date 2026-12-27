@@ -773,3 +773,240 @@ async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
         h.finish().await;
     }
 }
+
+impl Harness {
+    async fn unkeyed(&mut self, id: u64, text: &str) {
+        self.request(
+            id,
+            "session/prompt",
+            json!({"sessionId":"session","prompt":[{"type":"text","text":text}]}),
+        )
+        .await;
+    }
+}
+impl Controls {
+    async fn queued(&mut self, mid: &str, seq: u64) -> Value {
+        let submit = self.call("session.submit").await;
+        let e = input(&submit, mid, seq);
+        self.event("main", e.clone());
+        self.ok(&submit, json!({"event":e}));
+        e
+    }
+    async fn interrupted(&mut self, h: &mut Harness, e: Value) {
+        let w = self.call("session.input.withdraw").await;
+        assert_eq!(w["params"]["inputId"], e["id"]);
+        self.reject(&w, "operation_interrupted");
+        tokio::select! {
+            f=h.frame()=>panic!("answered before checking withdrawal: {f}"),
+            ()=self.directory("main")=>{}
+        }
+        self.answer(
+            "session.input_lookup",
+            json!({"status":"accepted","event":e}),
+        )
+        .await;
+        self.answer("session.history", page(11, json!([]))).await;
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_failure_keeps_the_prompt_live_and_stops_a_late_release() {
+    for failed_twice in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        h.unkeyed(3, "queued").await;
+        let e = c.queued("queued", 10).await;
+        h.cancel().await;
+        c.interrupted(&mut h, e).await;
+        let retry = c.call("session.input.withdraw").await;
+        if failed_twice {
+            c.reject(&retry, "service_reloading");
+        } else {
+            c.ok(&retry, json!({"status":"deleted","sequence":11}));
+            assert_eq!(h.answer(3).await["error"]["code"], -32800);
+        }
+        c.answer("session.stop", json!({})).await;
+        c.event("main", turn("a", 12, Some("cancelled")));
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        if failed_twice {
+            c.event("main", terminal("queued", 13, "applied"));
+            assert_eq!(h.answer(3).await["result"]["messageId"], "queued");
+            c.answer("session.stop", json!({})).await;
+        }
+        h.finish().await;
+    }
+}
+#[tokio::test]
+async fn close_attempts_every_withdrawal_before_reporting_failure() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "a").await;
+    c.queued("a", 9).await;
+    h.unkeyed(4, "b").await;
+    let e = c.queued("b", 10).await;
+    h.request(7, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    h.answer(7).await;
+    h.request(5, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.interrupted(&mut h, e).await;
+    let retry = c.call("session.input.withdraw").await;
+    assert_eq!(retry["params"]["inputId"], "b");
+    c.reject(&retry, "service_reloading");
+    let a = c.call("session.input.withdraw").await;
+    assert_eq!(a["params"]["inputId"], "a");
+    c.ok(&a, json!({"status":"deleted","sequence":12}));
+    assert_eq!(h.answer(3).await["error"]["code"], -32800);
+    assert_eq!(h.answer(5).await["error"]["code"], -32001);
+    c.event("main", terminal("b", 13, "applied"));
+    assert_eq!(h.answer(4).await["result"]["messageId"], "b");
+    h.request(6, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.answer("session.close", json!({})).await;
+    assert_eq!(h.answer(6).await["result"], json!({}));
+    h.finish().await;
+}
+#[tokio::test]
+async fn switching_away_from_running_work_explains_the_idle_before_the_next_reply() {
+    for refused in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("old", 9, None));
+        h.state("running").await;
+        h.unkeyed(3, "new").await;
+        let submit = c.call("session.submit").await;
+        c.reject(&submit, "branch_not_default");
+        c.directory("other").await;
+        c.answer("session.input_lookup", json!({"status":"unknown"}))
+            .await;
+        let retry = c.call("session.submit").await;
+        if refused {
+            c.reject(&retry, "input_blocked");
+        } else {
+            c.event("other", input(&retry, "new", 9));
+            c.event("other", terminal("new", 10, "applied"));
+            c.ok(&retry, json!({"event":input(&retry,"new",9)}));
+            c.event("other", turn("new", 11, None));
+        }
+        let idle = h.state("idle").await;
+        assert_eq!(idle["stopReason"], "error");
+        assert!(
+            idle["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("default branch")
+        );
+        if refused {
+            assert_eq!(h.answer(3).await["error"]["code"], -32001);
+        } else {
+            assert_eq!(h.answer(3).await["result"]["messageId"], "new");
+            h.state("running").await;
+        }
+        h.finish().await;
+    }
+}
+#[tokio::test]
+async fn interrupted_restore_keeps_the_original_submission_instance() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "first").await;
+    let first = c.call("session.submit").await;
+    c.frames.send(json!("replacement")).unwrap();
+    c.call("session.attach").await;
+    c.frames.send(json!("replacement")).unwrap();
+    c.attach("main").await;
+    c.directory("main").await;
+    c.answer("session.input_lookup", json!({"status":"unknown"}))
+        .await;
+    let retry = c.call("session.submit").await;
+    assert_eq!(
+        first["params"]["submissionId"],
+        retry["params"]["submissionId"]
+    );
+    c.event("main", input(&retry, "one", 9));
+    c.event("main", terminal("one", 10, "applied"));
+    c.ok(&retry, json!({"event":input(&retry,"one",9)}));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "one");
+    h.finish().await;
+}
+#[tokio::test]
+async fn cancelled_command_settles_before_the_next_command() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    h.cancel().await;
+    h.unkeyed(4, "/usage").await;
+    let first = h.frame().await;
+    assert_eq!(
+        first["params"]["update"]["stopReason"], "cancelled",
+        "{first}"
+    );
+    h.answer(4).await;
+    h.state("running").await;
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    c.ok(&compact, json!({"status":"completed"}));
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    h.answer(5).await;
+    h.finish().await;
+}
+#[tokio::test]
+async fn offline_release_recovers_failure_without_a_turn_start() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "offline").await;
+    let first = c.call("session.submit").await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer(
+        "session.attach",
+        json!({"sequence":80,"model":{"providerId":"test","modelId":"model"}}),
+    )
+    .await;
+    c.directory("main").await;
+    let mut end = turn("offline", 80, Some("failed"));
+    end["data"] = json!({"turn_id":"offline","status":"failed","error":"offline failure"});
+    let mut events:Vec<_>=(17..80).map(|n|json!({"id":format!("text-{n}"),"sequence":n,"create_at":1,"type":"step","name":"text","data":{"turn_id":"offline","request_id":"model","delta":"output"}})).collect();
+    events.push(end);
+    c.answer(
+        "session.history",
+        json!({"through":80,"events":events,"nextBefore":17,"nextAfter":80}),
+    )
+    .await;
+    let result = json!({"branchId":"main","through":80,"turn":{"turnId":"offline","sequence":11,"ended":true,"outcome":{"status":"failed","error":"offline failure"}}});
+    c.answer("session.turn.get", result.clone()).await;
+    c.directory("main").await;
+    c.answer(
+        "session.input_lookup",
+        json!({"status":"accepted","event":input(&first,"one",9)}),
+    )
+    .await;
+    c.answer(
+        "session.history",
+        page(80, json!([terminal("one", 10, "applied")])),
+    )
+    .await;
+    let query = loop {
+        tokio::select! {
+            f=h.frame()=>assert_eq!(f["method"],"session/update","{f}"),
+            q=c.call("session.turn.get")=>break q,
+        }
+    };
+    assert_eq!(query["params"]["inputId"], "one");
+    c.ok(&query, result);
+    let mut idle = false;
+    let mut answered = false;
+    while !idle || !answered {
+        let f = h.frame().await;
+        if f["id"] == 3 {
+            assert_eq!(f["result"]["messageId"], "one");
+            assert!(!answered);
+            answered = true;
+        }
+        let update = &f["params"]["update"];
+        if update["state"] == "idle" {
+            assert!(!idle);
+            assert_eq!(update["error"]["message"], "offline failure");
+            idle = true;
+        }
+    }
+    h.finish().await;
+}
