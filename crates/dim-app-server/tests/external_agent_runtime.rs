@@ -5289,6 +5289,10 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
         "---\nname: docs-style\ndescription: Writes refreshed docs\n---\n\nFollow docs-style.\n",
     )
     .unwrap();
+    let mut loading = dim_agent_capabilities::prompt::testing::hold_read_after_check(
+        &session_id,
+        "load-list:main",
+    );
     let mut written = dim_agent_capabilities::prompt::testing::hold_read_after_check(
         &session_id,
         "list-result-consumed:main",
@@ -5299,6 +5303,9 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
             .await;
     let refresh =
         tokio::spawn(async move { refreshing.rpc("skills.refresh", json!({"cwd":cwd})).await });
+    tokio::time::timeout(Duration::from_secs(10), loading.arrived())
+        .await
+        .expect("the refresh loaded the old list before the selection changed");
     let narrowed = client
         .rpc(
             "session.host_config.update",
@@ -5329,6 +5336,7 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
     tokio::time::timeout(Duration::from_secs(10), adopting.arrived())
         .await
         .expect("the turn selected its inputs before adoption");
+    loading.release();
     tokio::time::timeout(Duration::from_secs(10), written.arrived())
         .await
         .expect("the refreshed list was written after selection");

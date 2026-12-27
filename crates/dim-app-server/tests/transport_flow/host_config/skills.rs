@@ -2203,30 +2203,39 @@ async fn a_child_branch_and_a_fork_see_the_list_the_parent_was_delivered() {
             _ => None,
         })
         .collect();
-    let lists: Vec<(u64, &str, bool)> = events
+    let lists: Vec<(u64, &str, bool, &str)> = events
         .iter()
         .filter_map(|event| match &event.kind {
-            EventKind::InputMessage(data)
-                if data.blocks.iter().any(|block| {
-                    matches!(block, dim_agent_types::InputBlock::Raw { text, .. } if text.contains("dim/skills/list"))
-                }) =>
-            {
-                Some((event.sequence, event.id.as_str(), data.handover.is_some()))
+            EventKind::InputMessage(data) => {
+                let body = data.blocks.iter().find_map(|block| {
+                    let dim_agent_types::InputBlock::Raw { text, .. } = block;
+                    text.contains("dim/skills/list").then_some(text.as_str())
+                })?;
+                Some((
+                    event.sequence,
+                    event.id.as_str(),
+                    data.handover.is_some(),
+                    body,
+                ))
             }
             _ => None,
         })
         .collect();
-    let (handover_at, handover_id) = lists
+    let (handover_at, handover_id, handover_body) = lists
         .iter()
         .rev()
-        .find(|(_, _, handover)| *handover)
-        .map(|(sequence, id, _)| (*sequence, *id))
+        .find(|(_, _, handover, _)| *handover)
+        .map(|(sequence, id, _, body)| (*sequence, *id, *body))
         .expect("the adoption delivered a handover list");
-    let guard = lists
+    let (guard, guard_body) = lists
         .iter()
-        .find(|(sequence, _, handover)| !handover && *sequence > handover_at)
-        .map(|(_, id, _)| *id)
-        .expect("the adoption wrote a plain guard copy");
+        .find(|(sequence, _, handover, _)| !handover && *sequence > handover_at && *sequence <= at)
+        .map(|(_, id, _, body)| (*id, *body))
+        .expect("the adoption wrote a plain guard copy within the fork point");
+    assert_eq!(
+        guard_body, handover_body,
+        "the plain guard copy listed a different set than the turn received"
+    );
     assert!(
         !consumed.contains(&guard),
         "the plain guard copy was consumed, so the adoption delivered only the handover"
@@ -3052,27 +3061,10 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
         .iter()
         .find(|messages| messages.contains("keep-this"))
         .expect("the rejected promotion left its input in the queue");
-    assert_eq!(
-        delivered.matches("Follow release-ops.").count(),
-        1,
-        "the queued input lost or repeated release-ops: {delivered}"
-    );
-    assert_eq!(
-        delivered.matches("R&D-BODY").count(),
-        1,
-        "the queued input lost or repeated R&D: {delivered}"
-    );
     assert!(
-        delivered.contains("Follow docs-style.") && delivered.contains("literal sample"),
-        "the queued input lost its own blocks: {delivered}"
+        delivered.contains("keep-this") && delivered.contains("literal sample"),
+        "the rejected promotion did not reach the model with its own blocks: {delivered}"
     );
-    for body in ["Follow release-ops.", "R&D-BODY", "Follow docs-style."] {
-        assert_eq!(
-            queued_text.matches(body).count(),
-            1,
-            "the rejected promotion changed the queued input: {queued_text}"
-        );
-    }
     let steered = requests
         .iter()
         .find(|messages| messages.contains("keep-literal"))
@@ -3085,6 +3077,47 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
         steered.matches("Follow docs-style.").count(),
         1,
         "the promoted steer lost or repeated docs-style: {steered}"
+    );
+
+    let settled_events = branch_events(&session, "main", ..).await.unwrap();
+    let queued_after = settled_events
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == queued_id => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the rejected promotion left its input queued");
+    let queued_after_text = serde_json::to_string(&queued_after.user).unwrap();
+    assert!(
+        queued_after_text.contains("literal sample"),
+        "the queued input lost the operator's first block: {queued_after_text}"
+    );
+    for body in ["Follow release-ops.", "R&D-BODY", "Follow docs-style."] {
+        assert_eq!(
+            queued_after_text.matches(body).count(),
+            1,
+            "the rejected promotion changed the queued input: {queued_after_text}"
+        );
+    }
+    let consumed = settled_events
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == queued_id)
+        })
+        .count();
+    assert_eq!(
+        consumed, 1,
+        "the queued input was consumed {consumed} times"
+    );
+    let withdrawn = settled_events
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == queued_id)
+        })
+        .count();
+    assert_eq!(
+        withdrawn, 0,
+        "the rejected promotion wrote a withdrawal for the queued input"
     );
 
     server.shutdown();
@@ -3919,6 +3952,225 @@ async fn a_steer_during_a_skills_reload_uses_the_running_turns_selection() {
 
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_during_a_skills_reload_keeps_the_pinned_selection() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    use dim_agent_capabilities::skills::SkillsBranch;
+    use dim_agent_runtime::testing::branch_events;
+    use rutis::host::CtxHost;
+
+    let promotions = Promotions::start(Some(&["docs-style", "release-ops"])).await;
+    let mut client = update_client(&promotions.server).await;
+    promotions.hold_turn(&mut client).await;
+    promotions.widen(&mut client, &["docs-style"]).await;
+    let (queued_id, queued_sequence) = promotions
+        .queue(&mut client, "$skill: release-ops only-gap")
+        .await;
+    let queued = branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap();
+    let queued_text = queued
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == queued_id => {
+                Some(serde_json::to_string(&data.user).unwrap())
+            }
+            _ => None,
+        })
+        .expect("the queued input");
+    assert!(
+        !queued_text.contains("Follow release-ops."),
+        "the queue expanded a Skill the narrowed selection no longer offers: {queued_text}"
+    );
+
+    let part = promotions
+        .session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "Skills")
+        .unwrap()
+        .id;
+    let view = promotions.server.root().view(part).unwrap();
+    let mut replacing = hold_read_after_check(&promotions.id, "skills-provider");
+    let restarting = tokio::spawn(view.restart());
+    settled(
+        "the new Skills provider is not yet published",
+        replacing.arrived(),
+    )
+    .await;
+    settled("the branch Skills service is gone", async {
+        while promotions
+            .session
+            .line("main")
+            .unwrap()
+            .service::<SkillsBranch>()
+            .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let promoted = promote(
+        &promotions.server,
+        &promotions.id,
+        &queued_id,
+        queued_sequence,
+    )
+    .await
+    .await
+    .unwrap();
+    assert_ok(&promoted);
+    assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
+    let steer_id = promoted["result"]["steer"]["inputId"]
+        .as_str()
+        .expect("the promoted steer input")
+        .to_owned();
+    let after = branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap();
+    let steer_text = after
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == steer_id => {
+                Some(serde_json::to_string(&data.user).unwrap())
+            }
+            _ => None,
+        })
+        .expect("the promoted steer");
+    assert!(
+        !steer_text.contains("Follow release-ops."),
+        "the promotion restored a Skill the running turn no longer offers: {steer_text}"
+    );
+
+    replacing.release();
+    settled("the Skills provider returned", restarting)
+        .await
+        .unwrap()
+        .unwrap();
+    promotions.model.release.notify_one();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":promotions.id,"branchId":"main"}),
+            )
+            .await,
+    );
+    let delivered = promotions
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .find(|messages| messages.contains("only-gap"))
+        .expect("the promoted steer reached the running turn");
+    assert!(
+        !delivered.contains("Follow release-ops."),
+        "the promotion expanded a Skill outside the pinned selection: {delivered}"
+    );
+
+    promotions.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_selection_keeps_a_queued_promotion_from_expanding() {
+    use dim_agent_runtime::testing::branch_events;
+    use dim_app_server::storage::timeline_testing::hold_publication;
+
+    let promotions = Promotions::start(None).await;
+    let mut client = update_client(&promotions.server).await;
+    promotions.hold_turn(&mut client).await;
+    promotions.widen(&mut client, &["docs-style"]).await;
+    promotions.queue(&mut client, "one").await;
+    let (queued_id, queued_sequence) = promotions
+        .queue(&mut client, "$skill: release-ops only-first")
+        .await;
+    let queued = branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap();
+    let queued_text = queued
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == queued_id => {
+                Some(serde_json::to_string(&data.user).unwrap())
+            }
+            _ => None,
+        })
+        .expect("the queued input");
+    assert!(
+        !queued_text.contains("Follow release-ops."),
+        "the queue expanded a Skill the first selection does not offer: {queued_text}"
+    );
+
+    let mut ending = hold_publication(&promotions.id, "main", "turn/end");
+    promotions.model.hold.store(true, Ordering::SeqCst);
+    promotions.model.release.notify_one();
+    settled("the old turn's end awaits publication", ending.arrived()).await;
+
+    let promotion = promote(
+        &promotions.server,
+        &promotions.id,
+        &queued_id,
+        queued_sequence,
+    )
+    .await;
+    settled("the checks reached the tail", promotions.tail.holds()).await;
+    ending.release();
+    let promoted = promotion.await.unwrap();
+    assert_ok(&promoted);
+    assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
+    let steer_id = promoted["result"]["steer"]["inputId"]
+        .as_str()
+        .expect("the promoted steer input")
+        .to_owned();
+
+    settled("the next turn is held", promotions.model.entered.notified()).await;
+    promotions.model.release.notify_one();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":promotions.id,"branchId":"main"}),
+            )
+            .await,
+    );
+    let events = branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap();
+    let steer_text = events
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == steer_id => {
+                Some(serde_json::to_string(&data.user).unwrap())
+            }
+            _ => None,
+        })
+        .expect("the promoted steer");
+    assert!(
+        !steer_text.contains("Follow release-ops."),
+        "the replacement carried a Skill the first selection took away: {steer_text}"
+    );
+    let delivered = promotions
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .find(|messages| messages.contains("only-first"))
+        .expect("the promoted steer reached the next turn");
+    assert!(
+        !delivered.contains("Follow release-ops."),
+        "the next turn received a Skill the first selection took away: {delivered}"
+    );
+
+    promotions.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
