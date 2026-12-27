@@ -718,7 +718,11 @@ async fn disable_local_stdio_blocks_all_five_paths_while_remote_http_and_sse_wor
         .get_at::<McpOperations>(&dim_app_server::mcp::management_key())
         .expect("McpOperations");
     let loader = server.root().get::<rutis_loader::Loader>().expect("Loader");
-    let owner = McpOwner::new(server.root().clone(), (*loader).clone());
+    let owner = McpOwner::new(
+        server.root().clone(),
+        (*loader).clone(),
+        Duration::from_secs(5),
+    );
     let project_root = ops.project_root(&ws.project());
     let cancel = CancellationToken::new();
     for id in [
