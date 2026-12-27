@@ -2116,7 +2116,11 @@ mod hello_fallback_tests {
                 serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(
                 first["params"]["features"],
-                json!(["session.mcp.identity", "session.approval.tool"])
+                json!([
+                    "session.mcp.identity",
+                    "session.approval.tool",
+                    "session.approval.grant"
+                ])
             );
             let refused = json!({"jsonrpc":"2.0","id":first["id"],"error":{
                 "code":-32602,"message":"Invalid params","data":{"appError":"invalid_params"}

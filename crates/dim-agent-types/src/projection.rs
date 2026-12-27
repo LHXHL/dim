@@ -5,6 +5,8 @@ pub const MCP_IDENTITY_FEATURE: &str = "session.mcp.identity";
 
 pub const APPROVAL_TOOL_FEATURE: &str = "session.approval.tool";
 
+pub const APPROVAL_GRANT_FEATURE: &str = "session.approval.grant";
+
 pub const WEB_SEARCH_FEATURE: &str = "session.submit.webSearch";
 
 pub const THREAD_REF_FEATURE: &str = "session.submit.threadRef";

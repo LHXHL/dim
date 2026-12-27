@@ -1,8 +1,9 @@
 use agent_client_protocol::v1::schema as acp;
 use dim_agent_types::{
     CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource,
-    McpToolIdentity, ROOT_BRANCH_ID, ToolContent, ToolContentBlock, ToolResult, UserInput, markup,
-    temporary_mcp_server,
+    McpToolIdentity, ROOT_BRANCH_ID, ToolContent, ToolContentBlock, ToolResult, UserInput,
+    grant::{GrantKind, GrantMode, SessionGrant},
+    markup, temporary_mcp_server,
 };
 use dim_client::wire::{Event, EventContent, Progress};
 use serde_json::{Value, json};
@@ -283,7 +284,7 @@ impl ToolFields {
     }
 }
 
-fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
+pub(crate) fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
     input
         .get(field)
         .and_then(Value::as_str)
@@ -524,19 +525,79 @@ pub(crate) fn presentation(
     }
 }
 
+fn grant_kind(kind: GrantKind) -> &'static str {
+    match kind {
+        GrantKind::File => "file",
+        GrantKind::Dir => "dir",
+    }
+}
+
+fn grant_mode(mode: GrantMode) -> &'static str {
+    match mode {
+        GrantMode::Read => "read",
+        GrantMode::Write => "write",
+    }
+}
+
 pub(crate) fn approval_presentation(
     cwd: &Path,
     name: &str,
     input: &Value,
     reason: &str,
     mcp: Option<&McpToolIdentity>,
+    grant: Option<&SessionGrant>,
 ) -> Presentation {
+    if name == "request_resource_access" {
+        let (mode, kind, path): (String, String, String) = match grant {
+            Some(grant) => (
+                grant_mode(grant.mode).to_owned(),
+                grant_kind(grant.kind).to_owned(),
+                grant.path.to_string_lossy().into_owned(),
+            ),
+            None => (
+                argument(input, "mode").unwrap_or_default().to_owned(),
+                argument(input, "kind").unwrap_or_default().to_owned(),
+                argument(input, "path").unwrap_or_default().to_owned(),
+            ),
+        };
+        let mut title = format!("{mode} {kind} {path}: {reason}");
+        if let Some(requested) = argument(input, "path")
+            && requested != path
+        {
+            title.push_str(&format!(" (requested {requested})"));
+        }
+        return Presentation {
+            title,
+            kind: acp::ToolKind::Other,
+            locations: Vec::new(),
+        };
+    }
     let mut presentation = presentation(cwd, name, input, mcp);
     if matches!(name, "exec" | "execute")
         && argument(input, "title").is_none()
         && !reason.trim().is_empty()
     {
         presentation.title = reason.to_owned();
+    }
+    if matches!(name, "read" | "write" | "edit")
+        && let Some(grant) = grant
+    {
+        if let Some(requested) = argument(input, "path")
+            && grant.path.to_string_lossy().as_ref() != requested
+        {
+            presentation
+                .title
+                .push_str(&format!(" (resolves to {})", grant.path.display()));
+        }
+        if presentation.locations.is_empty() {
+            presentation
+                .locations
+                .push(acp::ToolCallLocation::new(grant.path.clone()));
+        } else {
+            for location in &mut presentation.locations {
+                location.path = grant.path.clone();
+            }
+        }
     }
     presentation
 }

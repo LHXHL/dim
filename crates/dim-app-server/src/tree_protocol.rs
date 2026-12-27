@@ -686,6 +686,8 @@ pub struct ApprovalRequest {
     pub env: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<ApprovalToolMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant: Option<dim_agent_types::grant::SessionGrant>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -952,6 +952,7 @@ impl Connection {
                                                     "session.history.detail",
                                                     dim_agent_types::MCP_IDENTITY_FEATURE,
                                                     dim_agent_types::APPROVAL_TOOL_FEATURE,
+                                                    dim_agent_types::APPROVAL_GRANT_FEATURE,
                                                     dim_agent_types::MCP_ELICITATION_FORM_FEATURE,
                                                     dim_agent_types::MCP_ELICITATION_URL_FEATURE,
                                                 ]);

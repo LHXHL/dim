@@ -494,7 +494,11 @@ async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
         let first: Value = serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(
             first["params"]["features"],
-            json!(["session.mcp.identity", "session.approval.tool"])
+            json!([
+                "session.mcp.identity",
+                "session.approval.tool",
+                "session.approval.grant"
+            ])
         );
         let refused = json!({"jsonrpc":"2.0","id":first["id"],"error":{
             "code":-32602,"message":"Invalid params","data":{"appError":"invalid_params"}
@@ -648,7 +652,11 @@ async fn from_io_completes_hello_handshake_and_typed_rpc_round_trip() {
         assert_eq!(hello["params"]["clientName"], "DuplexClient");
         assert_eq!(
             hello["params"]["features"],
-            json!(["session.mcp.identity", "session.approval.tool"])
+            json!([
+                "session.mcp.identity",
+                "session.approval.tool",
+                "session.approval.grant"
+            ])
         );
         write_frame(
             &mut write,
@@ -793,6 +801,7 @@ async fn connect_io_negotiates_features_falls_back_and_validates_hello() {
             json!([
                 "session.mcp.identity",
                 "session.approval.tool",
+                "session.approval.grant",
                 "session.lagged"
             ])
         );
