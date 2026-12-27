@@ -18,6 +18,7 @@ pub(crate) struct Declarations {
     pub(crate) subagents: bool,
     pub(crate) elicitation: bool,
     pub(crate) history: bool,
+    pub(crate) suggestions: bool,
 }
 impl Declarations {
     pub(crate) fn read(meta: Option<&acp::Meta>) -> Self {
@@ -39,6 +40,7 @@ impl Declarations {
                     .and_then(|capability| capability.get("version"))
                     == Some(&json!(1)),
             history: version("sessionHistory") == Some(&json!(2)),
+            suggestions: version(crate::protocol::PROMPT_SUGGESTIONS) == Some(&json!(1)),
         }
     }
 }
@@ -315,7 +317,7 @@ pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option
 
 pub(crate) fn capabilities(
     fork: bool,
-    history_version_two: bool,
+    declarations: &Declarations,
     session_title: bool,
     rate_limits: bool,
     goals: bool,
@@ -330,7 +332,10 @@ pub(crate) fn capabilities(
     if session_title {
         value["sessionTitle"] = json!({"version":1});
     }
-    if history_version_two {
+    if declarations.suggestions {
+        value[crate::protocol::PROMPT_SUGGESTIONS] = json!({"version":1});
+    }
+    if declarations.history {
         value["sessionHistory"] = json!({"version":2});
     }
     if fork {
@@ -568,4 +573,37 @@ pub(crate) fn goal_update(read: &dim_agent_types::GoalRead) -> acp::SessionUpdat
     acp::SessionUpdate::SessionInfoUpdate(
         acp::SessionInfoUpdate::new().meta(crate::protocol::lody(goal(read))),
     )
+}
+
+impl crate::outbox::Outbox {
+    pub(crate) fn suggestion(
+        &self,
+        cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>,
+        session_id: &str,
+        source_turn_id: &str,
+        text: Option<String>,
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Suggestion<'a> {
+            session_id: &'a str,
+            source_turn_id: &'a str,
+            result: Prediction,
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum Prediction {
+            Completed { text: Option<String> },
+        }
+        let params = Suggestion {
+            session_id,
+            source_turn_id,
+            result: Prediction::Completed { text },
+        };
+        self.notify(
+            cx,
+            "_lody/session/prompt_suggestion",
+            serde_json::to_value(params).map_err(|_| Error::internal_error())?,
+        )
+    }
 }
