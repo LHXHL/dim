@@ -2594,3 +2594,245 @@ fn interruption_after_consumption_is_an_unknown_outcome() {
         daemon.join().unwrap();
     }
 }
+
+fn waiting_question(home: &Home, model: &Model) -> (Peer, String, Value) {
+    let mut a = Peer::spawn(
+        home.command()
+            .arg("--model-config")
+            .arg(home.0.join("model.json"))
+            .arg("acp"),
+    );
+    a.send(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}
+        }),
+    );
+    assert!(a.response(1)["error"].is_null());
+    let id = open(&mut a, home);
+    a.send(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId":id,"prompt":[{"type":"text","text":"Ask me"}]
+        }),
+    );
+    let arguments = ask_user_input(&[(false, false)]).to_string();
+    let call = json!({"index":0,"id":"choice","type":"function",
+        "function":{"name":"ask_user","arguments":arguments}});
+    model
+        .next("Ask me")
+        .send(
+            model_frame(json!({"role":"assistant","tool_calls":[call]}), Value::Null)
+                + &model_frame(json!({}), json!("tool_calls")),
+        )
+        .unwrap();
+    let question = loop {
+        let frame = a.frame();
+        if frame["method"] == "elicitation/create" {
+            break frame;
+        }
+        assert_eq!(frame["method"], "session/update", "{frame}");
+    };
+    (a, id, question)
+}
+
+fn steer(model: &Model, c: &mut dim_client::Client, id: &str, input: &Value) -> Value {
+    let result = native(
+        model,
+        c,
+        "session.input.withdraw",
+        id,
+        json!({
+            "inputId":input,"steer":{"content":[{"type":"text","text":"Steered answer"}]}
+        }),
+    );
+    assert_eq!(result["status"], "deleted", "{result}");
+    result["steer"]["inputId"].clone()
+}
+
+fn race_withdrawal(reply_first: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let (mut a, id, question) = waiting_question(&home, &model);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let listener = listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (withdraw, waiting) = mpsc::sync_channel(0);
+    let (release, ready) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let mut client = listener.accept().unwrap().0;
+        let mut server = UnixStream::connect(endpoint).unwrap();
+        let requests = BufReader::new(client.try_clone().unwrap());
+        let replies = BufReader::new(server.try_clone().unwrap());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut first = true;
+                for line in requests.lines().map_while(Result::ok) {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if first && frame["method"] == "session.input.withdraw" {
+                        first = false;
+                        withdraw.send(frame["params"]["inputId"].clone()).unwrap();
+                        ready.recv_timeout(PATIENCE).unwrap();
+                    }
+                    if writeln!(server, "{line}").is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(Shutdown::Both);
+            });
+            let mut held = Vec::new();
+            let mut replaced = false;
+            let mut answered = false;
+            for line in replies.lines().map_while(Result::ok) {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                replaced |= frame["params"]["event"]["replacedBy"].is_string();
+                answered |= frame["result"]["status"] == "notHeld";
+                if (reply_first && replaced && !answered) || (!reply_first && answered && !replaced)
+                {
+                    held.push(line);
+                    continue;
+                }
+                if writeln!(client, "{line}").is_err() {
+                    break;
+                }
+                for line in held.drain(..) {
+                    writeln!(client, "{line}").unwrap();
+                }
+            }
+            assert!(replaced && answered && held.is_empty());
+        });
+    });
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    wait_status(&mut b, 0, "active");
+    cancel(&mut b, &id);
+    let old = waiting.recv_timeout(PATIENCE).unwrap();
+    steer(&model, &mut c, &id, &old);
+    release.send(()).unwrap();
+    let response = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+    assert_eq!(
+        response["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+        "{response}"
+    );
+    let pending = native(&model, &mut c, "session.question.pending", &id, json!({}));
+    assert_eq!(pending["batches"].as_array().unwrap().len(), 1, "{pending}");
+    a.answer(&question, json!({"action":"accept","content":{"q0":"A"}}));
+    answer(model.next("Steered answer"), "Answered");
+    expect_stop(&mut a, 3, "end_turn");
+    close(b);
+    daemon.join().unwrap();
+    close(a);
+}
+
+#[test]
+fn steered_goal_replacement_before_not_held_keeps_the_question_open() {
+    race_withdrawal(false);
+}
+
+#[test]
+fn steered_goal_not_held_before_replacement_keeps_the_question_open() {
+    race_withdrawal(true);
+}
+
+fn cancel_after_steer(reconnect: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let (mut a, id, question) = waiting_question(&home, &model);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let listener = listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (go, ready) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        tx.send(stream.try_clone().unwrap()).unwrap();
+        bridge(stream, &endpoint);
+        if reconnect {
+            let stream = listener.accept().unwrap().0;
+            ready.recv_timeout(PATIENCE).unwrap();
+            bridge(stream, &endpoint);
+        }
+    });
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    wait_status(&mut b, 0, "active");
+    let queue = native(&model, &mut c, "session.input.pending", &id, json!({}));
+    let old = &queue["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["mode"] == "queue")
+        .unwrap()["inputId"];
+    if reconnect {
+        native(
+            &model,
+            &mut c,
+            "session.goal.edit",
+            &id,
+            json!({"objective":"Before disconnect"}),
+        );
+        b.wait_update("queued goal before disconnect", &|f| {
+            snapshot(f).is_some_and(|g| g["objective"] == "Before disconnect")
+        });
+        rx.recv_timeout(PATIENCE)
+            .unwrap()
+            .shutdown(Shutdown::Both)
+            .unwrap();
+    }
+    let new = steer(&model, &mut c, &id, old);
+    a.answer(&question, json!({"action":"accept","content":{"q0":"A"}}));
+    let running = model.next("Steered answer");
+    let count = if reconnect { 12 } else { 1 };
+    for i in 1..=count {
+        native(
+            &model,
+            &mut c,
+            "session.goal.edit",
+            &id,
+            json!({"objective":format!("Orbit {i}")}),
+        );
+    }
+    if reconnect {
+        native(
+            &model,
+            &mut c,
+            "session.submit",
+            &id,
+            json!({"text":"Later","mode":"queue"}),
+        );
+        go.send(()).unwrap();
+    }
+    b.wait_update("goal after consumption", &|f| {
+        snapshot(f).is_some_and(|g| g["objective"] == format!("Orbit {count}"))
+    });
+    let turn = |c: &mut dim_client::Client| {
+        native(&model, c, "session.turn.get", &id, json!({"inputId":new}))["turn"].clone()
+    };
+    let before = turn(&mut c);
+    assert_eq!(before["ended"], false, "{before}");
+    cancel(&mut b, &id);
+    expect_stop(&mut b, 3, "cancelled");
+    let after = turn(&mut c);
+    assert_eq!(after["turnId"], before["turnId"]);
+    assert_eq!(after["ended"], true, "{after}");
+    expect_stop(&mut a, 3, "cancelled");
+    drop(running);
+    close(b);
+    daemon.join().unwrap();
+    close(a);
+}
+
+#[test]
+fn steered_goal_consumed_while_connected_stops_its_turn() {
+    cancel_after_steer(false);
+}
+
+#[test]
+fn steered_goal_consumed_outside_replay_stops_its_turn() {
+    cancel_after_steer(true);
+}

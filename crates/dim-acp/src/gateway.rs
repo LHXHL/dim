@@ -182,6 +182,7 @@ pub(crate) struct RecoveredSession {
     prepared: Prepared,
     input: Option<String>,
     prompt_turn: Option<TurnRead>,
+    goal_inputs: Vec<(String, String, TurnRead)>,
 }
 
 pub(crate) struct SegmentHistory {
@@ -3195,6 +3196,7 @@ impl Gateway {
                         prepared,
                         input,
                         prompt_turn,
+                        goal_inputs,
                     }) => {
                         let moved = session.projection.branch != prepared.branch;
                         if let Some(prompt) = session.prompt.take_if(|p| {
@@ -3341,6 +3343,12 @@ impl Gateway {
                         }
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.recovery = None;
+                            if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
+                            {
+                                for (old, latest, read) in goal_inputs {
+                                    run.restore_input(&old, latest, read, prepared.turn.as_deref());
+                                }
+                            }
                             session.projection.turn = prepared.turn;
                             if let Some(output) = prepared.output {
                                 session.projection.active_output(&output);
@@ -3805,6 +3813,14 @@ impl Gateway {
                         .prompt
                         .as_ref()
                         .and_then(|prompt| prompt.turn.clone()),
+                    session
+                        .prompt
+                        .as_ref()
+                        .filter(|p| !p.cancel_uncertain)
+                        .and_then(|p| p.goal.as_ref())
+                        .filter(|run| run.sequence.is_some())
+                        .map(goal::Run::unconsumed)
+                        .unwrap_or_default(),
                 )),
                 _ => None,
             })
@@ -3814,7 +3830,7 @@ impl Gateway {
             self.recovering = false;
         }
         let goals = self.goals();
-        for (id, cwd, conversation, submission, accepted_input, turn_id) in sessions {
+        for (id, cwd, conversation, submission, accepted_input, turn_id, pending) in sessions {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
             self.spawn_generation(generation, async move {
@@ -3851,38 +3867,36 @@ impl Gateway {
                         read_history(&rpc, &id, Some(cwd), None, None, Some(deadline), goals);
                     let prepared = history.await?;
                     let kept = conversation == prepared.branch;
-                    let prompt_turn = if kept && (turn_id.is_some() || input.is_some()) {
-                        let mut query =
-                            json!({"sessionId":id,"branchId":prepared.branch.clone(),"through":prepared.through});
-                        if let Some(turn) = turn_id {
-                            query["turnId"] = json!(turn);
-                        } else if let Some(input) = &input {
-                            if !rpc.supports("session.turn.get.inputId") {
-                                return Err(Error::new(
-                                    -32001,
-                                    "App Server lacks selected input turn lookup",
-                                )
-                                .data(json!({"code":"input_turn_lookup_unavailable"})));
-                            }
-                            query["inputId"] = json!(input);
-                        }
-                        loop {
-                            let read: TurnRead = rpc.typed("session.turn.get", query.clone()).await?;
-                            if read.input_deleted && let Some(next) = read.replaced_by {
-                                query["inputId"] = json!(next);
-                                input = Some(next);
-                            } else {
-                                break Some(read);
-                            }
-                        }
+                    let prompt_turn = if !kept {
+                        None
+                    } else if let Some(turn) = turn_id {
+                        let query = json!({
+                            "sessionId":id,"branchId":prepared.branch,
+                            "through":prepared.through,"turnId":turn
+                        });
+                        Some(rpc.typed("session.turn.get", query).await?)
+                    } else if let Some(input) = &mut input {
+                        Some(input_turn(&rpc, &id, &prepared, input).await?)
                     } else {
                         None
                     };
+                    let mut goal_inputs = Vec::new();
+                    if kept
+                        && rpc.supports("session.turn.get.inputId")
+                        && rpc.supports("session.turn.get.replacedBy")
+                    {
+                        for old in pending {
+                            let mut latest = old.clone();
+                            let read = input_turn(&rpc, &id, &prepared, &mut latest).await?;
+                            goal_inputs.push((old, latest, read));
+                        }
+                    }
                     mcp.ensure(&id).await?;
                     Ok(RecoveredSession {
                         prepared,
                         input,
                         prompt_turn,
+                        goal_inputs,
                     })
                 })
                 .await
@@ -4703,6 +4717,33 @@ struct GoalQuery<'a> {
     branch_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     objective: Option<String>,
+}
+
+async fn input_turn(
+    rpc: &Rpc,
+    id: &str,
+    prepared: &Prepared,
+    input: &mut String,
+) -> Result<TurnRead, Error> {
+    if !rpc.supports("session.turn.get.inputId") {
+        return Err(
+            Error::new(-32001, "App Server lacks selected input turn lookup")
+                .data(json!({"code":"input_turn_lookup_unavailable"})),
+        );
+    }
+    loop {
+        let query = json!({
+            "sessionId":id,"branchId":prepared.branch,"through":prepared.through,"inputId":input
+        });
+        let read: TurnRead = rpc.typed("session.turn.get", query).await?;
+        if read.input_deleted
+            && let Some(next) = read.replaced_by
+        {
+            *input = next;
+        } else {
+            return Ok(read);
+        }
+    }
 }
 
 async fn read_goal(rpc: &Rpc, id: &str, branch: &str, at: u64) -> Result<GoalRead, Error> {
