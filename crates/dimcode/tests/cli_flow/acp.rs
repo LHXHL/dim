@@ -6594,6 +6594,601 @@ fn acp_stdio_load_coalesces_fixed_head_replay_and_rejects_unsupported_inputs() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TitleSetting {
+    Enabled,
+    Disabled,
+    Unreadable,
+    Unsupported,
+}
+
+fn lody_initialize(declared: bool, mixed: bool) -> Value {
+    if !declared {
+        return json!({"protocolVersion":1,"clientCapabilities":{}});
+    }
+    if mixed {
+        json!({
+            "protocolVersion":2,
+            "info":{"name":"lody","title":"Lody","version":"2.0.0"},
+            "capabilities":{"_meta":{"lody":{"elicitation":{"version":1}}}},
+            "clientCapabilities":{"terminal":false,"fs":{"readTextFile":false,"writeTextFile":false}},
+            "clientInfo":{"name":"lody","title":"Lody","version":"1"}
+        })
+    } else {
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1}}}}})
+    }
+}
+
+fn title_update(peer: &mut Peer, session: &str, title: &str) -> Value {
+    peer.wait_update("a title update", &|frame| {
+        let update = &frame["params"]["update"];
+        frame["params"]["sessionId"] == json!(session)
+            && update["sessionUpdate"] == "session_info_update"
+            && update["title"] == json!(title)
+    })
+}
+
+fn assert_title_update(
+    peer: &mut Peer,
+    session: &str,
+    title: &str,
+    source: Option<&str>,
+    case: &str,
+) {
+    let update = title_update(peer, session, title);
+    let update = &update["params"]["update"];
+    match source {
+        Some(source) => assert_eq!(
+            update["_meta"]["lody"]["titleSource"],
+            json!(source),
+            "{case}: {update}"
+        ),
+        None => assert!(
+            update.get("_meta").is_none(),
+            "{case}: a title of unknown provenance carries no source: {update}"
+        ),
+    }
+}
+
+fn response_within(peer: &mut Peer, id: i64, limit: Duration) -> Value {
+    let deadline = Instant::now() + limit;
+    loop {
+        let Some(frame) = peer.frame_before(deadline) else {
+            panic!("the reply to request {id} did not arrive within {limit:?}");
+        };
+        if frame.get("id") == Some(&json!(id)) {
+            return frame;
+        }
+        if frame["method"] == "$/cancel_request" {
+            continue;
+        }
+        assert!(
+            matches!(
+                frame["method"].as_str(),
+                Some("session/update" | "_lody/subagents/event")
+            ),
+            "{frame}"
+        );
+        peer.updates.push(frame);
+    }
+}
+
+#[test]
+fn acp_stdio_lody_titles_carry_their_source_and_the_handshake_announces_it() {
+    for (case, declared, mixed, setting, announces) in [
+        (
+            "an enabled automatic title",
+            true,
+            false,
+            TitleSetting::Enabled,
+            true,
+        ),
+        (
+            "automatic titles turned off",
+            true,
+            false,
+            TitleSetting::Disabled,
+            false,
+        ),
+        (
+            "an unreadable automatic title setting",
+            true,
+            false,
+            TitleSetting::Unreadable,
+            false,
+        ),
+        (
+            "an App Server without settings",
+            true,
+            false,
+            TitleSetting::Unsupported,
+            false,
+        ),
+        (
+            "a version two first packet",
+            true,
+            true,
+            TitleSetting::Enabled,
+            true,
+        ),
+        (
+            "a client without the extension",
+            false,
+            false,
+            TitleSetting::Enabled,
+            false,
+        ),
+    ] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            let mut features = METHODS.to_vec();
+            if setting != TitleSetting::Unsupported {
+                features.push("settings.read");
+            }
+            wire.hello(&features);
+            if declared && setting != TitleSetting::Unsupported {
+                let read = wire.read("settings.read");
+                assert_eq!(
+                    read["params"],
+                    json!({"source":"session-title","scope":"user"}),
+                    "{case}"
+                );
+                match setting {
+                    TitleSetting::Enabled => wire.reply(
+                        &read,
+                        json!({"revision":"one","document":{"enabled":true,"maxLength":80,"model":null}}),
+                    ),
+                    TitleSetting::Disabled => wire.reply(
+                        &read,
+                        json!({"revision":"one","document":{"enabled":false,"maxLength":80,"model":null}}),
+                    ),
+                    _ => wire.send(json!({"jsonrpc":"2.0","id":read["id"],"error":{"code":-32602,"message":"Unknown settings source","data":{"appError":"unknown_settings_source"}}})),
+                }
+            }
+            let create = wire.read("session.create");
+            wire.reply(
+                &create,
+                json!({"sessionId":"session","sequence":8,"model":{"providerId":"test","modelId":"model"}}),
+            );
+            for (id, title, source) in [
+                ("session", "Automatic", Some("auto")),
+                ("loaded-auto", "Loaded automatic", Some("auto")),
+                ("loaded-manual", "Loaded typed", Some("manual")),
+                ("unknown-source", "Unknown", Some("fallback")),
+                ("missing-source", "Untagged", None),
+            ] {
+                let attach = wire.read("session.attach");
+                assert_eq!(attach["params"]["sessionId"], json!(id), "{case}");
+                let mut reply = json!({"title":title,"titleRevision":2});
+                if let Some(source) = source {
+                    reply["titleSource"] = json!(source);
+                }
+                wire.reply(&attach, reply);
+                let history = wire.read("session.history");
+                assert_eq!(history["params"]["sessionId"], json!(id), "{case}");
+                wire.reply(
+                    &history,
+                    json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+                );
+                if id == "loaded-auto" {
+                    wire.notice("session.notice", json!({"sessionId":"session","source":"SessionStore","kind":"title","data":{"title":"Typed","titleRevision":3,"titleSource":"manual"}}));
+                }
+                if id == "missing-source" {
+                    wire.notice("session.notice", json!({"sessionId":"session","source":"SessionStore","kind":"title","data":{"title":"Mystery","titleRevision":4,"titleSource":"fallback"}}));
+                    wire.notice("session.notice", json!({"sessionId":"session","source":"SessionStore","kind":"title","data":{"title":"Final","titleRevision":5}}));
+                }
+            }
+            detached_eof(wire);
+        });
+        let mut peer = Peer::start(&home);
+        peer.send(1, "initialize", lody_initialize(declared, mixed));
+        let initialize = peer.response(1);
+        assert!(initialize.get("error").is_none(), "{case}: {initialize}");
+        let announced = announces.then(|| json!({"version":1}));
+        assert_eq!(
+            initialize["result"]["agentCapabilities"]["_meta"]["lody"].get("sessionTitle"),
+            announced.as_ref(),
+            "{case}: {initialize}"
+        );
+        peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+        let created = peer.response(2);
+        assert!(created.get("error").is_none(), "{case}: {created}");
+        let generated = declared.then_some("generated");
+        assert_title_update(&mut peer, "session", "Automatic", generated, case);
+        peer.send(
+            3,
+            "session/load",
+            json!({"sessionId":"loaded-auto","cwd":home.0,"mcpServers":[]}),
+        );
+        let loaded = peer.response(3);
+        assert!(loaded.get("error").is_none(), "{case}: {loaded}");
+        assert_title_update(
+            &mut peer,
+            "loaded-auto",
+            "Loaded automatic",
+            generated,
+            case,
+        );
+        assert_title_update(
+            &mut peer,
+            "session",
+            "Typed",
+            declared.then_some("explicit"),
+            case,
+        );
+        peer.send(
+            4,
+            "session/resume",
+            json!({"sessionId":"loaded-manual","cwd":home.0,"mcpServers":[]}),
+        );
+        let resumed = peer.response(4);
+        assert!(resumed.get("error").is_none(), "{case}: {resumed}");
+        assert_title_update(
+            &mut peer,
+            "loaded-manual",
+            "Loaded typed",
+            declared.then_some("explicit"),
+            case,
+        );
+        peer.send(
+            5,
+            "session/load",
+            json!({"sessionId":"unknown-source","cwd":home.0,"mcpServers":[]}),
+        );
+        let unknown = peer.response(5);
+        assert!(unknown.get("error").is_none(), "{case}: {unknown}");
+        assert_title_update(&mut peer, "unknown-source", "Unknown", None, case);
+        peer.send(
+            6,
+            "session/resume",
+            json!({"sessionId":"missing-source","cwd":home.0,"mcpServers":[]}),
+        );
+        let missing = peer.response(6);
+        assert!(missing.get("error").is_none(), "{case}: {missing}");
+        assert_title_update(&mut peer, "missing-source", "Untagged", None, case);
+        assert_title_update(&mut peer, "session", "Mystery", None, case);
+        assert_title_update(&mut peer, "session", "Final", None, case);
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_lody_reads_a_generated_title_from_the_product_daemon() {
+    let home = Home::new();
+    let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let model = thread::spawn(move || {
+        let mut titles = 0;
+        let mut turns = 0;
+        while titles < 1 || turns < 1 {
+            let deadline = Instant::now() + PATIENCE;
+            let stream = accepted(&listener, deadline)
+                .expect("the production daemon did not request the model");
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(PATIENCE)).unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+            let mut length = 0;
+            loop {
+                line.clear();
+                stream.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            stream.read_exact(&mut bytes).unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["model"], "fixture-model");
+            let (response, finish) = if title_request_input(&request).is_some() {
+                titles += 1;
+                ("ACP_TITLE_FROM_DIM", "stop")
+            } else {
+                assert!(
+                    request["messages"]
+                        .to_string()
+                        .contains("ACP_TITLE_REQUEST"),
+                    "{request}"
+                );
+                turns += 1;
+                ("ACP_TITLE_OK", "stop")
+            };
+            let chunk = |delta: Value, finish: Value| {
+                json!({"id":"fixture-response","object":"chat.completion.chunk","model":"fixture-model","choices":[{"index":0,"delta":delta,"finish_reason":finish}]}).to_string()
+            };
+            let data = format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                chunk(json!({"role":"assistant","content":response}), Value::Null),
+                chunk(json!({}), json!(finish))
+            );
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                data.len()
+            )
+            .unwrap();
+            stream.get_mut().flush().unwrap();
+        }
+    });
+    let config = home.0.join("model.json");
+    fs::write(&config, json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string()).unwrap();
+    let connect = || {
+        let mut command = home.command();
+        command
+            .args(["--model-config", config.to_str().unwrap(), "acp"])
+            .env_remove("RUST_LOG");
+        Peer::spawn(&mut command)
+    };
+    let lody = json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{}}}});
+    let mut peer = connect();
+    peer.send(1, "initialize", lody.clone());
+    let initialize = peer.response(1);
+    assert!(initialize.get("error").is_none(), "{initialize}");
+    assert_eq!(
+        initialize["result"]["agentCapabilities"]["_meta"]["lody"]["sessionTitle"],
+        json!({"version":1}),
+        "{initialize}"
+    );
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    let created = peer.response(2);
+    assert!(created.get("error").is_none(), "{created}");
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"ACP_TITLE_REQUEST"}]}),
+    );
+    let reply = peer.response(3);
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let update = title_update(&mut peer, &id, "ACP_TITLE_FROM_DIM");
+    assert_eq!(
+        update["params"]["update"]["_meta"]["lody"]["titleSource"], "generated",
+        "{update}"
+    );
+    peer.close();
+    model.join().unwrap();
+
+    for (request, method) in [(2, "session/load"), (3, "session/resume")] {
+        let mut peer = connect();
+        peer.send(1, "initialize", lody.clone());
+        assert!(peer.response(1).get("error").is_none());
+        peer.send(
+            request,
+            method,
+            json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+        );
+        let attached = peer.response(request);
+        assert!(attached.get("error").is_none(), "{method}: {attached}");
+        let update = title_update(&mut peer, &id, "ACP_TITLE_FROM_DIM");
+        assert_eq!(
+            update["params"]["update"]["_meta"]["lody"]["titleSource"], "generated",
+            "{method}: {update}"
+        );
+        peer.close();
+    }
+
+    let mut peer = connect();
+    peer.send(1, "initialize", lody.clone());
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(
+        2,
+        "session/resume",
+        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(peer.response(2).get("error").is_none());
+    let mut native = BufReader::new(UnixStream::connect(home.0.join("rust/daemon.sock")).unwrap());
+    native.get_ref().set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut next = 0;
+    let mut call = |method: &str, params: Value| {
+        next += 1;
+        writeln!(
+            native.get_mut(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":next,"method":method,"params":params})
+        )
+        .unwrap();
+        loop {
+            let mut line = String::new();
+            assert_ne!(native.read_line(&mut line).unwrap(), 0);
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == next {
+                assert!(reply.get("result").is_some(), "{method}: {reply}");
+                break reply["result"].clone();
+            }
+        }
+    };
+    call("hello", json!({"protocolVersion":4,"clientKind":"cli"}));
+    let renamed = call(
+        "session.rename",
+        json!({"sessionId":id,"title":"Typed name"}),
+    );
+    assert_eq!(renamed["titleSource"], "manual", "{renamed}");
+    let update = title_update(&mut peer, &id, "Typed name");
+    assert_eq!(
+        update["params"]["update"]["_meta"]["lody"]["titleSource"], "explicit",
+        "{update}"
+    );
+    peer.close();
+
+    let mut peer = connect();
+    peer.send(1, "initialize", lody);
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+    );
+    let loaded = peer.response(2);
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    let update = title_update(&mut peer, &id, "Typed name");
+    assert_eq!(
+        update["params"]["update"]["_meta"]["lody"]["titleSource"], "explicit",
+        "{update}"
+    );
+    peer.close();
+}
+
+#[test]
+fn acp_stdio_lody_handshake_does_not_wait_for_an_optional_title_setting() {
+    let home = Home::new();
+    let (asking, asked) = std::sync::mpsc::sync_channel(0);
+    let (release, released) = std::sync::mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        let mut features = METHODS.to_vec();
+        features.push("settings.read");
+        wire.hello(&features);
+        let read = wire.read("settings.read");
+        assert_eq!(
+            read["params"],
+            json!({"source":"session-title","scope":"user"})
+        );
+        asking.send(()).unwrap();
+        released.recv_timeout(PATIENCE).unwrap();
+        wire.reply(
+            &read,
+            json!({"revision":"one","document":{"enabled":true,"maxLength":80,"model":null}}),
+        );
+        let create = wire.read("session.create");
+        wire.reply(
+            &create,
+            json!({"sessionId":"session","sequence":8,"model":{"providerId":"test","modelId":"model"}}),
+        );
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", lody_initialize(true, false));
+    asked.recv_timeout(PATIENCE).unwrap();
+    let initialize = response_within(&mut peer, 1, Duration::from_secs(5));
+    assert!(initialize.get("error").is_none(), "{initialize}");
+    assert!(
+        initialize["result"]["agentCapabilities"]["_meta"]["lody"]
+            .get("sessionTitle")
+            .is_none(),
+        "{initialize}"
+    );
+    release.send(()).unwrap();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    let created = peer.response(2);
+    assert!(created.get("error").is_none(), "{created}");
+    assert_eq!(created["result"]["sessionId"], "session");
+    peer.send(3, "initialize", lody_initialize(true, false));
+    let again = peer.response(3);
+    assert_eq!(again["error"]["code"], json!(-32600), "{again}");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_lody_recovery_reports_the_latest_title_source() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let (restored, wait_restored) = std::sync::mpsc::sync_channel(0);
+    let (drop_connection, drop_requested) = std::sync::mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let mut wire = accept_native(&listener);
+        recovery_hello(&mut wire, "first");
+        wire.created();
+        let attach = wire.read("session.attach");
+        assert_eq!(attach["params"]["sessionId"], "session");
+        assert!(attach["params"].get("expectedCwd").is_none());
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        let methods = wire.read("session.methods");
+        wire.reply(&methods, json!({"methods":[]}));
+        let turn = wire.read("session.turn.get");
+        wire.reply(
+            &turn,
+            json!({"branchId":"main","through":8,"turn":null,"output":null}),
+        );
+        drop_requested.recv_timeout(PATIENCE).unwrap();
+        drop(wire);
+        let mut wire = accept_native(&listener);
+        recovery_hello(&mut wire, "first");
+        restored.send(()).unwrap();
+        let attach = wire.read("session.attach");
+        assert_eq!(attach["params"]["sessionId"], "session");
+        assert_eq!(attach["params"]["expectedCwd"], json!(cwd));
+        wire.reply(
+            &attach,
+            json!({"title":"Recovered typed","titleRevision":3,"titleSource":"manual"}),
+        );
+        wire.notice("session.notice", json!({"sessionId":"session","source":"SessionStore","kind":"title","data":{"title":"Recovered auto","titleRevision":4,"titleSource":"auto"}}));
+        let history = wire.read("session.history");
+        assert_eq!(history["params"]["latestTurn"], true);
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        let methods = wire.read("session.methods");
+        wire.reply(&methods, json!({"methods":[]}));
+        let turn = wire.read("session.turn.get");
+        wire.reply(
+            &turn,
+            json!({"branchId":"main","through":8,"turn":null,"output":null}),
+        );
+        detached_eof(&mut wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(1, "initialize", lody_initialize(true, false));
+    assert!(peer.response(1).get("error").is_none());
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    let created = peer.response(2);
+    assert!(created.get("error").is_none(), "{created}");
+    drop_connection.send(()).unwrap();
+    wait_restored.recv_timeout(PATIENCE).unwrap();
+    let typed = title_update(&mut peer, "session", "Recovered typed");
+    assert_eq!(
+        typed["params"]["update"]["_meta"]["lody"]["titleSource"], "explicit",
+        "{typed}"
+    );
+    let generated = title_update(&mut peer, "session", "Recovered auto");
+    assert_eq!(
+        generated["params"]["update"]["_meta"]["lody"]["titleSource"], "generated",
+        "{generated}"
+    );
+    let titles: Vec<_> = peer
+        .updates
+        .iter()
+        .filter(|frame| {
+            frame["params"]["sessionId"] == json!("session")
+                && frame["params"]["update"]["sessionUpdate"] == "session_info_update"
+        })
+        .collect();
+    assert_eq!(
+        titles
+            .iter()
+            .map(|frame| frame["params"]["update"]["title"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("Recovered typed"), json!("Recovered auto")],
+        "one snapshot title, then the buffered notice: {titles:?}"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
 #[test]
 fn tui_reports_max_tokens_action_and_accepts_the_next_prompt() {
     for same_failure in [true, false] {

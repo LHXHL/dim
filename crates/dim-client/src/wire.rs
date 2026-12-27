@@ -455,6 +455,8 @@ pub struct Attached {
     #[serde(default)]
     pub title_revision: u64,
     #[serde(default)]
+    pub title_source: Option<String>,
+    #[serde(default)]
     pub auto_compact_window: Option<u64>,
     #[serde(default)]
     pub auto_compact_window_explicit: bool,
