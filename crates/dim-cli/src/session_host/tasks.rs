@@ -19,6 +19,7 @@ pub(super) struct BranchHistory {
     pub error: Option<String>,
     live: Vec<Event>,
     pub(super) window_complete: bool,
+    cut: bool,
     pub(super) window_error: Option<String>,
     inventory_index: usize,
     inventory_cursor: Option<serde_json::Value>,
@@ -35,10 +36,17 @@ impl BranchHistory {
         self.done = false;
         self.error = None;
         self.window_complete = false;
+        self.cut = false;
         self.window_error = None;
         self.inventory_index = 0;
         self.inventory_cursor = None;
         self.earlier = EarlierRead::None;
+    }
+
+    pub(super) fn advance_inventory_through(&mut self, through: u64) {
+        self.window.through = Some(through);
+        self.inventory_index = 0;
+        self.inventory_cursor = None;
     }
 }
 
@@ -424,6 +432,7 @@ impl HistoryRequest {
 impl Worker {
     pub(super) fn invalidate_projection(&mut self) -> String {
         self.opening_reads.clear();
+        self.pending_switch = None;
         self.compaction_targets(Default::default());
         self.release_members();
         self.projection_id += 1;
@@ -484,6 +493,7 @@ impl Worker {
         if !creation_failed
             && ((!self.lines.contains_key(branch_id)
                 && (history.window.through.is_some()
+                    || history.cut
                     || history.done
                     || history.error.is_some()
                     || self
@@ -493,6 +503,7 @@ impl Worker {
                 || history.window_error.is_some())
         {
             history.restart();
+            self.projection.clear_inventory(branch_id);
             if let Some(request) = &mut self.task_history_request
                 && request.branch_id == branch_id
             {
@@ -513,11 +524,60 @@ impl Worker {
         line
     }
 
+    pub(super) fn root_projection(&mut self) {
+        self.discover_branch(ROOT_BRANCH_ID);
+        let cut_in_flight = self.task_history_request.as_ref().is_some_and(|request| {
+            request.current
+                && request.branch_id == ROOT_BRANCH_ID
+                && matches!(request.stage, ReadStage::Cut | ReadStage::Inventory(_))
+        });
+        let history_in_flight = self.task_history_request.as_ref().is_some_and(|request| {
+            request.current
+                && request.branch_id == ROOT_BRANCH_ID
+                && matches!(request.stage, ReadStage::History)
+        });
+        let history = self
+            .task_history
+            .get_mut(ROOT_BRANCH_ID)
+            .expect("discovered root");
+        history.seen_reply = history.latest_reply;
+        if (!history.window_complete
+            && (history.cut || history.done || history.error.is_some() || cut_in_flight))
+            || history.window_error.is_some()
+        {
+            history.restart();
+            self.projection.clear_inventory(ROOT_BRANCH_ID);
+            self.projection.reset_root_transcript();
+            self.cursors.remove(ROOT_BRANCH_ID);
+            if let Some(request) = &mut self.task_history_request
+                && request.branch_id == ROOT_BRANCH_ID
+            {
+                request.current = false;
+            }
+            if !self
+                .task_history_queue
+                .iter()
+                .any(|id| id == ROOT_BRANCH_ID)
+            {
+                self.task_history_queue.push_back(ROOT_BRANCH_ID.into());
+            }
+        } else if !history.window_complete
+            && !history_in_flight
+            && !self
+                .task_history_queue
+                .iter()
+                .any(|id| id == ROOT_BRANCH_ID)
+        {
+            self.task_history_queue.push_back(ROOT_BRANCH_ID.into());
+        }
+    }
+
     pub(super) fn read_lines_from_start(&mut self, lines: &[String]) {
         for line in lines.iter().rev() {
             if self.projection.creation_failed(line) {
                 continue;
             }
+            self.projection.clear_inventory(line);
             let history = self.task_history.entry(line.clone()).or_default();
             history.restart();
             history.seen_reply = history.latest_reply;
@@ -526,9 +586,103 @@ impl Worker {
             if line == ROOT_BRANCH_ID {
                 self.projection.reset_root_transcript();
                 self.cursors.remove(ROOT_BRANCH_ID);
+                if let Some(request) = &mut self.task_history_request
+                    && request.branch_id == ROOT_BRANCH_ID
+                {
+                    request.current = false;
+                }
             } else {
                 self.lines.remove(line);
                 self.line_projection(line);
+            }
+        }
+    }
+
+    pub(super) fn requeue_interrupted_reads(&mut self) {
+        if let Some(request) = self.task_history_request.take()
+            && request.current
+            && request.session_id == self.session_id
+        {
+            match request.stage {
+                ReadStage::ToolOrigin {
+                    request_id,
+                    call_id,
+                } => {
+                    let key = (request.branch_id, request_id, call_id);
+                    if !self.tool_origins.contains(&key) {
+                        self.tool_origins.push_front(key);
+                    }
+                }
+                ReadStage::Goal => {
+                    if let Some(history) = self.task_history.get_mut(&request.branch_id) {
+                        history.goal_stale = true;
+                    }
+                }
+                ReadStage::History | ReadStage::Cut | ReadStage::Inventory(_) => {
+                    if self.task_history.contains_key(&request.branch_id)
+                        && !self
+                            .task_history_queue
+                            .iter()
+                            .any(|id| id == &request.branch_id)
+                    {
+                        self.task_history_queue.push_front(request.branch_id);
+                    }
+                }
+            }
+        }
+        if let Some(inherited) = &mut self.inherited {
+            inherited.request = None;
+            if let Some(tool) = inherited.tool_request.take()
+                && !inherited.tool_queue.contains(&tool.key)
+            {
+                inherited.tool_queue.push_front(tool.key);
+            }
+        }
+    }
+
+    pub(super) fn rearm_incomplete_branches(&mut self) {
+        let mut restart = Vec::new();
+        let mut requeue = Vec::new();
+        for (id, history) in &self.task_history {
+            if self.projection.creation_failed(id) {
+                continue;
+            }
+            if history.done {
+                if history.earlier == EarlierRead::Reading {
+                    requeue.push(id.clone());
+                }
+                continue;
+            }
+            if history.error.is_some() || history.ended {
+                continue;
+            }
+            let visible = id == &self.focus || self.side.as_deref() == Some(id.as_str());
+            if visible {
+                requeue.push(id.clone());
+            } else {
+                restart.push(id.clone());
+            }
+        }
+        restart.sort();
+        for id in restart {
+            self.projection.clear_inventory(&id);
+            if id == ROOT_BRANCH_ID {
+                self.projection.reset_root_transcript();
+                self.cursors.remove(ROOT_BRANCH_ID);
+            } else if let Some(line) = self.lines.get_mut(&id) {
+                *line = LineProjection::new(&id);
+            }
+            if let Some(history) = self.task_history.get_mut(&id) {
+                history.restart();
+            }
+            if !self.task_history_queue.iter().any(|queued| queued == &id) {
+                self.task_history_queue.push_back(id);
+            }
+        }
+        requeue.sort();
+        for id in requeue {
+            if !self.task_history_queue.iter().any(|queued| queued == &id) {
+                self.task_history_queue.push_back(id);
             }
         }
     }
@@ -591,7 +745,9 @@ impl Worker {
                                 || self.task_history.contains_key(parent)
                         })
                         .unwrap_or_else(|| DEFAULT_BRANCH_ID.into());
-                    if parent != DEFAULT_BRANCH_ID {
+                    if parent == ROOT_BRANCH_ID {
+                        self.root_projection();
+                    } else {
                         self.line_projection(&parent);
                     }
                     self.focus = parent;
@@ -1308,11 +1464,14 @@ impl Worker {
             );
         }
         let earlier_reading = self.task_history[&branch_id].earlier == EarlierRead::Reading;
-        let window_read = earlier_reading || !self.task_history[&branch_id].window_complete;
-        let (stage, method, params) = if branch_id != self.default_branch
-            && !self.lines.contains_key(&branch_id)
-            && !self.task_history[&branch_id].window_complete
-        {
+        let has_window_or_cut =
+            self.task_history[&branch_id].window_complete || self.task_history[&branch_id].cut;
+        let window_read = earlier_reading || !has_window_or_cut;
+        let needs_transcript = branch_id == self.default_branch
+            || branch_id == self.focus
+            || self.side.as_deref() == Some(branch_id.as_str())
+            || self.lines.contains_key(&branch_id);
+        let (stage, method, params) = if !needs_transcript && !has_window_or_cut {
             (
                 ReadStage::Cut,
                 "session.turn.get",
@@ -1424,6 +1583,7 @@ impl Worker {
         if let Err(error) = &result
             && client::is_shutdown_rpc_error(error)
         {
+            self.task_history_request = Some(request);
             return Err(Box::new(result.unwrap_err()));
         }
         if let ReadStage::ToolOrigin {
@@ -1461,7 +1621,7 @@ impl Worker {
                         }
                         let history = self.task_history.get_mut(&request.branch_id).unwrap();
                         history.window.through = Some(turn.through);
-                        history.window_complete = true;
+                        history.cut = true;
                         self.projection.missing_history(&request.branch_id);
                     }
                     ReadStage::Inventory(method) => {
@@ -6616,9 +6776,11 @@ mod tests {
         fail_history: Vec<&'static str>,
         fail_turn: Vec<&'static str>,
         drop_at: Option<(&'static str, usize)>,
+        drop_when: Option<fn(&serde_json::Value) -> bool>,
         drop_after_permission_error: bool,
         notices: Vec<serde_json::Value>,
         created: Vec<String>,
+        forked: Option<&'static str>,
         outputs: Vec<&'static str>,
         finished_tasks: Vec<(&'static str, serde_json::Value)>,
         finished_delegations: Vec<(&'static str, serde_json::Value)>,
@@ -6648,9 +6810,11 @@ mod tests {
                 fail_history: Vec::new(),
                 fail_turn: Vec::new(),
                 drop_at: None,
+                drop_when: None,
                 drop_after_permission_error: false,
                 notices: Vec::new(),
                 created: vec!["line-2".into()],
+                forked: None,
                 outputs: Vec::new(),
                 finished_tasks: Vec::new(),
                 finished_delegations: Vec::new(),
@@ -6773,6 +6937,7 @@ mod tests {
             if plan
                 .drop_at
                 .is_some_and(|(drop, at)| drop == method && at == *count)
+                || plan.drop_when.is_some_and(|pred| pred(&request))
             {
                 return true;
             }
@@ -6802,6 +6967,8 @@ mod tests {
                     }
                     continue;
                 }
+                "session.detach" => json!({}),
+                "session.fork" => json!({"sessionId": plan.forked.unwrap_or("s2")}),
                 "session.methods" => json!({"methods":plan
                     .methods
                     .iter()
@@ -11665,5 +11832,735 @@ mod tests {
             .filter(|text| !text.is_empty())
             .collect();
         assert_eq!(visible, vec!["shared parent", "B question"]);
+    }
+
+    #[tokio::test]
+    async fn earlier_page_drop_resumes_after_reconnect_and_allows_further_scroll_up() {
+        let initial_page = json!({
+            "events": [
+                message(11, "recent-q", "recent question"),
+                applied(12, "recent-q"),
+            ],
+            "through": 12,
+            "nextBefore": 11,
+            "nextAfter": 12,
+            "done": false,
+        });
+        let page_at = |seq: u64, id: &str, text_body: &str, next_before: u64, done: bool| {
+            json!({
+                "events": [
+                    message(seq, id, text_body),
+                    applied(seq + 1, id),
+                ],
+                "through": 12,
+                "nextBefore": next_before,
+                "nextAfter": seq + 1,
+                "done": done,
+            })
+        };
+
+        let mut first = FakePlan::new(
+            "instance-1",
+            attached(12, "main", 12),
+            directory("main", vec![branch("main", None, None, 12)]),
+        );
+        first.pages = vec![FakePage {
+            branch: "main".into(),
+            through: 12,
+            catch_up: false,
+            value: initial_page,
+        }];
+        first.drop_when = Some(|request| {
+            request["method"] == "session.history"
+                && request["params"]["branchId"] == "main"
+                && request["params"]["before"] == 11
+        });
+
+        let mut second = FakePlan::new(
+            "instance-1",
+            attached(12, "main", 12),
+            directory("main", vec![branch("main", None, None, 12)]),
+        );
+        second.pages = vec![
+            caught_up("main", 12),
+            FakePage {
+                branch: "main".into(),
+                through: 12,
+                catch_up: false,
+                value: page_at(9, "q5", "page five", 9, false),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 12,
+                catch_up: false,
+                value: page_at(7, "q4", "page four", 7, false),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 12,
+                catch_up: false,
+                value: page_at(5, "q3", "page three", 5, false),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 12,
+                catch_up: false,
+                value: page_at(3, "q2", "page two", 3, false),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 12,
+                catch_up: false,
+                value: page_at(1, "q1", "page one", 1, true),
+            },
+        ];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup.attach().await;
+        let updates = setup.drive().await;
+        let initial = setup.last_snapshot(&updates);
+        assert_eq!(initial.earlier, Earlier::Unread);
+
+        setup.worker.earlier("main", true);
+        let updates = setup.drive().await;
+        assert_eq!(
+            setup.daemon.connections(),
+            2,
+            "the earlier-page read dropped and reconnected"
+        );
+        let after_reconnect = setup.last_snapshot(&updates);
+        let texts: Vec<String> = after_reconnect
+            .rows
+            .iter()
+            .map(|row| row.text.clone())
+            .collect();
+        assert_ordered(
+            &texts,
+            &[
+                "page two",
+                "page three",
+                "page four",
+                "page five",
+                "recent question",
+            ],
+        );
+        assert_eq!(
+            after_reconnect.earlier,
+            Earlier::Unread,
+            "scrolling up is no longer stuck in reading state"
+        );
+
+        setup.worker.earlier("main", true);
+        let updates = setup.drive().await;
+        let at_start = setup.last_snapshot(&updates);
+        let texts: Vec<String> = at_start.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(
+            &texts,
+            &[
+                "page one",
+                "page two",
+                "page three",
+                "page four",
+                "page five",
+                "recent question",
+            ],
+        );
+        assert_eq!(at_start.earlier, Earlier::AtStart);
+        let earlier_reads: Vec<u64> = setup
+            .daemon
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request["connection"] == 1
+                    && request["method"] == "session.history"
+                    && request["params"]["branchId"] == "main"
+            })
+            .filter_map(|request| request["params"]["before"].as_u64())
+            .collect();
+        assert_eq!(earlier_reads, vec![11, 9, 7, 5, 3]);
+    }
+
+    #[tokio::test]
+    async fn background_branch_drops_during_cut_and_inventory_recover_without_missing_new_turns() {
+        for drop_stage in ["cut", "inventory"] {
+            let mut first = FakePlan::new(
+                "instance-1",
+                attached(5, "line-1", 5),
+                directory(
+                    "line-1",
+                    vec![
+                        branch("main", None, None, 2),
+                        branch("line-1", Some("main"), Some(2), 5),
+                        branch("line-2", Some("main"), Some(2), 6),
+                    ],
+                ),
+            );
+            first.pages = vec![
+                FakePage {
+                    branch: "line-1".into(),
+                    through: 5,
+                    catch_up: false,
+                    value: line_one_page(),
+                },
+                FakePage {
+                    branch: "main".into(),
+                    through: 2,
+                    catch_up: false,
+                    value: parent_page(),
+                },
+            ];
+            first.models = vec![FakeReply::Value(model_reply("line-1", 5, "model-a"))];
+            first.drop_when = Some(if drop_stage == "cut" {
+                |request| {
+                    request["method"] == "session.turn.get"
+                        && request["params"]["branchId"] == "line-2"
+                        && request["params"]["through"].is_null()
+                }
+            } else {
+                |request| {
+                    request["method"] == "session.input.pending"
+                        && request["params"]["branchId"] == "line-2"
+                }
+            });
+
+            let mut second = FakePlan::new(
+                "instance-1",
+                attached(5, "line-1", 5),
+                directory(
+                    "line-1",
+                    vec![
+                        branch("main", None, None, 2),
+                        branch("line-1", Some("main"), Some(2), 5),
+                        branch("line-2", Some("main"), Some(2), 10),
+                    ],
+                ),
+            );
+            second.pages = vec![
+                caught_up("main", 2),
+                caught_up("line-1", 5),
+                FakePage {
+                    branch: "line-2".into(),
+                    through: 10,
+                    catch_up: false,
+                    value: line_two_page(),
+                },
+            ];
+            second.models = vec![FakeReply::Value(model_reply("line-1", 5, "model-a"))];
+
+            let mut setup = fake_setup(vec![first, second]).await;
+            setup.attach().await;
+            let updates = setup.drive().await;
+            assert_eq!(
+                setup.daemon.connections(),
+                2,
+                "{drop_stage}: dropped and reconnected once"
+            );
+            let snapshot = setup.last_snapshot(&updates);
+            assert_eq!(
+                snapshot.task_history_loading, 0,
+                "{drop_stage}: background branch read finished after reconnect"
+            );
+            assert!(
+                setup.worker.task_history["line-2"].done,
+                "{drop_stage}: line-2 finished its read and status check"
+            );
+            assert_eq!(
+                setup.worker.cursors.get("line-2"),
+                Some(&10),
+                "{drop_stage}: line-2 advanced to the post-reconnect head instead of stale cut"
+            );
+
+            setup
+                .worker
+                .message(Message::Notice {
+                    method: "session.event".into(),
+                    params: json!({
+                        "sessionId": "s1",
+                        "branchId": "line-2",
+                        "event": text(11, "r-new", "fresh background turn"),
+                    }),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                setup.worker.cursors.get("line-2"),
+                Some(&11),
+                "{drop_stage}: new live turns on line-2 apply immediately"
+            );
+
+            setup
+                .worker
+                .command(Command::FocusLine("line-2".into()))
+                .await
+                .unwrap();
+            let updates = setup.drive().await;
+            let focused = setup.last_snapshot(&updates);
+            assert_eq!(focused.focus, "line-2");
+            let texts: Vec<String> = focused.rows.iter().map(|row| row.text.clone()).collect();
+            assert!(
+                texts.iter().any(|text| text == "B only"),
+                "{drop_stage}: focusing line-2 shows its messages: {texts:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn focusing_branch_dropped_during_initial_inventory_rereads_new_turns() {
+        let mut first = FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            directory(
+                "line-1",
+                vec![
+                    branch("main", None, None, 2),
+                    branch("line-1", Some("main"), Some(2), 5),
+                ],
+            ),
+        );
+        first.pages = vec![
+            FakePage {
+                branch: "line-1".into(),
+                through: 5,
+                catch_up: false,
+                value: line_one_page(),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: parent_page(),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 6,
+                catch_up: false,
+                value: page(
+                    6,
+                    vec![message(5, "b-early", "B early"), applied(6, "b-early")],
+                ),
+            },
+        ];
+        first.models = vec![FakeReply::Value(model_reply("line-1", 5, "model-a"))];
+        first.drop_when = Some(|request| {
+            request["method"] == "session.input.pending"
+                && request["params"]["branchId"] == "line-2"
+        });
+
+        let mut second = FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            directory(
+                "line-1",
+                vec![
+                    branch("main", None, None, 2),
+                    branch("line-1", Some("main"), Some(2), 5),
+                    branch("line-2", Some("main"), Some(2), 10),
+                ],
+            ),
+        );
+        second.pages = vec![
+            caught_up("main", 2),
+            caught_up("line-1", 5),
+            FakePage {
+                branch: "line-2".into(),
+                through: 10,
+                catch_up: true,
+                value: page(
+                    10,
+                    vec![
+                        message(9, "b-after", "B after drop"),
+                        applied(10, "b-after"),
+                    ],
+                ),
+            },
+        ];
+        second.models = vec![FakeReply::Value(model_reply("line-1", 5, "model-a"))];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup.attach().await;
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        setup
+            .worker
+            .command(Command::OpenLine {
+                session_id: "s1".into(),
+                projection_id: snapshot.projection_id,
+                parent: "main".into(),
+                at: 2,
+                prompt: "side work".into(),
+                title: None,
+            })
+            .await
+            .unwrap();
+        let updates = setup.drive().await;
+        assert_eq!(setup.daemon.connections(), 2);
+        let snapshot = setup.last_snapshot(&updates);
+        assert!(setup.worker.task_history["line-2"].done);
+        assert_eq!(setup.worker.cursors.get("line-2"), Some(&10));
+        let side = snapshot.side.expect("side panel stays open");
+        let texts: Vec<String> = side.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(&texts, &["B early", "B after drop"]);
+    }
+
+    #[tokio::test]
+    async fn focusing_cut_only_root_loads_its_messages_and_earlier_pages() {
+        let root_recent = json!({
+            "events": [
+                message(3, "mid-q", "root middle"),
+                applied(4, "mid-q"),
+                message(5, "late-q", "root latest"),
+                applied(6, "late-q"),
+            ],
+            "through": 6,
+            "nextBefore": 3,
+            "nextAfter": 6,
+            "done": false,
+        });
+        let root_older = json!({
+            "events": [
+                message(1, "parent-q", "root oldest"),
+                applied(2, "parent-q"),
+            ],
+            "through": 6,
+            "nextBefore": 1,
+            "nextAfter": 2,
+            "done": true,
+        });
+
+        let mut plan = FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            directory(
+                "line-1",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-1", Some("main"), Some(2), 5),
+                ],
+            ),
+        );
+        plan.pages = vec![
+            FakePage {
+                branch: "line-1".into(),
+                through: 5,
+                catch_up: false,
+                value: line_one_page(),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: parent_page(),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 6,
+                catch_up: false,
+                value: root_recent,
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 6,
+                catch_up: false,
+                value: root_older,
+            },
+        ];
+        plan.models = vec![FakeReply::Value(model_reply("line-1", 5, "model-a"))];
+
+        let mut setup = fake_setup(vec![plan]).await;
+        setup.attach().await;
+        assert!(
+            setup.worker.task_history["main"].done
+                && !setup.worker.task_history["main"].window_complete,
+            "main only read its cut position while off screen"
+        );
+
+        setup
+            .worker
+            .command(Command::FocusLine("main".into()))
+            .await
+            .unwrap();
+        let immediate: Vec<Update> = setup.receiver.try_iter().collect();
+        let immediate_snapshot = setup.last_snapshot(&immediate);
+        assert_eq!(immediate_snapshot.focus, "main");
+        assert!(
+            !immediate_snapshot.history_complete,
+            "switching to cut-only root marks history loading until its messages arrive"
+        );
+
+        let updates = setup.drive().await;
+        let focused = setup.last_snapshot(&updates);
+        assert!(focused.history_complete);
+        let texts: Vec<String> = focused.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(&texts, &["root middle", "root latest"]);
+        assert_eq!(focused.earlier, Earlier::Unread);
+
+        setup.worker.earlier("main", true);
+        let updates = setup.drive().await;
+        assert!(
+            !updates.iter().any(|update| matches!(
+                update,
+                Update::Notice(text) if text == "Beginning of conversation"
+            )),
+            "older root messages load instead of reporting Beginning of conversation"
+        );
+        let with_older = setup.last_snapshot(&updates);
+        let texts: Vec<String> = with_older.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(&texts, &["root oldest", "root middle", "root latest"]);
+        assert_eq!(with_older.earlier, Earlier::AtStart);
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "line-1".into();
+        worker.focus = "line-1".into();
+        worker.discover_branch("main");
+        worker.task_history_request = Some(HistoryRequest {
+            id: 9,
+            session_id: "s1".into(),
+            branch_id: "main".into(),
+            current: true,
+            stage: ReadStage::Cut,
+        });
+        worker
+            .command(Command::FocusLine("main".into()))
+            .await
+            .unwrap();
+        assert!(
+            !worker.task_history_request.as_ref().unwrap().current,
+            "switching to root invalidates an in-flight cut read"
+        );
+        worker
+            .message(Message::Response {
+                id: 9,
+                result: Ok(json!({"branchId": "main", "through": 6})),
+            })
+            .await
+            .unwrap();
+        assert!(!worker.task_history["main"].cut);
+        assert!(!worker.task_history["main"].window_complete);
+        worker.poll_task_history().await.unwrap();
+        assert!(matches!(
+            worker
+                .task_history_request
+                .as_ref()
+                .map(|request| (request.branch_id.as_str(), &request.stage)),
+            Some(("main", ReadStage::History))
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_switch_cut_off_by_disconnect_completes_and_accepts_submits() {
+        let mut s1_and_drop_resume = FakePlan::new(
+            "instance-1",
+            attached(5, "main", 5),
+            directory("main", vec![branch("main", None, None, 5)]),
+        );
+        s1_and_drop_resume.attaches = vec![attached(5, "main", 5), attached(3, "main", 3)];
+        s1_and_drop_resume.directories = vec![
+            directory("main", vec![branch("main", None, None, 5)]),
+            directory("main", vec![branch("main", None, None, 3)]),
+        ];
+        s1_and_drop_resume.pages = vec![FakePage {
+            branch: "main".into(),
+            through: 5,
+            catch_up: false,
+            value: page(
+                5,
+                vec![message(1, "s1-q", "session one"), applied(2, "s1-q")],
+            ),
+        }];
+        s1_and_drop_resume.drop_when = Some(|request| {
+            request["method"] == "session.branches" && request["params"]["sessionId"] == "s2"
+        });
+
+        let mut s2_recovered = FakePlan::new(
+            "instance-1",
+            attached(3, "main", 3),
+            directory("main", vec![branch("main", None, None, 3)]),
+        );
+        s2_recovered.pages = vec![FakePage {
+            branch: "main".into(),
+            through: 3,
+            catch_up: false,
+            value: page(
+                3,
+                vec![message(1, "s2-q", "session two"), applied(2, "s2-q")],
+            ),
+        }];
+
+        let mut setup = fake_setup(vec![s1_and_drop_resume, s2_recovered]).await;
+        setup
+            .worker
+            .attach("s1".into(), SwitchKind::Resumed, false)
+            .await
+            .unwrap();
+        let mut screen_session = String::new();
+        for update in setup.drive().await {
+            if let Update::Switched { session_id, .. } = update {
+                screen_session = session_id;
+            }
+        }
+        assert_eq!(screen_session, "s1");
+
+        let error = setup
+            .worker
+            .command(Command::Resume("s2".into()))
+            .await
+            .expect_err("drop during session.branches interrupts /resume");
+        assert!(client::is_reconnectable_error(&error));
+        for update in setup.receiver.try_iter() {
+            if let Update::Switched { session_id, .. } = update {
+                screen_session = session_id;
+            }
+        }
+        assert_eq!(
+            screen_session, "s1",
+            "screen has not switched before reconnect completes"
+        );
+
+        setup.recover(error).await;
+        let updates = setup.drive().await;
+        let mut switched_kind = None;
+        for update in &updates {
+            if let Update::Switched {
+                session_id, kind, ..
+            } = update
+            {
+                screen_session = session_id.clone();
+                switched_kind = Some(*kind);
+            }
+        }
+        assert_eq!(screen_session, "s2");
+        assert_eq!(switched_kind, Some(SwitchKind::Resumed));
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, Update::Reconnected { .. })),
+            "reconnect finishes after completing the switch"
+        );
+
+        let submit = Command::Submit {
+            text: "hello s2".into(),
+            mode: crate::model::session::SubmitMode::Queue,
+            line: "main".into(),
+            session: Origin::Session(screen_session.clone()),
+        };
+        let accepted = setup
+            .worker
+            .typed_command(submit)
+            .expect("next message matches the switched session");
+        setup.worker.command(accepted).await.unwrap();
+        let submitted = setup.submits();
+        let last = submitted.last().expect("message submitted to s2");
+        assert_eq!(last["params"]["sessionId"], json!("s2"));
+        assert_eq!(last["params"]["branchId"], json!("main"));
+
+        let mut fork_drop_attach = FakePlan::new(
+            "instance-1",
+            attached(5, "main", 5),
+            directory("main", vec![branch("main", None, None, 5)]),
+        );
+        fork_drop_attach.forked = Some("s3");
+        fork_drop_attach.pages = vec![FakePage {
+            branch: "main".into(),
+            through: 5,
+            catch_up: false,
+            value: page(
+                5,
+                vec![message(1, "s1-q", "session one"), applied(2, "s1-q")],
+            ),
+        }];
+        fork_drop_attach.drop_when = Some(|request| {
+            request["method"] == "session.attach" && request["params"]["sessionId"] == "s3"
+        });
+
+        let mut fork_drop_branches = FakePlan::new(
+            "instance-1",
+            attached(4, "main", 4),
+            directory("main", vec![branch("main", None, None, 4)]),
+        );
+        fork_drop_branches.drop_when = Some(|request| {
+            request["method"] == "session.branches" && request["params"]["sessionId"] == "s3"
+        });
+
+        let mut fork_recovered = FakePlan::new(
+            "instance-1",
+            attached(4, "main", 4),
+            directory("main", vec![branch("main", None, None, 4)]),
+        );
+        fork_recovered.pages = vec![FakePage {
+            branch: "main".into(),
+            through: 4,
+            catch_up: false,
+            value: page(
+                4,
+                vec![message(1, "s3-q", "forked session"), applied(2, "s3-q")],
+            ),
+        }];
+
+        let mut setup =
+            fake_setup(vec![fork_drop_attach, fork_drop_branches, fork_recovered]).await;
+        setup
+            .worker
+            .attach("s1".into(), SwitchKind::Resumed, false)
+            .await
+            .unwrap();
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        let mut screen_session = String::new();
+        for update in updates {
+            if let Update::Switched { session_id, .. } = update {
+                screen_session = session_id;
+            }
+        }
+        assert_eq!(screen_session, "s1");
+
+        let error = setup
+            .worker
+            .command(Command::Fork {
+                session_id: "s1".into(),
+                projection_id: snapshot.projection_id,
+                at: 2,
+            })
+            .await
+            .expect_err("drop during session.attach interrupts fork switch");
+        assert!(client::is_reconnectable_error(&error));
+
+        setup.recover(error).await;
+        let updates = setup.drive().await;
+        assert_eq!(
+            setup.daemon.connections(),
+            3,
+            "fork switch survived consecutive drops on attach and branches"
+        );
+        let mut switched_kind = None;
+        for update in &updates {
+            if let Update::Switched {
+                session_id, kind, ..
+            } = update
+            {
+                screen_session = session_id.clone();
+                switched_kind = Some(*kind);
+            }
+        }
+        assert_eq!(screen_session, "s3");
+        assert_eq!(switched_kind, Some(SwitchKind::Forked));
+
+        let submit = Command::Submit {
+            text: "hello s3".into(),
+            mode: crate::model::session::SubmitMode::Queue,
+            line: "main".into(),
+            session: Origin::Session(screen_session),
+        };
+        let accepted = setup
+            .worker
+            .typed_command(submit)
+            .expect("next message matches the forked session");
+        setup.worker.command(accepted).await.unwrap();
+        let submitted = setup.submits();
+        let last = submitted.last().expect("message submitted to s3");
+        assert_eq!(last["params"]["sessionId"], json!("s3"));
     }
 }

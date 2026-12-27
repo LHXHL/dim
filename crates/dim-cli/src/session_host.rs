@@ -297,6 +297,7 @@ struct Worker {
     leaf_closed: Option<tokio::sync::oneshot::Receiver<()>>,
     ui_identity: Option<crate::leaf::Opened>,
     session_id: String,
+    pending_switch: Option<PendingSwitch>,
     shutdown_interrupted: bool,
     startup_pending: bool,
     session_title: Option<String>,
@@ -369,6 +370,14 @@ struct Worker {
     suggestion_throttle_noted: bool,
     isolation_preserved: Option<PreservedExecution>,
     auto_review_supported: bool,
+}
+
+#[derive(Clone)]
+struct PendingSwitch {
+    session_id: String,
+    model: Option<ModelId>,
+    kind: SwitchKind,
+    register: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1470,6 +1479,7 @@ impl Worker {
             leaf_closed: None,
             ui_identity: None,
             session_id: String::new(),
+            pending_switch: None,
             shutdown_interrupted: false,
             startup_pending: true,
             session_title: None,
@@ -1783,181 +1793,198 @@ impl Worker {
         attached_session: String,
         register: bool,
     ) -> crate::Result<()> {
-        if !attached_session.is_empty() && attached_session != session_id {
-            self.client
-                .rpc("session.detach", json!({"sessionId": attached_session}))
-                .await?;
-            self.ui_id = None;
-        }
-        let mut params = json!({"sessionId": session_id});
-        if self
-            .client
-            .supports(&["session.history.display", "session.history.detail"])
-        {
-            params["display"] = json!(true);
-        }
-        let attached: Attached = match self.client.typed("session.attach", params).await {
-            Ok(attached) => attached,
-            Err(error)
-                if kind != SwitchKind::New
-                    && self.client.offers("report.prepare")
-                    && crate::report::session_admission_failed(&error) =>
-            {
-                self.startup_pending = true;
-                self.send(Update::Switched {
-                    session_id: String::new(),
-                    kind,
-                    cwd: None,
-                });
-                self.read_skills().await;
-                self.reportable(
-                    crate::report::Captured::observed(
-                        crate::report::Operation::SessionRead,
-                        dim_client::app_error(&error),
-                        error.to_string(),
-                    ),
-                    true,
-                );
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        let model_preferences = attached.model_preferences;
-        let model = match attached.model.or(model) {
-            Some(model) => model,
-            None => self.model_of(&session_id).await?,
-        };
-        let configuration = Configuration {
-            catalog_provider_id: attached.catalog_provider_id,
-            provider_id: model.provider_id.clone(),
-            model_id: model.model_id.clone(),
-            capability_snapshot: attached.capability_snapshot,
-            model_preferences,
-            auto_compact_window: attached.auto_compact_window,
-            auto_compact_window_explicit: attached.auto_compact_window_explicit,
-        };
-        self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
-        self.title_revision = attached.title_revision;
-        self.session_id = session_id.clone();
-        self.shutdown_interrupted = false;
-        self.model_session = Some(session_id.clone());
-        self.unreadable_line = None;
-        self.methods.clear();
-        let offered = self.suggestion_offered().await;
-        self.suggestion_methods = Some(offered);
-        self.send(Update::SuggestionMethods(offered));
-        self.report_command_boundary().await;
-        self.suggestion_throttle_noted = false;
-        self.session_cwd = attached.cwd;
-        if register {
-            self.register_ui().await?;
-        }
-        self.mcp_required.clear();
-        self.line_configurations.insert(
-            ROOT_BRANCH_ID.into(),
-            LineConfiguration {
-                sequence: 0,
-                configuration: configuration.clone(),
-            },
-        );
-        self.preview = None;
-        self.pending = None;
-        self.default_branch = attached
-            .default_branch
-            .as_ref()
-            .map(|cursor| cursor.branch_id.clone())
-            .unwrap_or_else(|| ROOT_BRANCH_ID.into());
-        if self.client.supports(&["session.branches"]) {
-            let directory: dim_client::wire::BranchDirectory = self
-                .client
-                .typed("session.branches", json!({"sessionId":self.session_id}))
-                .await?;
-            if attached.default_branch.is_none() {
-                self.default_branch = directory
-                    .default_branch_id
-                    .clone()
-                    .unwrap_or_else(|| ROOT_BRANCH_ID.into());
-            }
-            self.register_directory(directory);
-            self.directory_request = None;
-        }
-        self.reset_inherited();
-        self.moves += 1;
-        self.focus = self.default_branch.clone();
-        self.following_default = true;
-        self.reset_loops();
-        let conversation_line = self.focus.clone();
-        self.discover_branch(&conversation_line);
-        if conversation_line != ROOT_BRANCH_ID {
-            self.line_projection(&conversation_line);
-        }
-        let conversation_cursor = dim_client::wire::resume_cursor(
-            attached.default_branch.as_ref(),
-            attached.sequence,
-            &conversation_line,
-        );
-        if self.client.offers("session.history.display.transcript")
-            && let Some(cursor) = conversation_cursor
-        {
-            self.task_history
-                .get_mut(&conversation_line)
-                .expect("the conversation is discovered")
-                .window
-                .through = Some(cursor);
-        }
-        let seeded = attached.default_branch.is_none() || conversation_line == ROOT_BRANCH_ID;
-        self.model_through = if seeded {
-            conversation_cursor.unwrap_or(0)
-        } else {
-            0
-        };
-        self.poll_task_history().await?;
-        if seeded {
-            self.model = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
-        } else {
-            self.model = None;
-            self.send(Update::NoModel);
-        }
-        self.send(catalog_features(None));
-        self.send(Update::Skills(Vec::new()));
-        self.startup_pending = false;
-        self.send(Update::Switched {
+        self.pending_switch = Some(PendingSwitch {
             session_id: session_id.clone(),
+            model: model.clone(),
             kind,
-            cwd: self.session_cwd.clone(),
+            register,
         });
-        self.read_session_envs().await;
-        let mut reads = Vec::new();
-        if self.client.offers("provider.catalog") {
-            reads.push((
-                "provider.catalog",
-                json!({"providerId":model.provider_id,"modelId":model.model_id}),
-                OpeningRead::Catalog(model),
-            ));
-        }
-        if self.client.supports(&permission::PRESET_METHODS) {
-            self.send(Update::PermissionsUnknown);
-            self.permissions_pending = self.default_branch != ROOT_BRANCH_ID;
-            reads.push((
-                "session.permission.get",
-                json!({"sessionId":session_id,"branchId":self.default_branch}),
-                OpeningRead::Permissions {
-                    line: self.default_branch.clone(),
-                    generation: self.moves,
-                },
-            ));
-        }
-        for (method, params, kind) in reads {
-            match self.client.send(method, params).await {
-                Ok(id) => self.opening_reads.push((id, kind)),
-                Err(error) => self.send(Update::Notice(format!("{method}: {error}"))),
+        let result: crate::Result<()> = async {
+            if !attached_session.is_empty() && attached_session != session_id {
+                self.client
+                    .rpc("session.detach", json!({"sessionId": attached_session}))
+                    .await?;
+                self.ui_id = None;
             }
+            let mut params = json!({"sessionId": session_id});
+            if self
+                .client
+                .supports(&["session.history.display", "session.history.detail"])
+            {
+                params["display"] = json!(true);
+            }
+            let attached: Attached = match self.client.typed("session.attach", params).await {
+                Ok(attached) => attached,
+                Err(error)
+                    if kind != SwitchKind::New
+                        && self.client.offers("report.prepare")
+                        && crate::report::session_admission_failed(&error) =>
+                {
+                    self.startup_pending = true;
+                    self.pending_switch = None;
+                    self.send(Update::Switched {
+                        session_id: String::new(),
+                        kind,
+                        cwd: None,
+                    });
+                    self.read_skills().await;
+                    self.reportable(
+                        crate::report::Captured::observed(
+                            crate::report::Operation::SessionRead,
+                            dim_client::app_error(&error),
+                            error.to_string(),
+                        ),
+                        true,
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let model_preferences = attached.model_preferences;
+            let model = match attached.model.or(model) {
+                Some(model) => model,
+                None => self.model_of(&session_id).await?,
+            };
+            let configuration = Configuration {
+                catalog_provider_id: attached.catalog_provider_id,
+                provider_id: model.provider_id.clone(),
+                model_id: model.model_id.clone(),
+                capability_snapshot: attached.capability_snapshot,
+                model_preferences,
+                auto_compact_window: attached.auto_compact_window,
+                auto_compact_window_explicit: attached.auto_compact_window_explicit,
+            };
+            self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
+            self.title_revision = attached.title_revision;
+            self.session_id = session_id.clone();
+            self.shutdown_interrupted = false;
+            self.model_session = Some(session_id.clone());
+            self.unreadable_line = None;
+            self.methods.clear();
+            let offered = self.suggestion_offered().await;
+            self.suggestion_methods = Some(offered);
+            self.send(Update::SuggestionMethods(offered));
+            self.report_command_boundary().await;
+            self.suggestion_throttle_noted = false;
+            self.session_cwd = attached.cwd;
+            if register {
+                self.register_ui().await?;
+            }
+            self.mcp_required.clear();
+            self.line_configurations.insert(
+                ROOT_BRANCH_ID.into(),
+                LineConfiguration {
+                    sequence: 0,
+                    configuration: configuration.clone(),
+                },
+            );
+            self.preview = None;
+            self.pending = None;
+            self.default_branch = attached
+                .default_branch
+                .as_ref()
+                .map(|cursor| cursor.branch_id.clone())
+                .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+            if self.client.supports(&["session.branches"]) {
+                let directory: dim_client::wire::BranchDirectory = self
+                    .client
+                    .typed("session.branches", json!({"sessionId":self.session_id}))
+                    .await?;
+                if attached.default_branch.is_none() {
+                    self.default_branch = directory
+                        .default_branch_id
+                        .clone()
+                        .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+                }
+                self.register_directory(directory);
+                self.directory_request = None;
+            }
+            self.reset_inherited();
+            self.moves += 1;
+            self.focus = self.default_branch.clone();
+            self.following_default = true;
+            self.reset_loops();
+            let conversation_line = self.focus.clone();
+            self.discover_branch(&conversation_line);
+            if conversation_line != ROOT_BRANCH_ID {
+                self.line_projection(&conversation_line);
+            }
+            let conversation_cursor = dim_client::wire::resume_cursor(
+                attached.default_branch.as_ref(),
+                attached.sequence,
+                &conversation_line,
+            );
+            if self.client.offers("session.history.display.transcript")
+                && let Some(cursor) = conversation_cursor
+            {
+                self.task_history
+                    .get_mut(&conversation_line)
+                    .expect("the conversation is discovered")
+                    .window
+                    .through = Some(cursor);
+            }
+            let seeded = attached.default_branch.is_none() || conversation_line == ROOT_BRANCH_ID;
+            self.model_through = if seeded {
+                conversation_cursor.unwrap_or(0)
+            } else {
+                0
+            };
+            self.poll_task_history().await?;
+            if seeded {
+                self.model = Some(configuration.clone());
+                self.send(Update::Ready(configuration));
+            } else {
+                self.model = None;
+                self.send(Update::NoModel);
+            }
+            self.send(catalog_features(None));
+            self.send(Update::Skills(Vec::new()));
+            self.startup_pending = false;
+            self.pending_switch = None;
+            self.send(Update::Switched {
+                session_id: session_id.clone(),
+                kind,
+                cwd: self.session_cwd.clone(),
+            });
+            self.read_session_envs().await;
+            let mut reads = Vec::new();
+            if self.client.offers("provider.catalog") {
+                reads.push((
+                    "provider.catalog",
+                    json!({"providerId":model.provider_id,"modelId":model.model_id}),
+                    OpeningRead::Catalog(model),
+                ));
+            }
+            if self.client.supports(&permission::PRESET_METHODS) {
+                self.send(Update::PermissionsUnknown);
+                self.permissions_pending = self.default_branch != ROOT_BRANCH_ID;
+                reads.push((
+                    "session.permission.get",
+                    json!({"sessionId":session_id,"branchId":self.default_branch}),
+                    OpeningRead::Permissions {
+                        line: self.default_branch.clone(),
+                        generation: self.moves,
+                    },
+                ));
+            }
+            for (method, params, kind) in reads {
+                match self.client.send(method, params).await {
+                    Ok(id) => self.opening_reads.push((id, kind)),
+                    Err(error) => self.send(Update::Notice(format!("{method}: {error}"))),
+                }
+            }
+            self.read_skills().await;
+            self.context_stale = true;
+            self.publish();
+            Ok(())
         }
-        self.read_skills().await;
-        self.context_stale = true;
-        self.publish();
-        Ok(())
+        .await;
+        if let Err(error) = &result
+            && !client::is_reconnectable_error(error)
+        {
+            self.pending_switch = None;
+        }
+        result
     }
 
     async fn read_skills(&mut self) {
@@ -2270,11 +2297,7 @@ impl Worker {
         self.opening_reads.clear();
         self.catalog_request = None;
         self.active_sessions_request = None;
-        self.task_history_request = None;
-        if let Some(inherited) = &mut self.inherited {
-            inherited.request = None;
-            inherited.tool_request = None;
-        }
+        self.requeue_interrupted_reads();
         self.directory_request = None;
         self.context_request = None;
         self.output_request = None;
@@ -2301,6 +2324,44 @@ impl Worker {
             can_drain,
             environments_supported,
         });
+        if let Some(pending) = self.pending_switch.clone() {
+            let _ = self.invalidate_projection();
+            self.enter(
+                pending.session_id.clone(),
+                pending.model,
+                pending.kind,
+                String::new(),
+                pending.register,
+            )
+            .await?;
+            if pending.kind == SwitchKind::Resumed
+                && let Some(preset) = self.options.permission
+                && self.client.supports(&permission::PRESET_METHODS)
+            {
+                let branch = self.default_branch.clone();
+                if let Err(error) =
+                    permission::select(&mut self.client, &pending.session_id, &branch, preset).await
+                {
+                    self.send(Update::Notice(format!(
+                        "The permission preset was not applied: {error}"
+                    )));
+                }
+            }
+            self.restore_shell_after_reconnect(same_instance).await?;
+            while let Some(notice) = self.client.next_buffered() {
+                if let Err(error) = self.message(notice).await
+                    && client::is_reconnectable_error(&error)
+                {
+                    return Err(error);
+                }
+            }
+            self.publish();
+            self.send(Update::Reconnected {
+                same_instance,
+                interrupted: false,
+            });
+            return Ok(());
+        }
         if self.session_id.is_empty() {
             if let Some(shell) = self.shell.take() {
                 self.send(Update::ShellDone {
@@ -2627,6 +2688,12 @@ impl Worker {
             caught_through.insert(branch.clone(), caught.through);
             self.refresh_branch_inventory(&session_id, &branch, caught.through, same_instance)
                 .await?;
+            if let Some(history) = self.task_history.get_mut(&branch)
+                && history.window_complete
+                && !history.done
+            {
+                history.advance_inventory_through(caught.through);
+            }
             if !same_instance && branch == self.default_branch && attached.turn_id.is_none() {
                 if let Some(history) = self.task_history.get_mut(&branch) {
                     history.running = Some(false);
@@ -2645,10 +2712,9 @@ impl Worker {
         }
         let mut reread = Vec::new();
         for line in std::iter::once(&self.focus).chain(self.side.as_ref()) {
-            let complete = self
-                .task_history
-                .get(line)
-                .is_some_and(|history| history.window_complete);
+            let complete = self.task_history.get(line).is_some_and(|history| {
+                history.window_complete && (history.done || self.cursors.contains_key(line))
+            });
             if (followed && line == &self.focus) || !complete {
                 reread.push(line.clone());
             }
@@ -2669,6 +2735,7 @@ impl Worker {
                 history.window.through = Some(through);
             }
         }
+        self.rearm_incomplete_branches();
         if self.model.is_none()
             && self.default_branch != ROOT_BRANCH_ID
             && (self.focus != self.default_branch
@@ -7998,7 +8065,9 @@ impl Worker {
         }
         self.following_default = line == self.default_branch;
         self.focus_reset_revision += 1;
-        if line != ROOT_BRANCH_ID {
+        if line == ROOT_BRANCH_ID {
+            self.root_projection();
+        } else {
             self.line_projection(&line);
         }
         if self.focus != line {
