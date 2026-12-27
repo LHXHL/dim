@@ -23,12 +23,12 @@ export default definePlugin<{ source?: string }>({
         if (typeof source !== 'string') throw new Error('missing source')
         let created
         try {
-          created = await managed.create({ source }, async worktree => ({
-            result: 'fixture-ok',
-            discard: async () => { discards += 1 },
-          }))
+          created = await managed.create(
+            { source },
+            async () => 'fixture-ok',
+            async () => { discards += 1 },
+          )
         } catch (error) {
-          // The owner discarded the result: the caller left after the callback returned.
           const code = error instanceof Error && 'code' in error ? error.code : null
           return { kind: 'value', value: { left: true, code } }
         }

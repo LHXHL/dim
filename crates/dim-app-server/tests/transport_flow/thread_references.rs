@@ -1,7 +1,7 @@
 use super::*;
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
     context::methods::ContextMethodsPlugin,
+    defaults::adapters::DefaultPrepareModelPlugin,
     history::HistoryRenderer,
     host::{
         CompactionStrategyHost, ContextModelHost, HostFuture, IdentityContext, ModelChunk,
@@ -1991,7 +1991,7 @@ async fn read_thread_authorization_paging_search_and_readonly_isolation() {
                 },
             );
             dim_app_server::session_grants::install(builder);
-            dim_agent_capabilities::file_access::install(builder);
+            dim_agent_capabilities::permission::file_access::install(builder);
         },
     )
     .await;
@@ -2910,7 +2910,7 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn later_submit_check_cannot_override_thread_reference_admission() {
-    use dim_agent_capabilities::input_queue::{
+    use dim_agent_capabilities::agent_loop::input_queue::{
         CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks,
     };
     use dim_agent_runtime::{Feature, Names};

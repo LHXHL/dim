@@ -746,6 +746,7 @@ impl PreparedStep {
             delta_tokens: None,
             provider_budget: None,
             prior: None,
+            replan_chunk_tokens: Default::default(),
         }
     }
 }

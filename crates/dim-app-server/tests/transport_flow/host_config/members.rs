@@ -2,11 +2,11 @@ use super::instructions::{
     files, instruction_updates, refresh_main, rule_revoked, set_project_mode, turn_messages,
 };
 use super::*;
+use dim_agent_capabilities::prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
 use dim_agent_capabilities::prompt::testing::{
     hold_first_preparation, hold_host_restore, hold_member_order, hold_member_seed,
     hold_read_after_check, instruction_reads,
 };
-use dim_agent_capabilities::prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
 use dim_agent_types::{CollaborationDeliveredData, CollaborationDelivery};
 
 fn request_session(request: &ModelRequest) -> Option<&str> {
@@ -1367,7 +1367,7 @@ pub(super) async fn first_and_second_tool_requests(
     let snapshot = session
         .line("main")
         .unwrap()
-        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+        .get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
         .unwrap();
     assert!(
         snapshot

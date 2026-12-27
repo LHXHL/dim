@@ -34,7 +34,7 @@ use config::{
     McpSecrets, McpServerSettings, McpSettings,
 };
 use dim_agent_capabilities::file_storage::FileStorage;
-use dim_agent_capabilities::host::CredentialVariablesHost;
+use dim_agent_capabilities::host::CredentialVariables;
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -43,10 +43,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -273,10 +270,17 @@ pub enum McpChange {
     SetEnabled(bool),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ConnectionRetirement {
+    Withdrawn,
+    TargetUnavailable(String),
+    TargetChanged,
+}
+
 pub struct McpConnection {
     service: Arc<McpServer>,
     released: Option<tokio::sync::watch::Sender<()>>,
-    withdrawn: Arc<AtomicBool>,
+    retirement: Arc<Mutex<Option<ConnectionRetirement>>>,
     source: Option<McpSource>,
 }
 impl McpConnection {
@@ -284,7 +288,7 @@ impl McpConnection {
         Self {
             service,
             released: None,
-            withdrawn: Default::default(),
+            retirement: Default::default(),
             source: None,
         }
     }
@@ -304,7 +308,10 @@ impl McpConnection {
         self.service.discovered()
     }
     pub fn withdrawn(&self) -> bool {
-        self.withdrawn.load(Ordering::SeqCst)
+        matches!(self.retirement(), Some(ConnectionRetirement::Withdrawn))
+    }
+    pub(super) fn retirement(&self) -> Option<ConnectionRetirement> {
+        self.retirement.lock().unwrap().clone()
     }
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<server::McpServerState> {
         self.service.subscribe()
@@ -414,7 +421,7 @@ pub type McpPluginRefusal = (String, Option<&'static str>);
 
 pub struct McpService {
     settings: Arc<Settings>,
-    credentials: Arc<CredentialVariablesHost>,
+    credentials: Arc<CredentialVariables>,
     refused: Mutex<BTreeMap<String, McpPluginRefusal>>,
     publication: Arc<publication::Publication>,
     stopping: CancellationToken,
@@ -2106,7 +2113,7 @@ pub struct McpPlugin {
     files: Key<FileStorage>,
     methods: Key<crate::methods::ManagementMethods>,
     parts: Key<dim_agent_runtime::PartRegistry>,
-    credentials: Key<CredentialVariablesHost>,
+    credentials: Key<CredentialVariables>,
 }
 impl McpPlugin {
     pub fn new(names: &Names<'_>, home_root: usize) -> rutis::Result<Self> {

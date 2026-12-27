@@ -91,11 +91,14 @@ impl EndpointPlatform {
     }
 }
 
+pub const ENDPOINT_CONTRACT: &str = "fileStorage-hostPlatform-v1";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointBinarySource {
     Auto {
         platform: EndpointPlatform,
         release_base_url: Url,
+        default_release: bool,
     },
     Preinstalled,
     LocalFile(PathBuf),
@@ -105,11 +108,13 @@ pub fn parse_endpoint_binary_source(
     raw: Option<&str>,
     platform: EndpointPlatform,
     release_base_url: Url,
+    default_release: bool,
 ) -> EndpointBinarySource {
     match raw.map(str::trim).filter(|value| !value.is_empty()) {
         None | Some(ENDPOINT_BINARY_AUTO) => EndpointBinarySource::Auto {
             platform,
             release_base_url,
+            default_release,
         },
         Some(ENDPOINT_BINARY_PREINSTALLED) => EndpointBinarySource::Preinstalled,
         Some(path) => EndpointBinarySource::LocalFile(PathBuf::from(path)),
@@ -138,17 +143,46 @@ fn is_loopback_host(host: &Host<&str>) -> bool {
     }
 }
 
+pub fn default_endpoint_release_version(pkg_version: &str) -> std::borrow::Cow<'static, str> {
+    if let Some(rest) = pkg_version.strip_prefix("0.1.0-alpha.")
+        && let Ok(number) = rest.parse::<u64>()
+        && number <= 42
+    {
+        return std::borrow::Cow::Borrowed("0.1.0-alpha.43");
+    }
+    if pkg_version == "0.6.0-beta.0" {
+        return std::borrow::Cow::Borrowed("0.6.0-beta.1");
+    }
+    std::borrow::Cow::Owned(pkg_version.to_owned())
+}
+
+pub(crate) fn is_incompatible_endpoint_release_tag(url: &Url) -> bool {
+    let Some(last) = url.path_segments().and_then(|mut parts| parts.next_back()) else {
+        return false;
+    };
+    if last == "v0.6.0-beta.0" {
+        return true;
+    }
+    if let Some(rest) = last.strip_prefix("v0.1.0-alpha.")
+        && let Ok(number) = rest.parse::<u64>()
+        && (1..=42).contains(&number)
+    {
+        return true;
+    }
+    false
+}
+
 fn default_endpoint_release_url() -> Url {
     let raw = format!(
         "{DEFAULT_ENDPOINT_RELEASE_REPO}/v{}",
-        env!("CARGO_PKG_VERSION")
+        default_endpoint_release_version(env!("CARGO_PKG_VERSION"))
     );
     Url::parse(&raw).expect("valid default endpoint release URL")
 }
 
-fn resolve_release_url(raw: Option<&str>) -> Result<Url, SandboxSettingsError> {
+fn resolve_release_url(raw: Option<&str>) -> Result<(Url, bool), SandboxSettingsError> {
     let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(default_endpoint_release_url());
+        return Ok((default_endpoint_release_url(), true));
     };
     let normalized = trimmed.trim_end_matches('/');
     let url = Url::parse(normalized).map_err(|error| SandboxSettingsError::InvalidField {
@@ -168,7 +202,7 @@ fn resolve_release_url(raw: Option<&str>) -> Result<Url, SandboxSettingsError> {
             message: "must not include query parameters or a fragment".into(),
         });
     }
-    Ok(url)
+    Ok((url, false))
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -243,6 +277,7 @@ pub struct ResolvedE2bSettings {
     pub endpoint_binary: EndpointBinarySource,
     pub endpoint_platform: EndpointPlatform,
     pub endpoint_release_url: Url,
+    pub endpoint_default_release: bool,
     pub remote_binary_path: String,
     pub remote_root: String,
 }
@@ -444,11 +479,13 @@ fn resolve_e2b_document(
         }
     }
 
-    let endpoint_release_url = resolve_release_url(doc.endpoint_release_url.as_deref())?;
+    let (endpoint_release_url, endpoint_default_release) =
+        resolve_release_url(doc.endpoint_release_url.as_deref())?;
     let endpoint_binary = parse_endpoint_binary_source(
         doc.endpoint_binary.as_deref(),
         doc.endpoint_platform,
         endpoint_release_url.clone(),
+        endpoint_default_release,
     );
 
     Ok(ResolvedE2bSettings {
@@ -461,6 +498,7 @@ fn resolve_e2b_document(
         endpoint_binary,
         endpoint_platform: doc.endpoint_platform,
         endpoint_release_url,
+        endpoint_default_release,
         remote_binary_path: doc.remote_binary_path.clone(),
         remote_root: doc.remote_root.clone(),
     })

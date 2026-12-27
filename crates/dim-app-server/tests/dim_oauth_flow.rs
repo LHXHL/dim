@@ -3,16 +3,16 @@
 mod oauth;
 
 use dim_agent_capabilities::{
-    adapters::EchoModel,
     defaults,
+    defaults::adapters::EchoModel,
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::{
         HostError, HostFuture, ModalityConnectionHost, ModalityTarget, ModelConnection,
         ModelDriver, ModelHost, ModelProtocol, ModelStream, ProviderConnectionResolver,
     },
-    provider_service::ProviderService as ProviderFace,
-    provider_service::SelectableRequest,
+    model_provider::service::ProviderService as ProviderFace,
+    model_provider::service::SelectableRequest,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_agent_types::{

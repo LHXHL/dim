@@ -1,5 +1,8 @@
+pub mod auxiliary;
 mod images;
+pub(crate) mod output;
 mod recovery;
+pub mod service;
 pub use recovery::{
     Consume, MAX_ATTEMPTS, RecoveryContext, RetryObserver, RetryWaiting, WAIT_BUDGET,
     invoke as invoke_with_recovery,
@@ -8,7 +11,7 @@ pub use recovery::{
 use crate::{
     context::preparation::ContextPreparation,
     host::*,
-    output::{Output, StartedCall, closure, consume_output},
+    model_provider::output::{Output, StartedCall, closure, consume_output},
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
@@ -133,7 +136,7 @@ struct NativeModelProvider {
     state: Mutex<ModelState>,
     tasks: TaskTracker,
     errors: Mutex<Vec<AgentError>>,
-    binding: Arc<crate::tool_binding::ToolBinding>,
+    binding: Arc<crate::workspace_tools::tool_binding::ToolBinding>,
     context: Arc<ContextPreparation>,
     host: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
@@ -838,7 +841,7 @@ pub struct ModelProviderPlugin {
     service: Key<ModelProvider>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    binding: Key<crate::tool_binding::ToolBinding>,
+    binding: Key<crate::workspace_tools::tool_binding::ToolBinding>,
     context: Key<ContextPreparation>,
     host: Key<ModelHost>,
     resolver: Option<Key<ProviderConnectionResolver>>,

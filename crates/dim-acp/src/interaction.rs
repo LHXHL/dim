@@ -40,7 +40,7 @@ fn permission_meta(name: &str, tool: Option<&ApprovalToolMeta>) -> Map<String, V
         risk: None,
         mcp: None,
     });
-    Map::from_iter([("dim".to_owned(), json!({"tool": tool}))])
+    crate::protocol::dim(json!({"tool": tool}))
 }
 
 pub(crate) fn key(kind: &str, session: &str, branch: &str, request: &str, call: &str) -> String {

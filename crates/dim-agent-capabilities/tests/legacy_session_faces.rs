@@ -1,8 +1,8 @@
-use dim_agent_capabilities::file_access::{
+use dim_agent_capabilities::host::{EmptyPrompt, cancelled_on};
+use dim_agent_capabilities::permission::file_access::{
     WorktreeAssociation, WorktreeAssociationError, WorktreeAssociations, WorktreeDirectory,
 };
-use dim_agent_capabilities::host::{EmptyPromptHost, cancelled_on};
-use dim_agent_capabilities::prompt_sources::{
+use dim_agent_capabilities::prompt::sources::{
     PromptLoadError, PromptRegistrationError, PromptSources, SessionLanguage,
     SessionLanguageChange, SessionLanguageReply,
 };
@@ -419,7 +419,7 @@ async fn prompt_sources_shares_binding_and_wire_errors_cancellation_withdrawal_a
     let over_root = Ctx::root().unwrap();
     over_root
         .provide(PromptSources::over(
-            Arc::new(EmptyPromptHost),
+            Arc::new(EmptyPrompt),
             None,
             CancellationToken::new(),
         ))
@@ -446,7 +446,7 @@ async fn prompt_sources_shares_binding_and_wire_errors_cancellation_withdrawal_a
             .unwrap(),
     )
     .await
-    .expect_err("EmptyPromptHost reports unknown source");
+    .expect_err("EmptyPrompt reports unknown source");
     assert_eq!(over_missing.code(), Some("unknown"));
 }
 
@@ -486,7 +486,7 @@ async fn prompt_sources_close_cancels_in_flight_load_and_refuses_new_work() {
     builder.session_value(Arc::new(
         dim_agent_capabilities::permission::PermissionRules::empty(),
     ));
-    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
     builder.require_feature(Feature::new("CaptureSources").session(
         "CaptureSources",
         move |names| {

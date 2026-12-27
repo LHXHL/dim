@@ -851,7 +851,7 @@ impl HostPlatform {
         mut spec: ProcessSpec,
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
-        settings: &crate::execution_settings::Switches,
+        settings: &crate::host_platform::execution_settings::Switches,
         temp_scope: Option<&str>,
     ) -> Result<PreparedProcess, ProcessSpecError> {
         let invalid = |reason| ProcessSpecError {

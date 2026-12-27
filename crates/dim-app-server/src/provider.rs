@@ -19,7 +19,7 @@ mod secrets;
 mod startup;
 mod view;
 use crate::protocol::optional_non_null;
-pub use dim_agent_capabilities::provider_service::{
+pub use dim_agent_capabilities::model_provider::service::{
     AutoCompactWindow, AutoCompactWindowElevation, StartupConnectionInput, StartupInput,
 };
 pub use dim_agent_types::ModelPreferences;
@@ -4393,9 +4393,9 @@ impl DynPlugin for ProviderPlugin {
             let resolver = Arc::new(ProductResolver(service.clone()));
             ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
             ctx.provide(ModalityConnectionHost(resolver))?;
-            let face = dim_agent_capabilities::provider_service::ProviderService::new(Arc::new(
-                face::Face(service.clone()),
-            ));
+            let face = dim_agent_capabilities::model_provider::service::ProviderService::new(
+                Arc::new(face::Face(service.clone())),
+            );
             ctx.provide(face)?;
             management::provide(ctx, &methods, service.clone())?;
             ctx.provide_as::<ProviderService>(service)?;
@@ -4407,7 +4407,7 @@ impl DynPlugin for ProviderPlugin {
 pub(crate) fn image_destination(
     provider_id: &str,
     metadata: Option<&dim_agent_types::RequestMetadata>,
-) -> dim_agent_capabilities::images::ImageDestination<'static> {
+) -> dim_agent_capabilities::file_storage::images::ImageDestination<'static> {
     let provider_id = scoped_routes::logical_provider(metadata).unwrap_or(provider_id);
     let preset = match provider_id {
         "xai" | "grok-build" => Some("xai"),
@@ -4418,7 +4418,7 @@ pub(crate) fn image_destination(
         .map(|source| source.api_format)
         .or_else(|| provider_protocol(metadata))
         .or_else(|| preset.map(|_| ModelProtocol::OpenaiCompatible));
-    dim_agent_capabilities::images::ImageDestination { protocol, preset }
+    dim_agent_capabilities::file_storage::images::ImageDestination { protocol, preset }
 }
 
 pub(crate) fn provider_protocol(

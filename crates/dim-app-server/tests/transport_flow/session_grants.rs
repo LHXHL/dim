@@ -37,7 +37,7 @@ async fn a_session_grant_admits_the_next_write_until_it_is_removed() {
     );
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
         builder,
@@ -219,8 +219,8 @@ async fn approval_requests(session: &dim_agent_runtime::Session) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no_auto_rerun() {
     use dim_agent_capabilities::{
-        approval::{Approval, DecideError, DecideRequest},
         model_provider::ModelProviderPlugin,
+        permission::approval::{Approval, DecideError, DecideRequest},
         permission::{Decision, DecisionRequest, Permission},
         workspace_tools::{REQUEST_RESOURCE_ACCESS_TOOL, WorkspaceToolsConfig},
     };
@@ -266,7 +266,7 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
     );
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
         builder,
@@ -1049,7 +1049,7 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
     );
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
         builder,
@@ -1813,7 +1813,7 @@ async fn revoking_write_grants_invokes_sandbox_cleanup_only_when_last_reference_
     );
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
         builder,

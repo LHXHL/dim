@@ -1,3 +1,5 @@
+pub mod images;
+pub mod session_files;
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Plugin};
 use std::{
@@ -128,7 +130,7 @@ pub(crate) struct FilePath {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct DirectoryEntry {
-    #[serde(serialize_with = "crate::os_string::serialize")]
+    #[serde(serialize_with = "crate::host_platform::os_string::serialize")]
     pub name: OsString,
     pub kind: EntryKind,
 }
@@ -326,7 +328,7 @@ pub struct FileStorage {
     workspace_boundary: Mutex<Option<PinnedBoundary>>,
     workspace: Mutex<Option<Arc<WorkspaceFs>>>,
     write_locks: Arc<crate::workspace_tools::files::FileWriteCoordinator>,
-    image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+    image_decode_budget: Arc<crate::file_storage::images::ImageDecodeBudget>,
     resolution_home: PathBuf,
     resolution_home_explicit: bool,
     mentions: Arc<MentionIndex>,
@@ -1543,7 +1545,7 @@ impl Plugin for FileStoragePlugin {
             Some(target) => crate::environment::provide_targeted_marked_service(
                 ctx,
                 target,
-                crate::environment::SERVICE_FS_HOST,
+                crate::environment::SERVICE_FILE_STORAGE,
                 storage,
             )?,
             None => {

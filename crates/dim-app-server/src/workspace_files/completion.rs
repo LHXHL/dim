@@ -1,6 +1,6 @@
 use dim_agent_capabilities::{
+    file_storage::images,
     host_platform::{FileToolBoundary, canonical_prefix},
-    images,
     methods::RpcError,
     workspace_tools::mentions::{self, MentionIndex},
 };

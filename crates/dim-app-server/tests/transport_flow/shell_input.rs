@@ -2623,7 +2623,7 @@ impl dim_agent_capabilities::host::ModelDriver for BatchExecModel {
     ) -> dim_agent_capabilities::host::HostFuture<'_, dim_agent_capabilities::host::ModelStream>
     {
         use dim_agent_capabilities::host::{ModelChunk, ModelStopReason, ModelStream};
-        let count = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
+        let count = dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request)
             .filter(|message| message.role == dim_agent_types::Role::User)
             .and_then(|message| {
                 Self::text(message)
@@ -2633,7 +2633,7 @@ impl dim_agent_capabilities::host::ModelDriver for BatchExecModel {
             .and_then(|count| count.parse::<usize>().ok());
         let Some(count) = count else {
             return dim_agent_capabilities::host::ModelDriver::invoke(
-                &dim_agent_capabilities::adapters::EchoModel,
+                &dim_agent_capabilities::defaults::adapters::EchoModel,
                 request,
                 connection,
                 cancel,

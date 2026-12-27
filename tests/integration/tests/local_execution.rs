@@ -1,14 +1,15 @@
 use crate::compaction_support;
 use crate::process_support;
 use crate::task_store;
+use dim_agent_capabilities::host_platform::toolchain::Toolchains;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettings, Switches},
+    agent_loop::wait,
+    defaults::adapters::DefaultPrepareModelPlugin,
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
+    host_platform::execution_settings::{ExecutionSettings, Switches},
     host_platform::{
         Decoder, EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostFacts,
         HostPlatform, HostPlatformConfig, HostPlatformPlugin, OutputEncoding, OutputPageError,
@@ -16,7 +17,6 @@ use dim_agent_capabilities::{
         truncate_preview,
     },
     timeline_tree::TimelineTree,
-    wait,
     workspace_tools::{
         self, WorkspaceToolsConfig,
         background::{BackgroundExec, WAKE_RESULT_TAG, WAKE_TASK_TAG, testing},
@@ -366,7 +366,7 @@ impl Harness {
         if compacting {
             dim_agent_capabilities::defaults::install_with_prompt(
                 &mut builder,
-                Arc::new(EmptyPromptHost),
+                Arc::new(EmptyPrompt),
                 Some(ConfigureUpdate {
                     sources: Vec::new(),
                     model: Some(ModelSelection {
@@ -397,7 +397,7 @@ impl Harness {
             root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
                 Switches::default(),
             )))?;
-            root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
+            root.provide_as::<Toolchains>(Arc::new(Toolchains::fixed(vec![])))?;
             Ok(())
         })
         .await

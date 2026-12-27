@@ -1,6 +1,6 @@
 use super::*;
 use agent_client_protocol_schema::v1 as acp;
-use dim_agent_capabilities::approval::DecideError;
+use dim_agent_capabilities::permission::approval::DecideError;
 use std::{net::Shutdown, os::fd::OwnedFd};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

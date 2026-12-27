@@ -1,16 +1,17 @@
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    approval::{AdmitError, AdmitRequest, Approval, DecideRequest},
-    defaults, file_access,
+    defaults,
     host::*,
     host_platform::{HostFacts, HostPlatform, ShellStatus, testing},
     model_provider::ModelProviderPlugin,
+    permission::approval::{AdmitError, AdmitRequest, Approval, DecideRequest},
+    permission::file_access,
+    permission::session_grants::{ReadSessionGrants, SessionGrants},
     permission::{
         AdmitDecisionRequest, AdviceReply, AdviceRequest, Decision, DecisionError, DecisionRequest,
         Permission, PermissionRules, PermissionState, PermissionUpdateError, ReadCommandRules,
     },
-    prompt_sources,
-    session_grants::{ReadSessionGrants, SessionGrantsHost},
+    prompt::sources as prompt_sources,
     tool_registry::definition,
     workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL,
 };
@@ -342,7 +343,7 @@ async fn ruled_agent(tools: Arc<RiskTools>, rules: Arc<dyn ReadCommandRules>) ->
             MemoryTimelineStore::default(),
         )))
         .session_value(Arc::new(PermissionRules::new(rules.clone())));
-    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -388,8 +389,8 @@ async fn granted_agent_with_advisors(
             MemoryTimelineStore::default(),
         )))
         .session_value(Arc::new(PermissionRules::empty()))
-        .session_value(Arc::new(SessionGrantsHost(grants)))
-        .process_value(Arc::new(SessionFiles(files)))
+        .session_value(Arc::new(SessionGrants::new(grants)))
+        .process_value(Arc::new(SessionFiles::new(files)))
         .process_value(Arc::new(platform));
     let storage_root = std::env::temp_dir().canonicalize().unwrap();
     builder.plugin(move |_| {
@@ -399,7 +400,7 @@ async fn granted_agent_with_advisors(
             ]),
         ) as Box<dyn DynPlugin>)
     });
-    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
     if let Some(associations) = associations {
         builder.process_value(Arc::new(associations));
     }
@@ -1516,7 +1517,7 @@ async fn a_policy_denial_settles_a_waiting_call_without_a_user_response() {
                     ApprovalDecision::Allow
                 ))
                 .await,
-            Err(dim_agent_capabilities::approval::DecideError::Unknown)
+            Err(dim_agent_capabilities::permission::approval::DecideError::Unknown)
         );
         assert!(last_result(&session, "main").await.is_error == Some(true));
         assert!(
@@ -2170,7 +2171,7 @@ async fn advised_agent_parts(
             MemoryTimelineStore::default(),
         )))
         .session_value(rules);
-    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -3126,7 +3127,7 @@ impl ModelDriver for RotatingModel {
         if let Some(registry) = self.registry.lock().unwrap().as_ref() {
             let _ = registry.declarations();
         }
-        dim_agent_capabilities::adapters::EchoModel.invoke(request, connection, cancel)
+        dim_agent_capabilities::defaults::adapters::EchoModel.invoke(request, connection, cancel)
     }
 }
 
@@ -3164,7 +3165,7 @@ async fn rotation_agent(
 fn rotation_policy() -> PermissionPolicy {
     PermissionPolicy {
         preset: PermissionPreset::WorkspaceWrite,
-        allowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+        allowed_tools: vec![dim_agent_capabilities::tool_registry::mcp_names::legacy(
             "server",
             "lookup_item",
         )],
@@ -3176,7 +3177,7 @@ fn rotation_deny_policy() -> PermissionPolicy {
     PermissionPolicy {
         preset: PermissionPreset::WorkspaceWrite,
         allowed_tools: vec![],
-        disallowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+        disallowed_tools: vec![dim_agent_capabilities::tool_registry::mcp_names::legacy(
             "server",
             "lookup_item",
         )],
@@ -3307,7 +3308,7 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
                 .unwrap()
                 .decide(DecideRequest::new(&request, ApprovalDecision::Allow))
                 .await,
-            Err(dim_agent_capabilities::approval::DecideError::Unknown)
+            Err(dim_agent_capabilities::permission::approval::DecideError::Unknown)
         );
         session.close().await.unwrap();
         agent.close().await.unwrap();
@@ -3353,7 +3354,7 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
                 .unwrap()
                 .decide(DecideRequest::new(&request, ApprovalDecision::Allow))
                 .await,
-            Err(dim_agent_capabilities::approval::DecideError::Unknown)
+            Err(dim_agent_capabilities::permission::approval::DecideError::Unknown)
         );
         session.close().await.unwrap();
         agent.close().await.unwrap();
@@ -3620,7 +3621,7 @@ async fn approval_denial_reason_persists_and_reaches_model_tool_result() {
                         .with_reason(Some(oversized)),
                 )
                 .await,
-            Err(dim_agent_capabilities::approval::DecideError::Invalid { .. })
+            Err(dim_agent_capabilities::permission::approval::DecideError::Invalid { .. })
         ));
         assert_eq!(approval.pending().len(), 1);
         approval
@@ -4600,8 +4601,10 @@ async fn a_withdrawn_advisor_after_no_wait_is_judged_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_grants() {
     use dim_agent_capabilities::{
-        approval::DecideError,
-        session_grants::BoundGrantTarget,
+        permission::{
+            approval::DecideError,
+            session_grants::{BoundGrantTarget, PersistSessionGrant, SessionGrantStore},
+        },
         workspace_tools::{self, WorkspaceToolsConfig},
     };
     use dim_agent_types::grant::GrantScope;
@@ -4617,6 +4620,8 @@ async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_
             let grants = self.active.lock().unwrap().clone();
             Box::pin(async move { Ok(grants) })
         }
+    }
+    impl PersistSessionGrant for RecordingGrants {
         fn persist_grant(&self, scope: GrantScope, target: BoundGrantTarget) -> HostFuture<'_, ()> {
             self.persisted.lock().unwrap().push((scope, target.clone()));
             self.active.lock().unwrap().push(SessionGrant {
@@ -4668,8 +4673,9 @@ async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_
                 MemoryTimelineStore::default(),
             )))
             .session_value(Arc::new(PermissionRules::empty()))
-            .session_value(Arc::new(SessionGrantsHost(grants.clone())))
-            .process_value(Arc::new(SessionFiles(files)))
+            .session_value(Arc::new(SessionGrants::new(grants.clone())))
+            .session_value(Arc::new(SessionGrantStore::new(grants.clone())))
+            .process_value(Arc::new(SessionFiles::new(files)))
             .process_value(Arc::new(platform));
         let storage_root = root.clone();
         builder.plugin(move |_| {
@@ -4679,7 +4685,7 @@ async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_
                 ]),
             ) as Box<dyn DynPlugin>)
         });
-        prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+        prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
         defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
         file_access::install(&mut builder);
         workspace_tools::install(

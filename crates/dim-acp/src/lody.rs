@@ -22,7 +22,7 @@ pub(crate) struct Declarations {
 impl Declarations {
     pub(crate) fn read(meta: Option<&acp::Meta>) -> Self {
         let lody = meta
-            .and_then(|meta| meta.get("lody"))
+            .and_then(|meta| meta.get(crate::protocol::LODY))
             .and_then(Value::as_object);
         let version = |name: &str| {
             lody.and_then(|lody| lody.get(name))
@@ -34,7 +34,7 @@ impl Declarations {
             subagents: version("subagentEvents") == Some(&json!(1)),
             elicitation: version("elicitation") == Some(&json!(1))
                 || meta
-                    .and_then(|meta| meta.get("ai.lody/elicitation"))
+                    .and_then(|meta| meta.get(crate::protocol::ELICITATION))
                     .and_then(Value::as_object)
                     .and_then(|capability| capability.get("version"))
                     == Some(&json!(1)),
@@ -281,7 +281,7 @@ pub(crate) fn elicitation_meta(custom_answer_for: Option<&str>) -> acp::Meta {
         Some(question) => json!({"version":1,"customAnswerFor":question}),
         None => json!({"version":1}),
     };
-    acp::Meta::from_iter([("lody".to_owned(), json!({"elicitation": elicitation}))])
+    crate::protocol::lody(json!({"elicitation": elicitation}))
 }
 
 pub(crate) fn title_source(source: Option<&str>) -> Option<&'static str> {

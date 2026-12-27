@@ -6,7 +6,7 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
     model_provider::ModelProviderPlugin,
-    prompt_state::PromptSnapshot,
+    prompt::state::PromptSnapshot,
     timeline_tree::BranchToolConfig,
     workspace_tools::WorkspaceToolsConfig,
 };

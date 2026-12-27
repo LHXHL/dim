@@ -1,6 +1,8 @@
+pub mod approval;
+pub mod file_access;
+pub mod session_grants;
 use crate::{
     environment::{LOCAL_TARGET, RemoteEnvError, RemoteFsClient, ResolvedSessionEnv},
-    file_access::FileAccessFacts,
     file_storage::{WorkspaceResolveReply, WorkspaceResolveRequest},
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled, read_until_cancelled},
     host_platform::{
@@ -10,9 +12,10 @@ use crate::{
             windows_path,
         },
     },
-    mcp_names::LegacyAlias,
-    session_grants::{BoundGrantTarget, SessionGrantsHost, resolve_grant_path_with_home},
-    tool_binding::ToolBinding,
+    permission::file_access::FileAccessFacts,
+    permission::session_grants::{BoundGrantTarget, SessionGrants, resolve_grant_path_with_home},
+    tool_registry::mcp_names::LegacyAlias,
+    workspace_tools::tool_binding::ToolBinding,
     workspace_tools::{
         REQUEST_RESOURCE_ACCESS_TOOL,
         files::{local_boundary, not_sent_message, scope_failure_text},
@@ -317,7 +320,7 @@ pub struct Permission {
     closed: CancellationToken,
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrants>>,
     platform: Key<HostPlatform>,
     binding: Key<ToolBinding>,
     environments: Key<crate::environment::SessionEnvironments>,
@@ -922,7 +925,7 @@ impl Permission {
         let alias = legacy.spelling();
         let unique = legacy.unique();
         let matches_allow = |item: &String| {
-            (item == name && !crate::mcp_names::is_legacy_spelling(item))
+            (item == name && !crate::tool_registry::mcp_names::is_legacy_spelling(item))
                 || Some(item.as_str()) == unique
         };
         let matches_deny = |item: &String| item == name || Some(item.as_str()) == alias;
@@ -1642,12 +1645,15 @@ impl Permission {
             mode: request.mode,
         });
         if let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) {
-            let active = tokio::select! {
-                result = grants.0.grants(cancel.clone()) => result,
-                _ = cancel.cancelled() => {
-                    return Err(DecisionError::Cancelled {
-                        reason: CANCELLED.into(),
-                    });
+            let active = {
+                use crate::permission::session_grants::read_grants;
+                tokio::select! {
+                    result = read_grants(&grants, cancel.clone()) => result,
+                    _ = cancel.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
                 }
             };
             match active {
@@ -2008,7 +2014,7 @@ pub struct PermissionPlugin {
     config: Key<SessionScope>,
     rules: Key<PermissionRules>,
     facts: Key<FileAccessFacts>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrants>>,
     identity: Key<SessionScope>,
     branch_lifecycle: Key<BranchLifecycle>,
     session_lifecycle: Key<SessionLifecycle>,
@@ -2027,8 +2033,8 @@ impl PermissionPlugin {
             rules: names.key()?,
             facts: names.key()?,
             grants: names
-                .registered::<SessionGrantsHost>()
-                .then(|| names.key::<SessionGrantsHost>())
+                .registered::<SessionGrants>()
+                .then(|| names.key::<SessionGrants>())
                 .transpose()?,
             identity: names.key()?,
             branch_lifecycle: names.key()?,

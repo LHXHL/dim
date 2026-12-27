@@ -4,12 +4,12 @@ use crate::session_tree::ended_head;
 use crate::session_tree::lines;
 use crate::tree_protocol as wire;
 use crate::{mcp::identity as mcp_identity, mcp::identity::ToolIdentities};
-use dim_agent_capabilities::approval::ApprovalToolMetas;
-use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
-use dim_agent_capabilities::prompt_state::PromptSnapshot;
-use dim_agent_capabilities::session_broadcast::{
+use dim_agent_capabilities::host::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
 };
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
+use dim_agent_capabilities::permission::approval::ApprovalToolMetas;
+use dim_agent_capabilities::prompt::state::PromptSnapshot;
 use dim_agent_runtime::BranchStatus;
 use dim_agent_types::{
     APPROVAL_GRANT_FEATURE, APPROVAL_TOOL_FEATURE, AgentEvent, ApprovalToolMeta, EventKind,
@@ -862,11 +862,11 @@ impl Connection {
                 configuration_outcome(outcome)?;
                 let retained = match rpc
                     .ctx
-                    .get::<dim_agent_capabilities::provider_service::ProviderService>(
+                    .get::<dim_agent_capabilities::model_provider::service::ProviderService>(
                 ) {
                     Some(face) => face
                         .retain_startup(
-                            dim_agent_capabilities::provider_service::RetainStartupRequest {
+                            dim_agent_capabilities::model_provider::service::RetainStartupRequest {
                                 session_id: session.id().to_owned(),
                                 generation: session.instance().ok().map(|id| id.to_string()),
                                 model: route.model.clone(),

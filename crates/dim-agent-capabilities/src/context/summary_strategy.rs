@@ -2,7 +2,7 @@ use crate::{
     history::{summary_message, truncate_middle},
     host::*,
     model_provider::invoke_with_recovery,
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
 };
 use dim_agent_runtime::{Names, SessionScope};
 use dim_agent_types::*;
@@ -112,7 +112,7 @@ pub struct ProductSummaryStrategyPlugin {
     model: Key<ModelHost>,
     resolver: Key<ProviderConnectionResolver>,
     guide: Key<GuideEntries>,
-    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
+    settings: Option<Key<crate::prompt::settings::PromptSettings>>,
     config: ProductSummaryStrategyConfig,
 }
 impl ProductSummaryStrategyPlugin {
@@ -124,8 +124,8 @@ impl ProductSummaryStrategyPlugin {
             resolver: names.key()?,
             guide: names.key()?,
             settings: names
-                .registered::<crate::prompt_settings::PromptSettings>()
-                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
+                .registered::<crate::prompt::settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt::settings::PromptSettings>())
                 .transpose()?,
             config,
         })
@@ -255,55 +255,32 @@ impl SummaryStrategy {
             }
             None => (Vec::new(), Vec::new()),
         };
-        let mut summary = (!carried.is_empty()).then(|| {
+        let summary = (!carried.is_empty()).then(|| {
             carried
                 .iter()
                 .map(|message| render(message))
                 .collect::<Vec<_>>()
                 .join("\n\n")
         });
-        let mut chunk = String::new();
-        let mut lines = Vec::new();
-        for line in pinned.iter().map(|message| render(message)).chain(
+        stats.chunk_tokens = input.replan_chunk_tokens.get().copied();
+        let lines = pinned.iter().map(|message| render(message)).chain(
             input.history[..cut.entry]
                 .iter()
                 .map(|entry| render(&entry.message)),
-        ) {
+        );
+        let mut rendered = Vec::new();
+        for (index, line) in lines.enumerate() {
             if line.is_empty() {
                 stats.dropped += 1;
                 continue;
             }
-            lines.push(line);
+            rendered.push((index, line));
         }
-        for line in lines {
-            let joined = if chunk.is_empty() {
-                line.clone()
-            } else {
-                format!("{chunk}\n\n{line}")
-            };
-            if fits(&input, &system, summary.as_deref(), &joined) {
-                chunk = joined;
-                continue;
-            }
-            if !chunk.is_empty() {
-                let piece = std::mem::take(&mut chunk);
-                summary = Some(
-                    self.fold(&input, summary.take(), piece, stats, cancel, &system)
-                        .await?,
-                );
-            }
-            chunk = if fits(&input, &system, summary.as_deref(), &line) {
-                line
-            } else {
-                stats.truncated += 1;
-                truncate_to_fit(&input, &system, summary.as_deref(), &line)?
-            };
-        }
-        if !chunk.is_empty() {
-            summary = Some(
-                self.fold(&input, summary.take(), chunk, stats, cancel, &system)
-                    .await?,
-            );
+        let summary = self
+            .fold(&input, summary, rendered, stats, cancel, &system)
+            .await?;
+        if let Some(tokens) = stats.chunk_tokens {
+            let _ = input.replan_chunk_tokens.set(tokens);
         }
         let summary = summary.unwrap_or_default();
         let replacement = summary_message(&summary);
@@ -372,44 +349,150 @@ impl SummaryStrategy {
         &self,
         input: &CompactionInput,
         mut summary: Option<String>,
-        chunk: String,
+        rendered: Vec<(usize, String)>,
         stats: &mut Stats,
         cancel: &CancellationToken,
         system: &str,
-    ) -> Result<String, HostError> {
-        let mut pending = vec![chunk];
-        while let Some(piece) = pending.pop() {
-            if !fits(input, system, summary.as_deref(), &piece) {
-                let (first, second) = split_half(&piece);
-                if first.is_empty()
-                    || second.is_empty()
-                    || !fits(input, system, summary.as_deref(), "")
-                {
-                    return Err(no_fit());
+    ) -> Result<Option<String>, HostError> {
+        let mut chunk = String::new();
+        let mut entries: Vec<(usize, usize)> = Vec::new();
+        let mut bounds = Vec::new();
+        let mut pos = 0;
+        let can_expand = |sent: u64, chunks: u64| sent + 1 < chunks + SUMMARY_RETRY_LIMIT;
+        let mut probe = stats
+            .chunk_tokens
+            .filter(|_| !can_expand(stats.carried, stats.calls))
+            .map(|limit| limit * (2. / 3.));
+        let mut search_end = MIN_CHUNK_BYTES;
+        let budget = input.model.context_window() - input.model.output_tokens();
+        let estimate = |earlier: Option<&str>, text: &str| {
+            input
+                .model
+                .count_tokens(&summary_request(input, system, earlier, text))
+        };
+        let all_fit = stats.chunk_tokens.is_none() && {
+            let lines: Vec<_> = rendered.iter().map(|(_, s)| s.as_str()).collect();
+            estimate(summary.as_deref(), &lines.join("\n\n")) <= budget
+        };
+        let mut lines = rendered.into_iter().peekable();
+        while pos < chunk.len() || lines.peek().is_some() {
+            super::policy::check_cancel(cancel)?;
+            let earlier = summary.as_deref();
+            let count = |text: &str| estimate(earlier, text);
+            let fixed = count("");
+            let too_small = stats
+                .chunk_tokens
+                .is_some_and(|limit| budget - fixed < limit * MIN_TRANSCRIPT_SHARE);
+            let entry = || entries[entries.partition_point(|&(end, _)| end <= pos)].1;
+            let mut end = bounds.last().map_or(chunk.len(), |&(end, _)| end);
+            let rest = &chunk[pos..end];
+            if let Some(limit) = stats.chunk_tokens {
+                let capacity = (budget - fixed)
+                    .min((probe.unwrap_or(limit) - fixed).max(limit * MIN_TRANSCRIPT_SHARE));
+                if rest.len() > MIN_CHUNK_BYTES || count(rest) > budget {
+                    end = pos + packed_end(rest, capacity, search_end, |s| count(s) - fixed);
                 }
-                pending.push(second.to_owned());
-                pending.push(first.to_owned());
-                continue;
             }
-            stats.calls += 1;
-            match self
-                .summarize(input, summary.as_deref(), &piece, stats, cancel, system)
-                .await?
+            search_end = MIN_CHUNK_BYTES;
+            if bounds.is_empty()
+                && end == chunk.len()
+                && let Some((index, line)) = lines.peek()
             {
-                Some(text) => summary = Some(text),
-                None if piece.len() > MIN_CHUNK_BYTES => {
-                    let (first, second) = split_half(&piece);
-                    pending.push(second.to_owned());
-                    pending.push(first.to_owned());
+                let fits = if stats.chunk_tokens.is_some() || rest.is_empty() {
+                    count(line) <= budget
+                } else {
+                    all_fit || count(&format!("{rest}\n\n{line}")) <= budget
+                };
+                if !fits && too_small {
+                    let stalled = if rest.is_empty() { index + 1 } else { entry() };
+                    return Err(insufficient_space(stalled));
                 }
-                None => {
-                    return Err(HostError::failed(
-                        "The summary was cut off by the output limit",
-                    ));
+                if fits || rest.is_empty() {
+                    let (index, mut line) = lines.next().unwrap();
+                    if !fits {
+                        stats.truncated += 1;
+                        line = truncate_to_fit(&line, index + 1, |s| count(s) <= budget)?;
+                    }
+                    if !rest.is_empty() {
+                        search_end = search_end.max(rest.len() * 2);
+                        chunk.push_str("\n\n");
+                    }
+                    chunk.push_str(&line);
+                    entries.push((chunk.len(), index + 1));
+                    continue;
                 }
             }
+            if too_small && end < pos + rest.len() {
+                return Err(insufficient_space(entry()));
+            }
+            let piece = &chunk[pos..end];
+            if piece.is_empty() || fixed > budget {
+                return Err(no_fit(entry()));
+            }
+            if stats.chunk_tokens.is_some() || count(piece) <= budget {
+                stats.calls += 1;
+                let result = self
+                    .summarize(input, earlier, piece, stats, cancel, system)
+                    .await;
+                let sent = stats.carried + stats.budget.sent.load(Ordering::SeqCst);
+                let minimum = piece.len() <= MIN_CHUNK_BYTES;
+                match result {
+                    Ok(Some(text)) => {
+                        if can_expand(sent, stats.calls) {
+                            probe = None;
+                        }
+                        summary = Some(text);
+                        pos = bounds
+                            .pop_if(|bound| bound.0 == end)
+                            .map_or(end, |(_, next)| next);
+                        continue;
+                    }
+                    Ok(None) if minimum => {
+                        return Err(HostError::failed(
+                            "The summary was cut off by the output limit",
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(HostError::Failed {
+                        model: Some(model),
+                        message,
+                        ..
+                    }) if model.kind == ModelFailureKind::ContextTooLong => {
+                        if sent < stats.calls + SUMMARY_RETRY_LIMIT {
+                            stats.calls -= 1;
+                        }
+                        let tokens = count(piece);
+                        let limit = tokens * 0.75;
+                        let stop = if minimum {
+                            "minimum chunk size (2 KiB) reached"
+                        } else if sent >= stats.calls + SUMMARY_RETRY_LIMIT {
+                            "request budget exhausted"
+                        } else if fixed > limit * (1. - MIN_TRANSCRIPT_SHARE) {
+                            "the system prompt and earlier summary leave too little space"
+                        } else {
+                            stats.chunk_tokens = Some(limit);
+                            probe = Some(tokens * 0.5);
+                            continue;
+                        };
+                        let entry = entry();
+                        return Err(HostError::failed(format!(
+                            "The provider rejected the summary request as too long at \
+                             transcript entry {entry} ({stop}): {message}"
+                        )));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let (first, second) = split_half(piece, stats.chunk_tokens.is_some());
+            if first.is_empty() || second.is_empty() {
+                return Err(no_fit(entry()));
+            }
+            if bounds.last().is_none_or(|&(bound, _)| bound != end) {
+                bounds.push((end, end));
+            }
+            bounds.push((pos + first.len(), end - second.len()));
         }
-        Ok(summary.expect("a folded chunk yields a summary"))
+        Ok(summary)
     }
     async fn summarize(
         &self,
@@ -431,8 +514,10 @@ impl SummaryStrategy {
             .resolve(request.clone(), cancel.clone())
             .await?;
         let request = stats.apply_reasoning(request, &resolved.connection);
+        let reserved_for_rejection = u64::from(stats.chunk_tokens.is_some());
         stats.budget.limit.store(
-            (stats.calls + SUMMARY_RETRY_LIMIT).saturating_sub(stats.carried),
+            (stats.calls + SUMMARY_RETRY_LIMIT - reserved_for_rejection)
+                .saturating_sub(stats.carried),
             Ordering::SeqCst,
         );
         let host = ModelHost(Arc::new(BudgetedDriver {
@@ -465,6 +550,7 @@ impl crate::model_provider::RetryObserver for Stats {}
 #[derive(Default)]
 struct Stats {
     calls: u64,
+    chunk_tokens: Option<f64>,
     summary_chars: usize,
     summary_tokens: f64,
     truncated: usize,
@@ -594,30 +680,58 @@ fn summary_request(
     request
 }
 
-fn fits(input: &CompactionInput, system_prompt: &str, earlier: Option<&str>, chunk: &str) -> bool {
-    input
-        .model
-        .count_tokens(&summary_request(input, system_prompt, earlier, chunk))
-        <= input.model.context_window() - input.model.output_tokens()
+fn packed_end(text: &str, capacity: f64, hint: usize, tokens: impl Fn(&str) -> f64) -> usize {
+    let mut low = 0;
+    let mut high = text.len().min(hint);
+    while tokens(&text[..text.floor_char_boundary(high)]) <= capacity {
+        if high == text.len() {
+            return high;
+        }
+        low = high;
+        high = text.len().min(high * 2);
+    }
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if tokens(&text[..text.floor_char_boundary(mid)]) <= capacity {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let end = text.floor_char_boundary(low);
+    text[..end]
+        .rfind("\n\n")
+        .filter(|&at| tokens(&text[..at]) >= capacity * 0.75)
+        .unwrap_or(end)
 }
 
-fn no_fit() -> HostError {
-    HostError::failed("The summarizer request does not fit the model window")
+fn insufficient_space(entry: usize) -> HostError {
+    HostError::failed(format!(
+        "The provider previously rejected a summary request as too long. \
+         At transcript entry {entry}, the system prompt and earlier summary \
+         leave too little space for new text"
+    ))
+}
+
+fn no_fit(entry: usize) -> HostError {
+    HostError::failed(format!(
+        "The summarizer request does not fit the model window at transcript entry {entry}: \
+         the system prompt and earlier summary leave too little space"
+    ))
 }
 
 fn truncate_to_fit(
-    input: &CompactionInput,
-    system_prompt: &str,
-    earlier: Option<&str>,
     line: &str,
+    entry: usize,
+    fits: impl Fn(&str) -> bool,
 ) -> Result<String, HostError> {
     let (mut low, mut high) = (0, line.len());
-    if !fits(input, system_prompt, earlier, &truncate_middle(line, 0)) {
-        return Err(no_fit());
+    if !fits(&truncate_middle(line, 0)) {
+        return Err(no_fit(entry));
     }
     while low < high {
         let keep = (low + high).div_ceil(2);
-        if fits(input, system_prompt, earlier, &truncate_middle(line, keep)) {
+        if fits(&truncate_middle(line, keep)) {
             low = keep;
         } else {
             high = keep - 1;
@@ -648,8 +762,9 @@ async fn collect(mut stream: ModelStream, stats: &mut Stats) -> Result<(String, 
 }
 
 const MIN_CHUNK_BYTES: usize = 2048;
+const MIN_TRANSCRIPT_SHARE: f64 = 0.25;
 
-fn split_half(chunk: &str) -> (&str, &str) {
+fn split_half(chunk: &str, keep_separator: bool) -> (&str, &str) {
     let middle = chunk.len() / 2;
     let at = chunk
         .match_indices("\n\n")
@@ -657,14 +772,9 @@ fn split_half(chunk: &str) -> (&str, &str) {
         .filter(|&index| index > 0 && index + 2 < chunk.len())
         .min_by_key(|&index| index.abs_diff(middle));
     match at {
+        Some(index) if keep_separator => chunk.split_at(index),
         Some(index) => (&chunk[..index], &chunk[index + 2..]),
-        None => {
-            let index = (0..=middle)
-                .rev()
-                .find(|&index| chunk.is_char_boundary(index))
-                .unwrap_or(0);
-            chunk.split_at(index)
-        }
+        None => chunk.split_at(chunk.floor_char_boundary(middle)),
     }
 }
 

@@ -1405,6 +1405,7 @@ impl ContextPolicy {
                 .into(),
             )
             .map_err(|e| HostError::failed(e.to_string()))?;
+        let replan_chunk_tokens = Arc::default();
         let input = |history: Vec<HistoryEntry>,
                      checkpoint: Option<CompactionCheckpoint>,
                      retain_limit: Option<String>,
@@ -1423,6 +1424,7 @@ impl ContextPolicy {
             delta_tokens: estimate.delta,
             provider_budget: step.provider_budget.clone(),
             prior,
+            replan_chunk_tokens: Arc::clone(&replan_chunk_tokens),
         };
         let first_input = input(
             view.history.clone(),

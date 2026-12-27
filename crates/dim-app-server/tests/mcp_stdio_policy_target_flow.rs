@@ -15,7 +15,7 @@ use axum::{
 };
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::environment::{
-    EnvService, EnvironmentManifest, MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
+    EnvService, EnvironmentManifest, MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM,
 };
 use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_capabilities::host::{
@@ -26,8 +26,8 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::ModelRequest;
 use dim_app_server::environment::ExecutionEnvironments;
 use dim_app_server::mcp::{
-    McpError, McpOperations, McpOwner, McpService, McpSession, RegisterMcpPlugin,
-    server::McpServerError,
+    McpError, McpOperations, McpOwner, McpService, McpSession, McpSourceState, McpStateChanged,
+    RegisterMcpPlugin, server::McpServerError, session_state_changes,
 };
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_endpoint::{EndpointConfig, serve_channel};
@@ -448,7 +448,7 @@ async fn mount_remote_endpoint(
     let target = MountTarget::remote(name).unwrap();
     envs.wait_target(
         &target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -501,7 +501,7 @@ async fn start_server(ws: &TempWorkspace, disable_local_stdio: bool) -> RunningS
     );
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     let models = AimuxModels::from_config(
         serde_json::from_value::<ModelConfigFile>(json!({
             "defaultModel": {"providerId": "local", "modelId": "scripted"},
@@ -1713,7 +1713,7 @@ async fn stalled_remote_info_and_spawn_cancel_promptly_on_session_close() {
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: None,
     });
@@ -1724,8 +1724,11 @@ async fn stalled_remote_info_and_spawn_cancel_promptly_on_session_close() {
         platform,
     )
     .expect("provide stalled remote hostPlatform");
-    root.provide_at(host_key(&target.service_name(SERVICE_FS_HOST)), fs_host)
-        .expect("provide stalled remote fsHost");
+    root.provide_at(
+        host_key(&target.service_name(SERVICE_FILE_STORAGE)),
+        fs_host,
+    )
+    .expect("provide stalled remote fileStorage");
     root.provide_at(host_key(&target.manifest_name()), manifest)
         .expect("provide stalled remote manifest");
     server
@@ -1733,7 +1736,7 @@ async fn stalled_remote_info_and_spawn_cancel_promptly_on_session_close() {
         .expect("ExecutionEnvironments")
         .wait_target(
             &target,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -1848,12 +1851,12 @@ async fn unready_remote_target_waits_for_readiness_and_retires_on_loss() {
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: Some(ready_rx),
     });
     let fs_view = server.root().plugin(Box::new(ProvideDispatchPlugin {
-        key: host_key(&pending_target.service_name(SERVICE_FS_HOST)),
+        key: host_key(&pending_target.service_name(SERVICE_FILE_STORAGE)),
         service: Arc::new(StubFsHost),
     }) as Box<dyn DynPlugin>);
     wait_fiber_active(&fs_view).await;
@@ -1964,7 +1967,7 @@ async fn unready_remote_target_waits_for_readiness_and_retires_on_loss() {
         .expect("ExecutionEnvironments")
         .wait_target(
             &pending_target,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -2023,8 +2026,8 @@ async fn unready_remote_target_waits_for_readiness_and_retires_on_loss() {
         .service::<ExecutionEnvironments>()
         .expect("ExecutionEnvironments");
     assert!(
-        envs.has_service_ready(&pending_target, EnvService::FsHost),
-        "fsHost stays ready when only hostPlatform is lost"
+        envs.has_service_ready(&pending_target, EnvService::FileStorage),
+        "fileStorage stays ready when only hostPlatform is lost"
     );
     assert!(
         !envs.has_service_ready(&pending_target, EnvService::HostPlatform),
@@ -2171,13 +2174,13 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: None,
     });
 
     let fs_view = server.root().plugin(Box::new(ProvideDispatchPlugin {
-        key: host_key(&race_target.service_name(SERVICE_FS_HOST)),
+        key: host_key(&race_target.service_name(SERVICE_FILE_STORAGE)),
         service: Arc::new(StubFsHost),
     }) as Box<dyn DynPlugin>);
     wait_fiber_active(&fs_view).await;
@@ -2197,7 +2200,7 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
         .expect("ExecutionEnvironments");
     envs.wait_target(
         &race_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2284,7 +2287,7 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
     wait_fiber_active(&platform_old).await;
     envs.wait_target(
         &race_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2330,7 +2333,7 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
     wait_fiber_active(&platform_new).await;
     envs.wait_target(
         &race_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2414,12 +2417,12 @@ async fn stalled_remote_close_stdin_still_kills_child_and_reports_unconfirmed_cl
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: None,
     });
     let fs_a = server.root().plugin(Box::new(ProvideDispatchPlugin {
-        key: host_key(&stalled_close_target.service_name(SERVICE_FS_HOST)),
+        key: host_key(&stalled_close_target.service_name(SERVICE_FILE_STORAGE)),
         service: Arc::new(StubFsHost),
     }) as Box<dyn DynPlugin>);
     wait_fiber_active(&fs_a).await;
@@ -2451,12 +2454,12 @@ async fn stalled_remote_close_stdin_still_kills_child_and_reports_unconfirmed_cl
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: None,
     });
     let fs_b = server.root().plugin(Box::new(ProvideDispatchPlugin {
-        key: host_key(&unconfirmed_target.service_name(SERVICE_FS_HOST)),
+        key: host_key(&unconfirmed_target.service_name(SERVICE_FILE_STORAGE)),
         service: Arc::new(StubFsHost),
     }) as Box<dyn DynPlugin>);
     wait_fiber_active(&fs_b).await;
@@ -2476,14 +2479,14 @@ async fn stalled_remote_close_stdin_still_kills_child_and_reports_unconfirmed_cl
         .expect("ExecutionEnvironments");
     envs.wait_target(
         &stalled_close_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
     .expect("stalled-close target ready");
     envs.wait_target(
         &unconfirmed_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2712,12 +2715,12 @@ async fn terminate_failed_on_remote_wait_skips_settle_and_reports_cleanup_error(
                 arch: std::env::consts::ARCH.into(),
                 home: ws.worker_a().to_string_lossy().into_owned(),
                 roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-                services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
             },
             gate: None,
         });
         let fs_view = server.root().plugin(Box::new(ProvideDispatchPlugin {
-            key: host_key(&target.service_name(SERVICE_FS_HOST)),
+            key: host_key(&target.service_name(SERVICE_FILE_STORAGE)),
             service: Arc::new(StubFsHost),
         }) as Box<dyn DynPlugin>);
         wait_fiber_active(&fs_view).await;
@@ -2733,7 +2736,7 @@ async fn terminate_failed_on_remote_wait_skips_settle_and_reports_cleanup_error(
         wait_fiber_active(&man_view).await;
         envs.wait_target(
             &target,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -2788,6 +2791,220 @@ async fn terminate_failed_on_remote_wait_skips_settle_and_reports_cleanup_error(
     for pid in spawned_pids {
         wait_process_dead(pid).await;
     }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_target_retirement_preserves_reason_without_unavailable_transient() {
+    let ws = TempWorkspace::new("target-retirement-reason");
+    let script = write_stdio_fixture_script(ws.root());
+    let marker_a = ws.worker_a().join("worker-a.json");
+    let marker_default = ws.root().join("session-default.json");
+
+    std::fs::write(
+        ws.home().join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "on-worker-a": {
+                    "type": "stdio",
+                    "command": "node",
+                    "args": [&script],
+                    "target": "worker-a",
+                    "env": {
+                        "MCP_MARKER_FILE": &marker_a,
+                        "MCP_LABEL": "worker-a"
+                    }
+                },
+                "on-session-default": {
+                    "type": "stdio",
+                    "command": "node",
+                    "args": [&script],
+                    "target": "session_default",
+                    "env": {
+                        "MCP_MARKER_FILE": &marker_default,
+                        "MCP_LABEL": "session-default"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let server = start_server(&ws, true).await;
+    let (ep_a, task_a) = mount_remote_endpoint(&server, "worker-a", &ws.worker_a()).await;
+    let (ep_b, task_b) = mount_remote_endpoint(&server, "worker-b", &ws.worker_b()).await;
+
+    let mut client = RpcClient::connect(&server).await;
+    let session = client
+        .ok(
+            "session.create",
+            json!({
+                "envs": [
+                    { "target": "worker-a", "cwd": ws.worker_a().to_string_lossy() }
+                ],
+                "defaultEnv": "worker-a"
+            }),
+        )
+        .await;
+    let session_id = session["sessionId"].as_str().unwrap().to_owned();
+
+    let _ = client
+        .wait_mcp_state(&session_id, "on-worker-a", "ready")
+        .await;
+    let _ = client
+        .wait_mcp_state(&session_id, "on-session-default", "ready")
+        .await;
+    let pid_a = serde_json::from_str::<Value>(&std::fs::read_to_string(&marker_a).unwrap()).unwrap()
+        ["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    let pid_default_a = serde_json::from_str::<Value>(
+        &std::fs::read_to_string(&marker_default).unwrap(),
+    )
+    .unwrap()["pid"]
+        .as_i64()
+        .unwrap() as i32;
+
+    let live_session = server
+        .agent()
+        .expect("agent")
+        .get_session(&session_id)
+        .expect("live session");
+    let mcp_session = live_session
+        .session_service::<McpSession>()
+        .expect("McpSession");
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<(String, McpSourceState)>::new()));
+    let recorded = observed.clone();
+    let watched_session = mcp_session.clone();
+    let listener = server
+        .root()
+        .listen::<McpStateChanged>()
+        .name(session_state_changes(&session_id))
+        .on(move |_, _| {
+            let state = watched_session.state();
+            let mut log = recorded.lock().unwrap();
+            for (id, status) in state.servers {
+                log.push((id, status));
+            }
+            async { Ok(None) }
+        })
+        .unwrap();
+
+    let _ = client
+        .ok(
+            "session.env.attach",
+            json!({
+                "sessionId": session_id,
+                "target": "worker-b",
+                "cwd": ws.worker_b().to_string_lossy(),
+                "makeDefault": true
+            }),
+        )
+        .await;
+    wait_process_dead(pid_default_a).await;
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    let pid_default_b = loop {
+        if let Ok(raw) = std::fs::read_to_string(&marker_default)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && val["cwd"].as_str() == Some(ws.worker_b().to_str().unwrap())
+        {
+            break val["pid"].as_i64().unwrap() as i32;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session_default did not move to worker-b"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let _ = client
+        .wait_mcp_state(&session_id, "on-session-default", "ready")
+        .await;
+    {
+        let states = std::mem::take(&mut *observed.lock().unwrap());
+        for (id, state) in &states {
+            if id == "on-session-default" {
+                assert!(
+                    !matches!(state, McpSourceState::Failed { .. }),
+                    "live default target switch must not emit Failed state: {states:?}"
+                );
+            }
+        }
+    }
+
+    let _ = client
+        .ok(
+            "session.env.detach",
+            json!({
+                "sessionId": session_id,
+                "target": "worker-a"
+            }),
+        )
+        .await;
+    wait_process_dead(pid_a).await;
+    let detached = client
+        .wait_mcp_state(&session_id, "on-worker-a", "failed")
+        .await;
+    assert!(
+        detached["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not allowed"),
+        "{detached}"
+    );
+    {
+        let states = std::mem::take(&mut *observed.lock().unwrap());
+        for (id, state) in &states {
+            if id == "on-worker-a"
+                && let McpSourceState::Failed { message } = state
+            {
+                assert!(
+                    message.contains("not allowed"),
+                    "unexpected Failed message on detach: {message} (all: {states:?})"
+                );
+            }
+        }
+    }
+
+    let mcp_ops = server
+        .root()
+        .get_at::<McpOperations>(&dim_app_server::mcp::management_key())
+        .expect("McpOperations");
+    ep_b.dispose().await.unwrap();
+    mcp_ops.refresh();
+    task_b.await.unwrap();
+    wait_process_dead(pid_default_b).await;
+    let offline = client
+        .wait_mcp_state(&session_id, "on-session-default", "failed")
+        .await;
+    assert!(
+        offline["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("offline"),
+        "{offline}"
+    );
+    {
+        let states = std::mem::take(&mut *observed.lock().unwrap());
+        for (id, state) in &states {
+            if id == "on-session-default"
+                && let McpSourceState::Failed { message } = state
+            {
+                assert!(
+                    message.contains("offline"),
+                    "unexpected Failed message on remote disconnect: {message} (all: {states:?})"
+                );
+            }
+        }
+    }
+
+    let _ = listener.dispose().await;
+    let _ = client
+        .ok("session.close", json!({"sessionId": session_id}))
+        .await;
+    ep_a.dispose().await.unwrap();
+    task_a.await.unwrap();
     server.shutdown();
     server.join().await.unwrap();
 }

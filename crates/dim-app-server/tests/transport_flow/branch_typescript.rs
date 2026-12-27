@@ -679,7 +679,7 @@ async fn node_session_loader_creates_and_removes_only_its_own_instance() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_branch_typescript_permission_advise_admit_decision_and_approval_admit() {
     use dim_agent_capabilities::{
-        approval::{AdmitRequest, Approval, DecideRequest},
+        permission::approval::{AdmitRequest, Approval, DecideRequest},
         permission::{AdmitDecisionRequest, Decision, DecisionError, DecisionRequest, Permission},
     };
     let home = std::env::temp_dir().join(format!(
@@ -1209,7 +1209,7 @@ export default definePlugin({{
     builder.session_value(Arc::new(
         dim_agent_capabilities::permission::PermissionRules::empty(),
     ));
-    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
     let server = serve(builder, config).await.unwrap();
     let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
@@ -1253,7 +1253,7 @@ export default definePlugin({{
     let snap = session
         .line("main")
         .unwrap()
-        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+        .get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
         .unwrap();
     let main_scope = dim_agent_types::PromptScope::Branch {
         timeline: "main".into(),
@@ -1402,7 +1402,7 @@ export default definePlugin({{
     builder.session_value(Arc::new(
         dim_agent_capabilities::permission::PermissionRules::empty(),
     ));
-    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
     dim_codemode::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
     let agent = server.agent().unwrap();
@@ -1622,7 +1622,7 @@ export default definePlugin({{
     builder.session_value(Arc::new(
         dim_agent_capabilities::permission::PermissionRules::empty(),
     ));
-    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
     dim_codemode::install_with_config(
         &mut builder,
         dim_codemode::CodeModeConfig {

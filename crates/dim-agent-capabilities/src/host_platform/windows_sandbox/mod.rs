@@ -203,7 +203,7 @@ pub(crate) async fn prepare_plan(
     workspaces: &[PathBuf],
     output_dir: Option<&Path>,
     grants: &[SandboxGrant],
-    settings: &crate::execution_settings::Switches,
+    settings: &crate::host_platform::execution_settings::Switches,
     backend: WindowsBackend,
     temp_scope: Option<&str>,
 ) -> Result<(ProcessSpec, SandboxTemporary, WindowsSandboxLaunch), ProcessSpecError> {

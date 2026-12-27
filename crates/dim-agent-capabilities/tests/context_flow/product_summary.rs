@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
         SummaryReasoning, TargetRule,
     },
     history::{context_messages, project_context_history},
-    prompt_settings::{PromptSettings, PromptSettingsRead},
+    prompt::settings::{PromptSettings, PromptSettingsRead},
 };
 use dim_agent_runtime::testing::chain_events;
 use serde_json::Value;
@@ -468,7 +468,7 @@ async fn product_session_on(
     let snapshot: ModelCapabilitySnapshot = serde_json::from_value(snapshot).unwrap();
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(ModelSelection {
@@ -1484,7 +1484,7 @@ async fn summary_reasoning_maps_off_and_falls_back_to_inherit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowing_capacity() {
     use dim_agent_capabilities::{
-        context::preparation::ContextPreparation, prompt::Prompt, prompt_state::PromptSnapshot,
+        context::preparation::ContextPreparation, prompt::Prompt, prompt::state::PromptSnapshot,
     };
 
     for startup in [false, true] {
@@ -1813,7 +1813,7 @@ async fn an_output_limit_at_or_above_the_window_still_leaves_an_input_budget() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_allowance_from_before_the_rule_is_repaired_at_the_request() {
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
 
     const WINDOW: u64 = 32_768;
     let allowance = 16_384;
@@ -1928,7 +1928,7 @@ fn startup_selection(adopted: ModelSelection, auto_compact_window: u64) -> Model
 }
 
 fn adopted_selection(session: &dim_agent_runtime::Session) -> ModelSelection {
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
     let adopted = session
         .line("main")
         .map(|owner| owner.get::<PromptSnapshot>())
@@ -2584,13 +2584,13 @@ impl LoadPrompt for SessionPromptHost {
     ) -> HostFuture<'_, Option<PromptEntry>> {
         let body = self.0.clone();
         Box::pin(async move {
-            if target.source != dim_agent_capabilities::prompt_sources::SESSION {
+            if target.source != dim_agent_capabilities::prompt::sources::SESSION {
                 return Err(HostError::failed(format!(
                     "unknown prompt source: {}",
                     target.source
                 )));
             }
-            Ok(dim_agent_capabilities::prompt_sources::session_entry(
+            Ok(dim_agent_capabilities::prompt::sources::session_entry(
                 body,
                 target.scope,
             ))
@@ -2655,7 +2655,7 @@ async fn product_session_on_session_prompt(
         Arc::new(SessionPromptHost(config_session.system_prompt.clone())),
         Some(ConfigureUpdate {
             sources: vec![PromptSourceTarget {
-                source: dim_agent_capabilities::prompt_sources::SESSION.into(),
+                source: dim_agent_capabilities::prompt::sources::SESSION.into(),
                 scope: PromptScope::Branch {
                     timeline: "main".into(),
                 },
@@ -3408,3 +3408,6 @@ async fn reduced_image_retries_do_not_replace_the_full_image_baseline() {
     );
     agent.close().await.unwrap();
 }
+
+#[path = "summary_overflow.rs"]
+mod summary_overflow;

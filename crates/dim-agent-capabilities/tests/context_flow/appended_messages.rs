@@ -468,7 +468,7 @@ fn session_builder(
     );
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(selection(window, output, metadata)),
@@ -940,7 +940,7 @@ async fn image_session(
         None,
     );
     let files = Arc::new(StoredImages::default());
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     let (agent, session) = start(builder, driver).await;
     let (max_images, max_request_bytes) = match images {
         Images::TextOnly => (0, 0),

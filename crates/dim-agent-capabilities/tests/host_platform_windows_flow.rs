@@ -1,5 +1,6 @@
 use base64::Engine;
-use dim_agent_capabilities::execution_settings::{ExecutionSettings, Switches, prompt};
+use dim_agent_capabilities::agent_loop::execution_prompt as prompt;
+use dim_agent_capabilities::host_platform::execution_settings::{ExecutionSettings, Switches};
 use dim_agent_capabilities::host_platform::*;
 use dim_agent_types::{
     PermissionPreset,

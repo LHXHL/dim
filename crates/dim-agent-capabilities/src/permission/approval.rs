@@ -1,14 +1,14 @@
 use crate::{
+    host::session_broadcast::{AttentionSource, SessionBroadcast, SessionBroadcastEvent},
     host::{CancelledFn, call_until_cancelled},
     host_platform::HostPlatform,
-    mcp_names::LegacyAlias,
+    permission::session_grants::{BoundGrantTarget, SessionGrantStore},
     permission::{
         AdmitDecisionRequest, AdmittedTarget, Decision, DecisionError, GrantEligibility,
         Permission, PermissionState, target_changed_reason,
     },
-    session_broadcast::{AttentionSource, SessionBroadcast, SessionBroadcastEvent},
-    session_grants::{BoundGrantTarget, SessionGrantsHost},
     tool_registry::McpBindingOwner,
+    tool_registry::mcp_names::LegacyAlias,
     workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{
@@ -256,7 +256,7 @@ pub struct Approval {
     permission: Arc<Permission>,
     policy: Arc<StateCell<PermissionState>>,
     metas: Arc<StateCell<ApprovalToolMetas>>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrantStore>>,
     platform: Option<Key<HostPlatform>>,
     inner: Mutex<Inner>,
 }
@@ -1031,7 +1031,6 @@ impl Approval {
             });
         };
         grants
-            .0
             .persist_grant(scope, target)
             .await
             .map_err(|error| DecideError::GrantFailed {
@@ -1591,7 +1590,7 @@ pub struct ApprovalPlugin {
     permission: Key<Permission>,
     policy: Key<StateCell<PermissionState>>,
     metas: Key<StateCell<ApprovalToolMetas>>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrantStore>>,
     platform: Option<Key<HostPlatform>>,
 }
 impl ApprovalPlugin {
@@ -1605,8 +1604,8 @@ impl ApprovalPlugin {
             policy: names.state_cell()?,
             metas: names.state_cell()?,
             grants: names
-                .registered::<SessionGrantsHost>()
-                .then(|| names.key::<SessionGrantsHost>())
+                .registered::<SessionGrantStore>()
+                .then(|| names.key::<SessionGrantStore>())
                 .transpose()?,
             platform: names
                 .registered::<HostPlatform>()

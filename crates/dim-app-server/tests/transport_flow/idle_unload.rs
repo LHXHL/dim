@@ -684,7 +684,7 @@ impl dim_agent_capabilities::host::ModelDriver for HeldStream {
         use dim_agent_capabilities::host::ModelChunk;
         Box::pin(async move {
             let stream = dim_agent_capabilities::host::ModelDriver::invoke(
-                &dim_agent_capabilities::adapters::EchoModel,
+                &dim_agent_capabilities::defaults::adapters::EchoModel,
                 request,
                 connection,
                 cancel,

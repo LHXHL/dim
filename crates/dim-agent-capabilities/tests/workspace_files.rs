@@ -2531,7 +2531,7 @@ async fn file_tools_declare_the_file_they_published() {
 }
 
 use base64::Engine as _;
-use dim_agent_capabilities::images;
+use dim_agent_capabilities::file_storage::images;
 use dim_agent_types::{ImageSource, ImageSourceType, ToolContentBlock};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
@@ -5093,9 +5093,10 @@ mod toolhost {
         }))
         .unwrap();
         facts.home = workspace.clone();
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            Default::default(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                Default::default(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -5187,9 +5188,10 @@ mod toolhost {
         }))
         .unwrap();
         facts.home = workspace.clone();
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            Default::default(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                Default::default(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -5268,9 +5270,10 @@ mod toolhost {
         }))
         .unwrap();
         facts.home = kernel_home.clone();
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            Default::default(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                Default::default(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -5437,13 +5440,14 @@ mod toolhost {
         }))
         .unwrap();
         facts.home = kernel_home.clone();
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            Default::default(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                Default::default(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         struct EmptyGrants;
-        impl dim_agent_capabilities::session_grants::ReadSessionGrants for EmptyGrants {
+        impl dim_agent_capabilities::permission::session_grants::ReadSessionGrants for EmptyGrants {
             fn grants(
                 &self,
                 _: CancellationToken,
@@ -5536,13 +5540,15 @@ mod toolhost {
         defaults::mock_model_hosts(&mut builder);
         builder
             .session_value(Arc::new(
-                dim_agent_capabilities::session_grants::SessionGrantsHost(Arc::new(EmptyGrants)),
+                dim_agent_capabilities::permission::session_grants::SessionGrants::new(Arc::new(
+                    EmptyGrants,
+                )),
             ))
-            .process_value(Arc::new(dim_agent_capabilities::host::SessionFiles(
+            .process_value(Arc::new(dim_agent_capabilities::host::SessionFiles::new(
                 Arc::new(NoFiles),
             )));
         defaults::install(&mut builder);
-        dim_agent_capabilities::file_access::install(&mut builder);
+        dim_agent_capabilities::permission::file_access::install(&mut builder);
         workspace_tools::install(
             &mut builder,
             WorkspaceToolsConfig {
@@ -5756,7 +5762,7 @@ async fn exec_describes_background_execution_and_command_titles() {
 }
 
 #[cfg(target_os = "windows")]
-use dim_agent_capabilities::approval::{Approval, DecideRequest};
+use dim_agent_capabilities::permission::approval::{Approval, DecideRequest};
 use dim_agent_capabilities::{
     defaults,
     file_storage::FileStoragePlugin,
@@ -5768,7 +5774,7 @@ use dim_agent_capabilities::{
         ExecShellRuntime, FileToolBoundary, HostFacts, HostPlatform, OutputEncoding, ShellEdition,
         ShellSource, ShellStatus, testing,
     },
-    session_grants::{ReadSessionGrants, SessionGrantsHost},
+    permission::session_grants::{ReadSessionGrants, SessionGrants},
     workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::{
@@ -5862,7 +5868,9 @@ fn facts(workspace: &Path) -> HostFacts {
     .unwrap();
     facts.home = workspace.to_owned();
     let execution =
-        dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(Default::default());
+        dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        );
     facts.execution = Some(Arc::new(execution));
     facts
 }
@@ -5915,10 +5923,10 @@ async fn agent(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::mock_model_hosts(&mut builder);
     builder
-        .session_value(Arc::new(SessionGrantsHost(Arc::new(EmptyGrants))))
-        .process_value(Arc::new(SessionFiles(Arc::new(NoFiles))));
+        .session_value(Arc::new(SessionGrants::new(Arc::new(EmptyGrants))))
+        .process_value(Arc::new(SessionFiles::new(Arc::new(NoFiles))));
     defaults::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     workspace_tools::install(
         &mut builder,
         WorkspaceToolsConfig {

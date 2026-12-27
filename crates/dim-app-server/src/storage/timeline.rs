@@ -12,8 +12,10 @@ use super::{
 };
 use crate::protocol::SessionOrigin;
 use dim_agent_capabilities::{
-    file_access::{WorktreeAssociation, WorktreeAssociationError, WorktreeAssociations},
     host::SessionFiles,
+    permission::file_access::{
+        WorktreeAssociation, WorktreeAssociationError, WorktreeAssociations,
+    },
 };
 use dim_agent_runtime::Names;
 use dim_agent_runtime::{
@@ -3223,7 +3225,7 @@ impl DynPlugin for SessionStorePlugin {
                     })
                 },
             ))))?;
-            let binding = Arc::new(SessionFiles(Arc::new(files)));
+            let binding = Arc::new(SessionFiles::new(Arc::new(files)));
             ctx.provide_as::<SessionFiles>(binding)?;
             Ok(Effect::Done)
         })

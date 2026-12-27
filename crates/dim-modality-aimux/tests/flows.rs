@@ -2,7 +2,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use dim_agent_capabilities::adapters::MockTools;
+use dim_agent_capabilities::defaults::adapters::MockTools;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use futures_util::{SinkExt, StreamExt};

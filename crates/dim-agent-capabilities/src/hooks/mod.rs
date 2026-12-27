@@ -10,9 +10,10 @@ pub use document::{
     handlers,
 };
 pub use sources::{
-    HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost, HookSourcesSnapshot,
-    NoHookSources, ReadHookSources,
+    HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesError,
+    HookSourcesSnapshot, NoHookSources, ReadHookSources, ReadHookSourcesRequest,
 };
+pub(crate) use sources::{hook_sources_home, read_hook_sources};
 
 #[cfg(feature = "testing")]
 pub mod testing {

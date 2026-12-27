@@ -1,10 +1,10 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
+    agent_loop::input_queue::{SubmitCheckRequest, SubmitChecks, SubmitEntry},
     host::cancelled_on,
-    input_queue::{SubmitCheckRequest, SubmitChecks, SubmitEntry},
     settings::{SettingsChanged, SettingsScope, settings_changes},
-    skill_settings::{SOURCE, SkillInstallSource, SkillInstallation, SkillSettings},
+    skills::settings::{SOURCE, SkillInstallSource, SkillInstallation, SkillSettings},
     skills::{
         CatalogChanged, MemorySkillSettings, RefreshTarget, Replace, SelectedSkill, SkillIssue,
         SkillPreview, SkillStatus, SkillsBranch, SkillsError, SkillsFaceError, catalog_changes,
@@ -345,7 +345,7 @@ async fn load_returns_the_body_as_a_plain_tool_result() {
     assert!(
         session
             .line("main")
-            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries
@@ -779,18 +779,18 @@ impl SkillSettings for SlowFirstResponse {
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
-        std::result::Result<String, dim_agent_capabilities::skill_settings::SkillSettingsError>,
+        std::result::Result<String, dim_agent_capabilities::skills::settings::SkillSettingsError>,
     > {
         self.inner.clone().set_plugin(plugin, root, cancel)
     }
     fn set_installation(
         self: std::sync::Arc<Self>,
         id: String,
-        installation: Option<dim_agent_capabilities::skill_settings::SkillInstallation>,
+        installation: Option<dim_agent_capabilities::skills::settings::SkillInstallation>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
-        std::result::Result<String, dim_agent_capabilities::skill_settings::SkillSettingsError>,
+        std::result::Result<String, dim_agent_capabilities::skills::settings::SkillSettingsError>,
     > {
         self.inner
             .clone()
@@ -802,8 +802,8 @@ impl SkillSettings for SlowFirstResponse {
     ) -> rutis::host::BoxFuture<
         '_,
         std::result::Result<
-            dim_agent_capabilities::skill_settings::SkillSettingsSnapshot,
-            dim_agent_capabilities::skill_settings::SkillSettingsError,
+            dim_agent_capabilities::skills::settings::SkillSettingsSnapshot,
+            dim_agent_capabilities::skills::settings::SkillSettingsError,
         >,
     > {
         if self
@@ -826,7 +826,7 @@ impl SkillSettings for SlowFirstResponse {
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
-        std::result::Result<String, dim_agent_capabilities::skill_settings::SkillSettingsError>,
+        std::result::Result<String, dim_agent_capabilities::skills::settings::SkillSettingsError>,
     > {
         Box::pin(async move {
             let version = self
@@ -923,18 +923,18 @@ impl SkillSettings for FailingReads {
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
-        std::result::Result<String, dim_agent_capabilities::skill_settings::SkillSettingsError>,
+        std::result::Result<String, dim_agent_capabilities::skills::settings::SkillSettingsError>,
     > {
         self.inner.clone().set_plugin(plugin, root, cancel)
     }
     fn set_installation(
         self: std::sync::Arc<Self>,
         id: String,
-        installation: Option<dim_agent_capabilities::skill_settings::SkillInstallation>,
+        installation: Option<dim_agent_capabilities::skills::settings::SkillInstallation>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
-        std::result::Result<String, dim_agent_capabilities::skill_settings::SkillSettingsError>,
+        std::result::Result<String, dim_agent_capabilities::skills::settings::SkillSettingsError>,
     > {
         self.inner
             .clone()
@@ -946,8 +946,8 @@ impl SkillSettings for FailingReads {
     ) -> rutis::host::BoxFuture<
         '_,
         std::result::Result<
-            dim_agent_capabilities::skill_settings::SkillSettingsSnapshot,
-            dim_agent_capabilities::skill_settings::SkillSettingsError,
+            dim_agent_capabilities::skills::settings::SkillSettingsSnapshot,
+            dim_agent_capabilities::skills::settings::SkillSettingsError,
         >,
     > {
         use std::sync::atomic::Ordering;
@@ -958,7 +958,7 @@ impl SkillSettings for FailingReads {
         {
             return Box::pin(async {
                 Err(
-                    dim_agent_capabilities::skill_settings::SkillSettingsError::Failed(
+                    dim_agent_capabilities::skills::settings::SkillSettingsError::Failed(
                         "injected".into(),
                     ),
                 )
@@ -974,7 +974,7 @@ impl SkillSettings for FailingReads {
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
-        std::result::Result<String, dim_agent_capabilities::skill_settings::SkillSettingsError>,
+        std::result::Result<String, dim_agent_capabilities::skills::settings::SkillSettingsError>,
     > {
         Box::pin(async move {
             self.failing.store(1, std::sync::atomic::Ordering::SeqCst);
@@ -2257,8 +2257,8 @@ impl SkillSettings for FailingRecord {
     ) -> rutis::host::BoxFuture<
         '_,
         std::result::Result<
-            dim_agent_capabilities::skill_settings::SkillSettingsSnapshot,
-            dim_agent_capabilities::skill_settings::SkillSettingsError,
+            dim_agent_capabilities::skills::settings::SkillSettingsSnapshot,
+            dim_agent_capabilities::skills::settings::SkillSettingsError,
         >,
     > {
         self.inner.skills(cancel)
@@ -2271,7 +2271,7 @@ impl SkillSettings for FailingRecord {
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
-        std::result::Result<String, dim_agent_capabilities::skill_settings::SkillSettingsError>,
+        std::result::Result<String, dim_agent_capabilities::skills::settings::SkillSettingsError>,
     > {
         self.inner
             .clone()
@@ -2284,7 +2284,7 @@ impl SkillSettings for FailingRecord {
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
-        std::result::Result<String, dim_agent_capabilities::skill_settings::SkillSettingsError>,
+        std::result::Result<String, dim_agent_capabilities::skills::settings::SkillSettingsError>,
     > {
         self.inner.clone().set_plugin(plugin, root, cancel)
     }
@@ -2295,7 +2295,7 @@ impl SkillSettings for FailingRecord {
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
-        std::result::Result<String, dim_agent_capabilities::skill_settings::SkillSettingsError>,
+        std::result::Result<String, dim_agent_capabilities::skills::settings::SkillSettingsError>,
     > {
         Box::pin(async move {
             if self
@@ -2304,7 +2304,7 @@ impl SkillSettings for FailingRecord {
                 == 1
             {
                 return Err(
-                    dim_agent_capabilities::skill_settings::SkillSettingsError::Failed(
+                    dim_agent_capabilities::skills::settings::SkillSettingsError::Failed(
                         "storage is read-only".into(),
                     ),
                 );

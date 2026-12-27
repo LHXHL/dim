@@ -9,7 +9,7 @@ use axum::{
 };
 use dim_agent_aimux::AimuxPlugin;
 use dim_agent_capabilities::{
-    adapters::MockTools,
+    defaults::adapters::MockTools,
     file_storage::{FileStorage, FileStoragePlugin},
     host::{
         HostError, HostErrorKind, ModelChunk, ModelConnection, ModelHost, ModelProtocol,

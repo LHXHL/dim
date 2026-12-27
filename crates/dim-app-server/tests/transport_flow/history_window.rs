@@ -599,7 +599,7 @@ pub(super) async fn serve_streaming(
     model: Arc<StreamingModel>,
 ) -> (RunningServer, Arc<BatchProbe>) {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,

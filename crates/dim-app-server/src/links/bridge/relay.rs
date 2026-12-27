@@ -994,9 +994,15 @@ fn wrap_manifest_describe(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HostOffersState {
+    version: u64,
+    services: bool,
+}
+
 struct HostFilterDispatch {
     state: Arc<RelayState>,
-    host_offers_services: watch::Sender<bool>,
+    host_offers_services: watch::Sender<HostOffersState>,
 }
 
 impl Dispatch for HostFilterDispatch {
@@ -1014,15 +1020,18 @@ impl Dispatch for HostFilterDispatch {
                     .next()
                     .ok_or_else(|| SessionError::refused("link.offers needs its offers".into()))?
                     .json()?;
-                let has_services = raw
-                    .get("families")
-                    .and_then(|value| value.as_array())
-                    .is_some_and(|families| {
-                        families
-                            .iter()
-                            .any(|family| family.as_str() == Some("services"))
-                    });
-                let _ = self.host_offers_services.send(has_services);
+                let parsed: OffersMessage = serde_json::from_value(raw).map_err(|error| {
+                    SessionError::refused(format!("invalid link.offers: {error}"))
+                })?;
+                let has_services = parsed.families.contains("services");
+                self.host_offers_services.send_if_modified(|current| {
+                    if parsed.version <= current.version {
+                        return false;
+                    }
+                    current.version = parsed.version;
+                    current.services = has_services;
+                    true
+                });
                 Ok(SessionValue::Undefined)
             }
             "services.announce" => self.handle_outbound_announce(args),
@@ -1322,7 +1331,7 @@ pub(crate) async fn mount_handshaken_peer(
         closer,
     } = handshaken;
     let (host_channel, relay_host_channel) = memory::pair();
-    let (offers_tx, mut offers_rx) = watch::channel(false);
+    let (offers_tx, mut offers_rx) = watch::channel(HostOffersState::default());
     let host_dispatch: Arc<dyn Dispatch> = Arc::new(HostFilterDispatch {
         state: state.clone(),
         host_offers_services: offers_tx,
@@ -1351,7 +1360,7 @@ pub(crate) async fn mount_handshaken_peer(
             wait_fiber_active(&session_fiber, timeout)
                 .await
                 .map_err(BridgeRelayError::HostSetup)?;
-            tokio::time::timeout(timeout, offers_rx.wait_for(|offered| *offered))
+            tokio::time::timeout(timeout, offers_rx.wait_for(|offers| offers.services))
                 .await
                 .map_err(|_| BridgeRelayError::HostSetup("host session did not offer services".into()))?
                 .map_err(|_| BridgeRelayError::HostSetup("host offers channel closed".into()))?;
@@ -1418,4 +1427,119 @@ pub(crate) async fn wait_fiber_ended(view: &FiberView) {
     let _ = states
         .wait_for(|snapshot| matches!(snapshot.state, FiberState::Disposed | FiberState::Failed))
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::links::bridge::policy::{
+        BridgeAuditLog, BridgePolicy, EnrolledPeer, PeerCredential, PeerRolePolicy,
+        ValidatedBridgePolicy,
+    };
+    use rutis_bridge::LocalId;
+    use serde_json::json;
+
+    struct NoopDispatch;
+
+    impl Dispatch for NoopDispatch {
+        fn invoke(&self, _: &Connection, _: &str, _: &str, _: SessionValue) -> Reply {
+            Ok(SessionValue::Undefined)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_offers_ignores_stale_version_after_services_announced() {
+        let local_id = PeerId::new("host").unwrap();
+        let peer_id = PeerId::new("peer-a").unwrap();
+        let policy = BridgePolicy {
+            roles: BTreeMap::from([("r".to_owned(), PeerRolePolicy::execution_endpoint())]),
+            peers: vec![EnrolledPeer {
+                peer_id: "peer-a".to_owned(),
+                target: MountTarget::remote("worker-a").unwrap(),
+                role: "r".to_owned(),
+                credential: PeerCredential::from_bearer_token("tok"),
+                revoked: false,
+            }],
+        };
+        let validated = Arc::new(RwLock::new(
+            ValidatedBridgePolicy::compile(policy, Some(&local_id)).unwrap(),
+        ));
+        let audit = Arc::new(BridgeAuditLog::default());
+        let host_ctx = Ctx::root().unwrap();
+        host_ctx.provide(LocalId(local_id)).unwrap();
+        let state = RelayState::new(
+            host_ctx.clone(),
+            peer_id.clone(),
+            MountTarget::remote("worker-a").unwrap(),
+            "r".to_owned(),
+            validated,
+            audit,
+        );
+        let (offers_tx, offers_rx) = watch::channel(HostOffersState::default());
+        let dispatch = HostFilterDispatch {
+            state,
+            host_offers_services: offers_tx,
+        };
+        let (ch_a, ch_b) = memory::pair();
+        let conn = Connection::open(ch_a, Arc::new(NoopDispatch), Endpoint::rust(peer_id)).unwrap();
+
+        dispatch
+            .invoke(
+                &conn,
+                "",
+                "link.offers",
+                SessionValue::List(vec![
+                    json!({"families": ["services"], "version": 2, "since": {"services": 1}})
+                        .into(),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            *offers_rx.borrow(),
+            HostOffersState {
+                version: 2,
+                services: true,
+            }
+        );
+
+        dispatch
+            .invoke(
+                &conn,
+                "",
+                "link.offers",
+                SessionValue::List(vec![
+                    json!({"families": [], "version": 1, "since": {}}).into(),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            *offers_rx.borrow(),
+            HostOffersState {
+                version: 2,
+                services: true,
+            }
+        );
+
+        dispatch
+            .invoke(
+                &conn,
+                "",
+                "link.offers",
+                SessionValue::List(vec![
+                    json!({"families": [], "version": 3, "since": {}}).into(),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            *offers_rx.borrow(),
+            HostOffersState {
+                version: 3,
+                services: false,
+            }
+        );
+
+        conn.close(SessionError::Transport("done".into()));
+        drop(ch_b);
+        let _ = host_ctx.shutdown().await;
+    }
 }

@@ -157,7 +157,8 @@ pub struct ServerConfig {
     #[cfg(feature = "testing")]
     pub testing_startup_clock: Option<dim_agent_runtime::TestStartupClock>,
     #[cfg(feature = "testing")]
-    pub image_decode_budget: Option<Arc<dim_agent_capabilities::images::ImageDecodeBudget>>,
+    pub image_decode_budget:
+        Option<Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -479,9 +480,9 @@ impl RunningServer {
     pub fn notify(
         &self,
         session_id: &str,
-        notice: dim_agent_capabilities::session_broadcast::SessionNotice,
+        notice: dim_agent_capabilities::host::session_broadcast::SessionNotice,
     ) {
-        dim_agent_capabilities::session_broadcast::notify(&self.root, session_id, notice);
+        dim_agent_capabilities::host::session_broadcast::notify(&self.root, session_id, notice);
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_unregistered_removal(&self) -> Option<Arc<UnregisteredRemovalHold>> {
@@ -869,7 +870,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         config.daemon_profile = protocol::DaemonProfile::Product;
     }
     builder.require_part("AgentsSession");
-    builder.require_part(dim_agent_capabilities::environment_clients::BRANCH_PART);
+    builder.require_part(dim_agent_capabilities::agent_loop::environment_clients::BRANCH_PART);
     #[cfg(not(unix))]
     if config.unix_path.is_some() {
         return Err(ServerError::Configuration(
@@ -1206,7 +1207,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .as_ref()
         .map(|models| models.api_key_envs())
         .unwrap_or_default();
-    root.provide(dim_agent_capabilities::host::CredentialVariablesHost::new(
+    root.provide(dim_agent_capabilities::host::CredentialVariables::new(
         Arc::new(move || credential_variables.clone()),
     ))
     .map_err(|error| ServerError::Runtime(error.into()))?;
@@ -1214,9 +1215,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let image_decode_budget = config.image_decode_budget.clone().unwrap_or_default();
     #[cfg(not(feature = "testing"))]
     let image_decode_budget =
-        Arc::new(dim_agent_capabilities::images::ImageDecodeBudget::default());
-    root.provide_as::<dim_agent_capabilities::images::ImageDecodeBudget>(image_decode_budget)
-        .map_err(|error| ServerError::Runtime(error.into()))?;
+        Arc::new(dim_agent_capabilities::file_storage::images::ImageDecodeBudget::default());
+    root.provide_as::<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>(
+        image_decode_budget,
+    )
+    .map_err(|error| ServerError::Runtime(error.into()))?;
     let control = {
         #[cfg(feature = "testing")]
         match &config.publication_hold {
@@ -1636,7 +1639,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let platform_home = config.platform_home.clone();
         let product_home = config.product_home.clone();
         mcp::install(&mut builder);
-        builder.require_part(dim_agent_capabilities::execution_settings::prompt::BRANCH_PART);
+        builder.require_part(dim_agent_capabilities::agent_loop::execution_prompt::BRANCH_PART);
         if native_home.is_some() {
             dim_agent_attachments::install(&mut builder);
         }
@@ -1669,12 +1672,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             ))
         })?);
         dim_agent_runtime::names::register::<
-            dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
+            dim_agent_capabilities::agent_loop::prompt_suggestion::PromptSuggestionSettings,
         >(builder.catalog_mut(), None);
         builder
             .catalog_mut()
             .register_shared(dim_agent_runtime::names::name_of::<
-                dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
+                dim_agent_capabilities::agent_loop::prompt_suggestion::PromptSuggestionSettings,
             >());
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
@@ -2268,7 +2271,9 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared(dim_agent_capabilities::environment::SERVICE_ENVIRONMENT_WAKE);
     register::<external_agents::ExternalTurnRegistry>(catalog, None);
     register::<external_agents::ExternalTurnSink>(catalog, None);
-    catalog.register_shared(dim_agent_capabilities::external_agent::SERVICE_EXTERNAL_TURN_SINK);
+    catalog.register_shared(
+        dim_agent_capabilities::agent_loop::external_agent::SERVICE_EXTERNAL_TURN_SINK,
+    );
     register::<sandbox_settings::SandboxSettings>(catalog, None);
     register::<environment::e2b::E2bEnvironments>(catalog, None);
     register::<plugin_manager::runtime_manager::RuntimeService>(catalog, None);
@@ -2316,6 +2321,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
         ("sandboxSettings", "secret"),
+        ("sessionGrantStore", "owner-api"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),

@@ -4,15 +4,15 @@ use super::{
     management_key,
 };
 use crate::{
-    host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
-    input_queue::{
+    agent_loop::input_queue::{
         CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
-    prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
-    prompt_sources::{
+    host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
+    prompt::sources::{
         PromptRegistryReady, PromptSetting, PromptSources, registry_ready_key, sha256_version,
         source_callback, targets,
     },
+    prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
@@ -255,7 +255,7 @@ pub struct SkillsPlugin {
     tools: Key<ToolRegistry>,
     checks: Key<SubmitChecks>,
     skills: Key<SessionSkills>,
-    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
+    settings: Option<Key<crate::prompt::settings::PromptSettings>>,
 }
 impl SkillsPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -272,8 +272,8 @@ impl SkillsPlugin {
             checks: names.key()?,
             skills: Key::of().instance(session),
             settings: names
-                .registered::<crate::prompt_settings::PromptSettings>()
-                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
+                .registered::<crate::prompt::settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt::settings::PromptSettings>())
                 .transpose()?,
         })
     }

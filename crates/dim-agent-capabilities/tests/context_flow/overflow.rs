@@ -224,9 +224,9 @@ struct Honest {
     calls: std::sync::Mutex<Vec<Call>>,
 }
 impl Honest {
-    fn new() -> Arc<Self> {
+    fn new(window: f64) -> Arc<Self> {
         Arc::new(Self {
-            window: WINDOW as f64,
+            window,
             calls: Default::default(),
         })
     }
@@ -384,7 +384,7 @@ async fn session_with(
     let snapshot: ModelCapabilitySnapshot = serde_json::from_value(snapshot).unwrap();
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(ModelSelection {
@@ -449,7 +449,7 @@ async fn session_without_a_policy(
     let snapshot: ModelCapabilitySnapshot = serde_json::from_value(snapshot).unwrap();
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(ModelSelection {
@@ -865,8 +865,8 @@ fn honest_step() -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_oversized_message_triggers_one_recovery_and_the_summary_also_overflows() {
-    let driver = Honest::new();
+async fn summary_overflow_on_an_oversized_message_recovers_once() {
+    let driver = Honest::new(WINDOW as f64);
     let (agent, session) = session_with(
         driver.clone(),
         Strategy::Product,
@@ -897,6 +897,60 @@ async fn an_oversized_message_triggers_one_recovery_and_the_summary_also_overflo
         Some(CompactionTrigger::ProviderOutputBudgetExhausted),
         "{turn:?}"
     );
+    assert_eq!(turn.result, Some("completed"), "{turn:?}");
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    assert_eq!(turn.compactions, 1);
+    assert_eq!(turn.budgets, [Some(true)]);
+    {
+        let calls = driver.calls.lock().unwrap();
+        let [original, first, pieces @ .., retry] = &calls[before..] else {
+            panic!("missing recovery calls: {:?}", &calls[before..])
+        };
+        assert!(!original.summarizer && 2. * original.tokens > driver.window);
+        assert!(first.summarizer && 2. * first.tokens > driver.window);
+        assert!(
+            pieces.len() >= 2
+                && pieces
+                    .iter()
+                    .all(|call| call.summarizer && 2. * call.tokens <= driver.window)
+        );
+        assert!(!retry.summarizer && 2. * retry.tokens <= driver.window);
+    }
+    let next = fed.feed("still here".into()).await;
+    assert_eq!(next.ended, Some("completed"), "{next:?}");
+    assert_eq!(next.compactions, 0);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_summary_overflow_fails_one_recovery_and_preserves_the_history() {
+    let driver = Honest::new(10_000.);
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(IdentityContext),
+        WINDOW,
+        OUTPUT,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let seed = fed.feed("hello".into()).await;
+    assert_eq!(
+        seed.ended,
+        Some("completed"),
+        "{seed:?} {:?}",
+        driver.conversation()
+    );
+    let mut expected = manual_compaction::projected(&fed.session, "main").await;
+    let input = step(720_000);
+    expected.push(Message::text(Role::User, input.clone()));
+    let turn = fed.feed(input).await.clone();
+    assert_eq!(
+        turn.start,
+        Some(CompactionTrigger::ProviderOutputBudgetExhausted),
+        "{turn:?}"
+    );
     assert_eq!(turn.result, Some("failed"), "{turn:?}");
     assert_eq!(turn.ended, Some("failed"), "{turn:?}");
     assert_eq!(turn.completed_compactions, 0, "{turn:?}");
@@ -904,11 +958,20 @@ async fn an_oversized_message_triggers_one_recovery_and_the_summary_also_overflo
     assert_eq!(turn.budgets, [Some(true), Some(false)]);
     {
         let calls = driver.calls.lock().unwrap();
-        let rejected = &calls[before..];
-        assert_eq!(rejected.len(), 2, "{rejected:?}");
-        assert!(!rejected[0].summarizer && rejected[1].summarizer);
+        let rejected = &calls[1..];
+        assert_eq!(rejected.len(), 9, "{rejected:?}");
+        assert!(!rejected[0].summarizer && rejected[1..].iter().all(|call| call.summarizer));
         assert!(rejected.iter().all(|call| 2. * call.tokens > driver.window));
+        assert!(
+            rejected[1..]
+                .windows(2)
+                .all(|pair| pair[1].tokens < pair[0].tokens)
+        );
     }
+    assert_eq!(
+        manual_compaction::projected(&fed.session, "main").await,
+        expected
+    );
     let failure = turn.failures.get(1).expect("safe summary failure");
     assert_eq!(failure.kind, ModelFailureKind::ContextTooLong);
     assert_eq!(failure.attempts, 1);
@@ -918,6 +981,8 @@ async fn an_oversized_message_triggers_one_recovery_and_the_summary_also_overflo
     let error = turn.error.as_deref().unwrap();
     assert!(error.contains("longer than the model accepts"), "{error}");
     assert!(error.contains("Largest estimated parts"), "{error}");
+    assert!(error.contains("request budget exhausted"), "{error}");
+    assert!(error.contains("transcript entry"), "{error}");
     let next = fed.feed("still here".into()).await.clone();
     assert_eq!(next.ended, Some("failed"), "{next:?}");
     assert_eq!(

@@ -5,7 +5,7 @@ use std::time::Duration;
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     defaults,
-    environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM, SessionEnvironments},
+    environment::{MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM, SessionEnvironments},
     history::HistoryRenderer,
     host::{
         HostError, HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
@@ -512,7 +512,7 @@ async fn mount_remote_with_home(
     let target = MountTarget::remote(name).unwrap();
     envs.wait_target(
         &target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -655,12 +655,12 @@ async fn launch_server_with_options(
     if let Some(every) = prompt_check {
         defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
         dim_agent_capabilities::workspace_tools::install(&mut builder, workspace);
-        dim_agent_capabilities::wait::install(&mut builder);
-        dim_agent_capabilities::narrative::recall::install(&mut builder);
+        dim_agent_capabilities::agent_loop::wait::install(&mut builder);
+        dim_agent_capabilities::agent_loop::narrative::recall::install(&mut builder);
         dim_agent_capabilities::shell::input::install(&mut builder);
-        dim_agent_capabilities::prompt_sources::install_with_clock(
+        dim_agent_capabilities::prompt::sources::install_with_clock(
             &mut builder,
-            Arc::new(dim_agent_capabilities::prompt_sources::local_today),
+            Arc::new(dim_agent_capabilities::prompt::sources::local_today),
             every,
         );
         builder.require_feature(dim_agent_runtime::Feature::new("ShellSession").branch(
@@ -684,7 +684,7 @@ async fn launch_server_with_options(
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     if collaboration {
         dim_app_server::collaboration::install(&mut builder);
     }
@@ -2788,7 +2788,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
                     "arch": "x86_64",
                     "home": format!("/srv/{target}"),
                     "roots": [format!("/srv/{target}")],
-                    "services": ["fsHost", "hostPlatform"]
+                    "services": ["fileStorage", "hostPlatform"]
                 })))
             }))
         }
@@ -2814,7 +2814,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
             let dropped = self.dropped.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(DummyService),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -2871,7 +2871,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
                         "arch": "x86_64",
                         "home": format!("/srv/{target}"),
                         "roots": [format!("/srv/{target}")],
-                        "services": ["fsHost", "hostPlatform"]
+                        "services": ["fileStorage", "hostPlatform"]
                     })))
                 }
             }))
@@ -2902,7 +2902,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
             let describe_calls = self.describe_calls.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(DummyService),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -3813,16 +3813,16 @@ async fn remote_session_files_auto_stage_rewrite_and_never_leak_local_paths() {
     let session_files = server
         .service::<dim_agent_capabilities::host::SessionFiles>()
         .expect("SessionFiles service");
-    let stored_blob = session_files
-        .0
-        .put(
-            session_id.clone(),
-            "blob.bin".into(),
-            binary_payload.clone(),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("store binary session file");
+    let stored_blob =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*session_files)
+            .put(
+                session_id.clone(),
+                "blob.bin".into(),
+                binary_payload.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("store binary session file");
 
     let submitted = client
         .rpc(
@@ -3946,16 +3946,16 @@ async fn remote_session_files_auto_stage_rewrite_and_never_leak_local_paths() {
     );
 
     let overflow_payload = b"{\"event\":\"from-hub\"}".to_vec();
-    let stored_event = session_files
-        .0
-        .put(
-            session_id.clone(),
-            "event.json".into(),
-            overflow_payload.clone(),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("store overflow event file");
+    let stored_event =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*session_files)
+            .put(
+                session_id.clone(),
+                "event.json".into(),
+                overflow_payload.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("store overflow event file");
     let event_local_path = stored_event.path.to_str().unwrap().to_owned();
     live_session(&server, &session_id)
         .line("main")
@@ -4270,7 +4270,7 @@ async fn remote_exec_large_output_preserves_absent_host_path_and_preview() {
                 "arch": "x86_64",
                 "home": self.remote_home,
                 "roots": [self.remote_root],
-                "services": ["fsHost", "hostPlatform"]
+                "services": ["fileStorage", "hostPlatform"]
             })))
         }
     }
@@ -4402,7 +4402,7 @@ async fn remote_exec_large_output_preserves_absent_host_path_and_preview() {
             let remote_root = self.remote_root.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(UnusedFsHost),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -4466,7 +4466,7 @@ async fn remote_exec_large_output_preserves_absent_host_path_and_preview() {
     let target = MountTarget::remote("remote-absent").unwrap();
     envs.wait_target(
         &target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -9689,7 +9689,7 @@ async fn member_service_set_is_rejected_and_leaves_parent_environments_intact() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_restored_while_target_is_offline_refreshes_prompt_after_reconnect() {
-    use dim_agent_capabilities::prompt_sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS};
+    use dim_agent_capabilities::prompt::sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS};
 
     let home = Home::new();
     let (model, lead, members) = persisted_team_fixture(&home, 1).await;
@@ -10552,8 +10552,8 @@ async fn member_refresh_during_preparation_returns_unchanged_after_parent_switch
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_periodic_prompt_check_during_preparation_applies_on_next_step() {
+    use dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS;
     use dim_agent_capabilities::prompt::testing::hold_first_preparation;
-    use dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
 
     let home = Home::new();
     let (model, lead, members) = persisted_team_fixture(&home, 1).await;
@@ -11147,7 +11147,7 @@ async fn wait_for_prompt_change_applied(
 }
 
 async fn wait_for_project_rule(server: &RunningServer, session: &str, after: u64, needle: &str) {
-    let project_source = dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
+    let project_source = dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS;
     tokio::time::timeout(WAIT_TIMEOUT, async {
         loop {
             let events = session_events(server, session).await;
@@ -11324,8 +11324,8 @@ async fn mount_gated_remote(
             let release = self.release.clone();
             Box::pin(async move {
                 let backing_fs = ctx
-                    .get_at::<dyn HostDispatch>(&host_key(&format!("fsHost@{backing_name}")))
-                    .expect("backing fsHost");
+                    .get_at::<dyn HostDispatch>(&host_key(&format!("fileStorage@{backing_name}")))
+                    .expect("backing fileStorage");
                 let backing_platform = ctx
                     .get_at::<dyn HostDispatch>(&host_key(&format!("hostPlatform@{backing_name}")))
                     .expect("backing hostPlatform");
@@ -11333,7 +11333,7 @@ async fn mount_gated_remote(
                     .get_at::<dyn HostDispatch>(&host_key(&format!("env@{backing_name}")))
                     .expect("backing env");
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(GatedFsHost {
                         inner: backing_fs,
                         exact_agents,
@@ -11374,7 +11374,7 @@ async fn mount_gated_remote(
     let mount_target = MountTarget::remote(target).unwrap();
     envs.wait_target(
         &mount_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -12274,7 +12274,7 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
             })
         })
     };
-    let (env_seq, active_env) = latest_prompt(dim_agent_capabilities::prompt_sources::ENVIRONMENT)
+    let (env_seq, active_env) = latest_prompt(dim_agent_capabilities::prompt::sources::ENVIRONMENT)
         .expect("environment prompt entry");
     let active_env = active_env.expect("environment entry must be active after detach");
     assert!(
@@ -12287,7 +12287,7 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
         "active environment must be local-only after detach: {active_env}"
     );
     let (rule_seq, active_rule) =
-        latest_prompt(dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS)
+        latest_prompt(dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS)
             .expect("project instructions entry");
     let active_rule = active_rule.expect("project instructions must be active after detach");
     assert!(
@@ -12391,7 +12391,7 @@ struct MockExternalApprovalState {
     turn_started: tokio::sync::Notify,
     send_first: tokio::sync::Notify,
     recorded_envs: Mutex<Vec<String>>,
-    approvals: Mutex<Vec<dim_agent_capabilities::external_agent::RequestApprovalReply>>,
+    approvals: Mutex<Vec<dim_agent_capabilities::agent_loop::external_agent::RequestApprovalReply>>,
     first_env: Option<String>,
     send_second_after_first: bool,
     hold_before_first: bool,
@@ -12404,7 +12404,7 @@ async fn mount_mock_external_approval_driver(
     send_second_after_first: bool,
     hold_before_first: bool,
 ) -> (FiberView, Arc<MockExternalApprovalState>) {
-    use dim_agent_capabilities::external_agent::{
+    use dim_agent_capabilities::agent_loop::external_agent::{
         CommitBatchReply, CommitBatchRequest, DescribeReply, ExternalAgentError,
         ExternalApprovalDecision, ExternalStepFact, PROTOCOL_VERSION, RequestApprovalReply,
         RequestApprovalRequest, SERVICE_EXTERNAL_TURN_SINK, SessionCloseReply, TurnOutcome,
@@ -12606,7 +12606,7 @@ async fn mount_mock_external_approval_driver(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_member_local_approval_is_denied_after_parent_detaches_local() {
-    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+    use dim_agent_capabilities::agent_loop::external_agent::ExternalApprovalDecision;
 
     let home = Home::new();
     std::fs::create_dir_all(home.0.join("user")).unwrap();
@@ -12768,7 +12768,7 @@ async fn external_member_local_approval_is_denied_after_parent_detaches_local() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_member_local_approval_is_allowed_after_parent_only_changes_default() {
-    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+    use dim_agent_capabilities::agent_loop::external_agent::ExternalApprovalDecision;
 
     let home = Home::new();
     std::fs::create_dir_all(home.0.join("user")).unwrap();
@@ -12972,7 +12972,7 @@ async fn fixed_and_empty_prompt_sources_omit_non_member_environments_while_membe
 
         let mut builder = AgentBuilder::new(AgentConfig::default());
         if empty_sources {
-            dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+            dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
             builder.session_value(Arc::new(
                 dim_agent_capabilities::permission::PermissionRules::empty(),
             ));
@@ -13045,7 +13045,7 @@ async fn fixed_and_empty_prompt_sources_omit_non_member_environments_while_membe
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_member_approval_rejects_conflicting_target_without_prompting() {
-    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+    use dim_agent_capabilities::agent_loop::external_agent::ExternalApprovalDecision;
 
     let home = Home::new();
     std::fs::create_dir_all(home.0.join("user")).unwrap();
@@ -13660,7 +13660,7 @@ async fn a_remote_read_started_before_a_disable_never_reaches_the_file_service()
                     "arch": "x86_64",
                     "home": home,
                     "roots": [home],
-                    "services": ["fsHost", "hostPlatform"]
+                    "services": ["fileStorage", "hostPlatform"]
                 })))
             }))
         }
@@ -13690,7 +13690,7 @@ async fn a_remote_read_started_before_a_disable_never_reaches_the_file_service()
             let slow_release = self.slow_release.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(DummyService {
                         reads: reads.clone(),
                     }),
@@ -13738,7 +13738,7 @@ async fn a_remote_read_started_before_a_disable_never_reaches_the_file_service()
         .unwrap()
         .wait_target(
             &target,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -13800,8 +13800,8 @@ async fn a_remote_read_started_before_a_disable_never_reaches_the_file_service()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_remote_disconnect_before_only_project_off() {
     use dim_agent_capabilities::{
-        prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
-        prompt_state::PromptSnapshot,
+        prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt::state::PromptSnapshot,
     };
     let home = Home::new();
     std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_PROJECT_R3").unwrap();
@@ -13871,8 +13871,8 @@ async fn r3_remote_disconnect_before_only_project_off() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_remote_disconnect_reopens_project_without_duplicating_shared_user() {
-    use dim_agent_capabilities::prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    use dim_agent_capabilities::prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
 
     let home = Home::new();
     std::fs::write(home.worker_b().join("AGENTS.md"), "REMOTE_SHARED_REOPEN").unwrap();
@@ -13989,9 +13989,9 @@ async fn r3_remote_disconnect_reopens_project_without_duplicating_shared_user() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_remote_connected_shared_reopen_keeps_one_copy() {
+    use dim_agent_capabilities::prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
     use dim_agent_capabilities::prompt::testing::hold_read_after_check;
-    use dim_agent_capabilities::prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
 
     let home = Home::new();
     std::fs::write(home.worker_b().join("AGENTS.md"), "REMOTE_CONNECTED_REOPEN").unwrap();
@@ -14191,9 +14191,9 @@ async fn r5_remote_shared_disconnected() {
 
 async fn r5_remote_shared(disconnect: bool) {
     use dim_agent_capabilities::{
+        prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt::state::PromptSnapshot,
         prompt::testing::instruction_reads,
-        prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
-        prompt_state::PromptSnapshot,
     };
     let home = Home::new();
     let file = home.worker_a().join("AGENTS.md");
@@ -14307,9 +14307,9 @@ async fn r5_remote_switch_project_disabled() {
 
 async fn r5_switch_user(disable: bool) {
     use dim_agent_capabilities::{
+        prompt::sources::USER_INSTRUCTIONS,
+        prompt::state::PromptSnapshot,
         prompt::testing::{hold_first_preparation, instruction_reads},
-        prompt_sources::USER_INSTRUCTIONS,
-        prompt_state::PromptSnapshot,
     };
     let home = Home::new();
     let first = home.worker_a();
@@ -14408,9 +14408,9 @@ async fn r5_switch_user(disable: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_offline_without_switches() {
     use dim_agent_capabilities::{
+        prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt::state::PromptSnapshot,
         prompt::testing::instruction_reads,
-        prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
-        prompt_state::PromptSnapshot,
     };
     let home = Home::new();
     let p = home.worker_a().join("AGENTS.md");
@@ -14486,9 +14486,9 @@ async fn r5_offline_without_switches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r7_switch_to_shared_home_drops_previous_user() {
     use dim_agent_capabilities::{
+        prompt::sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt::state::PromptSnapshot,
         prompt::testing::{hold_read_after_check, instruction_reads},
-        prompt_sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
-        prompt_state::PromptSnapshot,
     };
     for shared in [false, true] {
         let home = Home::new();
@@ -15128,7 +15128,7 @@ mod background_disconnect {
                 "arch": "x86_64",
                 "home": self.remote_home,
                 "roots": [self.remote_root],
-                "services": ["fsHost", "hostPlatform"]
+                "services": ["fileStorage", "hostPlatform"]
             })))
         }
     }
@@ -15512,7 +15512,7 @@ mod background_disconnect {
             let kills = self.kills.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(UnusedFsHost),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -15584,7 +15584,7 @@ mod background_disconnect {
             .expect("ExecutionEnvironments");
         envs.wait_target(
             &MountTarget::remote(target).unwrap(),
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -16258,7 +16258,7 @@ mod background_disconnect {
             .unwrap()
             .wait_target(
                 &config.target,
-                &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+                &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
                 WAIT_TIMEOUT,
             )
             .await
@@ -17617,14 +17617,14 @@ mod decoupled_and_on_demand_wake {
                 arch: std::env::consts::ARCH.to_owned(),
                 home: canonical.to_string_lossy().into_owned(),
                 roots: vec![canonical.to_string_lossy().into_owned()],
-                services: vec![SERVICE_FS_HOST.into()],
+                services: vec![SERVICE_FILE_STORAGE.into()],
             },
         ));
         wait_fiber_active(&manifest_view).await;
         let envs = server
             .service::<ExecutionEnvironments>()
             .expect("ExecutionEnvironments");
-        envs.wait_target(&target, &[SERVICE_FS_HOST], WAIT_TIMEOUT)
+        envs.wait_target(&target, &[SERVICE_FILE_STORAGE], WAIT_TIMEOUT)
             .await
             .expect("files-only target ready");
         (files_view, manifest_view)
@@ -17704,7 +17704,11 @@ mod decoupled_and_on_demand_wake {
             .find(|entry| entry["target"] == "worker-a")
             .expect("worker-a in session.env.get");
         assert_eq!(worker_view["online"], true, "{env_state}");
-        assert_eq!(worker_view["services"], json!(["fsHost"]), "{env_state}");
+        assert_eq!(
+            worker_view["services"],
+            json!(["fileStorage"]),
+            "{env_state}"
+        );
 
         run_turn(&mut client, &session_id, "exercise file tools and exec").await;
 
@@ -17722,7 +17726,7 @@ mod decoupled_and_on_demand_wake {
             &request,
             r#"<environment id=\"worker-a\" status=\"partial\""#,
         );
-        assert_prompt(&request, "<services>fsHost</services>");
+        assert_prompt(&request, "<services>fileStorage</services>");
         assert_prompt(&request, "<files>online</files>");
         assert_prompt(&request, "<execution>offline</execution>");
 
@@ -18411,7 +18415,7 @@ mod decoupled_and_on_demand_wake {
                         arch: std::env::consts::ARCH.to_owned(),
                         home: canonical.to_string_lossy().into_owned(),
                         roots: vec![canonical.to_string_lossy().into_owned()],
-                        services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                        services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
                     },
                 ));
                 wait_fiber_active(&manifest).await;
@@ -18419,7 +18423,7 @@ mod decoupled_and_on_demand_wake {
                     .environments
                     .wait_target(
                         &target,
-                        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+                        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
                         WAIT_TIMEOUT,
                     )
                     .await
@@ -18944,7 +18948,7 @@ mod decoupled_and_on_demand_wake {
 
         let worker_target = MountTarget::remote("worker-a").unwrap();
         coalesce_backend.cleanup().await;
-        envs.wait_target(&worker_target, &[SERVICE_FS_HOST], WAIT_TIMEOUT)
+        envs.wait_target(&worker_target, &[SERVICE_FILE_STORAGE], WAIT_TIMEOUT)
             .await
             .expect("worker-a returns to files-only after cleanup");
         while envs
@@ -19097,7 +19101,10 @@ mod decoupled_and_on_demand_wake {
                         environment: dim_app_server::environment::EnvironmentSnapshot {
                             target,
                             online: true,
-                            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                            services: vec![
+                                SERVICE_FILE_STORAGE.into(),
+                                SERVICE_HOST_PLATFORM.into(),
+                            ],
                             manifest: None,
                         },
                     });
@@ -19365,7 +19372,7 @@ mod decoupled_and_on_demand_wake {
                     environment: dim_app_server::environment::EnvironmentSnapshot {
                         target,
                         online: true,
-                        services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                        services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
                         manifest: None,
                     },
                 })

@@ -4,15 +4,15 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use crate::compaction_support;
 
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel},
     history::HistoryRenderer,
     host::*,
     host_platform::{HostPlatform, testing},
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    prompt_sources,
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::sources as prompt_sources,
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet, definition,
     },
@@ -283,7 +283,7 @@ async fn both_paths_carry_one_composition() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     mock_model_hosts(&mut builder);
     workspace(&mut builder, &dirs);
-    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPromptHost), None);
+    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPrompt), None);
     let agent = platform_host(&builder, &dirs).await;
     let session = agent
         .create_session(
@@ -615,7 +615,7 @@ async fn a_branch_scoped_entry_publishes_only_on_its_branch() {
     mock_model_hosts(&mut builder);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     workspace(&mut builder, &dirs);
-    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPromptHost), None);
+    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPrompt), None);
     builder.require_feature(Feature::new("GuideProbeOwner").session(
         "GuideProbeOwner",
         move |names| {
@@ -743,7 +743,7 @@ async fn an_entry_registered_while_its_branch_opens_is_adopted() {
     workspace(&mut builder, &dirs);
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(configuration("initial")),
@@ -1537,7 +1537,7 @@ async fn an_entry_that_returns_during_the_open_adoption_is_adopted() {
 async fn the_frame_states_the_compaction_handle() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::mock_hosts(&mut builder);
-    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPromptHost), None);
+    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPrompt), None);
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
         .create_session(SessionConfig::default(), Default::default())
@@ -1794,7 +1794,7 @@ async fn branch_probe_agent(
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     }
     workspace(&mut builder, dirs);
-    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPromptHost), None);
+    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPrompt), None);
     builder.require_feature(Feature::new("BranchGuideProbeOwner").branch(
         "BranchGuideProbeOwner",
         move |names| {
@@ -1819,7 +1819,7 @@ async fn restore_guide_agent(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::mock_hosts(&mut builder);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
-    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPromptHost), None);
+    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPrompt), None);
     builder.require_feature(Feature::new("GuideProbeOwner").session(
         "GuideProbeOwner",
         move |names| {
@@ -1840,7 +1840,7 @@ async fn each_branch_keeps_its_own_entries() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     mock_model_hosts(&mut builder);
     workspace(&mut builder, &dirs);
-    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPromptHost), None);
+    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPrompt), None);
     let agent = platform_host(&builder, &dirs).await;
     let session = agent
         .create_session(work_config(&dirs), Default::default())
@@ -2008,7 +2008,7 @@ async fn a_tools_only_adoption_carries_the_entry_its_writer_registers() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     mock_model_hosts(&mut builder);
     workspace(&mut builder, &dirs);
-    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPromptHost), None);
+    defaults::install_with_prompt(&mut builder, Arc::new(EmptyPrompt), None);
     builder.require_feature(Feature::new("GuideToolProbeOwner").session(
         "GuideToolProbeOwner",
         move |names| {

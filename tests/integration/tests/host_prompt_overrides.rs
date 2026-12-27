@@ -1,7 +1,7 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    prompt_settings::PromptSettings, prompt_sources::PromptSourcesConfig,
+    prompt::settings::PromptSettings, prompt::sources::PromptSourcesConfig,
 };
 use local_support::*;
 use std::sync::Arc;

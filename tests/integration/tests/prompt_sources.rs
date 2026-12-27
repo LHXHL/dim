@@ -1,7 +1,7 @@
 use crate::local_support;
 
+use dim_agent_capabilities::prompt::sources::{PromptSourcesConfig, refresh};
 use dim_agent_capabilities::prompt::testing::instruction_reads;
-use dim_agent_capabilities::prompt_sources::{PromptSourcesConfig, refresh};
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;

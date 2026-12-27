@@ -1,6 +1,6 @@
 use super::{SessionStore, timeline::SessionBackend};
 use crate::protocol::TitleFields;
-use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
+use dim_agent_capabilities::host::session_broadcast::{SessionNotice, notify};
 pub use dim_agent_capabilities::{MetadataError, SessionMetadata, Title, TitleSource};
 use rusqlite::{
     Connection, OptionalExtension, TransactionBehavior, params,

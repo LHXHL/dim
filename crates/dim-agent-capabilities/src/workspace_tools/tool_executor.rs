@@ -1,24 +1,25 @@
 pub mod read;
 
 use crate::{
-    approval::{AdmitError, AdmitRequest, Approval},
     environment::{
         EnvService, EnvironmentWakeError, EnvironmentWakeReply, EnvironmentWakeRequest,
         SessionEnvError, SessionEnvironments,
     },
     host::*,
-    mcp_names::LegacyAlias,
-    permission::AdmittedTarget,
-    tool_binding::ToolBinding,
+    permission::{
+        AdmittedTarget,
+        approval::{AdmitError, AdmitRequest, Approval},
+    },
     tool_registry::{
         AdoptionId, ReleaseClaims, ResolveWrite, RunCall, ToolCallPublication, ToolConcurrency,
-        ToolError, ToolRegistry,
+        ToolError, ToolRegistry, mcp_names::LegacyAlias,
     },
     workspace_tools::files::{
         env_not_allowed_result, env_not_started_result, env_offline_result,
         env_service_not_started_result, env_service_unavailable_result, env_wake_failed_result,
         env_wake_timeout_result,
     },
+    workspace_tools::tool_binding::ToolBinding,
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
@@ -981,7 +982,7 @@ impl From<HostError> for AdmissionFailure {
 
 fn required_env_service(name: &str) -> Option<EnvService> {
     match name {
-        "read" | "write" | "edit" | "glob" | "grep" => Some(EnvService::FsHost),
+        "read" | "write" | "edit" | "glob" | "grep" => Some(EnvService::FileStorage),
         "exec" | "execute" => Some(EnvService::HostPlatform),
         _ => None,
     }
@@ -1005,10 +1006,10 @@ async fn admit(
     binding
         .admit(&context.request_id, &call.name, child)
         .map_err(|error| match error {
-            crate::tool_binding::AdmitError::Unbound(message) => {
+            crate::workspace_tools::tool_binding::AdmitError::Unbound(message) => {
                 AdmissionFailure::Failed(HostError::failed(message))
             }
-            crate::tool_binding::AdmitError::Unoffered(message) => {
+            crate::workspace_tools::tool_binding::AdmitError::Unoffered(message) => {
                 AdmissionFailure::Unoffered(message)
             }
         })?;

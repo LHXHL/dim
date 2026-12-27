@@ -6,7 +6,7 @@ use crate::{
     },
     host::{HostError, HostFuture, SessionFiles},
     host_platform::{HostPlatform, canonical_prefix},
-    session_grants::SessionGrantsHost,
+    permission::session_grants::SessionGrants,
 };
 use dim_agent_runtime::{
     AgentBuilder, Feature, Names, SessionConfig, SessionLifecycle, SessionPhase, SessionScope,
@@ -122,7 +122,7 @@ struct Facts {
     config: Arc<SessionConfig>,
     platform: Arc<HostPlatform>,
     files: Arc<SessionFiles>,
-    grants: Arc<SessionGrantsHost>,
+    grants: Arc<SessionGrants>,
     worktrees: Arc<Worktrees>,
     storage: Arc<crate::file_storage::FileStorage>,
 }
@@ -155,9 +155,7 @@ impl ReadFileAccessFacts for Facts {
                 .to_str()
                 .is_some_and(|raw| raw.starts_with(crate::host::BLOB_REF_PREFIX))
             {
-                let owned = self
-                    .files
-                    .0
+                let owned = AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*self.files)
                     .owns(session_id, path)
                     .await
                     .map_err(|error| HostError::failed(error.to_string()))?;
@@ -184,9 +182,7 @@ impl ReadFileAccessFacts for Facts {
             )
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
-            let owned = self
-                .files
-                .0
+            let owned = AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*self.files)
                 .owns(session_id, path.clone())
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
@@ -195,7 +191,9 @@ impl ReadFileAccessFacts for Facts {
                 .info()
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
-            let grants = self.grants.0.grants(cancel.clone()).await?;
+            let grants =
+                crate::permission::session_grants::read_grants(&self.grants, cancel.clone())
+                    .await?;
             let path = PathBuf::from(&resolved.path);
             let mut facts = FileFacts {
                 workspace: resolved.workspace,
@@ -249,7 +247,7 @@ struct FileAccessFactsPlugin {
     platform: Key<HostPlatform>,
     storage: Key<FileStorage>,
     files: Key<SessionFiles>,
-    grants: Key<SessionGrantsHost>,
+    grants: Key<SessionGrants>,
     identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     environments: Key<SessionEnvironments>,

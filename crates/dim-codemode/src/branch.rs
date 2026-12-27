@@ -6,8 +6,8 @@ use crate::{
 };
 use dim_agent_capabilities::{
     host::ToolExecutionContext,
-    tool_executor::ToolExecutor,
     tool_registry::{ToolRegistry, ToolSourcesView},
+    workspace_tools::tool_executor::ToolExecutor,
 };
 use dim_agent_runtime::{
     BRANCH_GROUP, BranchLifecycle, BranchOpening, Dispatcher, Names, PublicService, SESSION_GROUP,

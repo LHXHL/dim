@@ -18,13 +18,13 @@ use crate::collaboration_model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
 use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
+    agent_loop::narrative::{self, Person, Query},
     context::block as context_block,
     host::{HostError, HostFuture, ModelPortError, ToolExecutionContext},
     methods::RpcError,
-    narrative::{self, Person, Query},
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    prompt_state::PromptSnapshot,
-    provider_service::{ProviderService, ResolveRequest, SelectableRequest},
+    model_provider::service::{ProviderService, ResolveRequest, SelectableRequest},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::state::PromptSnapshot,
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
@@ -367,7 +367,9 @@ impl Collaboration {
         }
         match session
             .line(line)
-            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
+            .and_then(|owner| {
+                owner.service::<dim_agent_capabilities::agent_loop::input_queue::InputQueue>()
+            })?
             .withdraw(InputWithdrawData {
                 input_id: record.input.clone(),
                 reason: Some(record.reason.clone()),
@@ -376,10 +378,10 @@ impl Collaboration {
             .await?
             .withdrawal
         {
-            dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. } => {
+            dim_agent_capabilities::agent_loop::input_queue::Withdrawal::Deleted { .. } => {
                 return Ok(StopEnd::Done);
             }
-            dim_agent_capabilities::input_queue::Withdrawal::NotHeld => {}
+            dim_agent_capabilities::agent_loop::input_queue::Withdrawal::NotHeld => {}
         }
         loop {
             let head = line_head(self.sessions.as_ref(), session, line).await?;
@@ -478,7 +480,7 @@ impl Collaboration {
         &self,
         session_id: &str,
         branch_id: &str,
-        mut request: dim_agent_capabilities::approval::DecideRequest,
+        mut request: dim_agent_capabilities::permission::approval::DecideRequest,
     ) -> std::result::Result<(), RouteError> {
         request.delegated = true;
         self.index
@@ -662,11 +664,11 @@ impl Collaboration {
         {
             let retained = match host
                 .ctx
-                .get::<dim_agent_capabilities::provider_service::ProviderService>()
-            {
+                .get::<dim_agent_capabilities::model_provider::service::ProviderService>(
+            ) {
                 Some(provider) => provider
                     .retain_startup(
-                        dim_agent_capabilities::provider_service::RetainStartupRequest {
+                        dim_agent_capabilities::model_provider::service::RetainStartupRequest {
                             session_id: session.id().to_owned(),
                             generation: session.instance().ok().map(|id| id.to_string()),
                             model: session.config().model.clone(),
@@ -3514,7 +3516,9 @@ impl CollaborationSession {
         }
         match session
             .line(&line)
-            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
+            .and_then(|owner| {
+                owner.service::<dim_agent_capabilities::agent_loop::input_queue::InputQueue>()
+            })?
             .withdraw(InputWithdrawData {
                 input_id: input.to_owned(),
                 reason: Some(reason.into()),
@@ -3523,8 +3527,10 @@ impl CollaborationSession {
             .await?
             .withdrawal
         {
-            dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. } => return Ok(()),
-            dim_agent_capabilities::input_queue::Withdrawal::NotHeld => {}
+            dim_agent_capabilities::agent_loop::input_queue::Withdrawal::Deleted { .. } => {
+                return Ok(());
+            }
+            dim_agent_capabilities::agent_loop::input_queue::Withdrawal::NotHeld => {}
         }
         let member = session.id().to_owned();
         self.collaboration

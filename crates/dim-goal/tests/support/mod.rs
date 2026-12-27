@@ -6,8 +6,8 @@ use dim_agent_capabilities::timeline_tree::TreeTestExt;
 pub mod parts;
 pub mod texts;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     history::HistoryRenderer,
     host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelDriver, ModelHost,

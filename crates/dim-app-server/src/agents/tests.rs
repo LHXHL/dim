@@ -103,7 +103,7 @@ pub(super) fn builder() -> AgentBuilder {
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
     dim_agent_capabilities::defaults::tool_host(
         &mut builder,
-        Arc::new(dim_agent_capabilities::adapters::MockTools),
+        Arc::new(dim_agent_capabilities::defaults::adapters::MockTools),
     );
     builder
 }
