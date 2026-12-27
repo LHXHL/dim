@@ -1245,8 +1245,8 @@ pub struct Submit {
     pub branch_id: Option<String>,
     #[serde(default)]
     pub require_default: bool,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub across_branches: Option<bool>,
+    #[serde(default)]
+    pub across_branches: bool,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub text: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -1569,7 +1569,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 if input.require_default && input.branch_id.as_deref().is_none_or(str::is_empty) {
                     return Err(RpcError::invalid("requireDefault requires a branch"));
                 }
-                if input.across_branches.is_some()
+                if input.across_branches
                     && (!input.require_default || input.submission_id.is_none())
                 {
                     return Err(RpcError::invalid(

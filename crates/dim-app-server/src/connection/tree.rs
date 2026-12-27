@@ -341,9 +341,7 @@ impl Connection {
         };
         let require_default = params.require_default;
         let submission = params.submission_id.clone();
-        let across = submission
-            .as_deref()
-            .filter(|_| params.across_branches == Some(true));
+        let across = submission.as_deref().filter(|_| params.across_branches);
         let (line, tree) = if let Some(id) = across {
             let tree = crate::agents::session_tree::tree(&session)?;
             let stale = tree.directory().default != branch;

@@ -1404,6 +1404,23 @@ async fn across_branches_is_explicit_and_branch_local_results_are_unchanged() {
         client.rpc("session.input_lookup", lookup("main")).await["result"],
         json!({"status":"accepted","event":event})
     );
+    let mut disabled = lookup("main");
+    disabled["acrossBranches"] = json!(false);
+    assert_eq!(
+        client.rpc("session.input_lookup", disabled).await["result"],
+        json!({"status":"accepted","event":event})
+    );
+    let disabled = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"local","acrossBranches":false}),
+        )
+        .await;
+    assert_ok(&disabled);
+    assert_eq!(
+        disabled["result"],
+        json!({"event":disabled["result"]["event"]})
+    );
     session.idle("main").await.unwrap();
     let child = open_child(&mut client, &id, "other").await;
     assert_eq!(
