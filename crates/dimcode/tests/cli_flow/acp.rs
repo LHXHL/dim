@@ -4136,7 +4136,7 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
         result
     }
 
-    fn expected(result: &Value, history: bool) -> Value {
+    fn expected(result: &Value, history: bool, suggestions: bool) -> Value {
         let version = result["agentInfo"]["version"].as_str().unwrap();
         let mut lody = json!({
             "compaction":{"version":1},
@@ -4144,6 +4144,9 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
             "subagentEvents":{"version":1},
             "forkAtTurn":{"version":1}
         });
+        if suggestions {
+            lody["promptSuggestions"] = json!({"version":1});
+        }
         if history {
             lody["sessionHistory"] = json!({"version":2});
         }
@@ -4200,11 +4203,12 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
             "clientInfo":{"name":"lody","title":"Lody","version":"1"}
         })
     };
-    for (case, params, history) in [
+    for (case, params, history, suggestions) in [
         (
             "the released Lody session handshake",
             mixed(capabilities.clone(), client.clone()),
             false,
+            true,
         ),
         (
             "the released Lody short-lived connection",
@@ -4215,16 +4219,19 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
                 "clientCapabilities":{"terminal":false,"fs":{"readTextFile":false,"writeTextFile":false}}
             }),
             false,
+            false,
         ),
         (
             "a mixed handshake that asks in the v2 capabilities",
             mixed(asking_capabilities, client),
+            true,
             true,
         ),
         (
             "a mixed handshake that asks only in the dropped v1 capabilities",
             mixed(capabilities, asking_client),
             false,
+            true,
         ),
         (
             "a version one handshake that asks in its client capabilities",
@@ -4233,6 +4240,7 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
                 "clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1},"sessionHistory":{"version":2}}}}
             }),
             true,
+            false,
         ),
         (
             "a version one handshake that declares version one",
@@ -4241,12 +4249,13 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
                 "clientCapabilities":{"_meta":{"lody":{"sessionHistory":{"version":1}}}}
             }),
             false,
+            false,
         ),
     ] {
         let result = initialize(params);
         assert_eq!(
             result,
-            expected(&result, history),
+            expected(&result, history, suggestions),
             "{case}: the whole initialize result"
         );
     }
@@ -13616,3 +13625,6 @@ fn acp_stdio_rate_limits_stay_quiet_when_reload_keeps_the_provider() {
 
 #[path = "acp_goal.rs"]
 mod session_goal;
+
+#[path = "acp_suggestion.rs"]
+mod prompt_suggestion;

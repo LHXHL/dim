@@ -34,6 +34,8 @@ use std::{
 use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+mod suggestion;
+
 pub(crate) enum Incoming {
     Request(UntypedMessage, Box<Responder>),
     Notification(UntypedMessage),
@@ -61,6 +63,7 @@ pub(crate) enum Work {
         id: String,
         result: Result<Value, Error>,
     },
+    Suggestion(suggestion::Request, bool),
     Providers {
         reply: Responder,
         mutating: bool,
@@ -376,7 +379,9 @@ struct Loading {
     buffered: Vec<(String, Value)>,
     previous: Option<Box<Session>>,
 }
+type PromptResult = Result<acp::PromptResponse, Error>;
 struct Prompt {
+    generation: u64,
     goal: Option<goal::Run>,
     reply: Responder,
     submission: String,
@@ -384,7 +389,7 @@ struct Prompt {
     turn: Option<String>,
     cancelled: bool,
     cancelling: bool,
-    terminal: Option<Result<acp::PromptResponse, Error>>,
+    terminal: Option<PromptResult>,
     uploading: CancellationToken,
     cancel_uncertain: bool,
     consumed: HashMap<String, String>,
@@ -445,7 +450,7 @@ fn model_failure(outcome: &ModelOutputOutcome) -> Option<(&str, FailureReason)> 
     Some((error.as_str(), reason))
 }
 impl Prompt {
-    fn accepted(&mut self, input: String) -> Option<Result<acp::PromptResponse, Error>> {
+    fn accepted(&mut self, input: String) -> Option<PromptResult> {
         let deleted = self.deleted.remove(&input);
         self.deleted.clear();
         if self.turn.is_none() {
@@ -466,7 +471,7 @@ fn prompt_outcome(
     cancelled: bool,
     outcome: &TurnOutcome,
     failure: Option<FailureReason>,
-) -> Result<acp::PromptResponse, Error> {
+) -> PromptResult {
     if cancelled {
         return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
     }
@@ -551,6 +556,7 @@ struct RateLimits {
 }
 struct Session {
     v2: prompts::State,
+    suggestion: suggestion::State,
     goal: goal::State,
     cwd: String,
     grantable: bool,
@@ -809,7 +815,7 @@ impl Gateway {
             .providers(crate::providers::supported(&self.rpc).then(acp::ProvidersCapabilities::new))
             .meta(crate::protocol::lody(crate::lody::capabilities(
                 fork,
-                self.declarations.history,
+                &self.declarations,
                 session_title,
                 self.rate_limits_supported(),
                 self.goals(),
@@ -1351,12 +1357,14 @@ impl Gateway {
                                 options
                             } else {
                                 let _guard = admission.read().await;
-                                let (config, _) =
-                                    Config::preview(&rpc, &cwd, agent.as_deref(), Vec::new())
-                                        .await?;
-                                if let Some(model) = &config.model {
-                                    crate::auth::ensure(&rpc, &model.provider_id, &managed).await?;
-                                }
+                                let (config, _) = Config::preview(
+                                    &rpc,
+                                    &cwd,
+                                    agent.as_deref(),
+                                    &managed,
+                                    Vec::new(),
+                                )
+                                .await?;
                                 config.v2_options()
                             };
                             encode_native(v2::SessionOptionsResponse::new().config_options(options))
@@ -1549,7 +1557,8 @@ impl Gateway {
                         let (guard, initial) = if !initial.is_empty() {
                             let guard = admission.clone().read_owned().await;
                             let (_, selected) =
-                                Config::preview(&rpc, &cwd, agent.as_deref(), initial).await?;
+                                Config::preview(&rpc, &cwd, agent.as_deref(), &managed, initial)
+                                    .await?;
                             (Some(guard), selected)
                         } else {
                             let model = if let Some(model) = config.model_id {
@@ -1564,6 +1573,24 @@ impl Gateway {
                             } else {
                                 None
                             };
+                            if let Some(model) = &model {
+                                crate::auth::ensure(&rpc, &model.provider, &managed).await?;
+                            } else if !managed.is_empty() && rpc.supports("provider.selection") {
+                                #[derive(Deserialize)]
+                                struct Selection {
+                                    selection: Option<Selected>,
+                                }
+                                #[derive(Deserialize)]
+                                struct Selected {
+                                    provider_id: String,
+                                }
+                                let selected: Selection =
+                                    rpc.typed("provider.selection", json!({"cwd":cwd})).await?;
+                                if let Some(selected) = selected.selection {
+                                    crate::auth::ensure(&rpc, &selected.provider_id, &managed)
+                                        .await?;
+                                }
+                            }
                             (
                                 None,
                                 Initial {
@@ -1578,23 +1605,6 @@ impl Gateway {
                                 },
                             )
                         };
-                        if let Some(model) = &initial.model {
-                            crate::auth::ensure(&rpc, &model.provider, &managed).await?;
-                        } else if !managed.is_empty() && rpc.supports("provider.selection") {
-                            #[derive(Deserialize)]
-                            struct Selection {
-                                selection: Option<Selected>,
-                            }
-                            #[derive(Deserialize)]
-                            struct Selected {
-                                provider_id: String,
-                            }
-                            let selected: Selection =
-                                rpc.typed("provider.selection", json!({"cwd":cwd})).await?;
-                            if let Some(selected) = selected.selection {
-                                crate::auth::ensure(&rpc, &selected.provider_id, &managed).await?;
-                            }
-                        }
                         #[derive(Serialize)]
                         #[serde(rename_all = "camelCase")]
                         struct Create<'a> {
@@ -1874,6 +1884,9 @@ impl Gateway {
                 {
                     return reply.respond_with_error(busy());
                 }
+                if let Some(turn) = session.suggestion.clear() {
+                    self.outbox.suggestion(&self.cx, &id, &turn, None)?;
+                }
                 if let Some(control) = &controls.goal {
                     if !session.config.methods.contains(control.action.method())
                         || !session.config.methods.contains("session.goal.get")
@@ -1942,6 +1955,7 @@ impl Gateway {
                     .collect();
                 let uploading = CancellationToken::new();
                 session.prompt = Some(Prompt {
+                    generation: rpc.generation(),
                     goal: controls
                         .goal
                         .as_ref()
@@ -2649,6 +2663,11 @@ impl Gateway {
         }
         match work {
             Work::PromptV2(id, action) => return self.action_v2(id, action),
+            Work::Suggestion(request, accepted) => self.suggestion(
+                &request.session_id,
+                &request.turn_id,
+                suggestion::Update::Reply(accepted),
+            )?,
             Work::Goal(id, owner, reply, result) => {
                 let slot = self.sessions.get_mut(&id);
                 if let Some(reply) = reply {
@@ -2867,8 +2886,14 @@ impl Gateway {
                         let complete = before.is_none() && prepared.chain.reaches_root;
                         let chain_through = prepared.cursor_through();
                         let chain = (branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
+                        if let Some(previous) = &mut loading.previous
+                            && let Some(turn) = previous.suggestion.clear()
+                        {
+                            self.outbox.suggestion(&self.cx, &id, &turn, None)?;
+                        }
                         let mut session = Session {
                             v2: prompts::State::default(),
+                            suggestion: suggestion::State::Idle,
                             goal: goal::State::new(preparation),
                             cwd: loading.cwd.clone(),
                             grantable: prepared.grantable,
@@ -3153,12 +3178,8 @@ impl Gateway {
                                 if prompt.cancelling {
                                     prompt.terminal = Some(finish);
                                 } else {
-                                    session
-                                        .prompt
-                                        .take()
-                                        .unwrap()
-                                        .reply
-                                        .respond_with_result(finish)?;
+                                    let prompt = session.prompt.take().unwrap();
+                                    return self.reply_prompt(&id, prompt, finish);
                                 }
                             }
                             if !self.recovering
@@ -4066,7 +4087,17 @@ impl Gateway {
                     title_source: Option<String>,
                 }
                 let notice: Notice = decode_native(params)?;
-                if notice.source == "Collaboration" && notice.kind == "memberApprovalEnded" {
+                if notice.source == "PromptSuggestion" && self.declarations.suggestions {
+                    let Some(turn) = notice.data["turnId"].as_str() else {
+                        return Ok(());
+                    };
+                    let update = match (notice.kind.as_str(), notice.data["text"].as_str()) {
+                        ("offer", Some(text)) => suggestion::Update::Offer(text.to_owned()),
+                        ("cleared", _) => suggestion::Update::Cleared,
+                        _ => return Ok(()),
+                    };
+                    self.suggestion(&notice.session_id, turn, update)?;
+                } else if notice.source == "Collaboration" && notice.kind == "memberApprovalEnded" {
                     let ended: dim_agent_types::MemberApprovalEnded = decode_native(notice.data)?;
                     let keys: Vec<_> = self
                         .interactions
@@ -4119,6 +4150,9 @@ impl Gateway {
                     if let Some(command) = session.command.take() {
                         command.cancelled.cancel();
                         command.reply.respond_with_error(rpc::unavailable())?;
+                    }
+                    if let Some(turn) = session.suggestion.clear() {
+                        self.outbox.suggestion(&self.cx, id, &turn, None)?;
                     }
                     for snapshot in session.subagents.disconnected(id) {
                         if self.declarations.subagents {
@@ -4247,6 +4281,9 @@ impl Gateway {
                 command.reply.respond_with_error(rpc::unavailable())?;
             }
             session.usage_pending = false;
+            if let Some(turn) = session.suggestion.clear() {
+                self.outbox.suggestion(&self.cx, &id, &turn, None)?;
+            }
             session.recovery = Some(Vec::new());
             for snapshot in session.subagents.disconnected(&id) {
                 if self.declarations.subagents {
@@ -4463,6 +4500,14 @@ impl Gateway {
             }
             return Ok(());
         }
+        if matches!(
+            &notice.event.content,
+            EventContent::Input(_) | EventContent::InputApplied(_) | EventContent::TurnStart(_)
+        ) && let Some(turn) = session.suggestion.clear()
+        {
+            self.outbox
+                .suggestion(&self.cx, &notice.session_id, &turn, None)?;
+        }
         let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
         session
             .goal
@@ -4568,7 +4613,7 @@ impl Gateway {
             session.prompt.as_mut().unwrap().terminal = finish.take();
         }
         let completed =
-            finish.and_then(|result| session.prompt.take().map(|prompt| (prompt.reply, result)));
+            finish.and_then(|result| session.prompt.take().map(|prompt| (prompt, result)));
         for update in updates {
             self.update(&notice.session_id, update).await?;
         }
@@ -4592,8 +4637,8 @@ impl Gateway {
             .await?;
         }
         self.goal_read(&notice.session_id, None)?;
-        if let Some((reply, result)) = completed {
-            reply.respond_with_result(result)?;
+        if let Some((prompt, result)) = completed {
+            self.reply_prompt(&notice.session_id, prompt, result)?;
         }
         if matches!(
             &notice.event.content,
@@ -4603,6 +4648,24 @@ impl Gateway {
         }
         if matches!(&notice.event.content, EventContent::TurnEnd(_)) || provider_changed {
             self.rate_limits_refresh(&notice.session_id);
+        }
+        Ok(())
+    }
+
+    fn reply_prompt(
+        &mut self,
+        id: &str,
+        prompt: Prompt,
+        result: PromptResult,
+    ) -> Result<(), Error> {
+        let completed = matches!(&result, Ok(r) if r.stop_reason == acp::StopReason::EndTurn);
+        prompt.reply.respond_with_result(result)?;
+        if completed
+            && let Some(turn) = prompt
+                .turn
+                .or_else(|| prompt.goal.and_then(goal::Run::suggestion_turn))
+        {
+            self.suggest(id, turn, prompt.generation)?;
         }
         Ok(())
     }
@@ -4734,11 +4797,10 @@ impl Gateway {
                 return Ok(());
             }
             if session.projection.turn.is_none() && run.finished(&session.goal) {
-                let prompt = session.prompt.take().unwrap();
+                let mut prompt = session.prompt.take().unwrap();
                 let end = acp::PromptResponse::new(acp::StopReason::EndTurn);
-                return prompt
-                    .reply
-                    .respond_with_result(prompt.terminal.unwrap_or(Ok(end)));
+                let result = prompt.terminal.take().unwrap_or(Ok(end));
+                return self.reply_prompt(id, prompt, result);
             }
         }
         if (session.goal.stale() || session.goal.retry) && session.goal.reading.is_none() {

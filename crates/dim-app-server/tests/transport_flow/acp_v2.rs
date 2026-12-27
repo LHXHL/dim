@@ -52,7 +52,16 @@ impl Peer {
             env!("CARGO_PKG_VERSION").into(),
         );
         let root = rutis::Ctx::root().unwrap();
-        let mounted = root.plugin(gateway.protocol_v2());
+        let mounted = root.plugin(
+            gateway
+                .login(dim_acp::auth::Login {
+                    directory: String::new(),
+                    redirect_uri: String::new(),
+                    open_browser: Some(|_| panic!("no browser login expected")),
+                    terminal_args: None,
+                })
+                .protocol_v2(),
+        );
         (&mounted).await.unwrap();
         Self {
             stream: BufReader::new(peer),
@@ -161,12 +170,12 @@ fn option<'a>(response: &'a Value, key: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {key} in {response}"))
 }
 
-async fn assert_inactive(peer: &mut Peer, cwd: &std::path::Path, id: &str) {
+async fn assert_inactive(peer: &mut Peer, cwd: &std::path::Path, id: &str, model: &str) {
     for (method, params) in [
         ("session/options", json!({"cwd":cwd,"sessionId":id})),
         (
             "session/set_config_option",
-            json!({"sessionId":id,"configId":"model","type":"id","value":"beta"}),
+            json!({"sessionId":id,"configId":"model","type":"id","value":model}),
         ),
     ] {
         assert_eq!(
@@ -182,7 +191,9 @@ async fn session_configuration_title_listing_close_and_delete() {
     let cwd = home.path().canonicalize().unwrap();
     let server = start_configured(&cwd, true, ServerConfig::default()).await;
     let mut native = Client::new_version(&server, false, 3).await;
-    reasoning_provider(&mut native, BASE).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    let alpha = format!("{provider}/alpha");
+    let beta = format!("{provider}/beta");
     let mut peer = Peer::connect(&server).await;
     let init = peer.initialize().await;
     let capabilities = &init["capabilities"]["session"];
@@ -197,7 +208,7 @@ async fn session_configuration_title_listing_close_and_delete() {
         assert!(capabilities.get(absent).is_none(), "{init}");
     }
     assert!(!init.to_string().contains("goalControl"));
-    assert_inactive(&mut peer, &cwd, "missing").await;
+    assert_inactive(&mut peer, &cwd, "missing", &beta).await;
     for method in ["session/close", "session/delete"] {
         assert_eq!(
             peer.ok(method, json!({"sessionId":"missing"})).await,
@@ -219,14 +230,14 @@ async fn session_configuration_title_listing_close_and_delete() {
         .ok(
             "session/new",
             json!({"cwd":cwd,"configOptions":[
-                mode,{"configId":"model","type":"id","value":"alpha"},
+                mode,{"configId":"model","type":"id","value":alpha},
                 {"configId":"effort","type":"id","value":"low"},
                 {"configId":"unknown","type":"id","value":"ignored"}
             ]}),
         )
         .await;
     assert_eq!(option(&opened, "mode")["currentValue"], "workspace-write");
-    assert_eq!(option(&opened, "model")["currentValue"], "alpha");
+    assert_eq!(option(&opened, "model")["currentValue"], alpha);
     assert_eq!(option(&opened, "effort")["currentValue"], "low");
     assert!(
         opened["availableCommands"]
@@ -250,7 +261,11 @@ async fn session_configuration_title_listing_close_and_delete() {
         -32602,
     )
     .await;
-    for (key, value) in [("model", "beta"), ("effort", "high"), ("mode", "read-only")] {
+    for (key, value) in [
+        ("model", beta.as_str()),
+        ("effort", "high"),
+        ("mode", "read-only"),
+    ] {
         peer.updates.clear();
         let changed = peer
             .ok(
@@ -299,7 +314,7 @@ async fn session_configuration_title_listing_close_and_delete() {
     let mut other = Peer::connect(&server).await;
     other.initialize().await;
     assert_eq!(other.ok("session/close", session.clone()).await, json!({}));
-    assert_inactive(&mut other, &cwd, id).await;
+    assert_inactive(&mut other, &cwd, id, &beta).await;
     assert_eq!(
         other
             .ok(
@@ -321,7 +336,7 @@ async fn session_configuration_title_listing_close_and_delete() {
         json!([])
     );
     assert_eq!(peer.ok("session/close", session.clone()).await, json!({}));
-    assert_inactive(&mut peer, &cwd, id).await;
+    assert_inactive(&mut peer, &cwd, id, &beta).await;
     assert_eq!(
         peer.ok("session/list", json!({})).await["sessions"][0]["sessionId"],
         id
@@ -632,7 +647,7 @@ async fn duplicate_model_ids_preserve_current_efforts_in_preview() {
     let server = start_configured(&cwd, false, ServerConfig::default()).await;
     let mut native = Client::new_version(&server, false, 3).await;
     let provider = reasoning_provider(&mut native, BASE).await;
-    add_model_and_select(&mut native, &cwd, "alpha", &provider).await;
+    let other = add_model_and_select(&mut native, &cwd, "alpha", &provider).await;
     let mut peer = Peer::connect(&server).await;
     peer.initialize().await;
     let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
@@ -642,24 +657,31 @@ async fn duplicate_model_ids_preserve_current_efforts_in_preview() {
         option(&preview, "effort")["currentValue"],
         "provider-default"
     );
-    assert!(
-        preview["configOptions"]
+    let choices = option(&preview, "model");
+    assert_eq!(choices["currentValue"], format!("{provider}/alpha"));
+    for (source, id) in [
+        (&provider, "alpha"),
+        (&other, "alpha"),
+        (&provider, "beta"),
+        (&provider, "alpha"),
+    ] {
+        let value = format!("{source}/{id}");
+        let row = choices["options"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|o| o["configId"] != "model")
-    );
-    for value in ["alpha", "beta"] {
-        peer.ok(
+            .find(|row| row["value"] == value)
+            .unwrap();
+        assert!(row["name"].as_str().unwrap().contains(source.as_str()));
+        let changed = peer.ok(
             "session/set_config_option",
-            json!({"sessionId":opened["sessionId"],"configId":"model","type":"id","value":value}),
-        )
-        .await;
+            json!({
+                "sessionId":opened["sessionId"],"configId":"model","type":"id","value":row["value"]
+            }),
+        ).await;
+        assert_eq!(option(&changed, "model")["currentValue"], value);
         let model = adopted_model(&mut native, &opened).await;
-        assert_eq!(
-            model["model"],
-            json!({"providerId":provider,"modelId":value})
-        );
+        assert_eq!(model["model"], json!({"providerId":source,"modelId":id}));
     }
     peer.error(
         "session/set_config_option",
@@ -667,6 +689,8 @@ async fn duplicate_model_ids_preserve_current_efforts_in_preview() {
         -32602,
     )
     .await;
+    peer.ok("session/close", json!({"sessionId":opened["sessionId"]}))
+        .await;
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
@@ -758,13 +782,16 @@ async fn explicit_model_bypasses_a_disabled_default_route() {
     let mut peer = Peer::connect(&server).await;
     peer.initialize().await;
     let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
-    assert_eq!(option(&preview, "model")["currentValue"], "alpha");
+    assert_eq!(
+        option(&preview, "model")["currentValue"],
+        format!("{provider}/alpha")
+    );
     assert!(
         option(&preview, "model")["options"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["value"] == "gamma")
+            .any(|item| item["value"] == format!("{plain}/gamma"))
     );
     peer.ok("providers/disable", json!({"providerId":provider}))
         .await;
@@ -772,12 +799,15 @@ async fn explicit_model_bypasses_a_disabled_default_route() {
         .ok(
             "session/new",
             json!({"cwd":cwd,"configOptions":[
-                {"configId":"model","type":"id","value":"gamma"},
+                {"configId":"model","type":"id","value":format!("{plain}/gamma")},
                 {"configId":"effort","type":"id","value":"high"}
             ]}),
         )
         .await;
-    assert_eq!(option(&opened, "model")["currentValue"], "gamma");
+    assert_eq!(
+        option(&opened, "model")["currentValue"],
+        format!("{plain}/gamma")
+    );
     let adopted = native
         .rpc(
             "session.model.get",
@@ -839,6 +869,20 @@ mod prompts;
 
 const ROUTED_MODEL: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
 
+async fn profile_for(native: &mut Client, provider: &str, model: &str) -> String {
+    let profile = native
+        .rpc(
+            "agent.create",
+            json!({"profile":{
+                "name":"routed","description":"fixture","tools":[],
+                "model":{"providerId":provider,"modelId":model}
+            }}),
+        )
+        .await;
+    assert_ok(&profile);
+    profile["result"]["agentId"].as_str().unwrap().to_owned()
+}
+
 async fn routed_peer(server: &RunningServer, native: &mut Client) -> Peer {
     let view = native
         .rpc("provider.management", json!({"providerId":"fireworks"}))
@@ -856,17 +900,7 @@ async fn routed_peer(server: &RunningServer, native: &mut Client) -> Peer {
             )
             .await,
     );
-    let profile = native
-        .rpc(
-            "agent.create",
-            json!({"profile":{
-                "name":"routed","description":"fixture","tools":[],
-                "model":{"providerId":"fireworks","modelId":ROUTED_MODEL}
-            }}),
-        )
-        .await;
-    assert_ok(&profile);
-    let id = profile["result"]["agentId"].as_str().unwrap().to_owned();
+    let id = profile_for(native, "fireworks", ROUTED_MODEL).await;
     let mut peer = Peer::connect_as(server, Some(id)).await;
     peer.initialize().await;
     peer.ok(
@@ -940,7 +974,18 @@ async fn routed_model_id_keeps_its_provider_at_creation_and_on_reselection() {
     let mut peer = routed_peer(&server, &mut native).await;
     let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
     let before = adopted_model(&mut native, &opened).await;
-    let choice = json!({"configId":"model","type":"id","value":ROUTED_MODEL});
+    let preview = peer.ok("session/options", json!({"cwd":home.path()})).await;
+    let selected = option(&preview, "model");
+    let value = &selected["currentValue"];
+    assert_eq!(value, &format!("fireworks/{ROUTED_MODEL}"));
+    assert!(
+        selected["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["value"] == *value)
+    );
+    let choice = json!({"configId":"model","type":"id","value":value});
     let initial = peer
         .ok(
             "session/new",
@@ -951,7 +996,7 @@ async fn routed_model_id_keeps_its_provider_at_creation_and_on_reselection() {
     peer.ok(
         "session/set_config_option",
         json!({
-            "sessionId":opened["sessionId"],"configId":"model","type":"id","value":ROUTED_MODEL
+            "sessionId":opened["sessionId"],"configId":"model","type":"id","value":value
         }),
     )
     .await;
@@ -964,6 +1009,12 @@ async fn routed_model_id_keeps_its_provider_at_creation_and_on_reselection() {
             model["catalogProviderId"], "fireworks",
             "{before} {selected} {updated}"
         );
+    }
+    peer.ok("session/close", json!({"sessionId":opened["sessionId"]}))
+        .await;
+    for update in &peer.updates {
+        assert_eq!(update["sessionUpdate"], "config_option_update");
+        assert_eq!(update["configOptions"], opened["configOptions"]);
     }
     peer.finish().await;
     server.shutdown();
@@ -1019,6 +1070,424 @@ async fn v1_rebinds_an_expired_route_even_for_the_same_model_id() {
         .error("session/set_config_option", params, -32001)
         .await;
     assert_eq!(refused["nativeAppError"], "provider_route_not_expired");
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previewed_model_ignores_an_unrelated_project_login() {
+    let home = temp_dir("dim-acp-login-");
+    let cwd = home.path().canonicalize().unwrap();
+    let (row, logout) = super::managed_provider::account_with_logout();
+    let server = start_configured(
+        &cwd,
+        false,
+        ServerConfig {
+            managed_provider: Some(row),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    let id = profile_for(&mut native, &provider, "alpha").await;
+    assert_ok(
+        &native
+            .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({
+                    "cwd":cwd,"providerId":"managed-fixture","modelId":"fixture-model"
+                }),
+            )
+            .await,
+    );
+    logout();
+    let mut peer = Peer::connect_as(&server, Some(id)).await;
+    peer.initialize().await;
+    let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
+    let model =
+        json!({"configId":"model","type":"id","value":option(&preview,"model")["currentValue"]});
+    let high = json!({"configId":"effort","type":"id","value":"high"});
+    peer.error("session/new", json!({"cwd":cwd}), -32000).await;
+    for options in [json!([model, high]), json!([high])] {
+        let opened = peer
+            .ok("session/new", json!({"cwd":cwd,"configOptions":options}))
+            .await;
+        let actual = adopted_model(&mut native, &opened).await;
+        assert_eq!(
+            actual["model"],
+            json!({"providerId":provider,"modelId":"alpha"})
+        );
+        assert_eq!(actual["modelPreferences"]["reasoningEffort"], "high");
+    }
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previewed_model_survives_a_project_change_before_create() {
+    let home = temp_dir("dim-acp-change-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    let other = add_plain_model(&mut native, "gamma").await;
+    let selected = native
+        .rpc(
+            "provider.select",
+            json!({"cwd":cwd,"providerId":provider,"modelId":"alpha"}),
+        )
+        .await;
+    assert_ok(&selected);
+    let change = json!({"cwd":cwd,"providerId":other,"modelId":"gamma","expectedVersion":selected["result"]["version"]});
+    let socket = UnixStream::connect(server.unix_path.as_ref().unwrap())
+        .await
+        .unwrap();
+    let (reader, mut writer) = socket.into_split();
+    let (requests, requests_out) = tokio::io::duplex(65536);
+    let (sent, observed) = oneshot::channel();
+    let mut editor = Client::new_version(&server, false, 3).await;
+    let forward = tokio::spawn(async move {
+        let mut sent = Some(sent);
+        let mut lines = BufReader::new(requests).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["method"] == "session.create" {
+                assert_ok(&editor.rpc("provider.select", change.clone()).await);
+                sent.take()
+                    .unwrap()
+                    .send(frame["params"]["model"].clone())
+                    .unwrap();
+            }
+            writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let client = dim_client::Client::connect_io(
+        reader,
+        requests_out,
+        dim_client::HandshakeConfig {
+            profile: None,
+            client_kind: "other",
+            client_name: "AcpGateway",
+            protocol_version: 3,
+        },
+    )
+    .await
+    .unwrap();
+    let mut peer = Peer::mount(client, None).await;
+    peer.initialize().await;
+    let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
+    let value = &option(&preview, "model")["currentValue"];
+    let opened = peer
+        .ok(
+            "session/new",
+            json!({"cwd":cwd,"configOptions":[
+                {"configId":"model","type":"id","value":value}
+            ]}),
+        )
+        .await;
+    let model = adopted_model(&mut native, &opened).await;
+    let sent = settled("explicit creation model", observed).await.unwrap();
+    assert_eq!(
+        model["model"],
+        json!({"providerId":provider,"modelId":"alpha"}),
+        "{sent}"
+    );
+    assert_eq!(sent, json!({"provider":provider,"modelId":"alpha"}));
+    peer.finish().await;
+    settled("request forwarder", forward).await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previewed_model_cannot_switch_to_a_namesake_after_disable() {
+    let home = temp_dir("dim-acp-disabled-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    let id = profile_for(&mut native, &provider, "alpha").await;
+    let mut peer = Peer::connect_as(&server, Some(id)).await;
+    peer.initialize().await;
+    let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
+    let choice =
+        json!({"configId":"model","type":"id","value":option(&preview,"model")["currentValue"]});
+    let args = json!({"cwd":cwd,"configOptions":[choice,{"configId":"effort","type":"id","value":"high"}]});
+    let opened = peer.ok("session/new", args.clone()).await;
+    let actual = adopted_model(&mut native, &opened).await;
+    assert_eq!(
+        actual["model"],
+        json!({"providerId":provider,"modelId":"alpha"})
+    );
+    assert_eq!(actual["modelPreferences"]["reasoningEffort"], "high");
+    let other = add_plain_model(&mut native, "alpha").await;
+    let view = native
+        .rpc("provider.management", json!({"providerId":provider}))
+        .await;
+    assert_ok(&view);
+    assert_ok(
+        &native
+            .rpc(
+                "provider.update",
+                json!({"providerId":provider,
+        "expectedVersion":view["result"]["providers"][0]["version"],"patch":{"enabled":false}}),
+            )
+            .await,
+    );
+    for (method, params) in [
+        ("session/options", json!({"cwd":cwd})),
+        (
+            "session/set_config_option",
+            json!({"sessionId":opened["sessionId"],"configId":"model","type":"id","value":choice["value"]}),
+        ),
+        ("session/new", args),
+    ] {
+        let error = peer.error(method, params, -32001).await;
+        assert_eq!(error["nativeAppError"], "provider_failed");
+    }
+    let changed = peer
+        .ok(
+            "session/new",
+            json!({"cwd":cwd,"configOptions":[
+                {"configId":"model","type":"id","value":format!("{other}/alpha")}
+            ]}),
+        )
+        .await;
+    assert_eq!(
+        adopted_model(&mut native, &changed).await["model"],
+        json!({"providerId":other,"modelId":"alpha"})
+    );
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_model_ids_are_ignored_on_v2_creation_and_still_selectable_in_v1() {
+    let home = temp_dir("dim-acp-bare-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({"cwd":cwd,"providerId":provider,"modelId":"alpha"}),
+            )
+            .await,
+    );
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    for value in ["beta", "missing/beta"] {
+        let opened = peer
+            .ok(
+                "session/new",
+                json!({"cwd":cwd,"configOptions":[
+                    {"configId":"effort","type":"id","value":"high"},
+                    {"configId":"model","type":"id","value":value}
+                ]}),
+            )
+            .await;
+        let actual = adopted_model(&mut native, &opened).await;
+        assert_eq!(
+            actual["model"],
+            json!({"providerId":provider,"modelId":"alpha"})
+        );
+        assert_eq!(actual["modelPreferences"]["reasoningEffort"], "high");
+        peer.error(
+            "session/set_config_option",
+            json!({"sessionId":opened["sessionId"],
+            "configId":"model","type":"id","value":value}),
+            -32602,
+        )
+        .await;
+    }
+    peer.finish().await;
+    let mut peer = Peer::connect(&server).await;
+    peer.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    )
+    .await;
+    let opened = peer
+        .ok("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+        .await;
+    fn v1_model(response: &Value) -> &Value {
+        response["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "model")
+            .unwrap()
+    }
+    let models = v1_model(&opened);
+    assert_eq!(models["currentValue"], "alpha");
+    assert!(
+        models["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["value"] == "beta")
+    );
+    let id = &opened["sessionId"];
+    peer.error(
+        "session/set_config_option",
+        json!({"sessionId":id,"configId":"model","value":format!("{provider}/beta")}),
+        -32602,
+    )
+    .await;
+    let changed = peer
+        .ok(
+            "session/set_config_option",
+            json!({"sessionId":id,"configId":"model","value":"beta"}),
+        )
+        .await;
+    assert_eq!(v1_model(&changed)["currentValue"], "beta");
+    assert_eq!(
+        adopted_model(&mut native, &opened).await["model"],
+        json!({"providerId":provider,"modelId":"beta"})
+    );
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn managed_model_peer(
+    cwd: &std::path::Path,
+    providers: &[&str],
+) -> (RunningServer, Client, Peer) {
+    let row = super::managed_provider::provider_models(&[
+        ("acme", "team/fixture-model"),
+        ("acme/team", "fixture-model"),
+        ("acme%2Fteam", "fixture-model"),
+    ]);
+    let server = start_configured(
+        cwd,
+        false,
+        ServerConfig {
+            managed_provider: Some(row),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    for provider in providers {
+        assert_ok(
+            &native
+                .rpc("provider.refresh", json!({"providerId":provider}))
+                .await,
+        );
+    }
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({
+                    "cwd":cwd,"providerId":"acme/team","modelId":"fixture-model"
+                }),
+            )
+            .await,
+    );
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    (server, native, peer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_model_values_distinguish_slashes_and_literal_percent_escapes() {
+    let home = temp_dir("dim-acp-slashes-");
+    let cwd = home.path().canonicalize().unwrap();
+    let (server, mut native, mut peer) =
+        managed_model_peer(&cwd, &["acme", "acme/team", "acme%2Fteam"]).await;
+    let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
+    let models = option(&preview, "model");
+    let rows = models["options"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{models}");
+    let session = peer.ok("session/new", json!({"cwd":cwd})).await;
+    for (provider, model, expected) in [
+        ("acme", "team/fixture-model", "acme/team/fixture-model"),
+        ("acme/team", "fixture-model", "acme%2Fteam/fixture-model"),
+        (
+            "acme%2Fteam",
+            "fixture-model",
+            "acme%252Fteam/fixture-model",
+        ),
+    ] {
+        let name = format!("Fixture model ({provider})");
+        let row = rows
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("{models}"));
+        let value = &row["value"];
+        let opened = peer
+            .ok(
+                "session/new",
+                json!({"cwd":cwd,"configOptions":[
+                    {"configId":"model","type":"id","value":value}
+                ]}),
+            )
+            .await;
+        let changed = peer
+            .ok(
+                "session/set_config_option",
+                json!({
+                    "sessionId":session["sessionId"],"configId":"model","type":"id","value":value
+                }),
+            )
+            .await;
+        let created = adopted_model(&mut native, &opened).await;
+        let updated = adopted_model(&mut native, &session).await;
+        let target = json!({"providerId":provider,"modelId":model});
+        assert_eq!(created["model"], target, "{models} {updated}");
+        assert_eq!(updated["model"], target);
+        assert_eq!(value, expected);
+        assert_eq!(option(&opened, "model")["currentValue"], *value);
+        assert_eq!(option(&changed, "model")["currentValue"], *value);
+    }
+    peer.ok("session/close", json!({"sessionId":session["sessionId"]}))
+        .await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_model_values_survive_a_later_catalog_entry() {
+    let home = temp_dir("dim-acp-later-");
+    let cwd = home.path().canonicalize().unwrap();
+    let (server, mut native, mut peer) = managed_model_peer(&cwd, &["acme/team"]).await;
+    let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
+    let models = option(&preview, "model");
+    assert_eq!(models["options"].as_array().unwrap().len(), 1, "{models}");
+    let args = json!({"cwd":cwd,"configOptions":[
+        {"configId":"model","type":"id","value":models["currentValue"]}
+    ]});
+    let first = peer.ok("session/new", args.clone()).await;
+    let target = json!({"providerId":"acme/team","modelId":"fixture-model"});
+    assert_eq!(adopted_model(&mut native, &first).await["model"], target);
+    assert_ok(
+        &native
+            .rpc("provider.refresh", json!({"providerId":"acme"}))
+            .await,
+    );
+    let second = peer.ok("session/new", args).await;
+    assert_eq!(adopted_model(&mut native, &second).await["model"], target);
+    let current = option(&second, "model");
+    assert_eq!(current["options"].as_array().unwrap().len(), 2, "{current}");
+    assert_eq!(current["currentValue"], models["currentValue"]);
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
