@@ -1,7 +1,7 @@
 use std::{cell::Cell, collections::BTreeMap};
 
+use crate::model::question::{Answer, Call, Question};
 use crate::model::session::PromptField;
-use crate::question::{Answer, Call, Question};
 use dim_agent_types::ROOT_BRANCH_ID;
 use serde_json::Value;
 
@@ -121,7 +121,7 @@ pub enum Effect {
         input_id: String,
         action: &'static str,
     },
-    Export(crate::export::Format),
+    Export(crate::commands::export::Format),
     DeleteSession {
         session_id: String,
         name: String,
@@ -448,7 +448,10 @@ impl PermissionAction {
 #[derive(Debug, Clone)]
 pub struct PermissionPrompt {
     member: Option<
-        Result<dim_agent_types::MemberApprovalDescriptorView, crate::member_approval::DetailError>,
+        Result<
+            dim_agent_types::MemberApprovalDescriptorView,
+            crate::model::member_approval::DetailError,
+        >,
     >,
     offset: Cell<usize>,
     pub request_id: String,
@@ -557,7 +560,7 @@ impl PermissionPrompt {
         member: Option<
             Result<
                 dim_agent_types::MemberApprovalDescriptorView,
-                crate::member_approval::DetailError,
+                crate::model::member_approval::DetailError,
             >,
         >,
     ) {
@@ -788,8 +791,11 @@ impl PermissionPrompt {
         ];
         let approved = match &self.member {
             Some(Ok(detail)) => {
-                lines.extend(crate::member_approval::lines(detail, self.env.as_deref()));
-                crate::member_approval::tool_line(detail)
+                lines.extend(crate::model::member_approval::lines(
+                    detail,
+                    self.env.as_deref(),
+                ));
+                crate::model::member_approval::tool_line(detail)
             }
             Some(Err(error)) => {
                 let line = format!("Cannot review member action: {error}");
@@ -1043,7 +1049,7 @@ impl PermissionPrompt {
 }
 
 pub struct EffortPrompt {
-    result: Option<Result<crate::configure::EffortChoices, String>>,
+    result: Option<Result<crate::client::configure::EffortChoices, String>>,
     selected: usize,
 }
 
@@ -1055,7 +1061,7 @@ impl EffortPrompt {
         }
     }
 
-    pub fn set_choices(&mut self, result: Result<crate::configure::EffortChoices, String>) {
+    pub fn set_choices(&mut self, result: Result<crate::client::configure::EffortChoices, String>) {
         self.selected = result
             .as_ref()
             .ok()
@@ -1966,7 +1972,7 @@ fn line_text(line: &Line, width: usize, p: &Palette) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::question::Choice;
+    use crate::model::question::Choice;
     use crate::ui::theme::{Appearance, ColorMode, Theme};
 
     fn key(code: KeyCode) -> KeyEvent {

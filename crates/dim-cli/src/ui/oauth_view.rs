@@ -128,13 +128,13 @@ impl OauthView {
         device: bool,
         attempt: u64,
     ) -> Self {
-        let focus = if provider_id == crate::login::LEGACY_CODEX_ID {
+        let focus = if provider_id == crate::commands::login::LEGACY_CODEX_ID {
             Focus::SwitchToChatGpt
-        } else if namespace == crate::login::CHATGPT_NAMESPACE && signed_in {
+        } else if namespace == crate::commands::login::CHATGPT_NAMESPACE && signed_in {
             Focus::Models
         } else if dim
-            || namespace == crate::login::CHATGPT_NAMESPACE
-            || (namespace == crate::login::GOOGLE_NAMESPACE && !signed_in)
+            || namespace == crate::commands::login::CHATGPT_NAMESPACE
+            || (namespace == crate::commands::login::GOOGLE_NAMESPACE && !signed_in)
         {
             Focus::Submit
         } else if signed_in {
@@ -170,7 +170,7 @@ impl OauthView {
     }
 
     pub fn chatgpt_panel(&self) -> bool {
-        self.namespace == crate::login::CHATGPT_NAMESPACE
+        self.namespace == crate::commands::login::CHATGPT_NAMESPACE
     }
 
     pub fn set_chatgpt_profiles(
@@ -206,8 +206,8 @@ impl OauthView {
     pub fn auto_start(&mut self) -> Effect {
         if self.dim
             || self.signed_in
-            || self.namespace == crate::login::GOOGLE_NAMESPACE
-            || self.provider_id == crate::login::LEGACY_CODEX_ID
+            || self.namespace == crate::commands::login::GOOGLE_NAMESPACE
+            || self.provider_id == crate::commands::login::LEGACY_CODEX_ID
         {
             Effect::None
         } else {
@@ -240,7 +240,7 @@ impl OauthView {
 
     fn plan_url(&self) -> Option<String> {
         if self.chatgpt_panel() {
-            return Some(crate::login::CHATGPT_USAGE.into());
+            return Some(crate::commands::login::CHATGPT_USAGE.into());
         }
         match &self.account {
             Some(Account::SignedIn(info)) => Some(format!(
@@ -296,7 +296,7 @@ impl OauthView {
     fn rows(&self, width: usize, p: Option<&Palette>) -> Vec<(Row, String)> {
         let mut rows: Vec<(Row, String)> = Vec::new();
         let dim = self.dim;
-        if self.provider_id == crate::login::LEGACY_CODEX_ID {
+        if self.provider_id == crate::commands::login::LEGACY_CODEX_ID {
             if p.is_some() {
                 rows.extend(
                     wrap_cells(
@@ -316,12 +316,12 @@ impl OauthView {
             }
             return rows;
         }
-        if self.namespace == crate::login::GOOGLE_NAMESPACE
+        if self.namespace == crate::commands::login::GOOGLE_NAMESPACE
             && self.phase == Phase::Idle
             && !self.signed_in
         {
             rows.extend(
-                wrap_cells(t(crate::login::GOOGLE_DISCLOSURE), width.max(1))
+                wrap_cells(t(crate::commands::login::GOOGLE_DISCLOSURE), width.max(1))
                     .into_iter()
                     .map(|line| (Row::Section, line)),
             );
@@ -442,7 +442,7 @@ impl OauthView {
             if let Some(url) = &self.auth_url {
                 rows.push((Row::Action(Focus::Link), url.clone()));
             }
-            if self.chatgpt_panel() || self.namespace == crate::login::GOOGLE_NAMESPACE {
+            if self.chatgpt_panel() || self.namespace == crate::commands::login::GOOGLE_NAMESPACE {
                 rows.push((
                     Row::Section,
                     t("Waiting for authorization in your browser").into(),
@@ -973,8 +973,8 @@ impl OauthView {
             Focus::DeviceTab | Focus::BrowserTab => Effect::None,
             Focus::Models => Effect::OpenModels,
             Focus::SwitchToChatGpt => {
-                self.provider_id = crate::login::CHATGPT_PROVIDER_ID.into();
-                self.namespace = crate::login::CHATGPT_NAMESPACE.into();
+                self.provider_id = crate::commands::login::CHATGPT_PROVIDER_ID.into();
+                self.namespace = crate::commands::login::CHATGPT_NAMESPACE.into();
                 self.name = "OpenAI ChatGPT".into();
                 self.signed_in = false;
                 self.migrate_legacy = true;
@@ -1057,7 +1057,7 @@ impl OauthView {
 
     pub fn render(&self, width: usize, height: usize, p: &Palette) -> Vec<String> {
         let inner = width.saturating_sub(4).max(1);
-        let title = if self.provider_id == crate::login::LEGACY_CODEX_ID {
+        let title = if self.provider_id == crate::commands::login::LEGACY_CODEX_ID {
             tf("{name} (Legacy)", &[("name", &self.name)])
         } else if self.chatgpt_panel() {
             self.name.clone()
@@ -1338,7 +1338,7 @@ mod tests {
         let start = started(&mut codex);
         assert!(!start.device);
         assert!(start.migrate_legacy);
-        assert_eq!(start.namespace, crate::login::CHATGPT_NAMESPACE);
+        assert_eq!(start.namespace, crate::commands::login::CHATGPT_NAMESPACE);
         codex.event(start.attempt, OauthEvent::Exchanging);
         codex.event(start.attempt, OauthEvent::Done(Err(Some(
             "ChatGPT token exchange timed out. Check your network and sign in again. (RPC -32000, account_unavailable)".into(),
@@ -1353,7 +1353,7 @@ mod tests {
         assert!(codex.render(48, 8, &palette()).len() <= 8);
         let mut google = described(
             "google-ai-ultra",
-            crate::login::GOOGLE_NAMESPACE,
+            crate::commands::login::GOOGLE_NAMESPACE,
             &["browser"],
             "Google AI Ultra",
         );
@@ -1361,7 +1361,7 @@ mod tests {
         assert!(labels(&google).join(" ").contains("human review"));
         let start = started(&mut google);
         assert!(!start.device);
-        assert_eq!(start.namespace, crate::login::GOOGLE_NAMESPACE);
+        assert_eq!(start.namespace, crate::commands::login::GOOGLE_NAMESPACE);
         let mut grok = described("xai-grok-build", "account.grok", &["device"], "Grok Build");
         assert!(matches!(
             grok.auto_start(),
@@ -1412,7 +1412,7 @@ mod tests {
             panic!("expected a switch using the connected profile");
         };
         assert!(start.migrate_legacy);
-        assert_eq!(start.namespace, crate::login::CHATGPT_NAMESPACE);
+        assert_eq!(start.namespace, crate::commands::login::CHATGPT_NAMESPACE);
     }
 
     #[test]

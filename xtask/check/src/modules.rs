@@ -683,20 +683,11 @@ fn cli_layer_violation(from: &str, to: &str) -> Option<&'static str> {
     if !within(from, "dim_cli") || !within(to, "dim_cli") || to == "dim_cli" {
         return None;
     }
-    const LINE_CLIENT: &[&str] = &[
-        "dim_cli::session",
-        "dim_cli::display",
-        "dim_cli::input",
-        "dim_cli::composer",
-    ];
+    const LINE_CLIENT: &[&str] = &["dim_cli::line_client"];
     const SHARED: &[&str] = &[
-        "dim_cli::attachments",
-        "dim_cli::clipboard",
-        "dim_cli::images",
+        "dim_cli::media",
         "dim_cli::client",
         "dim_cli::wire",
-        "dim_cli::mcp",
-        "dim_cli::configure",
         "dim_cli::model",
     ];
     let into = |roots: &[&str]| roots.iter().any(|root| within(to, root));
@@ -860,9 +851,9 @@ mod tests {
     #[test]
     fn cli_layers_reject_upward_and_cross_client_dependencies() {
         for (from, to) in [
-            ("dim_cli::mcp", "dim_cli::display"),
-            ("dim_cli::attachments", "dim_cli::ui::composer"),
-            ("dim_cli::ui::tui", "dim_cli::composer"),
+            ("dim_cli::client::mcp", "dim_cli::line_client::display"),
+            ("dim_cli::media::attachments", "dim_cli::ui::composer"),
+            ("dim_cli::ui::tui", "dim_cli::line_client::composer"),
             ("dim_cli::session_host", "dim_cli::ui::composer"),
             ("dim_cli::ui::text", "dim_cli::ui::theme"),
             (
@@ -878,9 +869,9 @@ mod tests {
             ("dim_cli::ui::tui", "dim_cli::ui::composer"),
             ("dim_cli::ui::transcript::stream", "dim_cli::ui::render"),
             ("dim_cli::ui::render::panel", "dim_cli::ui::text"),
-            ("dim_cli::session_host", "dim_cli::mcp"),
-            ("dim_cli::mcp_command", "dim_cli::input"),
-            ("dim_cli::ui::composer", "dim_cli::attachments"),
+            ("dim_cli::session_host", "dim_cli::client::mcp"),
+            ("dim_cli::mcp_command", "dim_cli::line_client::input"),
+            ("dim_cli::ui::composer", "dim_cli::media::attachments"),
         ] {
             assert!(cli_layer_violation(from, to).is_none(), "{from} -> {to}");
         }
