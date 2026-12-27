@@ -777,6 +777,18 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                 _ => code_status.map(|code| code.to_string()),
             };
             let error_type = field("type").and_then(normalize);
+            let typed_code = detail.data.as_ref().and_then(|data| {
+                let error = view?;
+                [
+                    error.pointer("/metadata/error_type"),
+                    error.get("error_type"),
+                    data.pointer("/response/error_type"),
+                    data.get("error_type"),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|value| normalize(value.as_str()?))
+            });
             let provider_code = detail
                 .provider_code
                 .as_deref()
@@ -786,6 +798,7 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                 code.as_deref(),
                 error_type.as_deref(),
                 provider_code.as_deref(),
+                typed_code.as_deref(),
             ];
             let kind = if locally_refused {
                 ModelFailureKind::InvalidRequest
@@ -992,7 +1005,7 @@ fn code_role(code: &str) -> Option<CodeRole> {
             CodeRole::Condition(ModelFailureKind::QuotaExhausted)
         }
         "invalid_api_key" => CodeRole::Condition(ModelFailureKind::AuthRejected),
-        "context_length_exceeded" | "context_too_long" => {
+        "context_length_exceeded" | "context_too_long" | "1261" | "exceed_context_size_error" => {
             CodeRole::Condition(ModelFailureKind::ContextTooLong)
         }
         "content_policy_violation" | "safety_block" | "moderation_block" => {

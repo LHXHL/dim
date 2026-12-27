@@ -28,7 +28,20 @@ async fn endpoint(
     seen.lock()
         .unwrap()
         .push((uri.clone(), headers, body.clone()));
-    let frames = if uri.path().ends_with("/responses") {
+    let frames = startup_frames(&uri, &body);
+    Sse::new(futures_util::stream::iter(frames.into_iter().map(
+        |frame| {
+            let event = Event::default().data(frame.to_string());
+            Ok(match frame["type"].as_str() {
+                Some(kind) => event.event(kind),
+                None => event,
+            })
+        },
+    )))
+}
+
+pub(super) fn startup_frames(uri: &Uri, body: &Value) -> Vec<Value> {
+    if uri.path().ends_with("/responses") {
         vec![
             json!({"type":"response.created","response":{"id":"resp-1","created_at":1,"model":body["model"]}}),
             json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","content":[]}}),
@@ -67,16 +80,7 @@ async fn endpoint(
         vec![
             json!({"id":"x","object":"chat.completion.chunk","created":0,"model":body["model"],"choices":[{"index":0,"delta":{"content":"startup reply"},"finish_reason":"stop"}]}),
         ]
-    };
-    Sse::new(futures_util::stream::iter(frames.into_iter().map(
-        |frame| {
-            let event = Event::default().data(frame.to_string());
-            Ok(match frame["type"].as_str() {
-                Some(kind) => event.event(kind),
-                None => event,
-            })
-        },
-    )))
+    }
 }
 
 async fn start(home: &Path) -> RunningServer {

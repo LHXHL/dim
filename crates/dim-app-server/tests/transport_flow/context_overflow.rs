@@ -160,11 +160,11 @@ async fn connect(socket: &std::path::Path) -> Client {
     client
 }
 
-fn startup(endpoint: std::net::SocketAddr) -> Value {
+fn startup(endpoint: std::net::SocketAddr, format: &str) -> Value {
     json!({
         "connection": {
             "baseUrl": format!("http://{endpoint}/v1"),
-            "apiFormat": "openai-compatible",
+            "apiFormat": format,
             "apiKey": "startup-credential"
         },
         "contextWindow": 1_000_000u64,
@@ -177,11 +177,12 @@ async fn create(
     client: &mut Client,
     directory: &std::path::Path,
     endpoint: std::net::SocketAddr,
+    format: &str,
 ) -> String {
     let created = client
         .rpc(
             "session.create",
-            json!({"cwd":directory,"model":{"modelId":"startup-fixture"},"startup":startup(endpoint)}),
+            json!({"cwd":directory,"model":{"modelId":"startup-fixture"},"startup":startup(endpoint, format)}),
         )
         .await;
     assert_ok(&created);
@@ -289,7 +290,7 @@ async fn a_provider_overflow_compacts_once_and_the_turn_continues() {
         let mut server = launch(&directory).await;
         let socket = directory.join("ipc/server.sock");
         let mut client = connect(&socket).await;
-        let sid = create(&mut client, &directory, endpoint).await;
+        let sid = create(&mut client, &directory, endpoint, "openai-compatible").await;
 
         turn(&mut client, &sid, &big(0, 8_000.)).await;
         turn(&mut client, &sid, &big(1, 8_000.)).await;
@@ -388,4 +389,120 @@ async fn a_provider_overflow_compacts_once_and_the_turn_continues() {
     })
     .await
     .unwrap();
+}
+
+const CHAT: &str = "openai-compatible";
+const RESPONSES: &str = "openai-responses";
+const MESSAGES: &str = "anthropic";
+
+fn stream(frames: &[Value]) -> Response {
+    let mut body = String::new();
+    for frame in frames {
+        if let Some(kind) = frame["type"].as_str() {
+            body.push_str(&format!("event: {kind}\n"));
+        }
+        body.push_str(&format!("data: {frame}\n\n"));
+    }
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn overflow_turn(format: &str, response: Response) -> (Vec<Value>, usize) {
+    use axum::http::Uri;
+    let requests = Arc::new(std::sync::Mutex::new((0, Some(response))));
+    let app = Router::new().fallback(post({
+        let requests = requests.clone();
+        move |uri: Uri, Json(body): Json<Value>| {
+            let response = {
+                let mut state = requests.lock().unwrap();
+                if body.to_string().contains(SUMMARIZER) {
+                    None
+                } else {
+                    state.0 += 1;
+                    if state.0 == 3 { state.1.take() } else { None }
+                }
+            };
+            async move {
+                response
+                    .unwrap_or_else(|| stream(&super::model_startup::startup_frames(&uri, &body)))
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let temp = directory("dim-overflow-");
+    let mut server = launch(temp.path()).await;
+    let mut client = connect(&temp.path().join("ipc/server.sock")).await;
+    let sid = create(&mut client, temp.path(), endpoint, format).await;
+    for index in 0..3 {
+        turn(&mut client, &sid, &big(index, 8_000.)).await;
+    }
+    let events = history(&mut client, &sid).await;
+    server.child.kill().await.unwrap();
+    http.abort();
+    let count = requests.lock().unwrap().0;
+    (events, count)
+}
+
+async fn assert_recovery(format: &str, response: Response) {
+    let (events, requests) = overflow_turn(format, response).await;
+    let failures = failed_outputs(&events);
+    assert_eq!(failures.len(), 1, "{format}: {failures:?}");
+    let data = &failures[0]["data"];
+    assert_eq!(
+        data["failure"]["kind"], "context_too_long",
+        "{format}: {data}"
+    );
+    assert!(!data["budget"].is_null(), "{data}");
+    assert_eq!(compaction_starts(&events).len(), 1);
+    assert_eq!(completed_compactions(&events), 1);
+    assert_eq!(requests, 4);
+    assert_eq!(last_turn_end(&events)["data"]["status"], "completed");
+}
+
+#[tokio::test]
+async fn structured_overflow_rejections_recover_once() {
+    use axum::response::IntoResponse;
+    for (format, body) in [
+        (CHAT, json!({"error":{"code":"1261","message":"rejected"}})),
+        (
+            CHAT,
+            json!({"error":{"code":400,"type":"exceed_context_size_error","message":"rejected","n_prompt_tokens":30001,"n_ctx":30000}}),
+        ),
+        (
+            CHAT,
+            json!({"error":{"code":400,"message":"rejected","metadata":{"error_type":"context_length_exceeded"}}}),
+        ),
+        (
+            MESSAGES,
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"rejected","error_type":"context_length_exceeded"}}),
+        ),
+        (
+            RESPONSES,
+            json!({"error":{"code":"invalid_prompt","type":"invalid_request_error","message":"rejected"},"error_type":"context_length_exceeded"}),
+        ),
+    ] {
+        assert_recovery(
+            format,
+            (StatusCode::BAD_REQUEST, Json(body.clone())).into_response(),
+        )
+        .await;
+        if format == CHAT {
+            assert_recovery(format, stream(&[body])).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_stream_overflow_recovers_once() {
+    for mut frame in [
+        json!({"type":"response.failed","response":{"status":"failed","error_type":"context_length_exceeded"}}),
+        json!({"type":"response.failed","response":{"status":"failed"},"error_type":"context_length_exceeded"}),
+    ] {
+        frame["response"]["error"] = json!({"code":"invalid_prompt","message":"rejected"});
+        assert_recovery(RESPONSES, stream(&[frame])).await;
+    }
 }

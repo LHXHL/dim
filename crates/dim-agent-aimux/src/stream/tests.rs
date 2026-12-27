@@ -1212,7 +1212,51 @@ fn a_failure_kind_follows_one_precedence_rule() {
         HttpResponse as Http, StreamEvent as Event, Transport,
     };
 
-    let cases: [(ApiCallErrorOrigin, Option<u16>, &[&str], ModelFailureKind); 22] = [
+    let cases: [(ApiCallErrorOrigin, Option<u16>, &[&str], ModelFailureKind); 31] = [
+        (Http, Some(400), &["1261"], ModelFailureKind::ContextTooLong),
+        (
+            Http,
+            Some(400),
+            &["exceed_context_size_error"],
+            ModelFailureKind::ContextTooLong,
+        ),
+        (
+            Http,
+            Some(429),
+            &["rate_limit_exceeded"],
+            ModelFailureKind::RateLimited,
+        ),
+        (
+            Http,
+            Some(402),
+            &["payment_required"],
+            ModelFailureKind::QuotaExhausted,
+        ),
+        (
+            Http,
+            Some(413),
+            &["payload_too_large"],
+            ModelFailureKind::InvalidRequest,
+        ),
+        (Http, Some(400), &["1210"], ModelFailureKind::InvalidRequest),
+        (
+            Http,
+            Some(400),
+            &["max_tokens_exceeded"],
+            ModelFailureKind::InvalidRequest,
+        ),
+        (
+            Http,
+            Some(400),
+            &["token_limit_exceeded"],
+            ModelFailureKind::InvalidRequest,
+        ),
+        (
+            Http,
+            Some(400),
+            &["string_too_long"],
+            ModelFailureKind::InvalidRequest,
+        ),
         (
             Http,
             Some(400),
