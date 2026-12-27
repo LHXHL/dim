@@ -83,7 +83,7 @@ pub(super) struct Switch {
     token: u64,
     held: Held,
     stale: bool,
-    refresh: bool,
+    pub(super) refresh: bool,
 }
 
 impl prompts::State {

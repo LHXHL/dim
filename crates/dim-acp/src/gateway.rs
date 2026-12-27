@@ -3671,6 +3671,7 @@ impl Gateway {
                                 && attached.parent_session_id.is_none();
                         session.agent_id = attached.agent_id;
                         session.recovery = None;
+                        session.v2.switching.get_or_insert_default().refresh = true;
                         self.begin_switch(id.clone(), Some(branch));
                         for (method, params) in buffered {
                             self.deliver_notice(method, params).await?;

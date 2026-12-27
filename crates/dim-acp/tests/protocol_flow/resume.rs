@@ -1137,3 +1137,28 @@ async fn failed_close_follows_the_last_default_announced_during_shutdown() {
     assert_eq!(update(&mut h, "user_message").await["messageId"], "right");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn reconnect_adopts_new_work_even_if_the_default_switches_back() {
+    let (mut h, mut c) = open(false).await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer("session.attach", json!({"sequence":9})).await;
+    c.directory("child").await;
+    let first = c.call("session.turn.get").await;
+    assert_eq!(first["params"]["branchId"], "child");
+    c.ok(&first, json!({"branchId":"child","through":0,"turn":null}));
+    c.directory("main").await;
+    let next = c.call("session.turn.get").await;
+    assert_eq!(next["params"]["branchId"], "main");
+    h.cancel().await;
+    h.barrier(&mut c, 3).await;
+    c.ok(&next,json!({"branchId":"main","through":12,"turn":{"sequence":12,"turnId":"offline","ended":false}}));
+    c.directory("main").await;
+    h.state("running").await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["branchId"], "main");
+    c.ok(&stop, json!({}));
+    c.event("main", turn("offline", 13, Some("cancelled")));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
