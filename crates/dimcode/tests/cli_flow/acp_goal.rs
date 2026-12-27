@@ -647,6 +647,9 @@ fn cancellation_between_turns_stops_and_settles_even_if_the_read_fails() {
         goal["objective"] = json!("Next orbit");
         marker(wire, 12, "append");
         read(wire, 12, goal);
+        change(wire, "session.goal.pause", 13);
+        marker(wire, 13, "append");
+        read(wire, 13, view("user"));
         change(wire, "session.stop", 13);
         reject_read(wire);
         detached_eof(wire);
@@ -856,6 +859,18 @@ fn cancel_before_set_returns_pauses_then_withdraws_and_stops_if_already_released
         let withdraw = wire.read("session.input.withdraw");
         assert_eq!(withdraw["params"]["inputId"], "goal-9");
         wire.reply(&withdraw, json!({"status":"applied","sequence":11}));
+        read(wire, 11, view("user"));
+        marker(wire, 10, "append");
+        notify(
+            wire,
+            event(
+                11,
+                "release",
+                "input",
+                "applied",
+                json!({"input_id":"goal-9"}),
+            ),
+        );
         change(wire, "session.stop", 12);
         read(wire, 12, view("active"));
         detached_eof(wire);
@@ -867,6 +882,455 @@ fn cancel_before_set_returns_pauses_then_withdraws_and_stops_if_already_released
     prompt(&mut peer, 4, "session", "set");
     assert_eq!(peer.response(4)["error"]["data"]["code"], "session_busy");
     release.send(()).unwrap();
+    expect_stop(&mut peer, 3, "cancelled");
+    close(peer);
+    daemon.join().unwrap();
+}
+
+fn barrier(peer: &mut Peer, id: i64) {
+    peer.send(id, "session/list", json!({}));
+    assert!(response_within(peer, id, PATIENCE)["error"].is_null());
+}
+
+fn listed(wire: &mut Wire) {
+    let list = wire.read("session.list");
+    wire.reply(&list, json!([]));
+}
+
+#[test]
+fn failed_load_restarts_the_displaced_read_before_the_next_goal() {
+    let home = Home::new();
+    let (signal, wait) = mpsc::sync_channel(0);
+    let (release, ready) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        begin(wire, "clear");
+        marker(wire, 9, "append");
+        let old = wire.read("session.goal.get");
+        signal.send(()).unwrap();
+        let load = wire.read("session.attach");
+        wire.reply(
+            &old,
+            json!({"branchId":"main","through":9,"goal":view("blocked")}),
+        );
+        signal.send(()).unwrap();
+        listed(wire);
+        ready.recv_timeout(PATIENCE).unwrap();
+        wire.send(json!({
+            "jsonrpc":"2.0","id":load["id"],
+            "error":{"code":-32602,"message":"Wrong directory"}
+        }));
+        read(wire, 9, view("user"));
+        change(wire, "session.goal.set", 10);
+        read(wire, 10, view("active"));
+        turn(wire, 11);
+        marker(wire, 13, "append");
+        read(wire, 13, view("user"));
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    wait.recv_timeout(PATIENCE).unwrap();
+    peer.send(
+        3,
+        "session/load",
+        json!({"sessionId":"session","cwd":home.0.join("other"),"mcpServers":[]}),
+    );
+    wait.recv_timeout(PATIENCE).unwrap();
+    barrier(&mut peer, 4);
+    release.send(()).unwrap();
+    assert_eq!(peer.response(3)["error"]["code"], -32602);
+    wait_status(&mut peer, 0, "paused");
+    assert!(
+        !peer
+            .updates
+            .iter()
+            .filter_map(snapshot)
+            .any(|s| s["status"] == "blocked")
+    );
+    prompt(&mut peer, 5, "session", "set");
+    expect_stop(&mut peer, 5, "end_turn");
+    assert_eq!(latest(&peer)["status"], "paused");
+    close(peer);
+    daemon.join().unwrap();
+}
+
+fn cancel_during_other_turn(clear: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut other = real(&home, false);
+    let id = open(&mut other, &home);
+    other.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Other client"}]}),
+    );
+    let held = model.next("Other client");
+    let mut peer = real(&home, true);
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(peer.response(2)["error"].is_null());
+    if clear {
+        prompt(&mut peer, 3, &id, "clear");
+        prompt(&mut peer, 4, &id, "set");
+        assert_eq!(peer.response(4)["error"]["data"]["code"], "session_busy");
+    } else {
+        prompt(&mut peer, 3, &id, "set");
+        wait_status(&mut peer, 0, "active");
+        model._runtime.block_on(async {
+            let mut third = dim_client::Client::connect(&dim_client::ConnectionConfig {
+                endpoint: home.0.join("rust/daemon.sock"),
+                server: dim_client::Server {
+                    program: std::env::current_exe().unwrap(),
+                    embedded: false,
+                },
+                profile: None,
+                client_kind: "cli",
+                client_name: "dim-acp-goal-test",
+                protocol_version: 3,
+            })
+            .await
+            .unwrap();
+            let _: Value = third
+                .typed("session.attach", json!({"sessionId":id}))
+                .await
+                .unwrap();
+            let pending: Value = third
+                .typed(
+                    "session.input.pending",
+                    json!({"sessionId":id,"branchId":"main"}),
+                )
+                .await
+                .unwrap();
+            let queue: Vec<_> = pending["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["mode"] == "queue")
+                .collect();
+            assert_eq!(queue.len(), 1, "{pending}");
+            let withdrawn: Value = third
+                .typed(
+                    "session.input.withdraw",
+                    json!({"sessionId":id,"branchId":"main","inputId":queue[0]["inputId"]}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(withdrawn["status"], "deleted");
+        });
+    }
+    cancel(&mut peer, &id);
+    expect_stop(&mut peer, 3, "cancelled");
+    answer(held, "Other reply");
+    expect_stop(&mut other, 3, "end_turn");
+    assert!(
+        other
+            .updates
+            .iter()
+            .any(|frame| frame["params"]["update"]["content"]["text"] == "Other reply")
+    );
+    assert!(model.requests.try_recv().is_err());
+    close(peer);
+    close(other);
+}
+
+#[test]
+fn cancelling_a_goal_deleted_by_a_third_client_preserves_the_running_turn() {
+    cancel_during_other_turn(false);
+}
+
+#[test]
+fn cancelling_clear_does_not_stop_the_running_turn() {
+    cancel_during_other_turn(true);
+}
+
+#[test]
+fn wrong_branch_and_short_reads_each_fail_after_one_retry() {
+    for (branch, through) in [("main", 8), ("other", 10)] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            begin(wire, "clear");
+            change(wire, "session.goal.set", 9);
+            for _ in 0..2 {
+                let get = wire.read("session.goal.get");
+                wire.reply(
+                    &get,
+                    json!({"branchId":branch,"through":through,"goal":view("user")}),
+                );
+            }
+            listed(wire);
+            detached_eof(wire);
+        });
+        let mut peer = mock(&home);
+        prompt(&mut peer, 3, "session", "set");
+        let response = response_within(&mut peer, 3, PATIENCE);
+        assert_eq!(
+            response["error"]["message"],
+            "Invalid goal snapshot position"
+        );
+        assert!(latest(&peer).is_null());
+        barrier(&mut peer, 4);
+        close(peer);
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn failed_refresh_cannot_republish_null_on_fast_resume() {
+    let home = Home::new();
+    let (signal, wait) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        begin(wire, "clear");
+        marker(wire, 9, "append");
+        let first = wire.read("session.goal.get");
+        marker(wire, 10, "append");
+        wire.send(
+            json!({"jsonrpc":"2.0","id":first["id"],"error":{"code":-32000,"message":"Failed"}}),
+        );
+        reject_read(wire);
+        signal.send(()).unwrap();
+        listed(wire);
+        read(wire, 10, view("active"));
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    assert!(latest(&peer).is_null());
+    wait.recv_timeout(PATIENCE).unwrap();
+    barrier(&mut peer, 3);
+    let from = peer.updates.len();
+    peer.send(
+        4,
+        "session/resume",
+        json!({"sessionId":"session","cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(peer.response(4)["error"].is_null());
+    wait_status(&mut peer, from, "active");
+    let seen: Vec<_> = peer.updates[from..].iter().filter_map(snapshot).collect();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    close(peer);
+    daemon.join().unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RecoveryCase {
+    ShortBranch,
+    OtherTurn,
+    OwnedTurn,
+    Unconfirmed,
+}
+
+fn recovering_goal(case: RecoveryCase) {
+    let home = Home::new();
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let (release, ready) = mpsc::sync_channel(0);
+    let (restoring, wait) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let mut wire = accept_native(&listener);
+        begin(&mut wire, "clear");
+        if case == RecoveryCase::Unconfirmed {
+            wire.read("session.goal.set");
+            marker(&mut wire, 9, "queue");
+        } else {
+            change(&mut wire, "session.goal.set", 9);
+        }
+        read(&mut wire, 9, view("active"));
+        ready.recv_timeout(PATIENCE).unwrap();
+        drop(wire);
+        let mut wire = accept_native(&listener);
+        hello(&mut wire);
+        let attach = wire.read("session.attach");
+        restoring.send(()).unwrap();
+        ready.recv_timeout(PATIENCE).unwrap();
+        let (branch, through) = match case {
+            RecoveryCase::ShortBranch => ("other", 3),
+            RecoveryCase::OtherTurn => ("other", 16),
+            RecoveryCase::OwnedTurn => ("main", 12),
+            RecoveryCase::Unconfirmed => ("main", 9),
+        };
+        wire.reply(
+            &attach,
+            json!({"defaultBranch":{"branchId":branch,"sequence":through}}),
+        );
+        let history = wire.read("session.history");
+        assert_eq!(history["params"]["branchId"], branch);
+        let turn = event(
+            through,
+            "open",
+            "turn",
+            "start",
+            json!({"turn_id":"active-turn"}),
+        );
+        let events = match case {
+            RecoveryCase::OwnedTurn => vec![
+                event(
+                    9,
+                    "goal-9",
+                    "input",
+                    "message",
+                    json!({"mode":"queue","blocks":[{"type":"raw","key":"goal:state","text":"state"}]}),
+                ),
+                event(
+                    10,
+                    "open",
+                    "turn",
+                    "start",
+                    json!({"turn_id":"active-turn"}),
+                ),
+                event(
+                    11,
+                    "consumed",
+                    "input",
+                    "consumed",
+                    json!({"input_id":"goal-9"}),
+                ),
+                event(
+                    12,
+                    "step",
+                    "step",
+                    "model-start",
+                    json!({"turn_id":"active-turn","request_id":"request"}),
+                ),
+            ],
+            RecoveryCase::OtherTurn => vec![turn],
+            _ => vec![],
+        };
+        wire.reply(
+            &history,
+            json!({"events":events,"through":through,"nextAfter":through,"done":true}),
+        );
+        command_methods(&mut wire, GOALS);
+        let current = wire.read("session.turn.get");
+        let running = matches!(case, RecoveryCase::OtherTurn | RecoveryCase::OwnedTurn);
+        let active =
+            running.then(|| json!({"turnId":"active-turn","sequence":through,"ended":false}));
+        wire.reply(
+            &current,
+            json!({"branchId":branch,"through":through,"turn":active,"output":null}),
+        );
+        let get = wire.read("session.goal.get");
+        assert_eq!(get["params"]["branchId"], branch);
+        let goal = view(if branch == "main" { "active" } else { "clear" });
+        wire.reply(
+            &get,
+            json!({"branchId":branch,"through":through,"goal":goal}),
+        );
+        if case == RecoveryCase::OwnedTurn {
+            change(&mut wire, "session.stop", 13);
+            notify(
+                &mut wire,
+                event(
+                    13,
+                    "end",
+                    "turn",
+                    "end",
+                    json!({"turn_id":"active-turn","status":"cancelled","reason":"stopped"}),
+                ),
+            );
+            read(&mut wire, 13, view("interrupted"));
+        }
+        listed(&mut wire);
+        detached_eof(&mut wire);
+    });
+    let mut peer = mock(&home);
+    prompt(&mut peer, 3, "session", "set");
+    wait_status(&mut peer, 0, "active");
+    if case == RecoveryCase::Unconfirmed {
+        cancel(&mut peer, "session");
+        prompt(&mut peer, 4, "session", "set");
+        assert_eq!(peer.response(4)["error"]["data"]["code"], "session_busy");
+    }
+    release.send(()).unwrap();
+    wait.recv_timeout(PATIENCE).unwrap();
+    if matches!(case, RecoveryCase::OtherTurn | RecoveryCase::OwnedTurn) {
+        cancel(&mut peer, "session");
+        peer.send(5, "session/list", json!({}));
+        assert_eq!(
+            peer.response(5)["error"]["data"]["code"],
+            "daemon_unavailable"
+        );
+    }
+    release.send(()).unwrap();
+    let reply = response_within(&mut peer, 3, PATIENCE);
+    if case == RecoveryCase::ShortBranch {
+        assert_eq!(reply["error"]["data"]["code"], "submission_unknown");
+    } else {
+        assert_eq!(reply["result"]["stopReason"], "cancelled");
+        let native = &reply["result"]["_meta"]["dim"]["nativeCancellation"];
+        if case == RecoveryCase::OwnedTurn {
+            assert!(native.is_null(), "{reply}");
+        } else {
+            assert_eq!(native, "unconfirmed", "{reply}");
+        }
+    }
+    barrier(&mut peer, 6);
+    if matches!(case, RecoveryCase::ShortBranch | RecoveryCase::OtherTurn) {
+        assert!(latest(&peer).is_null());
+    }
+    close(peer);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn shorter_default_branch_never_inherits_the_old_read_position() {
+    recovering_goal(RecoveryCase::ShortBranch);
+}
+
+#[test]
+fn recovery_detaches_cancelled_goal_before_replaying_another_branch() {
+    recovering_goal(RecoveryCase::OtherTurn);
+}
+
+#[test]
+fn recovery_stops_the_consuming_turn_only_once() {
+    recovering_goal(RecoveryCase::OwnedTurn);
+}
+
+#[test]
+fn cancellation_of_a_sent_goal_with_lost_reply_is_unconfirmed() {
+    recovering_goal(RecoveryCase::Unconfirmed);
+}
+
+#[test]
+fn cancellation_checks_the_turn_at_the_read_position_after_a_missed_withdrawal() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        begin(wire, "clear");
+        let set = wire.read("session.goal.set");
+        marker(wire, 9, "queue");
+        read(wire, 9, view("active"));
+        wire.reply(&set, json!({"sequence":9}));
+        change(wire, "session.goal.pause", 10);
+        let withdraw = wire.read("session.input.withdraw");
+        assert_eq!(withdraw["params"]["inputId"], "goal-9");
+        wire.reply(&withdraw, json!({"status":"notHeld"}));
+        read(wire, 12, view("user"));
+        listed(wire);
+        marker(wire, 10, "append");
+        notify(
+            wire,
+            event(
+                11,
+                "deleted",
+                "input",
+                "deleted",
+                json!({"input_id":"goal-9"}),
+            ),
+        );
+        notify(
+            wire,
+            event(12, "other", "turn", "start", json!({"turn_id":"other"})),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    prompt(&mut peer, 3, "session", "set");
+    wait_status(&mut peer, 0, "active");
+    cancel(&mut peer, "session");
+    wait_status(&mut peer, 0, "paused");
+    barrier(&mut peer, 4);
     expect_stop(&mut peer, 3, "cancelled");
     close(peer);
     daemon.join().unwrap();
