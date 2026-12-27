@@ -2136,9 +2136,11 @@ export type ShellCommandRequest = {
   expectedCwd?: string | null
 }
 
-export type ShellCommandError = {
-  reason: string
-}
+export type ShellCommandError =
+  | { code: "invalid_title"; message: string }
+  | { code: "environment"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "failed"; message: string }
 
 export interface ShellSession {
   /** @throws {ShellCommandErrorThrown} */
@@ -4084,6 +4086,83 @@ export interface UiResources {
   read(request: ResourcePageRequest): Promise<ResourcePage>
 }
 
+export type CreateWorktreeRequest = {
+  source: string
+  base?: string | null
+  branch?: string | null
+}
+
+export type WorktreeServiceError =
+  | { code: "worktree_unavailable"; message: string }
+  | { code: "worktree_invalid"; message: string }
+  | { code: "worktree_branch_exists"; message: string }
+  | { code: "worktree_not_found"; message: string }
+  | { code: "worktree_in_use"; message: string }
+  | { code: "worktree_git_failed"; message: string }
+  | { code: "worktree_store_failed"; message: string }
+  | { code: "worktree_interrupted"; message: string }
+  | { code: "start_failed"; message: string }
+
+export type Empty2 = {
+}
+
+export type WorktreeView = {
+  taskId: string
+  repository?: string | null
+  sourceCwd?: string | null
+  root: string
+  branch?: string | null
+  head?: string | null
+  dirty: number | bigint
+  untracked: number | bigint
+  lastUsedAtMs?: number | bigint | null
+  sessions: string[]
+  missing: boolean
+  gitMissing: boolean
+  unknown: boolean
+  unregistered: boolean
+}
+
+export type WorktreeListReply = {
+  worktrees: WorktreeView[]
+}
+
+export type PruneSelectionRequest = {
+  olderThanMs?: number | bigint | null
+  keep?: number | bigint | null
+  force: boolean
+}
+
+export type KeptWorktree = {
+  worktree: WorktreeView
+  reason: string
+}
+
+export type PruneSelection = {
+  candidates: WorktreeView[]
+  kept: KeptWorktree[]
+}
+
+export type RemoveWorktreeRequest = {
+  taskId: string
+  force: boolean
+}
+
+export type RemoveWorktreeReply = {
+  removed: boolean
+}
+
+export interface ManagedWorktreesService {
+  /** @throws {WorktreeServiceErrorThrown} */
+  create(request: CreateWorktreeRequest, start: (arg0: CreatedWorktreeReply) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, discard: () => void | Promise<void>): Promise<{ worktree: CreatedWorktreeReply; result: import('./plugin.js').BridgeJsonValue }>
+  /** @throws {WorktreeServiceErrorThrown} */
+  list(request: Empty2): Promise<WorktreeListReply>
+  /** @throws {WorktreeServiceErrorThrown} */
+  pruneSelection(request: PruneSelectionRequest): Promise<PruneSelection>
+  /** @throws {WorktreeServiceErrorThrown} */
+  remove(request: RemoveWorktreeRequest): Promise<RemoveWorktreeReply>
+}
+
 export type RunProgram = {
   outerCallId: string
   code: string
@@ -4714,7 +4793,7 @@ export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_se
 export type SettingsFaceErrorThrown = RustError<"SettingsFaceError", "invalid" | "unknown_source" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "rejected" | "unsynced" | "storage" | "closed" | "cancelled", SettingsFaceError>
 
 /** What a method returning `Err(ShellCommandError)` throws. */
-export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
+export type ShellCommandErrorThrown = RustError<"ShellCommandError", "invalid_title" | "environment" | "closed" | "failed", ShellCommandError>
 
 /** What a method returning `Err(ShutdownError)` throws. */
 export type ShutdownErrorThrown = RustError<"ShutdownError", "conflict", ShutdownError>
@@ -4760,6 +4839,9 @@ export type WaitErrorThrown = RustError<"WaitError", "read" | "unknown" | "close
 
 /** What a method returning `Err(WorktreeAssociationError)` throws. */
 export type WorktreeAssociationErrorThrown = RustError<"WorktreeAssociationError", "failed", WorktreeAssociationError>
+
+/** What a method returning `Err(WorktreeServiceError)` throws. */
+export type WorktreeServiceErrorThrown = RustError<"WorktreeServiceError", "worktree_unavailable" | "worktree_invalid" | "worktree_branch_exists" | "worktree_not_found" | "worktree_in_use" | "worktree_git_failed" | "worktree_store_failed" | "worktree_interrupted" | "start_failed", WorktreeServiceError>
 
 /** The exported services by name: `ctx.use<Services['name']>('name')`. */
 export interface Services {
@@ -4832,6 +4914,7 @@ export interface Services {
   listenAddresses: ListenAddresses
   uiExtensions: UiExtensions
   uiResources: UiResources
+  managedWorktrees: ManagedWorktreesService
   codeModeLine: CodeModeLine
   codeModeSlots: CodeModeSlots
   eventHub: EventHub

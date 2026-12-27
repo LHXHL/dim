@@ -647,7 +647,7 @@ async fn changing_local_environment_cwd_invalidates_cached_worktree_roots() {
         )))
         .session_value(Arc::new(PermissionRules::empty()))
         .session_value(Arc::new(SessionGrantsHost(TestGrants::new(vec![]))))
-        .process_value(Arc::new(SessionFiles(TestFiles::new())))
+        .process_value(Arc::new(SessionFiles::new(TestFiles::new())))
         .process_value(Arc::new(probes.platform()))
         .process_value(Arc::new(associations.port()));
     let storage_root = std::env::temp_dir().canonicalize().unwrap();

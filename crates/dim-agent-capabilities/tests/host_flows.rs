@@ -4525,7 +4525,7 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
         Arc::new(RecordingModel(requests.clone())),
         Arc::new(Screenshot(vec![tool_image.clone()])),
     );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
         .create_session(
@@ -4767,7 +4767,7 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     defaults::install_with_process_model(&mut builder);
     let model = Arc::new(RecordingModel(requests.clone()));
     let agent = MinimalHost::start_with(&builder, move |root, _| {
@@ -4900,7 +4900,7 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
                     Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
                 }),
             );
-        builder.process_value(Arc::new(SessionFiles(files.clone())));
+        builder.process_value(Arc::new(SessionFiles::new(files.clone())));
         defaults::install_with_process_model(&mut builder);
         let model = Arc::new(RecordingModel(requests.clone()));
         let agent = MinimalHost::start_with(&builder, move |root, _| {
@@ -5038,7 +5038,7 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     defaults::install_with_process_model(&mut builder);
     let model = Arc::new(RecordingModel(requests.clone()));
     let agent = MinimalHost::start_with(&builder, move |root, _| {
@@ -5407,7 +5407,7 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
         Arc::new(RecordingModel(requests.clone())),
         Arc::new(Screenshot(vec![tool_image])),
     );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
         .create_session(
@@ -5569,7 +5569,7 @@ async fn store_result_replaces_an_oversized_tool_image_with_its_size_and_limit()
         ..Default::default()
     };
     dim_agent_capabilities::session_files::store_result(
-        &SessionFiles(files.clone()),
+        &SessionFiles::new(files.clone()),
         "session",
         &mut result,
         &Arc::default(),
@@ -5621,7 +5621,7 @@ async fn stored_blocks(blocks: Vec<ToolContentBlock>) -> (ToolResult, Arc<Stored
         ..Default::default()
     };
     dim_agent_capabilities::session_files::store_result(
-        &SessionFiles(files.clone()),
+        &SessionFiles::new(files.clone()),
         "session",
         &mut result,
         &Arc::default(),
@@ -5693,7 +5693,7 @@ async fn store_result_rejects_malformed_base64_at_the_encoded_limit() {
         ..Default::default()
     };
     let error = dim_agent_capabilities::session_files::store_result(
-        &SessionFiles(files.clone()),
+        &SessionFiles::new(files.clone()),
         "session",
         &mut result,
         &Arc::default(),

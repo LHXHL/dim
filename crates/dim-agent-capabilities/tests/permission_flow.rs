@@ -389,7 +389,7 @@ async fn granted_agent_with_advisors(
         )))
         .session_value(Arc::new(PermissionRules::empty()))
         .session_value(Arc::new(SessionGrantsHost(grants)))
-        .process_value(Arc::new(SessionFiles(files)))
+        .process_value(Arc::new(SessionFiles::new(files)))
         .process_value(Arc::new(platform));
     let storage_root = std::env::temp_dir().canonicalize().unwrap();
     builder.plugin(move |_| {
@@ -4669,7 +4669,7 @@ async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_
             )))
             .session_value(Arc::new(PermissionRules::empty()))
             .session_value(Arc::new(SessionGrantsHost(grants.clone())))
-            .process_value(Arc::new(SessionFiles(files)))
+            .process_value(Arc::new(SessionFiles::new(files)))
             .process_value(Arc::new(platform));
         let storage_root = root.clone();
         builder.plugin(move |_| {

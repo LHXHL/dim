@@ -431,8 +431,21 @@ struct ExposedHostBundle {
     peer_member_shape: serde_json::Value,
 }
 
+#[derive(Clone, Copy, Default)]
+struct HostOffersState {
+    version: u64,
+    services: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostOffersMessage {
+    families: Vec<String>,
+    version: u64,
+}
+
 struct HostOffersDispatch {
-    offers_services: watch::Sender<bool>,
+    offers_services: watch::Sender<HostOffersState>,
 }
 
 impl Dispatch for HostOffersDispatch {
@@ -444,15 +457,17 @@ impl Dispatch for HostOffersDispatch {
                 .next()
                 .ok_or_else(|| SessionError::refused("link.offers needs its offers".into()))?
                 .json()?;
-            let has_services = announced
-                .get("families")
-                .and_then(|value| value.as_array())
-                .is_some_and(|families| {
-                    families
-                        .iter()
-                        .any(|family| family.as_str() == Some("services"))
-                });
-            let _ = self.offers_services.send(has_services);
+            let parsed: HostOffersMessage = serde_json::from_value(announced)
+                .map_err(|error| SessionError::refused(format!("invalid link.offers: {error}")))?;
+            let has_services = parsed.families.iter().any(|family| family == "services");
+            self.offers_services.send_if_modified(|current| {
+                if parsed.version <= current.version {
+                    return false;
+                }
+                current.version = parsed.version;
+                current.services = has_services;
+                true
+            });
             return Ok(SessionValue::Undefined);
         }
         Err(SessionError::refused(format!(
@@ -830,7 +845,7 @@ async fn serve_one_way_host_connection<S>(
     let Ok(local_peer) = PeerId::new(format!("shared-env-{}", mount_target.as_str())) else {
         return;
     };
-    let (offers_tx, mut offers_rx) = watch::channel(false);
+    let (offers_tx, mut offers_rx) = watch::channel(HostOffersState::default());
     let dispatch: Arc<dyn Dispatch> = Arc::new(HostOffersDispatch {
         offers_services: offers_tx,
     });
@@ -860,7 +875,7 @@ async fn serve_one_way_host_connection<S>(
         _ = connection.closed() => return,
         res = tokio::time::timeout(
             BRIDGE_HANDSHAKE_TIMEOUT,
-            offers_rx.wait_for(|offered| *offered),
+            offers_rx.wait_for(|offers| offers.services),
         ) => matches!(res, Ok(Ok(_))),
     };
     if !controller_offers_services {

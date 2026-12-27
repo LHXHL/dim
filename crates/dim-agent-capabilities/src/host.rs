@@ -997,6 +997,7 @@ pub struct CompactionInput {
     pub delta_tokens: Option<f64>,
     pub provider_budget: Option<ProviderOutputBudgetFacts>,
     pub prior: Option<StrategyDiagnostics>,
+    pub replan_chunk_tokens: Arc<std::sync::OnceLock<f64>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionCut {
@@ -1388,7 +1389,13 @@ pub struct SessionFilePaths {
     pub paths: Vec<PathBuf>,
 }
 
-pub struct SessionFiles(pub Arc<dyn SessionFilesService>);
+pub struct SessionFiles(Arc<dyn SessionFilesService>);
+
+impl AsRef<dyn SessionFilesService> for SessionFiles {
+    fn as_ref(&self) -> &dyn SessionFilesService {
+        self.0.as_ref()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum InputFileError {
@@ -1399,6 +1406,10 @@ pub enum InputFileError {
 }
 
 impl SessionFiles {
+    pub fn new(service: Arc<dyn SessionFilesService>) -> Self {
+        Self(service)
+    }
+
     async fn file_size(
         files: Option<&Self>,
         session: &str,

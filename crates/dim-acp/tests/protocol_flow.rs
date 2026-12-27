@@ -6,7 +6,9 @@ use rutis::host::{CtxHost, FiberView};
 use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf},
+    io::{
+        AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf,
+    },
     net::{TcpListener, UnixListener},
     sync::{mpsc, oneshot},
     time::{Instant, timeout_at},
@@ -15,9 +17,11 @@ use tokio::{
 const FEATURES: &[&str] = &[
     "session.create",
     "session.attach",
+    "session.attach.expectedCwd",
     "session.detach",
     "session.submit",
     "session.history",
+    "session.history.latestTurn",
     "session.input_lookup",
     "session.stop",
     "provider.routes.list",
@@ -36,6 +40,14 @@ enum Daemon {
     Answer,
     HoldProviders,
     RecordAndReject,
+    BeforeFirstPacket {
+        archives: usize,
+        reconnects: usize,
+        instance: &'static str,
+    },
+    ReconnectStalled,
+    DisconnectOnAttach,
+    DisconnectDuringHistory,
 }
 
 struct Controls {
@@ -65,11 +77,55 @@ struct Harness {
 }
 
 async fn start(daemon: Daemon) -> (Harness, Controls) {
-    start_with(daemon, 64 * 1024, "http://127.0.0.1:9/callback".into()).await
+    start_with(
+        daemon,
+        false,
+        64 * 1024,
+        "http://127.0.0.1:9/callback".into(),
+    )
+    .await
+}
+
+async fn greeted(
+    instance: &str,
+    listener: &UnixListener,
+    deadline: Instant,
+) -> (
+    BufReader<tokio::net::unix::OwnedReadHalf>,
+    tokio::net::unix::OwnedWriteHalf,
+) {
+    let (stream, _) = listener.accept().await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    let hello = read_frame(&mut read, deadline).await.unwrap();
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":hello["id"],"result":{
+            "instanceId":instance,"serverVersion":"fixture","protocolVersion":3,
+            "daemonProfile":{"kind":"product"},"features":FEATURES}}),
+    )
+    .await;
+    (read, write)
+}
+
+async fn wait_for_native_reader(write: &mut tokio::net::unix::OwnedWriteHalf) {
+    let padding = [b' '; 16 * 1024];
+    loop {
+        match write.try_write(&padding) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("App Server disconnected before the first packet: {error}"),
+        }
+    }
+    write
+        .write_all(&padding)
+        .await
+        .expect("the RPC reader must keep draining the App Server socket");
 }
 
 async fn start_with(
     daemon: Daemon,
+    v2: bool,
     buffer_size: usize,
     redirect_uri: String,
 ) -> (Harness, Controls) {
@@ -81,17 +137,42 @@ async fn start_with(
     let (release, released) = oneshot::channel();
     let (method_sink, methods) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
-        let hello = read_frame(&mut read, deadline).await.unwrap();
-        send(
-            &mut write,
-            json!({"jsonrpc":"2.0","id":hello["id"],"result":{
-                "instanceId":"fixture","serverVersion":"fixture","protocolVersion":3,
-                "daemonProfile":{"kind":"product"},"features":FEATURES}}),
-        )
-        .await;
+        let (mut read, mut write) = greeted("fixture", &listener, deadline).await;
+        if daemon == Daemon::ReconnectStalled {
+            drop((read, write));
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let hello = read_frame(&mut stream, deadline).await.unwrap();
+            assert_eq!(hello["method"], "hello");
+            method_sink.send("reconnecting".into()).unwrap();
+            assert!(read_frame(&mut stream, deadline).await.is_none());
+            method_sink.send("closed".into()).unwrap();
+            return;
+        }
+        if let Daemon::BeforeFirstPacket {
+            archives,
+            reconnects,
+            instance,
+        } = daemon
+        {
+            for index in 0..archives {
+                send(
+                    &mut write,
+                    json!({"jsonrpc":"2.0","method":"session.archive.changed",
+                    "params":{"sessionId":format!("archived-{index}")}}),
+                )
+                .await;
+                if (index + 1) % 64 == 0 && index + 1 < archives {
+                    wait_for_native_reader(&mut write).await;
+                }
+            }
+            for _ in 0..reconnects {
+                drop((read, write));
+                (read, write) = greeted(instance, &listener, deadline).await;
+            }
+            wait_for_native_reader(&mut write).await;
+            method_sink.send("consumed".to_owned()).unwrap();
+        }
         let (frames, mut requests) = mpsc::unbounded_channel();
         let reader = tokio::spawn(async move {
             while let Some(frame) = read_frame(&mut read, deadline).await {
@@ -124,7 +205,30 @@ async fn start_with(
                             {"providerId":"fixture","displayName":"Fixture","loginMethods":["browser","device"]}
                         ]})).await,
                         "account.status" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":{"account":null}})).await,
+                        "provider.routes.list" | "session.list" if daemon == Daemon::DisconnectOnAttach => {
+                            method_sink.send(method.to_owned()).unwrap();
+                        }
                         "provider.routes.list" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":[]})).await,
+                        "provider.routes.disable" if matches!(daemon, Daemon::DisconnectOnAttach | Daemon::DisconnectDuringHistory) => {
+                            send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":true})).await;
+                        }
+                        "session.attach" if daemon == Daemon::DisconnectOnAttach => break,
+                        "session.attach" if daemon == Daemon::DisconnectDuringHistory => {
+                            send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
+                        }
+                        "session.turn.get" if daemon == Daemon::DisconnectDuringHistory => {
+                            send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],
+                                "result":{"branchId":frame["params"]["branchId"],"through":8,"turn":null,"output":null}})).await;
+                        }
+                        "session.history" if daemon == Daemon::DisconnectDuringHistory => {
+                            if frame["params"]["before"].is_number() {
+                                method_sink.send(method.to_owned()).unwrap();
+                                released.await.unwrap();
+                                break;
+                            }
+                            send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],
+                                "result":{"events":[],"through":8,"nextAfter":8,"done":true}})).await;
+                        }
                         method if daemon == Daemon::RecordAndReject => {
                             method_sink.send(method.to_owned()).ok();
                             send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32602,"message":"Invalid params"}})).await;
@@ -134,6 +238,7 @@ async fn start_with(
                 }
             }
         }
+        drop(write);
         reader.await.expect("the fixture reader ends cleanly");
     });
     let client = Client::connect(&ConnectionConfig {
@@ -166,6 +271,7 @@ async fn start_with(
         open_browser: Some(|_| false),
         terminal_args: Some(vec!["dimcode".into()]),
     });
+    let gateway = if v2 { gateway.protocol_v2() } else { gateway };
     let root = rutis::Ctx::root().unwrap();
     let mounted = root.plugin(gateway);
     (&mounted).await.unwrap();
@@ -526,7 +632,7 @@ async fn shutdown_bounds_a_request_that_does_not_stop() {
         drop(reserved);
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
         let (mut harness, mut controls) =
-            start_with(Daemon::HoldProviders, 64 * 1024, redirect_uri).await;
+            start_with(Daemon::HoldProviders, false, 64 * 1024, redirect_uri).await;
         harness
             .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
             .await;
@@ -580,6 +686,7 @@ async fn shutdown_bounds_a_client_that_does_not_read() {
     for stop_gateway in [false, true] {
         let (mut harness, mut controls) = start_with(
             Daemon::HoldProviders,
+            false,
             1024,
             "http://127.0.0.1:9/callback".into(),
         )
@@ -667,5 +774,495 @@ async fn session_new_parses_only_stdio_servers_and_no_system_prompt() {
             );
         }
         harness.finish().await;
+    }
+}
+
+fn first_packets() -> [(&'static str, Value); 4] {
+    [
+        (
+            "protocol 1",
+            json!({"protocolVersion": 1, "clientCapabilities": {
+                "_meta": {"lody": {"sessionHistory": {"version": 2}}}}}),
+        ),
+        (
+            "a newer protocol",
+            json!({"protocolVersion": 3, "info": {"name": "fixture-client", "version": "1.0"},
+                "capabilities": {"_meta": {"lody": {"sessionHistory": {"version": 2}}}}}),
+        ),
+        (
+            "protocol 2",
+            json!({"protocolVersion": 2, "info": {"name": "fixture-client", "version": "1.0"},
+                "capabilities": {"_meta": {"lody": {"sessionHistory": {"version": 2}}}}}),
+        ),
+        (
+            "both protocols",
+            json!({"protocolVersion": 2, "info": {"name": "fixture-client", "version": "1.0"},
+                "capabilities": {"_meta": {"lody": {"sessionHistory": {"version": 2}}}},
+                "clientInfo": {"name": "fixture-client", "version": "0.1"},
+                "clientCapabilities": {
+                    "auth": {"terminal": true},
+                    "_meta": {"lody": {"elicitation": {"version": 1}}}}}),
+        ),
+    ]
+}
+
+async fn assert_providers_listed(harness: &mut Harness, name: &str) {
+    send(
+        &mut harness.writer,
+        json!({"jsonrpc":"2.0","id":200,"method":"providers/list","params":{}}),
+    )
+    .await;
+    let listed = harness.reply(200).await;
+    assert_eq!(
+        listed["result"],
+        json!({"providers": []}),
+        "{name}: {listed}"
+    );
+}
+
+#[tokio::test]
+async fn every_first_packet_keeps_the_version_one_reply_on_a_product_connection() {
+    for (index, (name, params)) in first_packets().into_iter().enumerate() {
+        let (mut harness, _controls) = start(Daemon::Answer).await;
+        let reply = harness.initialize(index as u64 + 1, params).await;
+        assert_eq!(
+            reply["result"],
+            initialize_result(agent_auth()),
+            "{name}: {reply}"
+        );
+        assert_providers_listed(&mut harness, name).await;
+        harness.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choice() {
+    for (index, (name, params)) in first_packets().into_iter().enumerate() {
+        let (mut harness, _controls) = start_with(
+            Daemon::Answer,
+            true,
+            64 * 1024,
+            "http://127.0.0.1:9/callback".into(),
+        )
+        .await;
+        let id = index as u64 + 1;
+        let reply = harness.initialize(id, params).await;
+        if index == 0 {
+            assert_eq!(
+                reply["result"],
+                initialize_result(agent_auth()),
+                "{name}: {reply}"
+            );
+            assert_providers_listed(&mut harness, name).await;
+            let repeated = harness
+                .initialize(
+                    50,
+                    json!({"protocolVersion": 2, "info": {"name": "again", "version": "1.0"}}),
+                )
+                .await;
+            assert_eq!(
+                repeated["error"]["code"],
+                json!(-32600),
+                "{name}: {repeated}"
+            );
+            harness.finish().await;
+            continue;
+        }
+        assert_eq!(
+            reply["result"]["protocolVersion"],
+            json!(2),
+            "{name}: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["info"],
+            json!({"name": "dimcode", "version": env!("CARGO_PKG_VERSION")}),
+            "{name}: {reply}"
+        );
+        assert!(
+            reply["result"].get("agentInfo").is_none(),
+            "{name}: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["capabilities"],
+            json!({}),
+            "{name}: {reply}"
+        );
+        assert!(
+            reply["result"].get("authMethods").is_none(),
+            "{name}: {reply}"
+        );
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","id":201,"method":"providers/list","params":{}}),
+        )
+        .await;
+        let unlisted = harness.reply(201).await;
+        assert_eq!(
+            unlisted["error"]["code"],
+            json!(-32601),
+            "{name}: {unlisted}"
+        );
+        let lowered = harness
+            .initialize(51, json!({"protocolVersion": 1, "clientCapabilities": {}}))
+            .await;
+        assert_eq!(lowered["error"]["code"], json!(-32022), "{name}: {lowered}");
+        assert_eq!(
+            lowered["error"]["data"],
+            json!({"requested": 1, "supported": [2]}),
+            "{name}: {lowered}"
+        );
+        harness.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn unloading_before_the_first_packet_does_not_wait_for_the_client() {
+    let (mut harness, _controls) = start(Daemon::Answer).await;
+    let started = Instant::now();
+    harness.dispose().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "unloading took {elapsed:?}"
+    );
+    assert_eq!(harness.read_frame().await, None);
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn a_reconnect_before_the_first_packet_keeps_the_handshake_and_providers_usable() {
+    assert_usable_after(0, 1, "fixture").await;
+}
+
+#[tokio::test]
+async fn a_new_instance_before_the_first_packet_works_without_a_stderr_reader() {
+    const CHILD: &str = "DIM_TEST_ACP_CLOSED_STDERR";
+    const COMPLETED: &str = "DIM_TEST_ACP_CLOSED_STDERR_COMPLETED";
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        std::panic::set_hook(Box::new(|info| println!("{info}")));
+        assert_usable_after(0, 1, "replacement").await;
+        println!("{COMPLETED}");
+        return;
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .stderr(writer)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains(COMPLETED),
+        "closed stderr child did not complete the test ({}): {stdout}",
+        child.status
+    );
+}
+
+#[tokio::test]
+async fn archive_broadcasts_before_the_first_packet_do_not_exhaust_the_gateway() {
+    assert_usable_after(320, 0, "fixture").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_reconnects_before_the_first_packet_do_not_exhaust_the_gateway() {
+    assert_usable_after(1, 128, "fixture").await;
+}
+
+async fn assert_usable_after(archives: usize, reconnects: usize, instance: &'static str) {
+    let (mut harness, mut controls) = start(Daemon::BeforeFirstPacket {
+        archives,
+        reconnects,
+        instance,
+    })
+    .await;
+    assert_eq!(controls.next_method().await, "consumed");
+    let reply = harness
+        .initialize(
+            1,
+            json!({"protocolVersion": 1, "clientCapabilities": {
+                "_meta": {"lody": {"sessionHistory": {"version": 2}}}}}),
+        )
+        .await;
+    assert_eq!(reply["result"], initialize_result(agent_auth()), "{reply}");
+    assert_providers_listed(&mut harness, "after the reconnect").await;
+    harness.shutdown().await;
+    let rest = harness.read_until_close().await;
+    assert!(rest.is_empty(), "{rest:?}");
+    harness.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_expiry_before_the_first_packet_ends_the_gateway() {
+    let (mut harness, mut controls) = start(Daemon::ReconnectStalled).await;
+    assert_eq!(controls.next_method().await, "reconnecting");
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(controls.next_method().await, "closed");
+    let _ = harness.writer.write_all(b"[]\n").await;
+    assert_eq!(harness.read_frame().await, None);
+    let error = (&mut harness.finished).await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("daemon_unavailable"), "{error}");
+    harness.dispose().await;
+    harness.root.shutdown().await.unwrap();
+    harness.server.await.unwrap();
+}
+
+async fn disable_provider(daemon: Daemon, buffer_size: usize) -> (Harness, Controls) {
+    let (mut harness, controls) = start_with(
+        daemon,
+        false,
+        buffer_size,
+        "http://127.0.0.1:9/callback".into(),
+    )
+    .await;
+    let initialized = harness
+        .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    assert_eq!(initialized["result"]["protocolVersion"], 1, "{initialized}");
+    send(
+        &mut harness.writer,
+        json!({"jsonrpc":"2.0","id":2,"method":"providers/disable","params":{"providerId":"fixture"}}),
+    )
+    .await;
+    let disabled = harness.reply(2).await;
+    assert_eq!(disabled["result"], json!({}), "{disabled}");
+    (harness, controls)
+}
+
+async fn load_until_failure_stalls(harness: &mut Harness, id: Value) {
+    send(
+        &mut harness.writer,
+        json!({"jsonrpc":"2.0","id":id,"method":"session/load",
+            "params":{"sessionId":"session","cwd":"/tmp","mcpServers":[]}}),
+    )
+    .await;
+    let first = timeout_at(harness.deadline, harness.peer.fill_buf())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!first.is_empty() && !first.contains(&b'\n'));
+}
+
+async fn blocked_failure_reply() -> Harness {
+    let (mut harness, _) = disable_provider(Daemon::DisconnectOnAttach, 64).await;
+    load_until_failure_stalls(&mut harness, json!(3)).await;
+    assert_eq!(harness.peer.buffer().len(), 64);
+    harness
+}
+
+async fn assert_connection_failed(mut harness: Harness) {
+    let error = timeout_at(harness.deadline, &mut harness.finished)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("daemon_unavailable"), "{error}");
+    harness.dispose().await;
+    harness.root.shutdown().await.unwrap();
+    harness.server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_eof_preserves_the_failure_reply_and_drain_deadline() {
+    let mut harness = blocked_failure_reply().await;
+    harness.shutdown().await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), &mut harness.finished)
+            .await
+            .is_err(),
+        "client EOF cut short the five-second failure drain"
+    );
+    let replies = harness.read_until_close().await;
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["id"], 3);
+    assert_eq!(replies[0]["error"]["code"], -32001);
+    assert_eq!(replies[0]["error"]["data"]["code"], "daemon_unavailable");
+    assert_connection_failed(harness).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unloading_preserves_the_failure_when_output_is_blocked() {
+    let mut harness = blocked_failure_reply().await;
+    let started = Instant::now();
+    harness.dispose().await;
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_connection_failed(harness).await;
+}
+
+async fn close_during_reconnect(stop_gateway: bool) {
+    let (mut harness, mut controls) = start(Daemon::ReconnectStalled).await;
+    assert_eq!(controls.next_method().await, "reconnecting");
+    let reply = harness
+        .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    assert_eq!(
+        reply["error"]["data"]["code"], "daemon_unavailable",
+        "{reply}"
+    );
+    if stop_gateway {
+        harness.dispose().await;
+    } else {
+        harness.shutdown().await;
+    }
+    assert!(harness.read_until_close().await.is_empty());
+    harness.finish().await;
+    assert_eq!(controls.next_method().await, "closed");
+}
+
+#[tokio::test]
+async fn client_eof_during_reconnect_ends_cleanly() {
+    close_during_reconnect(false).await;
+}
+
+#[tokio::test]
+async fn unloading_during_reconnect_ends_cleanly() {
+    close_during_reconnect(true).await;
+}
+
+enum Shutdown {
+    ClientEof,
+    Unload,
+    KeepReading,
+}
+
+async fn check_failure_replies(shutdown: Shutdown) {
+    for buffer_size in [64, 64 * 1024] {
+        let (mut harness, mut controls) =
+            disable_provider(Daemon::DisconnectOnAttach, buffer_size).await;
+        for (id, method, native) in [
+            (10, "providers/list", "provider.routes.list"),
+            (11, "session/list", "session.list"),
+        ] {
+            send(
+                &mut harness.writer,
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}}),
+            )
+            .await;
+            assert_eq!(controls.next_method().await, native);
+        }
+        let load_id = json!("3".repeat(2 * buffer_size));
+        load_until_failure_stalls(&mut harness, load_id.clone()).await;
+        for id in 20..=22 {
+            send(
+                &mut harness.writer,
+                json!({"jsonrpc":"2.0","id":id,"method":"providers/list","params":{}}),
+            )
+            .await;
+        }
+
+        let close = async {
+            match shutdown {
+                Shutdown::ClientEof => harness.writer.shutdown().await.unwrap(),
+                Shutdown::Unload => harness.mounted.take().unwrap().dispose().await.unwrap(),
+                Shutdown::KeepReading => {}
+            }
+        };
+        let mut output = String::new();
+        let read = async {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), &mut harness.finished)
+                    .await
+                    .is_err(),
+                "the blocked failure reply must still be draining"
+            );
+            harness.peer.read_to_string(&mut output).await.unwrap();
+        };
+        timeout_at(harness.deadline, async {
+            tokio::join!(close, read);
+        })
+        .await
+        .unwrap();
+
+        let mut expected = vec![
+            load_id,
+            json!(10),
+            json!(11),
+            json!(20),
+            json!(21),
+            json!(22),
+        ];
+        for line in output.split_inclusive('\n') {
+            assert!(line.ends_with('\n'), "truncated reply: {line}");
+            let reply: Value = serde_json::from_str(line).unwrap();
+            let index = expected
+                .iter()
+                .position(|id| *id == reply["id"])
+                .unwrap_or_else(|| panic!("unexpected or duplicate reply: {reply}"));
+            expected.swap_remove(index);
+            assert!(reply.get("result").is_none());
+            assert_eq!(reply["error"]["code"], -32001);
+            assert_eq!(reply["error"]["data"]["code"], "daemon_unavailable");
+        }
+        assert!(expected.is_empty(), "missing replies: {expected:?}");
+        assert_connection_failed(harness).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failure_answers_pending_and_new_requests_on_client_eof() {
+    check_failure_replies(Shutdown::ClientEof).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failure_answers_pending_and_new_requests_on_unload() {
+    check_failure_replies(Shutdown::Unload).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failure_answers_pending_and_new_requests_while_reading() {
+    check_failure_replies(Shutdown::KeepReading).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_cancellation_during_disconnect_answers_once() {
+    let id = "h".repeat(2048);
+    for attempt in 1..=512 {
+        let (mut harness, mut controls) =
+            disable_provider(Daemon::DisconnectDuringHistory, 64 * 1024).await;
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/load",
+                "params":{"sessionId":"session","cwd":"/tmp","mcpServers":[]}}),
+        )
+        .await;
+        let loaded = harness.reply(3).await;
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","id":id,"method":"_lody/session/history/read",
+                "params":{"sessionId":"session","version":2,"before":8,"through":8}}),
+        )
+        .await;
+        assert_eq!(controls.next_method().await, "session.history");
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}}),
+        )
+        .await;
+        controls.release.take().unwrap().send(()).unwrap();
+        let mut output = String::new();
+        timeout_at(harness.deadline, harness.peer.read_to_string(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !output.is_empty(),
+            "missing history reply on connection {attempt}"
+        );
+        assert!(
+            output.ends_with('\n'),
+            "truncated history reply on connection {attempt}"
+        );
+        let reply: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(reply["id"], id);
+        assert!(reply.get("result").is_none());
+        if reply["error"]["code"] != -32800 {
+            assert_eq!(reply["error"]["code"], -32001);
+            assert_eq!(reply["error"]["data"]["code"], "daemon_unavailable");
+        }
+        assert_connection_failed(harness).await;
     }
 }

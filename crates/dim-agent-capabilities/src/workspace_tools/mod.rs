@@ -349,8 +349,7 @@ impl WorkspaceTools {
                 path.display()
             )));
         }
-        owner
-            .0
+        AsRef::<dyn crate::host::SessionFilesService>::as_ref(&**owner)
             .register(self.session_id.clone(), path)
             .await
             .map_err(|failure| HostError::failed(failure.to_string()))

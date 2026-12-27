@@ -291,25 +291,27 @@ pub(super) async fn list(
                     break 'events;
                 }
                 checked += 1;
-                let size = match files
-                    .0
+                let size =
+                    match AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(
+                        files,
+                    )
                     .size(cursor.session.clone(), file.file_id.into(), cancel.clone())
                     .await
-                {
-                    Ok(size) => size,
-                    Err(e)
-                        if matches!(
-                            e.code,
-                            SessionFileErrorCode::NotFound
-                                | SessionFileErrorCode::Missing
-                                | SessionFileErrorCode::Disappeared
-                                | SessionFileErrorCode::Invalid
-                        ) =>
                     {
-                        continue;
-                    }
-                    Err(e) => return Err(super::put_error(e)),
-                };
+                        Ok(size) => size,
+                        Err(e)
+                            if matches!(
+                                e.code,
+                                SessionFileErrorCode::NotFound
+                                    | SessionFileErrorCode::Missing
+                                    | SessionFileErrorCode::Disappeared
+                                    | SessionFileErrorCode::Invalid
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(super::put_error(e)),
+                    };
                 items.push(SourceItem {
                     kind: if file.call_id.is_some() {
                         "generated_media"

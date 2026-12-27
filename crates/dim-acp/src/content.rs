@@ -14,10 +14,6 @@ pub(crate) enum Part {
     },
 }
 
-fn unsupported() -> Error {
-    Error::new(-32001, "Unsupported prompt content").data(json!({"code":"unsupported_content"}))
-}
-
 pub(crate) fn parse(blocks: Vec<acp::ContentBlock>, attachments: bool) -> Result<Vec<Part>, Error> {
     if blocks.is_empty() {
         return Err(Error::invalid_params());
@@ -55,7 +51,7 @@ pub(crate) fn parse(blocks: Vec<acp::ContentBlock>, attachments: bool) -> Result
                         }
                         if resource.text.len() > 32 * 1024 {
                             if !attachments {
-                                return Err(unsupported());
+                                return Err(crate::protocol::unsupported_content());
                             }
                             return Ok(Part::Attachment {
                                 uri: resource.uri,
@@ -67,9 +63,9 @@ pub(crate) fn parse(blocks: Vec<acp::ContentBlock>, attachments: bool) -> Result
                             text: format!("{}\n{}", resource.uri, resource.text),
                         }
                     }
-                    _ => return Err(unsupported()),
+                    _ => return Err(crate::protocol::unsupported_content()),
                 },
-                _ => return Err(unsupported()),
+                _ => return Err(crate::protocol::unsupported_content()),
             };
             Ok(Part::Inline(inline))
         })

@@ -5,12 +5,14 @@ use axum::{
 use std::process::Stdio;
 
 const SUMMARIZER: &str = "You summarize a coding session";
+const SUMMARY: &str = "the earlier turns said ok";
 
 #[derive(Clone, Debug)]
 struct Recorded {
     tokens: f64,
     summarizer: bool,
     tag: String,
+    has_summary: bool,
 }
 
 struct Provider {
@@ -63,6 +65,7 @@ async fn completion(State(provider): State<Arc<Provider>>, Json(body): Json<Valu
         tokens,
         summarizer,
         tag,
+        has_summary: body["messages"].to_string().contains(SUMMARY),
     });
     if tokens > provider.cap {
         let error = json!({"error":{
@@ -76,11 +79,7 @@ async fn completion(State(provider): State<Arc<Provider>>, Json(body): Json<Valu
             .body(Body::from(error.to_string()))
             .unwrap();
     }
-    let reply = if summarizer {
-        "the earlier turns said ok"
-    } else {
-        "ok"
-    };
+    let reply = if summarizer { SUMMARY } else { "ok" };
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
@@ -271,26 +270,33 @@ fn completed_compactions(events: &[Value]) -> usize {
         .count()
 }
 
+async fn open_session(
+    directory: &std::path::Path,
+    provider: Arc<Provider>,
+) -> (Server, Client, String) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(completion))
+        .with_state(provider);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = directory.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let server = launch(directory).await;
+    let socket = directory.join("ipc/server.sock");
+    let mut client = connect(&socket).await;
+    let sid = create(&mut client, directory, endpoint, CHAT).await;
+    (server, client, sid)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_provider_overflow_compacts_once_and_the_turn_continues() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let provider = Provider::new(30_000.);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = listener.local_addr().unwrap();
-        let app = Router::new()
-            .route("/v1/chat/completions", post(completion))
-            .with_state(provider.clone());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let temp = directory("dim-overflow-recovery-");
-        let home = temp.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let directory = temp.path().to_owned();
-        let mut server = launch(&directory).await;
-        let socket = directory.join("ipc/server.sock");
-        let mut client = connect(&socket).await;
-        let sid = create(&mut client, &directory, endpoint, "openai-compatible").await;
+        let (mut server, mut client, sid) = open_session(temp.path(), provider.clone()).await;
 
         turn(&mut client, &sid, &big(0, 8_000.)).await;
         turn(&mut client, &sid, &big(1, 8_000.)).await;
@@ -386,6 +392,63 @@ async fn a_provider_overflow_compacts_once_and_the_turn_continues() {
                 .collect::<Vec<_>>()
         );
         server.child.kill().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn summary_overflow_during_provider_recovery_splits_before_the_single_resend() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let provider = Provider::new(30_000.);
+        let temp = directory("dim-summary-recovery-");
+        let (mut server, mut client, sid) = open_session(temp.path(), provider.clone()).await;
+        turn(&mut client, &sid, &big(0, 8_000.)).await;
+        turn(&mut client, &sid, &big(1, 8_000.)).await;
+        assert_eq!(provider.records().len(), 2);
+        turn(&mut client, &sid, &big(2, 16_000.)).await;
+        let events = history(&mut client, &sid).await;
+        let starts = compaction_starts(&events);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            starts[0]["data"]["trigger"],
+            "provider_output_budget_exhausted"
+        );
+        let failures = failed_outputs(&events);
+        let records = provider.records();
+        let calls = &records[2..];
+        let end = last_turn_end(&events);
+        assert_eq!(end["data"]["status"], "completed", "{end} {calls:?}");
+        assert_eq!(completed_compactions(&events), 1);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["data"]["failure"]["kind"], "context_too_long");
+        let [rejected, first, pieces @ .., retry] = calls else {
+            panic!("missing recovery calls: {calls:?}")
+        };
+        assert_eq!(rejected.tag, "turn-2");
+        assert!(!rejected.summarizer && rejected.tokens > provider.cap);
+        assert!(first.summarizer && first.tokens > provider.cap, "{calls:?}");
+        assert!(
+            pieces.len() >= 2
+                && pieces
+                    .iter()
+                    .all(|p| p.summarizer && p.tokens <= provider.cap),
+            "{calls:?}"
+        );
+        assert!(!retry.summarizer && retry.tokens <= provider.cap && retry.has_summary);
+        turn(&mut client, &sid, "still-there").await;
+        let events = history(&mut client, &sid).await;
+        assert_eq!(last_turn_end(&events)["data"]["status"], "completed");
+        assert_eq!(compaction_starts(&events).len(), 1);
+        let next = provider.records();
+        assert_eq!(next.len(), records.len() + 1);
+        let last = next.last().unwrap();
+        assert_eq!(last.tag, "still-there");
+        assert!(!last.summarizer && last.tokens <= provider.cap && last.has_summary);
+        assert_ok(&client.rpc("daemon.shutdown", json!({"force":true})).await);
+        settled("server shutdown", server.child.wait())
+            .await
+            .unwrap();
     })
     .await
     .unwrap();

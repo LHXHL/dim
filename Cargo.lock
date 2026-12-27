@@ -49,6 +49,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "strum 0.28.0",
+ "uuid",
 ]
 
 [[package]]
@@ -1120,6 +1121,7 @@ version = "0.1.0-alpha.42"
 dependencies = [
  "agent-client-protocol",
  "base64 0.22.1",
+ "dim-acp",
  "dim-agent-types",
  "dim-client",
  "futures-util",

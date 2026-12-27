@@ -849,6 +849,10 @@ fn declarations(root: &Path) -> Result<String> {
             "\"launch\" | \"reuse\"",
         )
         .declared(
+            "dim_app_server::worktrees::CancellableCreateWorktreeReply",
+            "{ worktree: CreatedWorktreeReply; result: import('./plugin.js').BridgeJsonValue }",
+        )
+        .declared(
             "dim_agent_types::goal::GoalRead",
             "import('./plugin.js').GoalRead",
         )
