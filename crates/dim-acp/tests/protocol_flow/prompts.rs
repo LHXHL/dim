@@ -2215,3 +2215,51 @@ async fn waiting_delete_requires_its_own_result_after_external_close() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn compact_reply_settles_without_a_start_notification() {
+    for error in ["compaction_cancelled", "session_closed"] {
+        let (mut h, mut c) = open(false).await;
+        h.unkeyed(3, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(3).await;
+        h.state("running").await;
+        c.reject(&compact, error);
+        let idle = tokio::time::timeout(Duration::from_secs(3), h.state("idle"))
+            .await
+            .unwrap();
+        assert_eq!(idle["stopReason"], "cancelled");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn shared_compaction_finishes_with_either_reply_order() {
+    for first in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(10));
+        h.state("running").await;
+        h.unkeyed(3, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(3).await;
+        let result = json!({"status":"completed","sequence":11});
+        if first {
+            c.ok(&compact, result.clone());
+        }
+        c.frames.send(json!({"jsonrpc":"2.0","method":"session.display","params":{"sessionId":"session","branchId":"main","item":compacted(11,10,"completed")}})).unwrap();
+        if !first {
+            h.request(4, "session/list", json!({})).await;
+            c.answer("session.list", json!([])).await;
+            assert_eq!(h.frame().await["id"], 4);
+            c.ok(&compact, result);
+        }
+        let idle = tokio::time::timeout(Duration::from_secs(3), h.state("idle"))
+            .await
+            .unwrap();
+        assert_eq!(idle["stopReason"], "end_turn");
+        h.request(5, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 5);
+        h.finish().await;
+    }
+}
