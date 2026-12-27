@@ -536,11 +536,8 @@ pub(crate) struct Gateway {
     login: Option<crate::auth::Login>,
     auth_methods: Vec<crate::auth::Method>,
     authenticating: std::collections::HashSet<String>,
-    lody_extensions: bool,
-    subagent_events: bool,
-    lody_elicitation: bool,
+    declarations: crate::lody::Declarations,
     compaction_updates: bool,
-    history_version_two: bool,
     recovering: bool,
     recovering_sessions: usize,
     outbox: Outbox,
@@ -598,7 +595,7 @@ impl Gateway {
         let mut lody = acp::Meta::new();
         lody.insert(
             "lody".into(),
-            crate::lody::capabilities(fork, self.history_version_two, session_title),
+            crate::lody::capabilities(fork, self.declarations.history, session_title),
         );
         acp::AgentCapabilities::new()
             .load_session(true)
@@ -664,11 +661,8 @@ impl Gateway {
             login,
             auth_methods: Vec::new(),
             authenticating: std::collections::HashSet::new(),
-            lody_extensions: false,
-            subagent_events: false,
-            lody_elicitation: false,
+            declarations: crate::lody::Declarations::default(),
             compaction_updates: false,
-            history_version_two: false,
             recovering: false,
             recovering_sessions: 0,
             outbox,
@@ -899,30 +893,12 @@ impl Gateway {
             if self.initialized || self.initializing {
                 return reply.respond_with_error(Error::invalid_request());
             }
-            self.lody_extensions = request
-                .params
-                .pointer("/clientCapabilities/_meta/lody")
-                .is_some_and(Value::is_object);
-            self.subagent_events = request
-                .params
-                .pointer("/clientCapabilities/_meta/lody/subagentEvents/version")
-                == Some(&json!(1));
-            self.history_version_two = request
-                .params
-                .pointer("/clientCapabilities/_meta/lody/sessionHistory/version")
-                == Some(&json!(2));
-            self.lody_elicitation = request
-                .params
-                .pointer("/clientCapabilities/_meta/lody/elicitation/version")
-                == Some(&json!(1))
-                || request
-                    .params
-                    .pointer("/clientCapabilities/_meta/ai.lody~1elicitation/version")
-                    == Some(&json!(1));
             let initialize: acp::InitializeRequest = match params(request.params) {
                 Ok(value) => value,
                 Err(error) => return reply.respond_with_error(error),
             };
+            self.declarations =
+                crate::lody::Declarations::read(initialize.client_capabilities.meta.as_ref());
             self.form = initialize
                 .client_capabilities
                 .elicitation
@@ -953,7 +929,7 @@ impl Gateway {
             self.initializing = true;
             let rpc = self.rpc.clone();
             let login = self.login.clone();
-            let declared = self.lody_extensions;
+            let declared = self.declarations.lody;
             self.spawn(async move {
                 let (session_title, result) = tokio::join!(
                     crate::lody::announces_session_title(&rpc, declared),
@@ -984,6 +960,9 @@ impl Gateway {
             Ok(controls) => controls,
             Err(error) => return reply.respond_with_error(error),
         };
+        if request.method.starts_with("_lody/") {
+            return self.extension(&request.method, request.params, reply);
+        }
         let rpc = self.rpc.clone();
         match request.method.as_str() {
             "providers/list" | "providers/set" | "providers/disable"
@@ -1268,7 +1247,8 @@ impl Gateway {
                         {
                             let response = session.config.response();
                             let meta = self
-                                .lody_extensions
+                                .declarations
+                                .lody
                                 .then(|| {
                                     crate::lody::model_capabilities(
                                         &session.config,
@@ -1315,125 +1295,6 @@ impl Gateway {
                             None,
                         );
                     }
-                }
-            }
-            "_lody/session/history/read" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct Request {
-                    session_id: String,
-                    version: Option<u32>,
-                    before: Option<u64>,
-                    through: Option<u64>,
-                    limit: Option<u64>,
-                }
-                let args: Request = match params(request.params) {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
-                };
-                if args.version != Some(2) {
-                    return reply.respond_with_error(
-                        Error::new(-32602, "History requires paged version 2")
-                            .data(json!({"code":"unsupported_history_version","version":2})),
-                    );
-                }
-                let mode = DisplayMode::negotiate(|feature| self.rpc.supports(feature));
-                let default_limit = if mode == DisplayMode::Entries {
-                    if args.before.is_none() {
-                        INITIAL_ENTRIES_LIMIT as u64
-                    } else {
-                        EARLIER_ENTRIES_LIMIT as u64
-                    }
-                } else {
-                    64
-                };
-                let limit = args.limit.unwrap_or(default_limit);
-                if !(1..=256).contains(&limit) || args.before.is_some() && args.through.is_none() {
-                    return reply.respond_with_error(Error::invalid_params());
-                }
-                let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply.respond_with_error(
-                        acp::Error::resource_not_found(Some(args.session_id)).into(),
-                    );
-                };
-                if session.prompt.is_some()
-                    || session.configuring
-                    || session.removing
-                    || session.stopping
-                {
-                    return reply.respond_with_error(busy());
-                }
-                let conversation = session.projection.branch.clone();
-                let rpc = self.rpc.clone();
-                if conversation == ROOT_BRANCH_ID {
-                    self.spawn(async move {
-                        let query = mode.page_params(
-                            &args.session_id,
-                            &conversation,
-                            args.before,
-                            args.through,
-                            limit as usize,
-                        );
-                        let result = if rpc.supports("session.history.display")
-                            && rpc.supports("session.history.detail")
-                        {
-                            rpc.typed::<DisplayPage>("session.history.display", query)
-                                .await
-                                .map(Into::into)
-                        } else {
-                            rpc.typed("session.history", query).await
-                        };
-                        Work::History {
-                            id: args.session_id,
-                            reply,
-                            before: args.before,
-                            through: args.through,
-                            result: result.map(HistoryOutcome::Page),
-                        }
-                    });
-                } else {
-                    if args.before.is_some_and(|before| before <= 1) {
-                        return reply.respond_with_error(invalid_cursor());
-                    }
-                    let Some(chain) = session.chain.clone() else {
-                        return reply.respond_with_error(busy());
-                    };
-                    let cwd = session.cwd.clone();
-                    let compaction_updates = self.compaction_updates;
-                    let display = rpc.supports("session.history.display")
-                        && rpc.supports("session.history.detail");
-                    let cancellation = reply.cancellation();
-                    self.spawn(async move {
-                        let context = PageContext {
-                            rpc: &rpc,
-                            session: &args.session_id,
-                            mode,
-                            display,
-                        };
-                        let result = tokio::select! {
-                            _ = cancellation.cancelled() => Err(Error::request_cancelled()),
-                            page = read_chain_page(
-                                &context,
-                                &chain,
-                                cwd,
-                                compaction_updates,
-                                args.before,
-                                args.through,
-                                limit as usize,
-                            ) => page.map(|page| HistoryOutcome::Inherited {
-                                conversation,
-                                chain,
-                                page,
-                            }),
-                        };
-                        Work::History {
-                            id: args.session_id,
-                            reply,
-                            before: args.before,
-                            through: args.through,
-                            result,
-                        }
-                    });
                 }
             }
             "session/fork" if self.rpc.supports("session.fork") => {
@@ -1884,6 +1745,130 @@ impl Gateway {
         Ok(())
     }
 
+    fn extension(&mut self, method: &str, value: Value, reply: Responder) -> Result<(), Error> {
+        match method {
+            "_lody/session/history/read" => self.history_read(value, reply),
+            _ => reply.respond_with_error(Error::method_not_found()),
+        }
+    }
+
+    fn history_read(&mut self, value: Value, reply: Responder) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            session_id: String,
+            version: Option<u32>,
+            before: Option<u64>,
+            through: Option<u64>,
+            limit: Option<u64>,
+        }
+        let args: Request = match params(value) {
+            Ok(args) => args,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        if args.version != Some(2) {
+            return reply.respond_with_error(
+                Error::new(-32602, "History requires paged version 2")
+                    .data(json!({"code":"unsupported_history_version","version":2})),
+            );
+        }
+        let mode = DisplayMode::negotiate(|feature| self.rpc.supports(feature));
+        let default_limit = if mode == DisplayMode::Entries {
+            if args.before.is_none() {
+                INITIAL_ENTRIES_LIMIT as u64
+            } else {
+                EARLIER_ENTRIES_LIMIT as u64
+            }
+        } else {
+            64
+        };
+        let limit = args.limit.unwrap_or(default_limit);
+        if !(1..=256).contains(&limit) || args.before.is_some() && args.through.is_none() {
+            return reply.respond_with_error(Error::invalid_params());
+        }
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
+            return reply
+                .respond_with_error(acp::Error::resource_not_found(Some(args.session_id)).into());
+        };
+        if session.prompt.is_some() || session.configuring || session.removing || session.stopping {
+            return reply.respond_with_error(busy());
+        }
+        let conversation = session.projection.branch.clone();
+        let rpc = self.rpc.clone();
+        if conversation == ROOT_BRANCH_ID {
+            self.spawn(async move {
+                let query = mode.page_params(
+                    &args.session_id,
+                    &conversation,
+                    args.before,
+                    args.through,
+                    limit as usize,
+                );
+                let result = if rpc.supports("session.history.display")
+                    && rpc.supports("session.history.detail")
+                {
+                    rpc.typed::<DisplayPage>("session.history.display", query)
+                        .await
+                        .map(Into::into)
+                } else {
+                    rpc.typed("session.history", query).await
+                };
+                Work::History {
+                    id: args.session_id,
+                    reply,
+                    before: args.before,
+                    through: args.through,
+                    result: result.map(HistoryOutcome::Page),
+                }
+            });
+        } else {
+            if args.before.is_some_and(|before| before <= 1) {
+                return reply.respond_with_error(invalid_cursor());
+            }
+            let Some(chain) = session.chain.clone() else {
+                return reply.respond_with_error(busy());
+            };
+            let cwd = session.cwd.clone();
+            let compaction_updates = self.compaction_updates;
+            let display =
+                rpc.supports("session.history.display") && rpc.supports("session.history.detail");
+            let cancellation = reply.cancellation();
+            self.spawn(async move {
+                let context = PageContext {
+                    rpc: &rpc,
+                    session: &args.session_id,
+                    mode,
+                    display,
+                };
+                let result = tokio::select! {
+                    _ = cancellation.cancelled() => Err(Error::request_cancelled()),
+                    page = read_chain_page(
+                        &context,
+                        &chain,
+                        cwd,
+                        compaction_updates,
+                        args.before,
+                        args.through,
+                        limit as usize,
+                    ) => page.map(|page| HistoryOutcome::Inherited {
+                        conversation,
+                        chain,
+                        page,
+                    }),
+                };
+                Work::History {
+                    id: args.session_id,
+                    reply,
+                    before: args.before,
+                    through: args.through,
+                    result,
+                }
+            });
+        }
+
+        Ok(())
+    }
+
     fn cancel(&mut self, notification: UntypedMessage) -> Result<(), Error> {
         if notification.method != "session/cancel" {
             return Ok(());
@@ -2229,7 +2214,7 @@ impl Gateway {
                                 let updates = session.projection.event(&event);
                                 let snapshots =
                                     session.subagents.event(&id, &segment.branch, &event);
-                                if self.subagent_events {
+                                if self.declarations.subagents {
                                     for snapshot in snapshots {
                                         self.replay_notify("_lody/subagents/event", snapshot)
                                             .await?;
@@ -2262,7 +2247,7 @@ impl Gateway {
                         }
                         for request in prepared.delegations {
                             let snapshot = session.subagents.pending(&id, &branch, &request);
-                            if self.subagent_events {
+                            if self.declarations.subagents {
                                 self.replay_notify("_lody/subagents/event", snapshot)
                                     .await?;
                             }
@@ -2293,7 +2278,8 @@ impl Gateway {
                         session.projection.through = prepared.through;
                         let state = session.config.response();
                         let lody = self
-                            .lody_extensions
+                            .declarations
+                            .lody
                             .then(|| {
                                 crate::lody::model_capabilities(
                                     &session.config,
@@ -2890,7 +2876,7 @@ impl Gateway {
                         for request in prepared.delegations {
                             snapshots.push(session.subagents.pending(&id, &branch, &request));
                         }
-                        if self.subagent_events {
+                        if self.declarations.subagents {
                             for snapshot in snapshots {
                                 self.outbox
                                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
@@ -3268,7 +3254,7 @@ impl Gateway {
                         command.reply.respond_with_error(rpc::unavailable())?;
                     }
                     for snapshot in session.subagents.disconnected(id) {
-                        if self.subagent_events {
+                        if self.declarations.subagents {
                             self.outbox
                                 .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                         }
@@ -3303,7 +3289,7 @@ impl Gateway {
         revision: u64,
         source: Option<String>,
     ) -> Result<(), Error> {
-        let source = if self.lody_extensions {
+        let source = if self.declarations.lody {
             crate::lody::title_source(source.as_deref())
         } else {
             None
@@ -3380,7 +3366,7 @@ impl Gateway {
             session.usage_pending = false;
             session.recovery = Some(Vec::new());
             for snapshot in session.subagents.disconnected(&id) {
-                if self.subagent_events {
+                if self.declarations.subagents {
                     self.outbox
                         .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                 }
@@ -3624,7 +3610,7 @@ impl Gateway {
         for update in updates {
             self.update(&notice.session_id, update).await?;
         }
-        if self.subagent_events {
+        if self.declarations.subagents {
             for snapshot in snapshots {
                 self.outbox
                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
@@ -3708,7 +3694,7 @@ impl Gateway {
             let cx = self.cx.clone();
             let outbox = self.outbox.clone();
             let id = id.to_owned();
-            let lody_elicitation = self.lody_elicitation;
+            let lody_elicitation = self.declarations.elicitation;
             self.spawn(async move {
                 Work::Answer {
                     key,

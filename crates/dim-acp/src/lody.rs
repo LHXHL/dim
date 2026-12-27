@@ -12,6 +12,37 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 #[derive(Default)]
+pub(crate) struct Declarations {
+    pub(crate) lody: bool,
+    pub(crate) subagents: bool,
+    pub(crate) elicitation: bool,
+    pub(crate) history: bool,
+}
+impl Declarations {
+    pub(crate) fn read(meta: Option<&acp::Meta>) -> Self {
+        let lody = meta
+            .and_then(|meta| meta.get("lody"))
+            .and_then(Value::as_object);
+        let version = |name: &str| {
+            lody.and_then(|lody| lody.get(name))
+                .and_then(Value::as_object)
+                .and_then(|capability| capability.get("version"))
+        };
+        Self {
+            lody: lody.is_some(),
+            subagents: version("subagentEvents") == Some(&json!(1)),
+            elicitation: version("elicitation") == Some(&json!(1))
+                || meta
+                    .and_then(|meta| meta.get("ai.lody/elicitation"))
+                    .and_then(Value::as_object)
+                    .and_then(|capability| capability.get("version"))
+                    == Some(&json!(1)),
+            history: version("sessionHistory") == Some(&json!(2)),
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Controls {
     pub configuration: SessionConfigExpectation,
     pub fork_turn: Option<String>,
