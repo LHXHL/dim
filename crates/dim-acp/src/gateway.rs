@@ -9,8 +9,9 @@ use agent_client_protocol::{
     v1::{ConnectionTo, schema as acp},
 };
 use dim_agent_types::{
-    ModelPreferenceUpdate, PermissionPreset, PreferenceUpdate, ROOT_BRANCH_ID,
-    SessionConfigExpectation, ToolCallView, TurnOutcome, UserInput,
+    ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PermissionPreset,
+    PreferenceUpdate, ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome,
+    UserInput,
 };
 use dim_client::window::{
     DisplayMode, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES_LIMIT, LOAD_ROW_IDENTITY_LIMIT, Window,
@@ -353,8 +354,56 @@ struct Prompt {
     uploading: CancellationToken,
     cancel_uncertain: bool,
     consumed: HashMap<String, String>,
-    ended: HashMap<String, TurnOutcome>,
+    ended: HashMap<String, EndedTurn>,
     deleted: HashSet<String>,
+    model: LastModel,
+}
+struct EndedTurn {
+    outcome: TurnOutcome,
+    failure: Option<FailureReason>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureReason {
+    RateLimit,
+}
+#[derive(Default)]
+struct LastModel {
+    turn: Option<String>,
+    error: Option<String>,
+    failure: Option<FailureReason>,
+}
+impl LastModel {
+    fn event(&mut self, content: &EventContent, turn: Option<&str>) {
+        let (turn_id, failure) = match content {
+            EventContent::ModelStart(data) => (Some(data.turn_id.clone()), None),
+            EventContent::ModelEnd(data) => {
+                (Some(data.turn_id.clone()), model_failure(&data.outcome))
+            }
+            _ => return,
+        };
+        if turn.is_some_and(|turn| Some(turn) != turn_id.as_deref()) {
+            return;
+        }
+        self.turn = turn_id;
+        self.error = failure.map(|(error, _)| error.to_owned());
+        self.failure = failure.map(|(_, reason)| reason);
+    }
+    fn failure(&self, turn: &str, outcome: &TurnOutcome) -> Option<FailureReason> {
+        let TurnOutcome::Failed { error } = outcome else {
+            return None;
+        };
+        self.failure.filter(|_| {
+            self.turn.as_deref() == Some(turn) && self.error.as_deref() == Some(error.as_str())
+        })
+    }
+}
+fn model_failure(outcome: &ModelOutputOutcome) -> Option<(&str, FailureReason)> {
+    let ModelOutputOutcome::Failed { error, failure, .. } = outcome else {
+        return None;
+    };
+    let failure = failure.as_deref()?;
+    (failure.kind == ModelFailureKind::RateLimited)
+        .then_some((error.as_str(), FailureReason::RateLimit))
 }
 impl Prompt {
     fn accepted(&mut self, input: String) -> Option<Result<acp::PromptResponse, Error>> {
@@ -365,16 +414,20 @@ impl Prompt {
         }
         self.input = Some(input);
         self.consumed.clear();
-        let outcome = self.turn.as_ref().and_then(|turn| self.ended.remove(turn));
+        let ended = self.turn.as_ref().and_then(|turn| self.ended.remove(turn));
         self.ended.clear();
         if deleted {
             Some(Ok(cancelled_prompt(false)))
         } else {
-            outcome.map(|outcome| prompt_outcome(self.cancelled, &outcome))
+            ended.map(|ended| prompt_outcome(self.cancelled, &ended.outcome, ended.failure))
         }
     }
 }
-fn prompt_outcome(cancelled: bool, outcome: &TurnOutcome) -> Result<acp::PromptResponse, Error> {
+fn prompt_outcome(
+    cancelled: bool,
+    outcome: &TurnOutcome,
+    failure: Option<FailureReason>,
+) -> Result<acp::PromptResponse, Error> {
     if cancelled {
         return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
     }
@@ -385,7 +438,13 @@ fn prompt_outcome(cancelled: bool, outcome: &TurnOutcome) -> Result<acp::PromptR
         TurnOutcome::Completed { .. } => Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
         TurnOutcome::Cancelled { .. } => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
         TurnOutcome::Failed { error } => {
-            Err(Error::new(-32001, error.clone()).data(json!({"code":"turn_failed"})))
+            let data = match failure {
+                Some(FailureReason::RateLimit) => {
+                    json!({"code":"turn_failed","errorKind":"rate_limit"})
+                }
+                None => json!({"code":"turn_failed"}),
+            };
+            Err(Error::new(-32001, error.clone()).data(data))
         }
     }
 }
@@ -1530,6 +1589,7 @@ impl Gateway {
                     consumed: HashMap::new(),
                     ended: HashMap::new(),
                     deleted: HashSet::new(),
+                    model: LastModel::default(),
                 });
                 let conversation = session.projection.branch.clone();
                 let mcp = self.mcp.clone();
@@ -2681,6 +2741,11 @@ impl Gateway {
                         let title_revision = prepared.title_revision;
                         session.config = prepared.config;
                         session.model_through = prepared.model_through;
+                        let child = prepared
+                            .history
+                            .into_iter()
+                            .next_back()
+                            .expect("a history window");
                         for (branch, (cut, batches)) in prepared.questions {
                             session.questions.clear_branch(&branch);
                             session.question_through.insert(branch.clone(), cut);
@@ -2723,9 +2788,17 @@ impl Gateway {
                                 prompt.terminal = Some(Ok(cancelled_prompt(false)));
                             } else if let Some(turn) = read.turn {
                                 prompt.turn = Some(turn.turn_id.clone());
+                                let mut model = LastModel::default();
+                                for event in &child.events {
+                                    model.event(&event.content, Some(&turn.turn_id));
+                                }
+                                prompt.model = model;
                                 if let Some(outcome) = turn.outcome {
-                                    prompt.terminal =
-                                        Some(prompt_outcome(prompt.cancelled, &outcome));
+                                    prompt.terminal = Some(prompt_outcome(
+                                        prompt.cancelled,
+                                        &outcome,
+                                        prompt.model.failure(&turn.turn_id, &outcome),
+                                    ));
                                 } else if turn.ended {
                                     prompt.terminal = Some(Err(Error::new(-32001,"The accepted input's turn outcome is unavailable").data(json!({"code":"turn_outcome_unavailable","inputId":prompt.input,"turnId":turn.turn_id}))));
                                 }
@@ -2739,11 +2812,6 @@ impl Gateway {
                             prompt.terminal =
                                 Some(Err(submission_unknown(&id, &prompt.submission)));
                         }
-                        let child = prepared
-                            .history
-                            .into_iter()
-                            .next_back()
-                            .expect("a history window");
                         session.projection.enter_branch(branch.clone());
                         for (input, user) in &child.inputs {
                             session
@@ -3393,6 +3461,7 @@ impl Gateway {
         }
         let mut finish = None;
         if let Some(prompt) = &mut session.prompt {
+            prompt.model.event(&notice.event.content, None);
             match &notice.event.content {
                 EventContent::Input(data)
                     if data.submission_id.as_deref() == Some(&prompt.submission) =>
@@ -3422,12 +3491,20 @@ impl Gateway {
                     prompt.deleted.insert(data.input_id.clone());
                 }
                 EventContent::TurnEnd(data) if prompt.turn.as_deref() == Some(&data.turn_id) => {
-                    finish = Some(prompt_outcome(prompt.cancelled, &data.outcome));
+                    finish = Some(prompt_outcome(
+                        prompt.cancelled,
+                        &data.outcome,
+                        prompt.model.failure(&data.turn_id, &data.outcome),
+                    ));
                 }
                 EventContent::TurnEnd(data) if prompt.input.is_none() => {
-                    prompt
-                        .ended
-                        .insert(data.turn_id.clone(), data.outcome.clone());
+                    prompt.ended.insert(
+                        data.turn_id.clone(),
+                        EndedTurn {
+                            outcome: data.outcome.clone(),
+                            failure: prompt.model.failure(&data.turn_id, &data.outcome),
+                        },
+                    );
                 }
                 _ => {}
             }
