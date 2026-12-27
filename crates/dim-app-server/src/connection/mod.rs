@@ -923,6 +923,7 @@ impl Connection {
                                                 "session.model.get",
                                                 "session.turn.get",
                                                 "session.turn.get.inputId",
+                                                "session.turn.get.replacedBy",
                                                 "session.input.pending.blockPresence",
                                                 "session.submit",
                                                 "session.submit.webSearch",
