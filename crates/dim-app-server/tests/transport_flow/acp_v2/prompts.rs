@@ -34,7 +34,7 @@ struct Fixture {
     store: super::super::deletion::Store,
     model: Arc<Model>,
     calls: mpsc::UnboundedReceiver<Reply>,
-    server: Option<RunningServer>,
+    server: RunningServer,
     peer: Peer,
     id: String,
 }
@@ -88,32 +88,16 @@ impl Fixture {
             store,
             model,
             calls,
-            server: Some(server),
+            server,
             peer,
             id,
         }
     }
-    fn server(&self) -> &RunningServer {
-        self.server.as_ref().unwrap()
-    }
     fn session(&self) -> Session {
-        self.server()
-            .agent()
-            .unwrap()
-            .get_session(&self.id)
-            .unwrap()
-    }
-    async fn restart(&mut self) {
-        let server = self.server.take().unwrap();
-        server.shutdown();
-        server.join().await.unwrap();
-        let (server, _) =
-            launch_with_model(Arc::new(MockTools), self.model.clone(), self.store.config()).await;
-        self.server = Some(server);
-        self.reconnect().await;
+        self.server.agent().unwrap().get_session(&self.id).unwrap()
     }
     async fn reconnect(&mut self) {
-        let mut peer = Peer::connect(self.server()).await;
+        let mut peer = Peer::connect(&self.server).await;
         peer.initialize().await;
         std::mem::swap(&mut self.peer, &mut peer);
         peer.finish().await;
@@ -121,7 +105,7 @@ impl Fixture {
     }
     async fn cold_restart(mut self) -> Self {
         self.peer.finish().await;
-        let server = self.server.as_ref().unwrap();
+        let server = &self.server;
         let agent = server.agent().unwrap();
         settled("idle session unloaded", async {
             while agent.get_session(&self.id).is_some() || server.has_session_slot(&self.id) {
@@ -184,9 +168,8 @@ impl Fixture {
     }
     async fn finish(self) {
         self.peer.finish().await;
-        let server = self.server.unwrap();
-        server.shutdown();
-        server.join().await.unwrap();
+        self.server.shutdown();
+        self.server.join().await.unwrap();
     }
 }
 
@@ -359,7 +342,7 @@ async fn close_withdraws_before_pipelined_resume() {
 async fn restart_distinguishes_applied_and_withdrawn_keys_on_an_ended_branch() {
     let mut f = Fixture::start().await;
     f.model.1.store(false, Ordering::SeqCst);
-    let mut native = Client::new_version(f.server(), false, 3).await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
     let session = f.session();
     let branch=native.rpc("session.branch_create",json!({"sessionId":f.id,"parentBranchId":"main","at":session.sequence("main").unwrap(),"prompt":"branch"})).await;
     assert_ok(&branch);
@@ -498,23 +481,6 @@ async fn background_tool_updates_precede_complete_snapshots_across_idle() {
     f.peer
         .wait_update(|u| u["background"][0]["type"] == "tool_call")
         .await;
-    let mut reader = Peer::connect(f.server()).await;
-    reader.initialize().await;
-    reader
-        .ok("session/resume", json!({"sessionId":f.id,"cwd":f.store.0}))
-        .await;
-    reader
-        .updates
-        .retain(|u| u["sessionUpdate"] != "session_info_update");
-    let [tool, state] = reader.updates.as_slice() else {
-        panic!("unexpected updates: {:?}", reader.updates);
-    };
-    assert_eq!(tool["sessionUpdate"], "tool_call_update");
-    assert_eq!(tool["status"], "in_progress");
-    assert_eq!(state["sessionUpdate"], "state_update");
-    assert_eq!(state["state"], "running");
-    assert_eq!(state["background"][0]["toolCallId"], tool["toolCallId"]);
-    reader.finish().await;
     call.send(Ok(())).unwrap();
     f.peer.ended(1).await;
     append(EventKind::ExecEnded(ExecEndedData {
@@ -775,7 +741,7 @@ async fn replay_on_a_child_excludes_later_parent_inputs_and_replaces_existing_ou
     f.peer.ended(1).await;
     let session = f.session();
     session.idle("main").await.unwrap();
-    let mut native = Client::new_version(f.server(), false, 3).await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
     let created = native
         .rpc(
             "session.branch_create",
@@ -797,7 +763,7 @@ async fn replay_on_a_child_excludes_later_parent_inputs_and_replaces_existing_ou
             )
             .await,
     );
-    let mut reader = Peer::connect(f.server()).await;
+    let mut reader = Peer::connect(&f.server).await;
     reader.initialize().await;
     let mut previous = None;
     for _ in 0..2 {
@@ -821,7 +787,7 @@ async fn replay_on_a_child_excludes_later_parent_inputs_and_replaces_existing_ou
 async fn another_clients_work_remains_live_after_the_replay_marker() {
     let mut f = Fixture::start().await;
     let held = f.hold().await;
-    let mut reader = Peer::connect(f.server()).await;
+    let mut reader = Peer::connect(&f.server).await;
     reader.initialize().await;
     let request = reader.send("session/resume", f.replay_request()).await;
     reader
@@ -857,7 +823,7 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
     for moved in [true, false] {
         let mut f = Fixture::start().await;
         f.model.1.store(false, Ordering::SeqCst);
-        let mut native = Client::new_version(f.server(), false, 3).await;
+        let mut native = Client::new_version(&f.server, false, 3).await;
         let session = f.session();
         let target = |branch: &str| json!({"sessionId":session.id(),"branchId":branch});
         if moved {
@@ -870,7 +836,7 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
                     .await,
             );
         }
-        let mut other = Peer::connect(f.server()).await;
+        let mut other = Peer::connect(&f.server).await;
         other.initialize().await;
         other
             .ok("session/resume", json!({"sessionId":f.id,"cwd":f.store.0}))
@@ -891,7 +857,16 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
         let next = f.send("next").await;
         assert_eq!(f.peer.accepted(retry).await, original["messageId"]);
         let new = f.peer.accepted(next).await;
-        f.peer.ended(if moved { 1 } else { 2 }).await;
+        f.peer.wait_update(|u| u["messageId"] == new).await;
+        let previous = f
+            .peer
+            .updates
+            .iter()
+            .take_while(|u| u["messageId"] != new)
+            .filter(|u| u.get("stopReason").is_some())
+            .count();
+        f.peer.ended(previous + 1).await;
+        assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
         let inputs = f.inputs("main", 1).await;
         assert_eq!(inputs.last(), Some(&new));
         assert_eq!(inputs.len(), if moved { 1 } else { 2 });
@@ -965,6 +940,26 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
             .await,
     );
     let call = settled("native model call", calls.recv()).await.unwrap();
+    let mut reader = Peer::connect(&shell.server).await;
+    reader.initialize().await;
+    reader
+        .ok(
+            "session/resume",
+            json!({"sessionId":shell.sid,"cwd":shell.work}),
+        )
+        .await;
+    reader
+        .updates
+        .retain(|u| u["sessionUpdate"] != "session_info_update");
+    let [tool, state] = reader.updates.as_slice() else {
+        panic!("unexpected updates: {:?}", reader.updates);
+    };
+    assert_eq!(tool["sessionUpdate"], "tool_call_update");
+    assert_eq!(tool["status"], "in_progress");
+    assert_eq!(state["sessionUpdate"], "state_update");
+    assert_eq!(state["state"], "running");
+    assert_eq!(state["background"][0]["toolCallId"], tool["toolCallId"]);
+    reader.finish().await;
     peer.ok("session/resume", replay.clone()).await;
     assert!(
         history(&peer.updates)
@@ -1019,7 +1014,7 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_default_change_adopts_and_cancels_a_running_child_without_a_prompt() {
     let mut f = Fixture::start().await;
-    let mut native = Client::new_version(f.server(), false, 3).await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
     let session = f.session();
     let created = native.rpc("session.branch_create",json!({
         "sessionId":f.id,"parentBranchId":"main","at":session.sequence("main").unwrap(),"prompt":"hold"
