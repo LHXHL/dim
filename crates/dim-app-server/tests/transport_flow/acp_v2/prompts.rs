@@ -101,6 +101,24 @@ impl Fixture {
         peer.initialize().await;
         std::mem::swap(&mut self.peer, &mut peer);
         peer.finish().await;
+        self.attach().await;
+    }
+    async fn cold_restart(mut self) -> Self {
+        self.peer.finish().await;
+        let agent = self.server.agent().unwrap();
+        settled("idle session unloaded", async {
+            while agent.get_session(&self.id).is_some() || self.server.has_session_slot(&self.id) {
+                self.server.unload_idle_sessions().await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        self.peer = Peer::connect(&self.server).await;
+        self.peer.initialize().await;
+        self.attach().await;
+        self
+    }
+    async fn attach(&mut self) {
         self.peer
             .ok(
                 "_test/attach",
@@ -337,14 +355,15 @@ async fn restart_distinguishes_applied_and_withdrawn_keys_on_an_ended_branch() {
     f.model.1.store(false, Ordering::SeqCst);
     call.send(Ok(())).unwrap();
     session.idle(child).await.unwrap();
+    f.peer.ended(1).await;
     assert_ok(
         &native
             .rpc("session.branch_set_default", target("main"))
             .await,
     );
     assert_ok(&native.rpc("session.branch_end", target(child)).await);
-    f.peer.ok("session/close", json!({"sessionId":f.id})).await;
-    f.restart().await;
+    drop((native, session));
+    f = f.cold_restart().await;
     let retry = f.send("accepted").await;
     assert_eq!(f.peer.accepted(retry).await, mid);
     let retry = f.send("withdrawn").await;
@@ -485,7 +504,7 @@ async fn background_tool_updates_precede_complete_snapshots_across_idle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_commands_are_immediate_and_their_keys_expire_on_close() {
+async fn local_commands_are_immediate_and_their_keys_expire_on_disconnect() {
     let mut f = Fixture::start().await;
     let usage = |id: &str, key: &str| json!({"sessionId":id,"idempotencyKey":key,"prompt":[{"type":"text","text":"/usage"}]});
     let first = f.peer.send("session/prompt", usage(&f.id, "quota")).await;
@@ -524,8 +543,7 @@ async fn local_commands_are_immediate_and_their_keys_expire_on_close() {
     assert_eq!(f.peer.accepted(queued).await, ids[1]);
     f.call().await.send(Ok(())).unwrap();
     f.peer.ended(2).await;
-    f.peer.ok("session/close", json!({"sessionId":f.id})).await;
-    f.restart().await;
+    f = f.cold_restart().await;
     let new = f.peer.ok("session/prompt", usage(&f.id, "quota")).await;
     assert_ne!(new["messageId"], mid);
     f.peer.ended(1).await;

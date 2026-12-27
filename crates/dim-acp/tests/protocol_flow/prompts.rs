@@ -134,6 +134,10 @@ async fn release_before_submit_reply_wins_request_cancellation_and_stop_without_
     c.ok(&next, json!({"event":event}));
     c.event("main", terminal("two", 12, "applied"));
     assert_eq!(h.answer(4).await["result"]["messageId"], "two");
+    h.shutdown().await;
+    for frame in h.read_until_close().await {
+        assert_eq!(frame["method"], "session/update", "{frame}");
+    }
     h.finish().await;
 }
 
@@ -240,12 +244,15 @@ async fn late_stop_and_old_end_do_not_finish_the_following_turn() {
         if end_first {
             c.event("main", turn("a", 10, Some("cancelled")));
             assert_eq!(h.state("idle").await["stopReason"], "cancelled");
-            c.ok(&stop, json!({}));
         } else {
             c.ok(&stop, json!({}));
-            h.request(4, "session/list", json!({})).await;
-            c.answer("session.list", json!([])).await;
-            h.answer(4).await;
+        }
+        h.request(4, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        h.answer(4).await;
+        if end_first {
+            c.ok(&stop, json!({}));
+        } else {
             c.event("main", turn("a", 10, Some("cancelled")));
             assert_eq!(h.state("idle").await["stopReason"], "cancelled");
         }
