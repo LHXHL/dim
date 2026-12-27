@@ -3341,7 +3341,6 @@ fn acp_stdio_initialize_names_every_capability_it_reports() {
                     "sessionCapabilities":{"resume":{},"list":{},"close":{}},
                     "auth":{},
                     "_meta":{"lody":{
-                        "sessionHistory":{"version":2},
                         "compaction":{"version":1},
                         "tasks":{"version":1,"background":true},
                         "subagentEvents":{"version":1}
@@ -3352,6 +3351,140 @@ fn acp_stdio_initialize_names_every_capability_it_reports() {
         );
         peer.close();
         daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_lody_session_history_follows_the_client_declaration() {
+    fn initialize(params: Value) -> Value {
+        let home = Home::new();
+        let daemon = home.daemon(|wire| {
+            let mut methods = METHODS.to_vec();
+            methods.extend(["session.fork", "session.turn.get"]);
+            wire.hello(&methods);
+            detached_eof(wire);
+        });
+        let mut peer = Peer::start(&home);
+        peer.send(1, "initialize", params);
+        let result = peer.response(1)["result"].clone();
+        peer.close();
+        daemon.join().unwrap();
+        result
+    }
+
+    fn expected(result: &Value, history: bool) -> Value {
+        let version = result["agentInfo"]["version"].as_str().unwrap();
+        let mut lody = json!({
+            "compaction":{"version":1},
+            "tasks":{"version":1,"background":true},
+            "subagentEvents":{"version":1},
+            "forkAtTurn":{"version":1}
+        });
+        if history {
+            lody["sessionHistory"] = json!({"version":2});
+        }
+        json!({
+            "protocolVersion":1,
+            "agentInfo":{"name":"dimcode","version":version},
+            "authMethods":[],
+            "agentCapabilities":{
+                "loadSession":true,
+                "promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},
+                "mcpCapabilities":{"http":false,"sse":false},
+                "sessionCapabilities":{"resume":{},"list":{},"close":{},"fork":{}},
+                "auth":{},
+                "_meta":{"lody":lody}
+            }
+        })
+    }
+
+    let client = json!({
+        "terminal":true,
+        "plan":{},
+        "auth":{"terminal":true},
+        "session":{"configOptions":{"boolean":{}}},
+        "fs":{"readTextFile":true,"writeTextFile":true},
+        "elicitation":{"form":{}},
+        "_meta":{"lody":{"elicitation":{"version":1,"answerNotes":true},"subagentEvents":{"version":1},"promptSuggestions":{"version":1}}}
+    });
+    let asking_client = {
+        let mut client = client.clone();
+        client["_meta"]["lody"]["sessionHistory"] = json!({"version":2});
+        client
+    };
+    let capabilities = json!({
+        "auth":{"terminal":{}},
+        "elicitation":{"form":{}},
+        "session":{"promptSuggestions":{},"commands":{"skill":{}}},
+        "_meta":{
+            "ai.lody/elicitation":{"version":1,"answerNotes":true},
+            "ai.lody/prompt_suggestions":{"version":1},
+            "lody":{"elicitation":{"version":1,"answerNotes":true},"subagentEvents":{"version":1},"promptSuggestions":{"version":1}}
+        }
+    });
+    let asking_capabilities = {
+        let mut capabilities = capabilities.clone();
+        capabilities["_meta"]["lody"]["sessionHistory"] = json!({"version":2});
+        capabilities
+    };
+    let mixed = |capabilities: Value, client: Value| {
+        json!({
+            "protocolVersion":2,
+            "info":{"name":"lody","title":"Lody","version":"2.0.0"},
+            "capabilities":capabilities,
+            "clientCapabilities":client,
+            "clientInfo":{"name":"lody","title":"Lody","version":"1"}
+        })
+    };
+    for (case, params, history) in [
+        (
+            "the released Lody session handshake",
+            mixed(capabilities.clone(), client.clone()),
+            false,
+        ),
+        (
+            "the released Lody short-lived connection",
+            json!({
+                "protocolVersion":2,
+                "info":{"name":"lody-session-archive","title":"Lody","version":"2.0.0"},
+                "capabilities":{},
+                "clientCapabilities":{"terminal":false,"fs":{"readTextFile":false,"writeTextFile":false}}
+            }),
+            false,
+        ),
+        (
+            "a mixed handshake that asks in the v2 capabilities",
+            mixed(asking_capabilities, client),
+            true,
+        ),
+        (
+            "a mixed handshake that asks only in the dropped v1 capabilities",
+            mixed(capabilities, asking_client),
+            false,
+        ),
+        (
+            "a version one handshake that asks in its client capabilities",
+            json!({
+                "protocolVersion":1,
+                "clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1},"sessionHistory":{"version":2}}}}
+            }),
+            true,
+        ),
+        (
+            "a version one handshake that declares version one",
+            json!({
+                "protocolVersion":1,
+                "clientCapabilities":{"_meta":{"lody":{"sessionHistory":{"version":1}}}}
+            }),
+            false,
+        ),
+    ] {
+        let result = initialize(params);
+        assert_eq!(
+            result,
+            expected(&result, history),
+            "{case}: the whole initialize result"
+        );
     }
 }
 

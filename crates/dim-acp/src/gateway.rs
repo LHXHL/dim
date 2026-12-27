@@ -472,6 +472,7 @@ pub(crate) struct Gateway {
     authenticating: std::collections::HashSet<String>,
     subagent_events: bool,
     compaction_updates: bool,
+    history_version_two: bool,
     recovering: bool,
     recovering_sessions: usize,
     outbox: Outbox,
@@ -527,7 +528,10 @@ impl Gateway {
     fn capabilities(&self) -> acp::AgentCapabilities {
         let fork = self.rpc.supports("session.fork") && self.rpc.supports("session.turn.get");
         let mut lody = acp::Meta::new();
-        lody.insert("lody".into(), crate::lody::capabilities(fork));
+        lody.insert(
+            "lody".into(),
+            crate::lody::capabilities(fork, self.history_version_two),
+        );
         acp::AgentCapabilities::new()
             .load_session(true)
             .prompt_capabilities(
@@ -594,6 +598,7 @@ impl Gateway {
             authenticating: std::collections::HashSet::new(),
             subagent_events: false,
             compaction_updates: false,
+            history_version_two: false,
             recovering: false,
             recovering_sessions: 0,
             outbox,
@@ -828,6 +833,10 @@ impl Gateway {
                 .params
                 .pointer("/clientCapabilities/_meta/lody/subagentEvents/version")
                 == Some(&json!(1));
+            self.history_version_two = request
+                .params
+                .pointer("/clientCapabilities/_meta/lody/sessionHistory/version")
+                == Some(&json!(2));
             let initialize: acp::InitializeRequest = match params(request.params) {
                 Ok(value) => value,
                 Err(error) => return reply.respond_with_error(error),
