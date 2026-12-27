@@ -3387,11 +3387,11 @@ async fn a_promotion_settles_when_the_turn_changes_but_the_selection_holds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_promotion_never_expands_a_skill_the_selection_did_not_offer() {
+async fn a_promotion_is_rejected_when_the_receiving_turn_drops_its_skill() {
     let promotions = Promotions::start(Some(&["docs-style"])).await;
     let mut client = update_client(&promotions.server).await;
     promotions.hold_turn(&mut client).await;
-    promotions.queue(&mut client, "one").await;
+    promotions.queue(&mut client, "pad-two").await;
     let (queued_id, queued_sequence) = promotions
         .queue(
             &mut client,
@@ -3420,10 +3420,82 @@ async fn a_promotion_never_expands_a_skill_the_selection_did_not_offer() {
     settled("the next turn is held", promotions.model.entered.notified()).await;
     promotions.hook.open();
     let promoted = promotion.await.unwrap();
-    assert_ok(&promoted);
-    assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
+    assert_eq!(
+        promoted["error"]["data"]["appError"], "input_blocked",
+        "{promoted}"
+    );
+
+    let pending = client
+        .rpc(
+            "session.input.pending",
+            json!({"sessionId":promotions.id,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&pending);
+    assert!(
+        pending["result"]["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|input| input["inputId"] == queued_id),
+        "the rejected promotion dropped the queued input: {pending}"
+    );
+    let held = dim_agent_runtime::testing::branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap();
+    assert_eq!(
+        held.iter()
+            .filter(|event| {
+                matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == queued_id)
+            })
+            .count(),
+        0,
+        "the rejected promotion wrote a withdrawal for the queued input"
+    );
+    assert_eq!(
+        held.iter()
+            .filter(|event| {
+                matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == queued_id)
+            })
+            .count(),
+        0,
+        "the rejected promotion deleted the queued input"
+    );
+
+    let second = promotions
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .find(|messages| messages.contains("pad-two"))
+        .expect("the pad opened the next turn");
+    assert!(
+        !second.contains("keep-frozen") && !second.contains("Follow docs-style."),
+        "the receiving turn got a message its selection no longer allows: {second}"
+    );
 
     promotions.model.release.notify_one();
+    settled("the queued input reaches its own turn", async {
+        loop {
+            let arrived = promotions
+                .model
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| {
+                    serde_json::to_string(&request.messages)
+                        .is_ok_and(|messages| messages.contains("keep-frozen"))
+                });
+            if arrived {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     assert_ok(
         &client
             .rpc(
@@ -3440,15 +3512,111 @@ async fn a_promotion_never_expands_a_skill_the_selection_did_not_offer() {
         .iter()
         .map(|request| serde_json::to_string(&request.messages).unwrap())
         .find(|messages| messages.contains("keep-frozen"))
-        .expect("the promoted steer reached a request");
+        .expect("the queued input reached its own turn");
     assert_eq!(
         delivered.matches("Follow docs-style.").count(),
         1,
-        "the promotion lost or repeated the Skill body it was submitted with: {delivered}"
+        "the queued input lost or repeated the Skill body it was queued with: {delivered}"
     );
     assert!(
         !delivered.contains("Follow release-ops."),
-        "the promotion expanded a Skill the selection never offered: {delivered}"
+        "the queued input expanded a Skill the receiving turn never offered: {delivered}"
+    );
+    let consumed = dim_agent_runtime::testing::branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == queued_id)
+        })
+        .count();
+    assert_eq!(
+        consumed, 1,
+        "the queued input was consumed {consumed} times"
+    );
+
+    promotions.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_widened_selection_lets_a_held_promotion_settle_without_expanding_again() {
+    let promotions = Promotions::start(Some(&["docs-style"])).await;
+    let mut client = update_client(&promotions.server).await;
+    promotions.hold_turn(&mut client).await;
+    promotions.queue(&mut client, "pad-widened").await;
+    let (queued_id, queued_sequence) = promotions
+        .queue(
+            &mut client,
+            "$skill: docs-style $skill: release-ops keep-widened",
+        )
+        .await;
+
+    promotions.hook.arm();
+    let promotion = promote(
+        &promotions.server,
+        &promotions.id,
+        &queued_id,
+        queued_sequence,
+    )
+    .await;
+    promotions.hook.holds().await;
+    promotions
+        .widen(&mut client, &["docs-style", "release-ops"])
+        .await;
+    promotions.model.hold.store(true, Ordering::SeqCst);
+    promotions.model.release.notify_one();
+    settled("the next turn is held", promotions.model.entered.notified()).await;
+    promotions.hook.open();
+    let promoted = promotion.await.unwrap();
+    assert_ok(&promoted);
+    assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
+    let steer_id = promoted["result"]["steer"]["inputId"]
+        .as_str()
+        .expect("the promoted steer")
+        .to_owned();
+
+    promotions.model.release.notify_one();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":promotions.id,"branchId":"main"}),
+            )
+            .await,
+    );
+    let events = dim_agent_runtime::testing::branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap();
+    let steer = events
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == steer_id => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the promoted steer");
+    let steer_text = serde_json::to_string(&steer.user).unwrap();
+    assert_eq!(
+        steer_text.matches("Follow docs-style.").count(),
+        1,
+        "the promotion lost or repeated the Skill body it was queued with: {steer_text}"
+    );
+    assert!(
+        !steer_text.contains("Follow release-ops."),
+        "the widened selection expanded a Skill the queue never did: {steer_text}"
+    );
+    let delivered = promotions
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .find(|messages| messages.contains("keep-widened"))
+        .expect("the promoted steer reached the running turn");
+    assert!(
+        delivered.matches("Follow docs-style.").count() == 1
+            && !delivered.contains("Follow release-ops."),
+        "the running turn got a re-expanded Skill body: {delivered}"
     );
 
     promotions.finish().await;
@@ -3538,6 +3706,234 @@ async fn a_promotion_before_an_unpublished_turn_end_keeps_its_body_queued() {
         "the promotion lost the Skill body the queue had expanded: {delivered}"
     );
 
+    promotions.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_after_an_unpublished_turn_end_uses_the_next_turns_selection() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+
+    let promotions = Promotions::start(Some(&["docs-style"])).await;
+    let mut client = update_client(&promotions.server).await;
+    promotions.hold_turn(&mut client).await;
+    promotions.queue(&mut client, "pad-late").await;
+    let (queued_id, queued_sequence) = promotions
+        .queue(&mut client, "$skill: docs-style keep-unpublished")
+        .await;
+
+    promotions.tail.arm();
+    let promotion = promote(
+        &promotions.server,
+        &promotions.id,
+        &queued_id,
+        queued_sequence,
+    )
+    .await;
+    promotions.tail.holds().await;
+    promotions.widen(&mut client, &["release-ops"]).await;
+
+    let mut ending = hold_publication(&promotions.id, "main", "turn/end");
+    promotions.model.hold.store(true, Ordering::SeqCst);
+    promotions.model.release.notify_one();
+    settled("the old turn's end awaits publication", ending.arrived()).await;
+    promotions.tail.open();
+    ending.release();
+    let promoted = promotion.await.unwrap();
+    assert_eq!(
+        promoted["error"]["data"]["appError"], "input_blocked",
+        "{promoted}"
+    );
+    let held = dim_agent_runtime::testing::branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap();
+    assert_eq!(
+        held.iter()
+            .filter(|event| {
+                matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == queued_id)
+            })
+            .count(),
+        0,
+        "the rejected promotion wrote a withdrawal for the queued input"
+    );
+
+    promotions.model.release.notify_one();
+    settled("the queued input reaches its own turn", async {
+        loop {
+            let arrived = promotions
+                .model
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| {
+                    serde_json::to_string(&request.messages)
+                        .is_ok_and(|messages| messages.contains("keep-unpublished"))
+                });
+            if arrived {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":promotions.id,"branchId":"main"}),
+            )
+            .await,
+    );
+    let delivered = promotions
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .find(|messages| messages.contains("keep-unpublished"))
+        .expect("the queued input reached its own turn");
+    assert_eq!(
+        delivered.matches("Follow docs-style.").count(),
+        1,
+        "the queued input lost or repeated the Skill body it was queued with: {delivered}"
+    );
+    assert!(
+        !delivered.contains("Follow release-ops."),
+        "the queued input expanded a Skill the next selection never offered: {delivered}"
+    );
+    let consumed = dim_agent_runtime::testing::branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == queued_id)
+        })
+        .count();
+    assert_eq!(
+        consumed, 1,
+        "the queued input was consumed {consumed} times"
+    );
+
+    promotions.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_of_a_message_taken_during_the_checks_answers_not_held() {
+    let promotions = Promotions::start(Some(&["docs-style"])).await;
+    let mut client = update_client(&promotions.server).await;
+    promotions.hold_turn(&mut client).await;
+    let (queued_id, queued_sequence) = promotions
+        .queue(&mut client, "$skill: docs-style auto-taken")
+        .await;
+
+    promotions.hook.arm();
+    let promotion = promote(
+        &promotions.server,
+        &promotions.id,
+        &queued_id,
+        queued_sequence,
+    )
+    .await;
+    promotions.hook.holds().await;
+    promotions.widen(&mut client, &["release-ops"]).await;
+    promotions.model.hold.store(true, Ordering::SeqCst);
+    promotions.model.release.notify_one();
+    settled(
+        "the next turn took the queued input",
+        promotions.model.entered.notified(),
+    )
+    .await;
+    promotions.hook.open();
+    let promoted = promotion.await.unwrap();
+    assert_eq!(
+        promoted["result"],
+        json!({"status":"notHeld"}),
+        "{promoted}"
+    );
+    let events = dim_agent_runtime::testing::branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == queued_id)
+            })
+            .count(),
+        0,
+        "a promotion of a message already taken wrote a withdrawal"
+    );
+
+    promotions.model.release.notify_one();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":promotions.id,"branchId":"main"}),
+            )
+            .await,
+    );
+    promotions.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_of_a_message_already_taken_answers_not_held_before_the_checks() {
+    let promotions = Promotions::start(Some(&["docs-style"])).await;
+    let mut client = update_client(&promotions.server).await;
+    promotions.hold_turn(&mut client).await;
+    let (queued_id, queued_sequence) = promotions
+        .queue(&mut client, "$skill: docs-style already-taken")
+        .await;
+    promotions.model.hold.store(true, Ordering::SeqCst);
+    promotions.model.release.notify_one();
+    settled(
+        "the next turn took the queued input",
+        promotions.model.entered.notified(),
+    )
+    .await;
+
+    let promoted = promote(
+        &promotions.server,
+        &promotions.id,
+        &queued_id,
+        queued_sequence,
+    )
+    .await
+    .await
+    .unwrap();
+    assert_eq!(
+        promoted["result"],
+        json!({"status":"notHeld"}),
+        "{promoted}"
+    );
+    assert!(
+        promotions.hook.seen.lock().unwrap().is_empty(),
+        "the checks ran for a message that had already left the queue"
+    );
+    let events = dim_agent_runtime::testing::branch_events(&promotions.session, "main", ..)
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == queued_id)
+            })
+            .count(),
+        0,
+        "a promotion of a message already taken wrote a withdrawal"
+    );
+
+    promotions.model.release.notify_one();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":promotions.id,"branchId":"main"}),
+            )
+            .await,
+    );
     promotions.finish().await;
 }
 
