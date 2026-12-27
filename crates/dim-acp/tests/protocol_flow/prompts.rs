@@ -2066,3 +2066,54 @@ async fn reload_during_submit_refusal_returns_the_original_error() {
     }
     h.finish().await;
 }
+
+#[tokio::test]
+async fn close_reports_failed_withdrawal_even_with_a_blocked_retry() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("active", 9, None));
+    h.state("running").await;
+    h.prompt(3, "duplicate").await;
+    c.unseen().await;
+    let queued = c.queued("held", 10).await;
+    h.unkeyed(4, "/usage").await;
+    h.answer(4).await;
+    h.cancel_request(3).await;
+    let withdraw = c.call("session.input.withdraw").await;
+    h.prompt(5, "duplicate").await;
+    h.request(6, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 7).await;
+    c.reject(&withdraw, "operation_interrupted");
+    c.answer("session.input_lookup", accepted("main", queued, "queued"))
+        .await;
+    let second = c.call("session.input.withdraw").await;
+    c.reject(&second, "service_reloading");
+    let close = tokio::time::timeout(Duration::from_secs(3), h.answer(6))
+        .await
+        .unwrap();
+    assert_eq!(
+        close["error"]["data"]["nativeAppError"],
+        "service_reloading"
+    );
+    h.unkeyed(8, "/usage").await;
+    assert!(h.answer(8).await["result"]["messageId"].is_string());
+    h.unkeyed(9, "new").await;
+    c.queued("new", 11).await;
+    for (mid, seq) in [("held", 12), ("new", 13)] {
+        c.event("main", terminal(mid, seq, "applied"));
+    }
+    for id in [3, 5, 9] {
+        assert_eq!(
+            h.answer(id).await["result"]["messageId"],
+            if id == 9 { "new" } else { "held" }
+        );
+    }
+    h.request(10, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.answer("session.close", json!({})).await;
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
+        .unwrap();
+    assert_eq!(h.answer(10).await["result"], json!({}));
+    h.finish().await;
+}

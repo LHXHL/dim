@@ -530,9 +530,7 @@ impl Gateway {
             }
             if s.removing
                 && self.closing[&id].stage == CloseStage::Waiting
-                && v.pending
-                    .iter()
-                    .all(|p| matches!(p.stage, Stage::Held | Stage::Retry(_)))
+                && v.pending.iter().all(|p| p.operation().is_none())
             {
                 if let Some(error) = v
                     .close_error
@@ -598,7 +596,9 @@ impl Gateway {
             if s.removing {
                 return Ok(());
             }
-            let Some(i) = v.pending.iter().position(|p| p.input.is_none()) else {
+            let Some(i) = v.pending.iter().position(|p| {
+                p.input.is_none() && (p.cancel == Cancellation::None || p.operation().is_some())
+            }) else {
                 return Ok(());
             };
             let (prior, rest) = v.pending.split_at_mut(i);
