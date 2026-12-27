@@ -380,6 +380,13 @@ pub(super) fn approval_provider() -> ManagedProviderRow {
     fixture_row(true).1
 }
 
+pub(super) fn account_with_logout() -> (ManagedProviderRow, impl FnOnce()) {
+    let (fixture, row) = fixture_row(false);
+    (row, move || {
+        fixture.account.lock().unwrap().account = None;
+    })
+}
+
 fn fixture_row(bound_writes: bool) -> (Arc<Fixture>, ManagedProviderRow) {
     let fixture = Arc::new(Fixture {
         bound_writes,
