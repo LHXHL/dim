@@ -7663,7 +7663,6 @@ async fn confined_helper_honors_sandbox_backend_when_bwrap_fails_or_rejects_unsh
 #[tokio::test]
 async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execution_state() {
     use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
-    use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
     use dim_agent_capabilities::defaults::{self, NoTools};
     use dim_agent_capabilities::execution_settings::prompt::{SNAPSHOT_SOURCE, register_parts};
     use dim_agent_capabilities::history::HistoryRenderer;
@@ -7756,6 +7755,7 @@ async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execut
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(NoTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
