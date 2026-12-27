@@ -480,7 +480,7 @@ impl Connection {
                         after: None,
                     }),
                 };
-                let reply = crate::session_tree::tree(&session)?
+                let reply = crate::agents::session_tree::tree(&session)?
                     .read(branch.into(), query)
                     .await?;
                 let QueryOutput::Events { events } = reply.result else {
