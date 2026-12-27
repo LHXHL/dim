@@ -3136,6 +3136,209 @@ async fn plugin_hooks_run_with_their_plugin_root_and_follow_the_record() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+fn block_settings_write(home: &Path, source: &str) {
+    let db = rusqlite::Connection::open(home.join("rust/dimcode.sqlite")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER block_settings_write \
+         BEFORE UPDATE ON settings_documents \
+         WHEN NEW.source = 'user/{source}' \
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END;"
+    ))
+    .unwrap();
+}
+
+fn unblock_settings_write(home: &Path) {
+    let db = rusqlite::Connection::open(home.join("rust/dimcode.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER block_settings_write;")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plugin_disable_reports_failed_withdrawal_and_retries_without_restart() {
+    let home = home();
+    let mut config = config(&home);
+    config.unix_path = Some(home.join("ipc/server.sock"));
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let runs = home.join("hook-runs");
+    let barrier = home.join("hook-points");
+    std::fs::write(
+        home.join("hooks.json"),
+        json!({"hooks": {"Stop": [{"hooks": [{
+            "type": "command",
+            "command": format!("printf 'point\\n' >> {}", barrier.display()),
+        }]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = serve(hooks_builder(&home), config).await.unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    select_fixture_model(&mut client).await;
+
+    let source = home.join("src/kit");
+    write_hook_plugin(&source, "kit", &runs, "kit");
+    std::fs::write(
+        source.join("mcp.json"),
+        json!({"mcpServers": {"docs": {"command": "dim-test-absent-mcp-server"}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("dim-plugin.json"),
+        json!({
+            "name": "kit",
+            "skills": "skills",
+            "mcp": "mcp.json",
+            "hooks": "hooks.json",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source":{"path":source}}),
+    )
+    .await;
+    assert_eq!(installed["result"]["enabled"], true, "{installed}");
+    assert!(installed["result"].get("refused").is_none(), "{installed}");
+    assert_eq!(
+        new_session_content(&mut client, &work).await,
+        (vec!["review".into()], vec!["kit:docs".into()])
+    );
+    let session = session_in(&mut client, &work).await;
+    turn(&mut client, &session).await;
+    wait_lines(&runs, 1).await;
+    wait_lines(&barrier, 1).await;
+
+    block_settings_write(&home, "hooks-plugins");
+    let failed = call(&mut client, "plugin.disable", json!({"name":"kit"})).await;
+    assert_eq!(app_error(&failed), "withdraw_failed", "{failed}");
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], false, "{list}");
+    assert_eq!(item(&list, "kit")["use"], "kit", "{list}");
+    assert_ne!(item(&list, "kit")["status"], "off", "{list}");
+    let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert_eq!(
+        catalog["result"]["sources"][1]["source"], "plugin:kit",
+        "{catalog}"
+    );
+    turn(&mut client, &session).await;
+    let written = wait_lines(&runs, 2).await;
+    wait_lines(&barrier, 2).await;
+
+    unblock_settings_write(&home);
+    assert_ok(&call(&mut client, "plugin.disable", json!({"name":"kit"})).await);
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], true, "{list}");
+    assert_eq!(item(&list, "kit")["status"], "off", "{list}");
+    let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert_eq!(
+        catalog["result"]["sources"].as_array().unwrap().len(),
+        1,
+        "{catalog}"
+    );
+    turn(&mut client, &session).await;
+    turn(&mut client, &session).await;
+    wait_lines(&barrier, 4).await;
+    assert_eq!(
+        lines(&runs),
+        written,
+        "a disabled plugin's hook ran after retry"
+    );
+    assert_eq!(
+        new_session_content(&mut client, &work).await,
+        (vec![], vec![])
+    );
+
+    assert_ok(&call(&mut client, "plugin.enable", json!({"name":"kit"})).await);
+    assert_eq!(plugin_skill_ids(&mut client).await, ["plugin:kit:review"]);
+    block_settings_write(&home, "skills");
+    let failed = call(&mut client, "plugin.disable", json!({"name":"kit"})).await;
+    assert_eq!(app_error(&failed), "withdraw_failed", "{failed}");
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], false, "{list}");
+    assert_eq!(item(&list, "kit")["use"], "kit", "{list}");
+    assert_ne!(item(&list, "kit")["status"], "off", "{list}");
+    assert_eq!(plugin_skill_ids(&mut client).await, ["plugin:kit:review"]);
+    assert_eq!(
+        new_session_content(&mut client, &work).await.0,
+        vec!["review".to_owned()]
+    );
+
+    unblock_settings_write(&home);
+    assert_ok(&call(&mut client, "plugin.disable", json!({"name":"kit"})).await);
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], true, "{list}");
+    assert_eq!(item(&list, "kit")["status"], "off", "{list}");
+    assert!(plugin_skill_ids(&mut client).await.is_empty());
+    assert_eq!(
+        new_session_content(&mut client, &work).await,
+        (vec![], vec![])
+    );
+
+    assert_ok(&call(&mut client, "plugin.enable", json!({"name":"kit"})).await);
+    assert_eq!(mcp_ids(&mut client).await, ["kit:docs"]);
+    block_settings_write(&home, "mcp-plugins");
+    let failed = call(&mut client, "plugin.disable", json!({"name":"kit"})).await;
+    assert_eq!(app_error(&failed), "withdraw_failed", "{failed}");
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], false, "{list}");
+    assert_eq!(item(&list, "kit")["use"], "kit", "{list}");
+    assert_ne!(item(&list, "kit")["status"], "off", "{list}");
+    assert_eq!(mcp_ids(&mut client).await, ["kit:docs"]);
+    assert_eq!(
+        new_session_content(&mut client, &work).await.1,
+        vec!["kit:docs".to_owned()]
+    );
+
+    unblock_settings_write(&home);
+    assert_ok(&call(&mut client, "plugin.disable", json!({"name":"kit"})).await);
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], true, "{list}");
+    assert_eq!(item(&list, "kit")["status"], "off", "{list}");
+    assert!(mcp_ids(&mut client).await.is_empty());
+    assert_eq!(
+        new_session_content(&mut client, &work).await,
+        (vec![], vec![])
+    );
+
+    assert_ok(&call(&mut client, "plugin.enable", json!({"name":"kit"})).await);
+    block_settings_write(&home, "hooks-plugins");
+    let failed = call(&mut client, "plugin.remove", json!({"id":"kit"})).await;
+    assert_eq!(app_error(&failed), "withdraw_failed", "{failed}");
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], false, "{list}");
+    assert_eq!(item(&list, "kit")["use"], "kit", "{list}");
+    let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert_eq!(
+        catalog["result"]["sources"][1]["source"], "plugin:kit",
+        "{catalog}"
+    );
+    unblock_settings_write(&home);
+    assert_ok(&call(&mut client, "plugin.remove", json!({"id":"kit"})).await);
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert!(
+        list["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["name"] != "kit"),
+        "{list}"
+    );
+    let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert_eq!(
+        catalog["result"]["sources"].as_array().unwrap().len(),
+        1,
+        "{catalog}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_plugin_hook_document_stops_only_its_own_kind() {
     let home = home();

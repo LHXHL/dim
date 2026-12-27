@@ -730,8 +730,10 @@ impl McpService {
     ) -> std::result::Result<(), McpFaceError> {
         let cancel = CancellationToken::new();
         let _cancelled = cancel.clone().drop_guard();
+        self.set_plugin(request.plugin.clone(), None, &cancel)
+            .await?;
         self.refused.lock().unwrap().remove(&request.plugin);
-        Ok(self.set_plugin(request.plugin, None, &cancel).await?)
+        Ok(())
     }
 
     pub async fn register_runtime(

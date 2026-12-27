@@ -39,6 +39,9 @@ pub(super) fn description(code: &str) -> &'static str {
             "The plugin's locked dependencies could not be installed; check network access"
         }
         "record_unreadable" => "Plugin configuration could not be read",
+        "withdraw_failed" => {
+            "Plugin content could not be withdrawn; check permissions and try again"
+        }
         _ => "Plugin operation failed",
     }
 }

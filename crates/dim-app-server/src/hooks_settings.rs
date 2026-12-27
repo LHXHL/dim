@@ -774,8 +774,10 @@ impl HooksService {
     ) -> std::result::Result<(), HooksFaceError> {
         let cancel = CancellationToken::new();
         let _cancelled = cancel.clone().drop_guard();
+        self.set_plugin(request.plugin.clone(), None, &cancel)
+            .await?;
         self.refused.lock().unwrap().remove(&request.plugin);
-        self.set_plugin(request.plugin, None, &cancel).await
+        Ok(())
     }
 
     pub fn register_runtime(

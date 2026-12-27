@@ -70,6 +70,36 @@ fn packages_error(error: crate::plugin_manager::runtime_manager::PackagesError) 
     PluginError::new(code, error.message)
 }
 
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Code => "code",
+        Kind::Skills => "skills",
+        Kind::Mcp => "mcp",
+        Kind::Hooks => "hooks",
+        Kind::Ui => "ui",
+    }
+}
+
+fn withdraw_error(errors: &[(Kind, String)]) -> PluginError {
+    let message = errors
+        .iter()
+        .map(|(kind, error)| format!("{}: {error}", kind_name(*kind)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    PluginError::new("withdraw_failed", message)
+}
+
+fn cleanup_placed(dirs: &PluginsDir, placed: Option<PathBuf>) {
+    if let Some(dir) = placed {
+        let _ = dirs.delete(&dir);
+        if let Some(parent) = dir.parent()
+            && std::fs::read_dir(parent).is_ok_and(|mut d| d.next().is_none())
+        {
+            let _ = dirs.delete(parent);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Use {
     Builtin,
@@ -357,13 +387,13 @@ impl State {
                 }
                 Err(error) => {
                     tracing::warn!(%name, %error, "plugin manifest unreadable");
-                    owners.withdraw(&plugin, kinds).await;
+                    let _ = owners.withdraw(&plugin, kinds).await;
                 }
             }
         }
         for plugin in owners.held(kinds).await {
             if !in_use.contains(&plugin) {
-                owners.withdraw(&plugin, kinds).await;
+                let _ = owners.withdraw(&plugin, kinds).await;
             }
         }
     }
@@ -1003,47 +1033,72 @@ impl Owners {
         }
     }
 
-    async fn withdraw(&self, plugin: &str, kinds: &[Kind]) {
-        if kinds.contains(&Kind::Ui)
-            && let Some(ui) = self.ctx.get_at(&self.ui)
-        {
-            ui.withdraw(crate::ui::extensions::PluginRequest {
-                plugin: plugin.to_owned(),
-            })
-            .await;
-        }
-        for kind in kinds {
-            self.clear_refusal(plugin, *kind);
-        }
-        if kinds.contains(&Kind::Skills)
-            && let Some(catalog) = self.ctx.get_at(&self.skills)
-            && let Err(error) = catalog
-                .withdraw(PluginRoot {
-                    plugin: plugin.into(),
+    async fn withdraw(&self, plugin: &str, kinds: &[Kind]) -> Result<(), Vec<(Kind, String)>> {
+        let mut errors = Vec::new();
+        if kinds.contains(&Kind::Ui) {
+            if let Some(ui) = self.ctx.get_at(&self.ui) {
+                ui.withdraw(crate::ui::extensions::PluginRequest {
+                    plugin: plugin.to_owned(),
                 })
-                .await
-        {
-            tracing::warn!(%plugin, %error, "Skills withdrawal refused");
+                .await;
+            }
+            self.clear_refusal(plugin, Kind::Ui);
         }
-        if kinds.contains(&Kind::Mcp)
-            && let Some(mcp) = self.ctx.get_at(&self.mcp)
-            && let Err(error) = mcp
-                .withdraw(crate::mcp::McpPluginRequest {
-                    plugin: plugin.into(),
-                })
-                .await
-        {
-            tracing::warn!(%plugin, %error, "MCP withdrawal refused");
+        if kinds.contains(&Kind::Skills) {
+            match self.ctx.get_at(&self.skills) {
+                Some(catalog) => match catalog
+                    .withdraw(PluginRoot {
+                        plugin: plugin.into(),
+                    })
+                    .await
+                {
+                    Ok(()) => self.clear_refusal(plugin, Kind::Skills),
+                    Err(error) => {
+                        tracing::warn!(%plugin, %error, "Skills withdrawal refused");
+                        errors.push((Kind::Skills, error.to_string()));
+                    }
+                },
+                None => self.clear_refusal(plugin, Kind::Skills),
+            }
         }
-        if kinds.contains(&Kind::Hooks)
-            && let Some(hooks) = self.ctx.get_at(&self.hooks)
-            && let Err(error) = hooks
-                .withdraw(crate::hooks_settings::HooksPluginRequest {
-                    plugin: plugin.into(),
-                })
-                .await
-        {
-            tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
+        if kinds.contains(&Kind::Mcp) {
+            match self.ctx.get_at(&self.mcp) {
+                Some(mcp) => match mcp
+                    .withdraw(crate::mcp::McpPluginRequest {
+                        plugin: plugin.into(),
+                    })
+                    .await
+                {
+                    Ok(()) => self.clear_refusal(plugin, Kind::Mcp),
+                    Err(error) => {
+                        tracing::warn!(%plugin, %error, "MCP withdrawal refused");
+                        errors.push((Kind::Mcp, error.to_string()));
+                    }
+                },
+                None => self.clear_refusal(plugin, Kind::Mcp),
+            }
+        }
+        if kinds.contains(&Kind::Hooks) {
+            match self.ctx.get_at(&self.hooks) {
+                Some(hooks) => match hooks
+                    .withdraw(crate::hooks_settings::HooksPluginRequest {
+                        plugin: plugin.into(),
+                    })
+                    .await
+                {
+                    Ok(()) => self.clear_refusal(plugin, Kind::Hooks),
+                    Err(error) => {
+                        tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
+                        errors.push((Kind::Hooks, error.to_string()));
+                    }
+                },
+                None => self.clear_refusal(plugin, Kind::Hooks),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
         }
     }
 
@@ -1372,49 +1427,50 @@ impl Manager {
                 version,
             };
             let locked = self.locked(&manifest.name);
-            let turn_on = enable && !locked;
-            let ((), change) = self.commit(
-                |_, ()| manifest.name.clone(),
-                |record| {
-                    if record.installed(&id).is_some() {
-                        return Err(PluginError::new(
-                            "plugin_exists",
-                            format!("{id} is installed"),
-                        ));
-                    }
-                    record.installed.push(entry);
-                    if turn_on {
-                        record.names.insert(
-                            manifest.name.clone(),
-                            Choice {
-                                use_: Some(id.clone()),
-                                off: false,
-                            },
-                        );
-                    }
-                    Ok(())
-                },
-            )?;
-            Ok::<_, PluginError>((id, manifest.name, locked, change))
+            Ok::<_, PluginError>((id, entry, locked))
         }
         .await;
-        let (id, name, locked, change) = match result {
+        let (id, entry, locked) = match result {
             Ok(done) => done,
             Err(error) => {
-                if let Some(dir) = placed {
-                    let _ = self.state.dirs.delete(&dir);
-                    if let Some(parent) = dir.parent()
-                        && std::fs::read_dir(parent).is_ok_and(|mut d| d.next().is_none())
-                    {
-                        let _ = self.state.dirs.delete(parent);
-                    }
+                cleanup_placed(&self.state.dirs, placed);
+                return Err(error);
+            }
+        };
+        let _applying = self.state.applying.lock().await;
+        let name = entry.name.clone();
+        let turn_on = enable && !locked;
+        let ((), change) = match self.commit(
+            |_, ()| name.clone(),
+            |record| {
+                if record.installed(&id).is_some() {
+                    return Err(PluginError::new(
+                        "plugin_exists",
+                        format!("{id} is installed"),
+                    ));
                 }
+                record.installed.push(entry);
+                if turn_on {
+                    record.names.insert(
+                        name.clone(),
+                        Choice {
+                            use_: Some(id.clone()),
+                            off: false,
+                        },
+                    );
+                }
+                Ok(())
+            },
+        ) {
+            Ok(done) => done,
+            Err(error) => {
+                cleanup_placed(&self.state.dirs, placed);
                 return Err(error);
             }
         };
         phase("load");
         let enabled = change.after == Some(Use::Installed(id.clone()));
-        let outcome = self.switch(&name, change, true).await;
+        let outcome = self.switch_locked(&name, change, true).await;
         let mut reply = outcome.into_map();
         reply.insert("id".into(), json!(id));
         reply.insert("name".into(), json!(name));
@@ -1517,6 +1573,7 @@ impl Manager {
                     .into_map(),
             ));
         }
+        let _applying = self.state.applying.lock().await;
         let ((), change) = self.commit(
             |_, ()| name.clone(),
             |record| {
@@ -1545,8 +1602,37 @@ impl Manager {
             },
         )?;
         Ok(Value::Object(
-            self.switch(&name, change, true).await.into_map(),
+            self.switch_locked(&name, change, true).await.into_map(),
         ))
+    }
+
+    fn withdraw_targets(&self, record: &Record, name: &str) -> Vec<String> {
+        let mut active_elsewhere = BTreeSet::new();
+        for other in names(record, &self.state.defaults, self.builtins()) {
+            if other == name {
+                continue;
+            }
+            if let Some(used) = self.using(record, &other)
+                && let Some(plugin) = own_id(&other, &used)
+            {
+                active_elsewhere.insert(plugin.to_owned());
+            }
+        }
+        let mut targets = BTreeSet::new();
+        if let Some(used) = self.using(record, name)
+            && let Some(plugin) = own_id(name, &used)
+        {
+            targets.insert(plugin.to_owned());
+        }
+        if self.state.defaults.plugins.contains_key(name) && !active_elsewhere.contains(name) {
+            targets.insert(name.to_owned());
+        }
+        for entry in record.installed.iter().filter(|entry| entry.name == name) {
+            if !active_elsewhere.contains(&entry.id) {
+                targets.insert(entry.id.clone());
+            }
+        }
+        targets.into_iter().collect()
     }
 
     async fn disable(&self, name: &str) -> Result<Value, PluginError> {
@@ -1556,17 +1642,31 @@ impl Manager {
                 format!("{name} is locked"),
             ));
         }
-        let ((), change) = self.commit(
+        let _applying = self.state.applying.lock().await;
+        let targets = {
+            let record = self.state.record.lock().unwrap();
+            if !self.known(&record, name) {
+                return Err(self.not_found(name));
+            }
+            self.withdraw_targets(&record, name)
+        };
+        let mut errors = Vec::new();
+        for plugin in &targets {
+            if let Err(failed) = self.owners.withdraw(plugin, &CONTENT).await {
+                errors.extend(failed);
+            }
+        }
+        if !errors.is_empty() {
+            return Err(withdraw_error(&errors));
+        }
+        let ((), _) = self.commit(
             |_, ()| name.to_owned(),
             |record| {
-                if !self.known(record, name) {
-                    return Err(self.not_found(name));
-                }
                 record.names.entry(name.to_owned()).or_default().off = true;
                 Ok(())
             },
         )?;
-        self.switch(name, change, false).await;
+        self.apply_locked().await;
         Ok(json!({}))
     }
 
@@ -1578,6 +1678,15 @@ impl Manager {
             ));
         }
         let _fs = self.state.fs.lock().await;
+        let _applying = self.state.applying.lock().await;
+        let active = {
+            let record = self.state.record.lock().unwrap();
+            let entry = record.installed(id).ok_or_else(|| not_found(id))?;
+            self.using(&record, &entry.name) == Some(Use::Installed(id.to_owned()))
+        };
+        if active && let Err(failed) = self.owners.withdraw(id, &CONTENT).await {
+            return Err(withdraw_error(&failed));
+        }
         let (entry, change) = self.commit(
             |_, entry: &Installed| entry.name.clone(),
             |record| {
@@ -1598,7 +1707,7 @@ impl Manager {
                 Ok(entry)
             },
         )?;
-        self.switch(&entry.name, change, false).await;
+        self.switch_locked(&entry.name, change, false).await;
         self.state
             .dirs
             .remove_python_link(&python_package(&entry.id));
@@ -1607,6 +1716,7 @@ impl Manager {
     }
 
     async fn reload(&self, name: &str) -> Result<Value, PluginError> {
+        let _applying = self.state.applying.lock().await;
         let used = {
             let record = self.state.record.lock().unwrap();
             if !self.known(&record, name) {
@@ -1637,13 +1747,13 @@ impl Manager {
             Ok(manifest) => manifest,
             Err(error) => {
                 let plugin = own_id(name, used.as_ref().expect("in use")).expect("not built in");
-                self.owners.withdraw(plugin, &[Kind::Ui]).await;
+                let _ = self.owners.withdraw(plugin, &[Kind::Ui]).await;
                 return Err(error);
             }
         };
         if manifest.name != name {
             let plugin = own_id(name, used.as_ref().expect("in use")).expect("not built in");
-            self.owners.withdraw(plugin, &[Kind::Ui]).await;
+            let _ = self.owners.withdraw(plugin, &[Kind::Ui]).await;
             return Err(PluginError::new(
                 "name_changed",
                 format!(
@@ -1672,7 +1782,7 @@ impl Manager {
             .await;
         let row = row_id(name);
         match &manifest.code {
-            None => self.apply().await,
+            None => self.apply_locked().await,
             Some(code)
                 if !missing_instance_names(
                     self.state.catalog.get().expect("set at startup"),
@@ -1708,7 +1818,7 @@ impl Manager {
                         tracing::warn!(%row, %error, "plugin reload refused");
                     }
                 } else {
-                    self.apply().await;
+                    self.apply_locked().await;
                 }
             }
         }
@@ -1768,6 +1878,7 @@ impl Manager {
         let commit = acquire::clone(git, reference.as_deref(), &staging).await?;
         if &commit == old {
             if &reference != recorded {
+                let _applying = self.state.applying.lock().await;
                 self.commit(
                     |_, ()| entry.name.clone(),
                     |record| {
@@ -1806,6 +1917,7 @@ impl Manager {
                 return Err(error);
             }
         };
+        let _applying = self.state.applying.lock().await;
         let committed = self.commit(
             |_, ()| entry.name.clone(),
             |record| {
@@ -1834,7 +1946,10 @@ impl Manager {
         phase("load");
         let mut reply = Map::new();
         if change.after == Some(Use::Installed(id.clone())) {
-            reply = self.switch(&entry.name, change, true).await.into_map();
+            reply = self
+                .switch_locked(&entry.name, change, true)
+                .await
+                .into_map();
         }
         reply.insert("commit".into(), json!(commit));
         Ok(Value::Object(reply))
@@ -1902,6 +2017,7 @@ impl Manager {
                 return Err(error);
             }
         };
+        let _applying = self.state.applying.lock().await;
         let committed = self.commit(
             |_, ()| entry.name.clone(),
             |record| {
@@ -1929,7 +2045,10 @@ impl Manager {
         phase("load");
         let mut reply = Map::new();
         if change.after == Some(Use::Installed(id.clone())) {
-            reply = self.switch(&entry.name, change, true).await.into_map();
+            reply = self
+                .switch_locked(&entry.name, change, true)
+                .await
+                .into_map();
         }
         reply.insert("version".into(), json!(version));
         Ok(Value::Object(reply))
@@ -2024,8 +2143,7 @@ impl Manager {
         }
     }
 
-    async fn apply(&self) {
-        let _applying = self.state.applying.lock().await;
+    async fn apply_locked(&self) {
         let record = self.state.record.lock().unwrap().clone();
         let (patches, _, unreadable) = self.state.derive(&record);
         let mut layers = self.loader.layers();
@@ -2037,18 +2155,18 @@ impl Manager {
             tracing::warn!(%error, "plugin layer reconcile refused");
         }
         for plugin in unreadable {
-            self.owners.withdraw(&plugin, &CONTENT).await;
+            let _ = self.owners.withdraw(&plugin, &CONTENT).await;
         }
     }
 
-    async fn switch(&self, name: &str, change: Change, request_runtime: bool) -> Outcome {
-        self.apply().await;
+    async fn switch_locked(&self, name: &str, change: Change, request_runtime: bool) -> Outcome {
+        self.apply_locked().await;
         let before = change.before.as_ref().and_then(|used| own_id(name, used));
         let after = change.after.as_ref().and_then(|used| own_id(name, used));
         if let Some(before) = before
             && Some(before) != after
         {
-            self.owners.withdraw(before, &CONTENT).await;
+            let _ = self.owners.withdraw(before, &CONTENT).await;
         }
         if change.after.is_some()
             && let Some((_, kind)) = OWNERS.iter().find(|(owner, _)| *owner == name)
