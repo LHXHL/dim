@@ -100,9 +100,6 @@ pub enum WaitError {
     Timeout,
 }
 
-pub const OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
-pub const OUTPUT_PAGE_BYTES_MAX: u64 = 4 * 1024 * 1024;
-
 const STOP_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -587,7 +584,7 @@ impl BackgroundExec {
         if limit == 0 {
             return Err(OutputPageError::InvalidLimit);
         }
-        let limit = limit.min(OUTPUT_PAGE_BYTES_MAX) as usize;
+        let limit = limit.min(crate::host_platform::output::OUTPUT_PAGE_BYTES_MAX) as usize;
         self.page(&task_id, cursor, limit).await
     }
 

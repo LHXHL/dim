@@ -186,7 +186,7 @@ pub(super) async fn resolve_sandbox_grants(
         {
             continue;
         }
-        let Ok(canonical) = crate::workspace_tools::files::canonical_prefix(path.clone()) else {
+        let Ok(canonical) = super::canonical_prefix(path.clone()) else {
             continue;
         };
         if is_session_temp(&canonical) {
@@ -439,7 +439,7 @@ pub(super) async fn compact_sensitive_denylist(
         let canonical = tokio::fs::canonicalize(&path)
             .await
             .ok()
-            .or_else(|| crate::workspace_tools::files::canonical_prefix(path.clone()).ok())
+            .or_else(|| super::canonical_prefix(path.clone()).ok())
             .map(|resolved| normalize_policy_path(&resolved));
         for target in std::iter::once(normalize_policy_path(&path)).chain(canonical) {
             if !is_product_home(&target)
@@ -463,7 +463,7 @@ pub(super) async fn compact_sensitive_denylist(
         let canonical = tokio::fs::canonicalize(&path)
             .await
             .ok()
-            .or_else(|| crate::workspace_tools::files::canonical_prefix(path.clone()).ok())
+            .or_else(|| super::canonical_prefix(path.clone()).ok())
             .map(|resolved| normalize_policy_path(&resolved));
         for target in std::iter::once(normalize_policy_path(&path)).chain(canonical) {
             if !files.iter().any(|existing| path_eq(existing, &target)) {

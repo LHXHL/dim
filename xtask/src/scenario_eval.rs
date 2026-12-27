@@ -9,9 +9,9 @@ use dim_agent_capabilities::{
         HostFuture, ModelHost, ModelStopReason, ProviderConnectionResolver, ResolveContextModel,
         ToolExecutionContext,
     },
+    host_platform::FileToolBoundary,
     provider_service::{ProviderService, ResolveRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
-    workspace_tools::FileToolBoundary,
 };
 use dim_agent_runtime::{AgentBuilder, BranchLifecycle, Names, PartRegistry, PartScope, Timeline};
 use dim_agent_types::{
