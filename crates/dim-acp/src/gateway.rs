@@ -3938,6 +3938,9 @@ impl Gateway {
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removing = false;
+            if let Some(update) = session.reopen_v2() {
+                self.update_v2(id, update)?;
+            }
         }
         if let Some(close) = self.closing.remove(id) {
             for reply in close.replies {
@@ -3985,7 +3988,11 @@ impl Gateway {
             self.mcp.forget(&closed.session_id);
             match self.sessions.remove(&closed.session_id) {
                 Some(Slot::Ready(mut session)) => {
-                    session.v2.abandon()?;
+                    if self.protocol == ProtocolVersion::V2
+                        && let Some(idle) = session.closed_v2()?
+                    {
+                        self.update_v2(&closed.session_id, idle)?;
+                    }
                     session.cancel_pending(closed.reason)?;
                     if let Some((method, reply)) = session.pending_remove.take() {
                         if method == "session.close" {
@@ -4249,10 +4256,8 @@ impl Gateway {
     }
 
     fn lost(&mut self) -> Result<(), Error> {
-        for (_, closing) in self.closing.drain() {
-            for reply in closing.replies {
-                reply.respond_with_error(rpc::unavailable())?;
-            }
+        for id in self.closing.keys().cloned().collect::<Vec<_>>() {
+            self.finish_close(&id, Err(rpc::unavailable()))?;
         }
 
         self.recovering = true;

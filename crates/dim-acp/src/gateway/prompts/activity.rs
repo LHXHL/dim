@@ -73,7 +73,7 @@ impl Session {
             self.v2.activity.deferred = Some(reason);
             None
         } else {
-            Some(self.snapshot(Some(reason)))
+            self.snapshot(Some(reason))
         }
     }
 
@@ -90,7 +90,7 @@ impl Session {
         let mut updates = Vec::new();
         if !self.active_v2() {
             self.projection.turn = Some(id.into());
-            updates.push(self.snapshot(None));
+            updates.extend(self.snapshot(None));
         }
         self.projection.turn = None;
         let reason = match outcome {
@@ -153,9 +153,9 @@ impl Session {
             self.v2.activity.background = current;
             if active && !self.active_v2() {
                 let reason = self.v2.activity.deferred.take();
-                updates.push(self.snapshot(reason));
+                updates.extend(self.snapshot(reason));
             } else {
-                updates.push(self.snapshot(None));
+                updates.extend(self.snapshot(None));
             }
         }
         updates
@@ -181,7 +181,14 @@ impl Session {
             || !self.v2.activity.compacting.is_empty()
             || !self.v2.commands.is_empty()
     }
-    pub(super) fn snapshot(&self, reason: Option<Reason>) -> Update {
+    pub(super) fn snapshot(&mut self, reason: Option<Reason>) -> Option<Update> {
+        let running = self.active_v2();
+        if let Some(reported) = &mut self.v2.running_at_close {
+            if running || !*reported {
+                return None;
+            }
+            *reported = false;
+        }
         let background: Vec<_> = self
             .v2
             .activity
@@ -189,7 +196,7 @@ impl Session {
             .iter()
             .map(|id| v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(id.clone())))
             .collect();
-        Update::StateUpdate(if self.active_v2() {
+        Some(Update::StateUpdate(if running {
             v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(background))
         } else {
             v2::StateUpdate::Idle(
@@ -197,7 +204,7 @@ impl Session {
                     .stop_reason(reason)
                     .background(background),
             )
-        })
+        }))
     }
     pub(in crate::gateway) fn project_v2(&mut self, event: &Event) -> Vec<Update> {
         let active = self.active_v2();
@@ -293,7 +300,7 @@ impl Session {
                 let id = json!(["background", d.task_id]).to_string();
                 if activity.background.insert(id.clone()) {
                     updates.push(started(id, d.description.clone()));
-                    updates.push(self.snapshot(None));
+                    updates.extend(self.snapshot(None));
                 }
             }
             EventContent::ExecEnded(d) => {
@@ -311,7 +318,7 @@ impl Session {
                             .status(status)
                             .content(vec![v2::ToolCallContent::Content(Box::new(content))]),
                     ));
-                    updates.push(self.snapshot(None));
+                    updates.extend(self.snapshot(None));
                 }
             }
             _ => {}
@@ -319,7 +326,7 @@ impl Session {
         if let Some(reason) = settled {
             updates.extend(self.settle_v2(reason));
         } else if !active && self.active_v2() {
-            updates.push(self.snapshot(None));
+            updates.extend(self.snapshot(None));
         }
         updates
     }

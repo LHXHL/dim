@@ -757,3 +757,32 @@ async fn joining_manual_compaction_finishes_once_and_allows_more_prompts() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_during_manual_compaction_reports_a_single_cancelled_end() {
+    let gate = Arc::new(super::super::branch_context::CompactionGate::default());
+    let server = super::super::branch_context::launch_context(Some(gate.clone())).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let home = temp_dir("acp-compact-");
+    let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    peer.ok("session/prompt", prompt(id, "hello")).await;
+    peer.ended(1).await;
+    peer.updates.clear();
+    peer.ok("session/prompt", prompt(id, "/compact")).await;
+    settled("compaction started", gate.ready.notified()).await;
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    let states: Vec<_> = peer
+        .updates
+        .iter()
+        .filter(|u| u["state"].is_string())
+        .collect();
+    assert_eq!(states.len(), 2, "{states:?}");
+    assert_eq!(states[0]["state"], "running");
+    assert_eq!(states[1]["state"], "idle");
+    assert_eq!(states[1]["stopReason"], "cancelled");
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

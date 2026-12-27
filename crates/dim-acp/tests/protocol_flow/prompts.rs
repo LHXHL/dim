@@ -2263,3 +2263,40 @@ async fn shared_compaction_finishes_with_either_reply_order() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn closing_filters_new_work_until_the_native_result() {
+    for failure in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        h.unkeyed(3, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(3).await;
+        h.state("running").await;
+        h.request(4, "session/close", json!({"sessionId":"session"}))
+            .await;
+        let close = c.call("session.close").await;
+        c.reject(&compact, "operation_interrupted");
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        c.event("main", compacting(10));
+        c.event("main", compacted(11, 10, "cancelled"));
+        c.event("main", turn("late", 12, None));
+        h.request(5, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        let next = h.frame().await;
+        assert_eq!(next["id"], 5, "{next}");
+        if failure {
+            c.reject(&close, "busy");
+            h.state("running").await;
+            assert_eq!(h.answer(4).await["error"]["data"]["nativeAppError"], "busy");
+            c.event("main", turn("late", 13, Some("done")));
+            assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+        } else {
+            c.frames.send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).unwrap();
+            c.ok(&close, json!({}));
+            let frame = h.frame().await;
+            assert_eq!(frame["id"], 4, "{frame}");
+            assert_eq!(frame["result"], json!({}));
+        }
+        h.finish().await;
+    }
+}

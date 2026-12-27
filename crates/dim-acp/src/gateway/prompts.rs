@@ -17,6 +17,7 @@ pub(super) struct State {
     seen: HashMap<String, Notice>,
     stop: Stop,
     close_error: Option<Error>,
+    running_at_close: Option<bool>,
 }
 #[derive(Default, PartialEq)]
 enum Stop {
@@ -346,6 +347,29 @@ impl State {
 }
 
 impl Session {
+    pub(super) fn closed_v2(&mut self) -> Result<Option<v2::SessionUpdate>, Error> {
+        let running = self
+            .v2
+            .running_at_close
+            .take()
+            .unwrap_or_else(|| self.active_v2());
+        self.v2.abandon()?;
+        self.projection.turn = None;
+        self.v2.activity.compacting.clear();
+        Ok(if running {
+            self.snapshot(Some(v2::StopReason::Cancelled))
+        } else {
+            None
+        })
+    }
+
+    pub(super) fn reopen_v2(&mut self) -> Option<v2::SessionUpdate> {
+        if self.v2.running_at_close.take()? == self.active_v2() {
+            return None;
+        }
+        self.snapshot(None)
+    }
+
     pub(super) fn disconnected_v2(&mut self) -> Option<v2::SessionUpdate> {
         let command = self
             .v2
@@ -546,6 +570,7 @@ impl Gateway {
                 }
                 if v.pending.is_empty() {
                     let close = self.closing.get_mut(&id).unwrap();
+                    s.v2.running_at_close = Some(s.active_v2());
                     close.stage = CloseStage::Sent;
                     let method = close.method;
                     let approvals = s.approvals.clone();
@@ -793,8 +818,7 @@ impl Gateway {
                         let active = s.active_v2();
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
-                        if !active {
-                            let update = s.snapshot(None);
+                        if !active && let Some(update) = s.snapshot(None) {
                             self.update_v2(&id, update)?;
                         }
                         if first {
