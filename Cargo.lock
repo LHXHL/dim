@@ -1331,6 +1331,7 @@ dependencies = [
  "dim-codemode",
  "dim-endpoint",
  "dim-modality",
+ "dim-session-title",
  "encoding_rs",
  "flate2",
  "foldhash 0.2.0",

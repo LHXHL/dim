@@ -121,6 +121,7 @@ testing = ["dim-agent-runtime/testing", "dim-agent-capabilities/testing"]
 embedded-web = []
 
 [dev-dependencies]
+dim-session-title.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 dim-app-server = { path = ".", features = ["testing"] }
 dim-agent-runtime = { workspace = true, features = ["testing"] }
