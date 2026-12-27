@@ -2570,10 +2570,6 @@ impl Worker {
             );
         }
         let next_default = next_default_branch(&attached, directory.as_ref());
-        if self.following_default && self.focus != next_default {
-            self.apply_resync(attached, directory).await?;
-            return Ok(CatchUp::default());
-        }
         self.session_cwd = attached.cwd;
         let attached_has_default = attached.default_branch.is_some();
         self.adopt_default(next_default, configuration, attached_has_default);
@@ -2611,6 +2607,7 @@ impl Worker {
             }
         }
         let mut summary = CatchUp::default();
+        let mut caught_through = std::collections::BTreeMap::new();
         for branch in branches {
             let last_seq = self.cursors.get(&branch).copied().unwrap_or(0);
             if last_seq == 0 {
@@ -2627,6 +2624,7 @@ impl Worker {
             };
             summary.turn_completed |= caught.turn_completed;
             summary.turn_interrupted |= caught.turn_interrupted;
+            caught_through.insert(branch.clone(), caught.through);
             self.refresh_branch_inventory(&session_id, &branch, caught.through, same_instance)
                 .await?;
             if !same_instance && branch == self.default_branch && attached.turn_id.is_none() {
@@ -2640,7 +2638,45 @@ impl Worker {
                 }
             }
         }
-        if self.model.is_none() && self.default_branch != ROOT_BRANCH_ID {
+        let followed = self.following_default && self.focus != self.default_branch;
+        if followed {
+            self.focus = self.default_branch.clone();
+            self.side = self.side.take().filter(|side| side != &self.focus);
+        }
+        let mut reread = Vec::new();
+        for line in std::iter::once(&self.focus).chain(self.side.as_ref()) {
+            let complete = self
+                .task_history
+                .get(line)
+                .is_some_and(|history| history.window_complete);
+            if (followed && line == &self.focus) || !complete {
+                reread.push(line.clone());
+            }
+        }
+        self.read_lines_from_start(&reread);
+        for line in &reread {
+            let through = caught_through.get(line).copied().or_else(|| {
+                dim_client::wire::resume_cursor(
+                    attached.default_branch.as_ref(),
+                    attached.sequence,
+                    line,
+                )
+                .filter(|_| line == &self.default_branch)
+            });
+            if let Some(through) = through
+                && let Some(history) = self.task_history.get_mut(line)
+            {
+                history.window.through = Some(through);
+            }
+        }
+        if self.model.is_none()
+            && self.default_branch != ROOT_BRANCH_ID
+            && (self.focus != self.default_branch
+                || self
+                    .task_history
+                    .get(&self.default_branch)
+                    .is_some_and(|history| history.window_complete))
+        {
             self.adopt_default_model().await;
         }
         self.request_default_permissions(false).await;
@@ -2841,10 +2877,10 @@ impl Worker {
             .filter(|side| side != &self.focus)
             .filter(|side| side == &self.default_branch || self.task_history.contains_key(side));
         self.reset_inherited();
-        let focus_line = self.focus.clone();
-        if focus_line != ROOT_BRANCH_ID {
-            self.line_projection(&focus_line);
-        }
+        let visible: Vec<String> = std::iter::once(self.focus.clone())
+            .chain(self.side.clone().filter(|side| side != &self.focus))
+            .collect();
+        self.read_lines_from_start(&visible);
         if let Some(cursor) = dim_client::wire::resume_cursor(
             attached.default_branch.as_ref(),
             attached.sequence,
@@ -2853,9 +2889,6 @@ impl Worker {
         {
             history.window.through = Some(cursor);
         }
-        self.task_history_queue
-            .retain(|branch| branch != &self.focus);
-        self.task_history_queue.push_front(self.focus.clone());
         if self.permissions_pending
             && !self.opening_reads.iter().any(|(_, read)| {
                 matches!(

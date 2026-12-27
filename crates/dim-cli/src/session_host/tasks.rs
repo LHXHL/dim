@@ -29,6 +29,19 @@ pub(super) struct BranchHistory {
     pub seen_reply: u64,
 }
 
+impl BranchHistory {
+    fn restart(&mut self) {
+        self.window = Default::default();
+        self.done = false;
+        self.error = None;
+        self.window_complete = false;
+        self.window_error = None;
+        self.inventory_index = 0;
+        self.inventory_cursor = None;
+        self.earlier = EarlierRead::None;
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum EarlierRead {
     #[default]
@@ -479,14 +492,7 @@ impl Worker {
                         .is_some_and(|request| request.current && request.branch_id == branch_id)))
                 || history.window_error.is_some())
         {
-            history.window = Default::default();
-            history.done = false;
-            history.error = None;
-            history.window_complete = false;
-            history.window_error = None;
-            history.inventory_index = 0;
-            history.inventory_cursor = None;
-            history.earlier = EarlierRead::None;
+            history.restart();
             if let Some(request) = &mut self.task_history_request
                 && request.branch_id == branch_id
             {
@@ -505,6 +511,26 @@ impl Worker {
             line.projection.set_running(running);
         }
         line
+    }
+
+    pub(super) fn read_lines_from_start(&mut self, lines: &[String]) {
+        for line in lines.iter().rev() {
+            if self.projection.creation_failed(line) {
+                continue;
+            }
+            let history = self.task_history.entry(line.clone()).or_default();
+            history.restart();
+            history.seen_reply = history.latest_reply;
+            self.task_history_queue.retain(|queued| queued != line);
+            self.task_history_queue.push_front(line.clone());
+            if line == ROOT_BRANCH_ID {
+                self.projection.reset_root_transcript();
+                self.cursors.remove(ROOT_BRANCH_ID);
+            } else {
+                self.lines.remove(line);
+                self.line_projection(line);
+            }
+        }
     }
 
     pub(super) fn discover_task_branches(&mut self, event: &Event) {
@@ -1242,9 +1268,9 @@ impl Worker {
                 return Ok(());
             }
         }
-        if let Some((branch_id, request_id, call_id)) = self.tool_origins.pop_front() {
+        while let Some((branch_id, request_id, call_id)) = self.tool_origins.pop_front() {
             if !self.tool_origin_needed(&branch_id, &request_id, &call_id) {
-                return Ok(());
+                continue;
             }
             let params = json!({
                 "sessionId": self.session_id,
@@ -6586,11 +6612,17 @@ mod tests {
         permissions: Vec<serde_json::Value>,
         contexts: Vec<serde_json::Value>,
         hold_context: bool,
+        questions: Vec<(u64, Vec<serde_json::Value>)>,
         fail_history: Vec<&'static str>,
         fail_turn: Vec<&'static str>,
         drop_at: Option<(&'static str, usize)>,
         drop_after_permission_error: bool,
         notices: Vec<serde_json::Value>,
+        created: Vec<String>,
+        outputs: Vec<&'static str>,
+        finished_tasks: Vec<(&'static str, serde_json::Value)>,
+        finished_delegations: Vec<(&'static str, serde_json::Value)>,
+        workflow: Option<serde_json::Value>,
         features: Vec<&'static str>,
         methods: Vec<&'static str>,
         env_default: Option<&'static str>,
@@ -6612,13 +6644,23 @@ mod tests {
                 permissions: vec![permission_reply("workspace-write")],
                 contexts: Vec::new(),
                 hold_context: false,
+                questions: Vec::new(),
                 fail_history: Vec::new(),
                 fail_turn: Vec::new(),
                 drop_at: None,
                 drop_after_permission_error: false,
                 notices: Vec::new(),
+                created: vec!["line-2".into()],
+                outputs: Vec::new(),
+                finished_tasks: Vec::new(),
+                finished_delegations: Vec::new(),
+                workflow: None,
                 features: fake_features(),
-                methods: vec!["session.input.pending", "session.turn.get"],
+                methods: vec![
+                    "session.input.pending",
+                    "session.turn.get",
+                    "session.tool.get",
+                ],
                 env_default: None,
                 execution: None,
             }
@@ -6684,7 +6726,7 @@ mod tests {
     async fn serve_plan(
         stream: tokio::net::UnixStream,
         connection: usize,
-        plan: FakePlan,
+        mut plan: FakePlan,
         requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     ) -> bool {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -6843,14 +6885,24 @@ mod tests {
                 "session.branch_set_default" => {
                     json!({"defaultBranchId":request["params"]["branchId"]})
                 }
-                "session.branch_create" => json!({
-                    "branch":{
-                        "branchId":"line-2",
-                        "parentBranchId":request["params"]["parentBranchId"],
-                        "branchPoint":request["params"]["at"]
-                    },
-                    "warnings":[]
-                }),
+                "session.branch_create" => {
+                    let branch = if plan.created.len() > 1 {
+                        plan.created.remove(0)
+                    } else {
+                        plan.created
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "line-2".into())
+                    };
+                    json!({
+                        "branch":{
+                            "branchId":branch,
+                            "parentBranchId":request["params"]["parentBranchId"],
+                            "branchPoint":request["params"]["at"]
+                        },
+                        "warnings":[]
+                    })
+                }
                 "session.model.get" => {
                     let reply = if models.len() > 1 {
                         models.remove(0)
@@ -6898,6 +6950,61 @@ mod tests {
                     }
                 }
                 "session.submit" => json!({}),
+                "session.exec.output" => {
+                    let text = if plan.outputs.len() > 1 {
+                        plan.outputs.remove(0)
+                    } else {
+                        plan.outputs.first().copied().unwrap_or("first\nsecond")
+                    };
+                    json!({"text":text})
+                }
+                "session.question.pending" => {
+                    let branch = request["params"]["branchId"].as_str().unwrap_or_default();
+                    let through = request["params"]["through"].as_u64().unwrap_or(0);
+                    let batches: Vec<_> = plan
+                        .questions
+                        .iter()
+                        .filter(|(at, _)| *at == through)
+                        .flat_map(|(_, batches)| batches.iter().cloned())
+                        .collect();
+                    json!({"branchId":branch,"through":through,"batches":batches,"next":null})
+                }
+                "session.exec.finished" => {
+                    let branch = request["params"]["branchId"].as_str().unwrap_or_default();
+                    let through = request["params"]["through"].as_u64().unwrap_or(0);
+                    let tasks: Vec<_> = plan
+                        .finished_tasks
+                        .iter()
+                        .filter(|(task_branch, _)| *task_branch == branch)
+                        .map(|(_, task)| task.clone())
+                        .collect();
+                    json!({"branchId":branch,"through":through,"tasks":tasks,"next":null})
+                }
+                "session.collaboration.finished" => {
+                    let branch = request["params"]["branchId"].as_str().unwrap_or_default();
+                    let through = request["params"]["through"].as_u64().unwrap_or(0);
+                    let requests: Vec<_> = plan
+                        .finished_delegations
+                        .iter()
+                        .filter(|(task_branch, _)| *task_branch == branch)
+                        .map(|(_, task)| task.clone())
+                        .collect();
+                    json!({"branchId":branch,"through":through,"requests":requests,"next":null})
+                }
+                "workflow.status" => {
+                    let run = plan
+                        .workflow
+                        .clone()
+                        .unwrap_or_else(|| workflow_run("run-a", "running", 1));
+                    if request["params"]["run_id"].is_string() {
+                        json!({
+                            "run": run,
+                            "activities": {"items":[],"next_cursor":null,"total":0}
+                        })
+                    } else {
+                        json!({"runs":[run]})
+                    }
+                }
                 _ => error_reply(request["id"].clone(), "unsupported method"),
             };
             let frame = if reply.get("jsonrpc").is_some() {
@@ -6949,6 +7056,7 @@ mod tests {
             "session.permission.get",
             "session.permission.update",
             "session.model.get",
+            "session.tool.get",
         ]
     }
 
@@ -7037,6 +7145,22 @@ mod tests {
         json!({"version":1,"policy":{"preset":preset,"allowedTools":[],"disallowedTools":[]}})
     }
 
+    fn workflow_run(run_id: &str, state: &str, event_sequence: u64) -> serde_json::Value {
+        json!({
+            "run_id": run_id,
+            "name": "nightly-check",
+            "state": state,
+            "cwd": "/work",
+            "created_at": "2026-10-26T10:00:00.000Z",
+            "updated_at": "2026-10-26T10:01:00.000Z",
+            "ended_at": null,
+            "event_sequence": event_sequence,
+            "report": {"state": "none"},
+            "result": null,
+            "error": null,
+        })
+    }
+
     fn model_reply(branch: &str, through: u64, model: &str) -> serde_json::Value {
         json!({
             "branchId":branch,
@@ -7057,9 +7181,78 @@ mod tests {
     }
 
     fn live_text(sequence: u64, delta: &str) -> serde_json::Value {
+        live_text_on("line-2", sequence, delta)
+    }
+
+    fn live_text_on(branch: &str, sequence: u64, delta: &str) -> serde_json::Value {
+        live_event(branch, text(sequence, "r-live", delta))
+    }
+
+    fn live_event(branch: &str, event: serde_json::Value) -> serde_json::Value {
         json!({
             "jsonrpc":"2.0","method":"session.event",
-            "params":{"sessionId":"s1","branchId":"line-2","event":text(sequence, "r-live", delta)}
+            "params":{"sessionId":"s1","branchId":branch,"event":event}
+        })
+    }
+    fn question_call(sequence: u64, request: &str, call: &str) -> serde_json::Value {
+        json!({
+            "id": format!("call-{sequence}"),
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "step",
+            "name": "tool-call",
+            "data": {
+                "turn_id": "t2",
+                "request_id": request,
+                "calls": [{
+                    "id": call,
+                    "name": "ask_user",
+                    "input": {"questions": [{
+                        "id": "q1",
+                        "question": "Pick one",
+                        "options": [{"label": "A"}, {"label": "B"}]
+                    }]}
+                }]
+            }
+        })
+    }
+
+    fn question_result(
+        sequence: u64,
+        request: &str,
+        call: &str,
+        call_event: &str,
+        text: &str,
+    ) -> serde_json::Value {
+        json!({
+            "id": format!("result-{sequence}"),
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "step",
+            "name": "tool-result",
+            "data": {
+                "turn_id": "t2",
+                "request_id": request,
+                "call_event_id": call_event,
+                "results": [{"call_id": call, "result": {"content": text}}]
+            }
+        })
+    }
+
+    fn question_batch(sequence: u64, request: &str, call: &str) -> serde_json::Value {
+        json!({
+            "eventId": format!("call-{sequence}"),
+            "sequence": sequence,
+            "requestId": request,
+            "calls": [{
+                "id": call,
+                "name": "ask_user",
+                "input": {"questions": [{
+                    "id": "q1",
+                    "question": "Pick one",
+                    "options": [{"label": "A"}, {"label": "B"}]
+                }]}
+            }]
         })
     }
 
@@ -7132,7 +7325,9 @@ mod tests {
                     self.recover(error).await;
                     continue;
                 }
+                self.worker.poll_workflow().await;
                 let waiting = self.worker.task_history_request.is_some()
+                    || self.worker.workflow.request.is_some()
                     || self.worker.directory_request.is_some()
                     || !self.worker.opening_reads.is_empty()
                     || self.worker.inherited.as_ref().is_some_and(|inherited| {
@@ -7211,6 +7406,19 @@ mod tests {
                 .expect_err("the connection is closed");
             assert!(client::is_reconnectable_error(&error));
             self.recover(error).await;
+        }
+
+        async fn output_text(&mut self) -> String {
+            self.worker.poll_task_output().await.unwrap();
+            let message = self.worker.client.next().await.unwrap();
+            self.worker.message(message).await.unwrap();
+            let mut text = None;
+            while let Ok(update) = self.receiver.try_recv() {
+                if let Update::TaskOutput { text: value, .. } = update {
+                    text = Some(value.unwrap_or_default());
+                }
+            }
+            text.unwrap_or_default()
         }
 
         async fn disconnect(&mut self) {
@@ -7397,12 +7605,26 @@ mod tests {
         recovered.pages = vec![
             caught_up("main", 6),
             caught_up("line-1", 5),
-            caught_up("line-2", 11),
             FakePage {
                 branch: "line-2".into(),
-                through: 10,
+                through: 11,
+                catch_up: true,
+                value: page(11, vec![text(11, "r-live", "live answer")]),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 11,
                 catch_up: false,
-                value: line_two_page(),
+                value: page(
+                    11,
+                    vec![
+                        consumed(7, "parent-q"),
+                        consumed(8, "b-parent"),
+                        message(9, "b-only", "B only"),
+                        applied(10, "b-only"),
+                        text(11, "r-live", "live answer"),
+                    ],
+                ),
             },
             FakePage {
                 branch: "main".into(),
@@ -7613,6 +7835,9 @@ mod tests {
         second.attaches = vec![attached(10, "line-2", 10), attached(5, "line-1", 5)];
         second.directories = vec![reconnect_directory("line-2"), reconnect_directory("line-1")];
         second.pages = vec![
+            caught_up("line-1", 5),
+            caught_up("line-2", 10),
+            caught_up("main", 6),
             FakePage {
                 branch: "line-2".into(),
                 through: 10,
@@ -7658,6 +7883,23 @@ mod tests {
         let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
         assert_eq!(snapshot.focus, "line-2", "rows: {texts:?}");
         assert_ordered(&texts, &["shared parent", "B parent", "B only"]);
+        let attaches = setup
+            .daemon
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["connection"] == 1)
+            .filter(|request| request["method"] == "session.attach")
+            .count();
+        assert_eq!(attaches, 1, "the reconnect attaches once");
+        let caught_up_read = setup.daemon.requests.lock().unwrap().iter().any(|request| {
+            request["connection"] == 1
+                && request["method"] == "session.history"
+                && request["params"]["branchId"] == "line-1"
+                && request["params"]["after"] == 5
+        });
+        assert!(caught_up_read, "line-1 catches up by position");
         setup.worker.submit("next".into(), "queue").await;
         assert_eq!(
             setup.submits().last().unwrap()["params"]["branchId"],
@@ -7800,7 +8042,7 @@ mod tests {
             reconnect_directory("main"),
         );
         root.pages = vec![
-            caught_up("main", 6),
+            caught_up("main", 9),
             caught_up("line-1", 5),
             caught_up("line-2", 10),
             FakePage {
@@ -7811,6 +8053,7 @@ mod tests {
             },
         ];
         root.permissions = vec![permission_reply("workspace-write")];
+        root.notices = vec![live_text_on("main", 10, "late answer")];
 
         let mut setup = fake_setup(vec![child, root]).await;
         setup.attach().await;
@@ -7827,6 +8070,7 @@ mod tests {
             "more question",
             "new question",
             "new answer",
+            "late answer",
         ] {
             assert_eq!(
                 texts
@@ -7843,11 +8087,16 @@ mod tests {
             "more question",
             "new question",
             "new answer",
+            "late answer",
         ]
         .iter()
         .map(|expected| texts.iter().position(|text| text == expected).unwrap())
         .collect();
         assert!(positions.windows(2).all(|window| window[0] < window[1]));
+        assert!(
+            !texts.iter().any(|text| text == "A only"),
+            "no rows of the old focus: {texts:?}"
+        );
         assert_eq!(snapshot.earlier, Earlier::AtStart);
         assert!(
             updates.iter().any(|update| matches!(
@@ -7879,6 +8128,9 @@ mod tests {
             reconnect_directory("line-2"),
         );
         followed.pages = vec![
+            caught_up("main", 6),
+            caught_up("line-1", 5),
+            caught_up("line-2", 10),
             FakePage {
                 branch: "line-2".into(),
                 through: 10,
@@ -7908,6 +8160,19 @@ mod tests {
             "rows={:#?} requests={:?}",
             snapshot.rows,
             setup.daemon.requests.lock().unwrap()
+        );
+        assert_eq!(
+            setup
+                .daemon
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.attach")
+                .count(),
+            1,
+            "the reconnect attaches once"
         );
         setup.worker.submit("next".into(), "queue").await;
         assert_eq!(
@@ -8331,6 +8596,9 @@ mod tests {
             reconnect_directory("line-2"),
         );
         dropped.pages = vec![
+            caught_up("line-1", 5),
+            caught_up("main", 6),
+            caught_up("line-2", 10),
             FakePage {
                 branch: "line-2".into(),
                 through: 10,
@@ -8353,6 +8621,8 @@ mod tests {
             reconnect_directory("line-2"),
         );
         recovered.pages = vec![
+            caught_up("line-1", 5),
+            caught_up("main", 6),
             FakePage {
                 branch: "line-2".into(),
                 through: 11,
@@ -8379,6 +8649,18 @@ mod tests {
             "the parent send error recovers on a fresh connection: requests={:?}",
             setup.daemon.requests.lock().unwrap()
         );
+        let requests = setup.daemon.requests.lock().unwrap().clone();
+        for connection in [1, 2] {
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| request["connection"] == connection)
+                    .filter(|request| request["method"] == "session.attach")
+                    .count(),
+                1,
+                "connection {connection} attaches once: {requests:?}"
+            );
+        }
         let snapshot = setup.last_snapshot(&updates);
         assert_eq!(snapshot.focus, "line-2");
         let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
@@ -9237,7 +9519,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_side_line_that_becomes_the_default_is_collapsed_by_the_resync() {
+    async fn a_side_line_that_becomes_the_default_shows_its_body_and_parent() {
         let mut first = with_display(FakePlan::new(
             "instance-1",
             attached(6, "main", 6),
@@ -9288,8 +9570,8 @@ mod tests {
             ),
         ));
         followed.pages = vec![
-            caught_up("main", 6),
-            caught_up("line-2", 10),
+            display_caught_up("main", 6),
+            display_caught_up("line-2", 10),
             FakePage {
                 branch: "line-2".into(),
                 through: 10,
@@ -9352,6 +9634,28 @@ mod tests {
         assert!(
             snapshot.side.is_none(),
             "the side line collapses into the default"
+        );
+        let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
+        assert_eq!(
+            texts,
+            vec!["shared parent", "B question", "B answer"],
+            "rows={:#?} requests={:?}",
+            snapshot.rows,
+            setup.daemon.requests.lock().unwrap()
+        );
+        assert_eq!(snapshot.task_history_loading, 0);
+        assert_eq!(
+            setup
+                .daemon
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.attach")
+                .count(),
+            1,
+            "the reconnect attaches once"
         );
     }
 
@@ -9440,5 +9744,1926 @@ mod tests {
             "one main permission read on the last connection"
         );
         assert_eq!(reads[0]["params"]["branchId"], json!("main"));
+    }
+
+    #[tokio::test]
+    async fn a_watched_task_output_is_read_again_after_the_default_changes() {
+        let mut first = with_display(FakePlan::new(
+            "instance-1",
+            attached(6, "main", 6),
+            directory("main", vec![branch("main", None, None, 6)]),
+        ));
+        first.pages = vec![FakePage {
+            branch: "main".into(),
+            through: 6,
+            catch_up: false,
+            value: display_page(6, Some(1), vec![message(1, "root-q", "root")]),
+        }];
+        first.permissions = vec![permission_reply("read-only")];
+        first.outputs = vec!["before reconnect"];
+
+        let mut second = with_display(FakePlan::new(
+            "instance-2",
+            attached(4, "line-3", 4),
+            directory(
+                "line-3",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-3", Some("main"), Some(2), 4),
+                ],
+            ),
+        ));
+        second.pages = vec![
+            display_caught_up("main", 6),
+            FakePage {
+                branch: "line-3".into(),
+                through: 4,
+                catch_up: false,
+                value: display_page(
+                    4,
+                    Some(1),
+                    vec![message(3, "c-q", "C question"), text(4, "c-a", "C answer")],
+                ),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![message(1, "root-q", "shared parent"), applied(2, "root-q")],
+                ),
+            },
+        ];
+        second.permissions = vec![permission_reply("read-only")];
+        second.outputs = vec!["after reconnect"];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup
+            .worker
+            .attach("s1".into(), SwitchKind::Resumed, false)
+            .await
+            .unwrap();
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        setup
+            .worker
+            .command(Command::WatchTaskOutput {
+                projection_id: snapshot.projection_id,
+                target: Some(TaskTarget {
+                    branch_id: "main".into(),
+                    task_id: "task-1".into(),
+                }),
+            })
+            .await
+            .unwrap();
+        let before = setup.output_text().await;
+        assert_eq!(before, "before reconnect");
+
+        setup.disconnect().await;
+        let _ = setup.drive().await;
+        let after = setup.output_text().await;
+        assert_eq!(after, "after reconnect", "the target is watched again");
+        let reads: Vec<_> = setup
+            .daemon
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["connection"] == 1)
+            .filter(|request| request["method"] == "session.exec.output")
+            .cloned()
+            .collect();
+        assert_eq!(reads.len(), 1, "one output read on the new connection");
+        assert_eq!(reads[0]["params"]["branchId"], json!("main"));
+        assert_eq!(reads[0]["params"]["taskId"], json!("task-1"));
+        assert_eq!(
+            setup
+                .daemon
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.attach")
+                .count(),
+            1,
+            "the reconnect attaches once"
+        );
+    }
+
+    #[tokio::test]
+    async fn following_a_line_beside_a_side_line_keeps_both_bodies_when_the_default_changes() {
+        let b_page = || {
+            display_page(
+                10,
+                Some(7),
+                vec![
+                    consumed(7, "root-q"),
+                    message(8, "b-q", "B question"),
+                    applied(9, "b-q"),
+                    text(10, "b-a", "B answer"),
+                ],
+            )
+        };
+        let mut first = with_display(FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            directory(
+                "line-1",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-1", Some("main"), Some(2), 5),
+                    branch("line-2", Some("main"), Some(6), 10),
+                ],
+            ),
+        ));
+        first.pages = vec![
+            FakePage {
+                branch: "line-1".into(),
+                through: 5,
+                catch_up: false,
+                value: display_page(
+                    5,
+                    Some(1),
+                    vec![
+                        consumed(3, "parent-q"),
+                        message(4, "a-only", "A only"),
+                        applied(5, "a-only"),
+                    ],
+                ),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![
+                        message(1, "parent-q", "shared parent"),
+                        applied(2, "parent-q"),
+                    ],
+                ),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 10,
+                catch_up: false,
+                value: b_page(),
+            },
+        ];
+        first.models = vec![FakeReply::Value(model_reply("line-1", 5, "model-a"))];
+        first.permissions = vec![permission_reply("workspace-write")];
+
+        let mut second = with_display(FakePlan::new(
+            "instance-2",
+            attached(6, "line-3", 6),
+            directory(
+                "line-3",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-1", Some("main"), Some(2), 5),
+                    branch("line-2", Some("main"), Some(6), 10),
+                    branch("line-3", Some("main"), Some(2), 6),
+                ],
+            ),
+        ));
+        second.pages = vec![
+            display_caught_up("main", 6),
+            display_caught_up("line-1", 5),
+            display_caught_up("line-2", 10),
+            FakePage {
+                branch: "line-3".into(),
+                through: 6,
+                catch_up: false,
+                value: display_page(
+                    6,
+                    Some(1),
+                    vec![
+                        consumed(3, "parent-q"),
+                        message(4, "c-q", "C question"),
+                        applied(5, "c-q"),
+                        text(6, "c-a", "C answer"),
+                    ],
+                ),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![
+                        message(1, "parent-q", "shared parent"),
+                        applied(2, "parent-q"),
+                    ],
+                ),
+            },
+        ];
+        second.permissions = vec![permission_reply("read-only")];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup
+            .worker
+            .attach("s1".into(), SwitchKind::Resumed, false)
+            .await
+            .unwrap();
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        setup
+            .worker
+            .command(Command::OpenLine {
+                session_id: "s1".into(),
+                projection_id: snapshot.projection_id,
+                parent: "main".into(),
+                at: 6,
+                prompt: "side task".into(),
+                title: None,
+            })
+            .await
+            .unwrap();
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "line-1");
+        assert_eq!(
+            snapshot.side.as_ref().map(|side| side.id.as_str()),
+            Some("line-2")
+        );
+        let side_texts: Vec<String> = snapshot
+            .side
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.text.clone())
+            .collect();
+        assert_ordered(&side_texts, &["B question", "B answer"]);
+
+        setup.disconnect().await;
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "line-3");
+        assert_eq!(snapshot.default_branch_id, "line-3");
+        assert_eq!(
+            snapshot.side.as_ref().map(|side| side.id.as_str()),
+            Some("line-2")
+        );
+        let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(&texts, &["shared parent", "C question", "C answer"]);
+        let side_texts: Vec<String> = snapshot
+            .side
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.text.clone())
+            .collect();
+        assert_ordered(&side_texts, &["B question", "B answer"]);
+        assert_eq!(
+            side_texts
+                .iter()
+                .filter(|text| text.as_str() == "B answer")
+                .count(),
+            1,
+            "B's rows appear once: {side_texts:?}"
+        );
+        let requests = setup.daemon.requests.lock().unwrap().clone();
+        let second_connection = |branch: &str| {
+            requests
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.history.display")
+                .filter(|request| request["params"]["branchId"] == branch)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let line_1 = second_connection("line-1");
+        assert!(
+            line_1.iter().any(|request| request["params"]["after"] == 5),
+            "A is caught up from 5: {line_1:?}"
+        );
+        let line_2 = second_connection("line-2");
+        assert!(
+            line_2
+                .iter()
+                .any(|request| request["params"]["after"] == 10),
+            "B is caught up from 10: {line_2:?}"
+        );
+        for (branch, reads) in [("line-1", &line_1), ("line-2", &line_2)] {
+            assert!(
+                reads
+                    .iter()
+                    .all(|request| request["params"]["after"].is_number()),
+                "{branch} is caught up by position: {reads:?}"
+            );
+            assert!(
+                reads
+                    .iter()
+                    .all(|request| request["params"]["through"].is_null()),
+                "{branch} is not read as a whole window: {reads:?}"
+            );
+        }
+        let main_reads = second_connection("main");
+        assert!(
+            main_reads
+                .iter()
+                .any(|request| request["params"]["after"] == 6),
+            "main is caught up by position: {main_reads:?}"
+        );
+        assert!(
+            !main_reads
+                .iter()
+                .any(|request| request["params"]["through"] == 6),
+            "main is not read as a whole window: {main_reads:?}"
+        );
+        assert!(
+            second_connection("line-3")
+                .iter()
+                .any(|request| request["params"]["through"] == 6),
+            "the followed focus reads its first window"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.attach")
+                .count(),
+            1,
+            "the reconnect attaches once"
+        );
+        setup
+            .worker
+            .command(Command::Submit {
+                text: "to-c".into(),
+                mode: crate::model::session::SubmitMode::Queue,
+                line: "line-3".into(),
+                session: Origin::Session("s1".into()),
+            })
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        assert_eq!(
+            setup.submits().last().unwrap()["params"]["branchId"],
+            json!("line-3")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lagged_side_branch_is_read_again_with_the_new_default() {
+        let b_page = || {
+            display_page(
+                10,
+                Some(7),
+                vec![
+                    consumed(7, "root-q"),
+                    message(8, "b-q", "B question"),
+                    applied(9, "b-q"),
+                    text(10, "b-a", "B answer"),
+                ],
+            )
+        };
+        let c_page = || {
+            display_page(
+                6,
+                Some(1),
+                vec![
+                    consumed(3, "root-q"),
+                    message(4, "c-q", "C question"),
+                    applied(5, "c-q"),
+                    text(6, "c-a", "C answer"),
+                ],
+            )
+        };
+        let parent = || {
+            display_page(
+                2,
+                Some(1),
+                vec![message(1, "root-q", "shared parent"), applied(2, "root-q")],
+            )
+        };
+        let mut plan = with_display(FakePlan::new(
+            "instance-1",
+            attached(6, "main", 6),
+            directory("main", vec![branch("main", None, None, 6)]),
+        ));
+        plan.attaches = vec![attached(6, "main", 6), attached(6, "line-3", 6)];
+        plan.directories = vec![
+            directory("main", vec![branch("main", None, None, 6)]),
+            directory(
+                "line-3",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-2", Some("main"), Some(6), 10),
+                    branch("line-3", Some("main"), Some(2), 6),
+                ],
+            ),
+        ];
+        plan.pages = vec![
+            FakePage {
+                branch: "main".into(),
+                through: 6,
+                catch_up: false,
+                value: display_page(
+                    6,
+                    Some(1),
+                    vec![
+                        message(1, "root-q", "shared parent"),
+                        applied(2, "root-q"),
+                        text(3, "main-a", "main answer"),
+                    ],
+                ),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 10,
+                catch_up: false,
+                value: b_page(),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 10,
+                catch_up: false,
+                value: b_page(),
+            },
+            FakePage {
+                branch: "line-3".into(),
+                through: 6,
+                catch_up: false,
+                value: c_page(),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: parent(),
+            },
+        ];
+        plan.permissions = vec![permission_reply("read-only"), permission_reply("read-only")];
+
+        let mut setup = fake_setup(vec![plan]).await;
+        setup
+            .worker
+            .attach("s1".into(), SwitchKind::Resumed, false)
+            .await
+            .unwrap();
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        setup
+            .worker
+            .command(Command::OpenLine {
+                session_id: "s1".into(),
+                projection_id: snapshot.projection_id,
+                parent: "main".into(),
+                at: 6,
+                prompt: "side task".into(),
+                title: None,
+            })
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        setup.worker.message(lagged()).await.unwrap();
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "line-3");
+        assert_eq!(snapshot.default_branch_id, "line-3");
+        assert_eq!(
+            snapshot.side.as_ref().map(|side| side.id.as_str()),
+            Some("line-2")
+        );
+        let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(&texts, &["shared parent", "C question", "C answer"]);
+        let side_texts: Vec<String> = snapshot
+            .side
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.text.clone())
+            .collect();
+        assert_ordered(&side_texts, &["B question", "B answer"]);
+        assert!(
+            !side_texts.iter().any(|text| text == "shared parent"),
+            "the side branch has no parent rows"
+        );
+        let b_read = setup.daemon.requests.lock().unwrap().iter().any(|request| {
+            request["method"] == "session.history.display"
+                && request["params"]["branchId"] == "line-2"
+        });
+        assert!(b_read, "the side branch is read after lagged");
+        setup
+            .worker
+            .command(Command::Submit {
+                text: "to-c".into(),
+                mode: crate::model::session::SubmitMode::Queue,
+                line: "line-3".into(),
+                session: Origin::Session("s1".into()),
+            })
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        assert_eq!(
+            setup.submits().last().unwrap()["params"]["branchId"],
+            json!("line-3")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manual_focus_and_its_side_branch_survive_lagged_and_reconnect() {
+        let b_page = || {
+            display_page(
+                10,
+                Some(7),
+                vec![
+                    consumed(7, "root-q"),
+                    message(8, "b-q", "B question"),
+                    applied(9, "b-q"),
+                    text(10, "b-a", "B answer"),
+                ],
+            )
+        };
+        let d_page = || {
+            display_page(
+                4,
+                Some(1),
+                vec![
+                    consumed(1, "root-q"),
+                    message(2, "d-q", "D question"),
+                    applied(3, "d-q"),
+                    text(4, "d-a", "D answer"),
+                ],
+            )
+        };
+        let c_page = || {
+            display_page(
+                9,
+                Some(1),
+                vec![
+                    consumed(3, "root-q"),
+                    message(8, "c-q", "C question"),
+                    text(9, "c-a", "C answer"),
+                ],
+            )
+        };
+        let parent = || {
+            display_page(
+                2,
+                Some(1),
+                vec![message(1, "root-q", "shared parent"), applied(2, "root-q")],
+            )
+        };
+        let mut first = with_display(FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            manual_directory("line-1"),
+        ));
+        first.created = vec!["line-4".into()];
+        first.attaches = vec![attached(5, "line-1", 5), attached(9, "line-3", 9)];
+        first.directories = vec![
+            manual_directory("line-1"),
+            directory(
+                "line-3",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-2", Some("main"), Some(6), 10),
+                    branch("line-3", Some("main"), Some(2), 9),
+                    branch("line-4", Some("line-2"), Some(10), 4),
+                ],
+            ),
+        ];
+        first.pages = vec![
+            FakePage {
+                branch: "line-1".into(),
+                through: 5,
+                catch_up: false,
+                value: display_page(5, Some(1), vec![message(4, "a-q", "A question")]),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 10,
+                catch_up: false,
+                value: b_page(),
+            },
+            FakePage {
+                branch: "line-4".into(),
+                through: 4,
+                catch_up: false,
+                value: d_page(),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 10,
+                catch_up: false,
+                value: b_page(),
+            },
+            FakePage {
+                branch: "line-4".into(),
+                through: 4,
+                catch_up: false,
+                value: d_page(),
+            },
+            FakePage {
+                branch: "line-3".into(),
+                through: 9,
+                catch_up: false,
+                value: c_page(),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: parent(),
+            },
+        ];
+        first.permissions = vec![permission_reply("read-only"), permission_reply("read-only")];
+
+        let mut second = with_display(FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            directory(
+                "line-1",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-1", Some("main"), Some(2), 5),
+                    branch("line-2", Some("main"), Some(6), 10),
+                    branch("line-3", Some("main"), Some(2), 9),
+                    branch("line-4", Some("line-2"), Some(10), 4),
+                ],
+            ),
+        ));
+        second.pages = vec![
+            display_caught_up("line-2", 10),
+            display_caught_up("line-4", 4),
+            display_caught_up("line-3", 9),
+            display_caught_up("main", 6),
+            FakePage {
+                branch: "line-1".into(),
+                through: 5,
+                catch_up: false,
+                value: display_page(5, Some(1), vec![message(4, "a-q", "A question")]),
+            },
+        ];
+        second.permissions = vec![permission_reply("read-only")];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup
+            .worker
+            .attach("s1".into(), SwitchKind::Resumed, false)
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        setup
+            .worker
+            .command(Command::FocusLine("line-2".into()))
+            .await
+            .unwrap();
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        setup
+            .worker
+            .command(Command::OpenLine {
+                session_id: "s1".into(),
+                projection_id: snapshot.projection_id,
+                parent: "line-2".into(),
+                at: 10,
+                prompt: "side task".into(),
+                title: None,
+            })
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        setup.worker.message(lagged()).await.unwrap();
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "line-2");
+        assert_eq!(
+            snapshot.side.as_ref().map(|side| side.id.as_str()),
+            Some("line-4")
+        );
+        let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(&texts, &["B question", "B answer"]);
+        let side_texts: Vec<String> = snapshot
+            .side
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.text.clone())
+            .collect();
+        assert_ordered(&side_texts, &["D question", "D answer"]);
+
+        setup.disconnect().await;
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "line-2");
+        assert_eq!(
+            snapshot.side.as_ref().map(|side| side.id.as_str()),
+            Some("line-4")
+        );
+        let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(&texts, &["B question", "B answer"]);
+        let side_texts: Vec<String> = snapshot
+            .side
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.text.clone())
+            .collect();
+        assert_ordered(&side_texts, &["D question", "D answer"]);
+        let requests = setup.daemon.requests.lock().unwrap().clone();
+        let second_reads: Vec<_> = requests
+            .iter()
+            .filter(|request| request["connection"] == 1)
+            .filter(|request| request["method"] == "session.history.display")
+            .filter(|request| {
+                request["params"]["branchId"] == json!("line-2")
+                    || request["params"]["branchId"] == json!("line-4")
+            })
+            .cloned()
+            .collect();
+        assert!(
+            second_reads
+                .iter()
+                .all(|request| request["params"]["after"].is_number()),
+            "both visible lines are caught up by position: {second_reads:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.attach")
+                .count(),
+            1,
+            "the reconnect attaches once"
+        );
+        setup
+            .worker
+            .command(Command::Submit {
+                text: "to-b".into(),
+                mode: crate::model::session::SubmitMode::Queue,
+                line: "line-2".into(),
+                session: Origin::Session("s1".into()),
+            })
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        assert_eq!(
+            setup.submits().last().unwrap()["params"]["branchId"],
+            json!("line-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_main_reconnect_keeps_the_side_branch_without_rereading_it() {
+        let b_page = || {
+            display_page(
+                10,
+                Some(7),
+                vec![
+                    consumed(7, "root-q"),
+                    message(8, "b-q", "B question"),
+                    applied(9, "b-q"),
+                    text(10, "b-a", "B answer"),
+                ],
+            )
+        };
+        let mut first = with_display(FakePlan::new(
+            "instance-1",
+            attached(6, "main", 6),
+            directory("main", vec![branch("main", None, None, 6)]),
+        ));
+        first.pages = vec![
+            FakePage {
+                branch: "main".into(),
+                through: 6,
+                catch_up: false,
+                value: display_page(6, Some(1), vec![message(1, "root-q", "root")]),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 10,
+                catch_up: false,
+                value: b_page(),
+            },
+        ];
+        first.permissions = vec![permission_reply("read-only")];
+
+        let mut second = with_display(FakePlan::new(
+            "instance-1",
+            attached(6, "main", 6),
+            directory(
+                "main",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-2", Some("main"), Some(6), 10),
+                ],
+            ),
+        ));
+        second.pages = vec![
+            display_caught_up("main", 6),
+            display_caught_up("line-2", 10),
+        ];
+        second.permissions = vec![permission_reply("read-only")];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup
+            .worker
+            .attach("s1".into(), SwitchKind::Resumed, false)
+            .await
+            .unwrap();
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        setup
+            .worker
+            .command(Command::OpenLine {
+                session_id: "s1".into(),
+                projection_id: snapshot.projection_id,
+                parent: "main".into(),
+                at: 6,
+                prompt: "side task".into(),
+                title: None,
+            })
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        setup.disconnect().await;
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "main");
+        assert_eq!(snapshot.default_branch_id, "main");
+        let side = snapshot.side.as_ref().expect("side line");
+        assert_eq!(side.id, "line-2");
+        let side_texts: Vec<String> = side.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(&side_texts, &["B question", "B answer"]);
+        let requests = setup.daemon.requests.lock().unwrap().clone();
+        let full_read = requests
+            .iter()
+            .filter(|request| request["connection"] == 1)
+            .filter(|request| request["method"] == "session.history.display")
+            .filter(|request| request["params"]["branchId"] == "line-2")
+            .any(|request| request["params"]["through"].is_number());
+        assert!(
+            !full_read,
+            "the unchanged default does not reread the side branch"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.attach")
+                .count(),
+            1,
+            "the reconnect attaches once"
+        );
+    }
+
+    fn tool_call(sequence: u64, request: &str, call: &str) -> serde_json::Value {
+        json!({
+            "id": format!("call-{sequence}"),
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "step",
+            "name": "tool-use",
+            "data": {
+                "turn_id": "t2",
+                "request_id": request,
+                "call": {"id": call, "name": "bash", "input": {"command": "run"}}
+            }
+        })
+    }
+
+    fn exec_started_for(sequence: u64, task: &str, request: &str, call: &str) -> serde_json::Value {
+        json!({
+            "id": format!("exec-started-{sequence}"),
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "exec",
+            "name": "started",
+            "data": {
+                "turn_id": "t2",
+                "request_id": request,
+                "call_id": call,
+                "task_id": task,
+                "description": format!("run {task}"),
+                "output_path": "/tmp/out"
+            }
+        })
+    }
+
+    fn collaboration_request_for(
+        sequence: u64,
+        id: &str,
+        request: &str,
+        call: &str,
+    ) -> serde_json::Value {
+        json!({
+            "id": id,
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "collaboration",
+            "name": "request",
+            "data": {
+                "turn_id": "t2",
+                "request_id": request,
+                "call_id": call,
+                "target": {"kind": "agent", "agent_id": "helper"},
+                "prompt": "help"
+            }
+        })
+    }
+
+    fn finished_exec(
+        event: &str,
+        sequence: u64,
+        task: &str,
+        request: &str,
+        call: &str,
+    ) -> serde_json::Value {
+        json!({
+            "start": {
+                "eventId": event,
+                "sequence": sequence,
+                "startedAt": 2000,
+                "taskId": task,
+                "turnId": "t2",
+                "requestId": request,
+                "callId": call,
+                "description": format!("run {task}")
+            },
+            "endedAt": 2000,
+            "end": {"task_id": task, "status": "completed", "result": {"content": "done"}}
+        })
+    }
+
+    fn finished_delegation(event: &str, sequence: u64) -> serde_json::Value {
+        json!({
+            "start": {
+                "eventId": event,
+                "sequence": sequence,
+                "startedAt": 2000,
+                "request": {
+                    "turn_id": "t2",
+                    "request_id": "r-col",
+                    "call_id": "c-col",
+                    "target": {"kind": "agent", "agent_id": "helper"},
+                    "prompt": "help"
+                },
+                "delivery": null
+            },
+            "endedAt": 2000,
+            "result": {
+                "request_event_id": event,
+                "agent_id": "helper",
+                "session_id": "member",
+                "text": "done",
+                "status": "completed"
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn switching_back_to_a_cut_only_main_replays_its_tasks_and_card() {
+        let mut first = with_display(FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            directory(
+                "line-1",
+                vec![
+                    branch("main", None, None, 10),
+                    branch("line-1", Some("main"), Some(2), 5),
+                ],
+            ),
+        ));
+        first.pages = vec![
+            FakePage {
+                branch: "line-1".into(),
+                through: 5,
+                catch_up: false,
+                value: display_page(
+                    5,
+                    Some(1),
+                    vec![consumed(3, "parent-q"), message(4, "a-only", "A only")],
+                ),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![
+                        message(1, "parent-q", "shared parent"),
+                        applied(2, "parent-q"),
+                    ],
+                ),
+            },
+        ];
+        first
+            .features
+            .extend(["session.exec.finished", "session.collaboration.finished"]);
+        first
+            .methods
+            .extend(["session.exec.finished", "session.collaboration.finished"]);
+        first.finished_tasks = vec![
+            (
+                "main",
+                finished_exec("exec-started-1", 1, "task-out", "r-out", "c-out"),
+            ),
+            (
+                "main",
+                finished_exec("exec-started-7", 7, "task-in", "r-in", "c-in"),
+            ),
+        ];
+        first.finished_delegations = vec![("main", finished_delegation("collab-1", 10))];
+        first.permissions = vec![permission_reply("workspace-write")];
+
+        let mut second = with_display(FakePlan::new(
+            "instance-2",
+            attached(10, "main", 10),
+            directory("main", vec![branch("main", None, None, 10)]),
+        ));
+        second.pages = vec![
+            display_caught_up("line-1", 5),
+            display_caught_up("main", 10),
+            FakePage {
+                branch: "main".into(),
+                through: 10,
+                catch_up: false,
+                value: display_page(
+                    10,
+                    Some(3),
+                    vec![
+                        message(4, "q-old", "old question"),
+                        applied(5, "q-old"),
+                        tool_call(6, "r-in", "c-in"),
+                        exec_started_for(7, "task-in", "r-in", "c-in"),
+                        exec_ended(8, "task-in"),
+                        tool_call(9, "r-col", "c-col"),
+                        collaboration_request_for(10, "collab-1", "r-col", "c-col"),
+                    ],
+                ),
+            },
+        ];
+        second
+            .features
+            .extend(["session.exec.finished", "session.collaboration.finished"]);
+        second
+            .methods
+            .extend(["session.exec.finished", "session.collaboration.finished"]);
+        second.permissions = vec![permission_reply("read-only")];
+        second.notices = vec![live_text_on("main", 11, "new answer")];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup.attach().await;
+        let updates = setup.drive().await;
+        let initial = setup.last_snapshot(&updates);
+        for id in ["exec-started-1", "exec-started-7", "collab-1"] {
+            assert!(
+                initial.tasks.iter().any(|task| {
+                    task.id == id && task.branch_id == "main" && task.finished.is_some()
+                }),
+                "the {id} task is finished before the disconnect: {:?}",
+                initial.tasks
+            );
+        }
+        assert!(
+            initial
+                .tasks
+                .iter()
+                .find(|task| task.id == "exec-started-1")
+                .and_then(|task| task.dispatch.as_ref())
+                .is_some_and(|dispatch| dispatch.sequence < 3),
+            "the outer command starts before the first window: {:?}",
+            initial.tasks
+        );
+
+        setup.disconnect().await;
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "main");
+        let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == "old question")
+                .count(),
+            1,
+            "the old body appears once: {texts:?}"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == "new answer")
+                .count(),
+            1,
+            "the live body appears once: {texts:?}"
+        );
+        let old = texts
+            .iter()
+            .position(|text| text == "old question")
+            .unwrap();
+        let new = texts.iter().position(|text| text == "new answer").unwrap();
+        assert!(old < new, "old then new: {texts:?}");
+        for id in ["exec-started-1", "exec-started-7", "collab-1"] {
+            assert!(
+                snapshot.tasks.iter().any(|task| {
+                    task.id == id && task.branch_id == "main" && task.finished.is_some()
+                }),
+                "the {id} task survives: {:?}",
+                snapshot.tasks
+            );
+        }
+        assert_eq!(
+            snapshot
+                .tasks
+                .iter()
+                .filter(|task| {
+                    task.branch_id == "main" && matches!(task.kind, TaskKind::Command(_))
+                })
+                .count(),
+            2,
+            "each kept task appears once: {:?}",
+            snapshot.tasks
+        );
+        let row = snapshot
+            .rows
+            .iter()
+            .find(|row| {
+                row.batch.as_deref() == Some("r-in") && row.call_id.as_deref() == Some("c-in")
+            })
+            .unwrap_or_else(|| panic!("the in-window tool row: {:#?}", snapshot.rows));
+        assert_eq!(
+            row.result_text.as_deref(),
+            Some("done"),
+            "the kept task still feeds its tool row: {:?}",
+            row.result_text
+        );
+        assert_eq!(
+            snapshot
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.member.as_ref().is_some_and(|card| {
+                        card.task.id == "collab-1" && card.task.finished.is_some()
+                    })
+                })
+                .count(),
+            1,
+            "one finished collaboration card: {:#?}",
+            snapshot.rows
+        );
+        assert_eq!(
+            setup
+                .daemon
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.attach")
+                .count(),
+            1,
+            "the reconnect attaches once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_question_answered_during_the_reconnect_does_not_return() {
+        let mut first = with_display(FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            directory(
+                "line-1",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-1", Some("main"), Some(2), 5),
+                    branch("line-c", Some("main"), Some(2), 10),
+                ],
+            ),
+        ));
+        first.methods.push("session.question.pending");
+        first.questions = vec![(10, vec![question_batch(9, "r-q", "c-ask")])];
+        first.pages = vec![
+            FakePage {
+                branch: "line-1".into(),
+                through: 5,
+                catch_up: false,
+                value: display_page(
+                    5,
+                    Some(1),
+                    vec![consumed(3, "parent-q"), message(4, "a-only", "A only")],
+                ),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![
+                        message(1, "parent-q", "shared parent"),
+                        applied(2, "parent-q"),
+                    ],
+                ),
+            },
+        ];
+        first.models = vec![FakeReply::Value(model_reply("line-1", 5, "model-a"))];
+        first.permissions = vec![permission_reply("read-only")];
+
+        let mut second = with_display(FakePlan::new(
+            "instance-1",
+            attached(10, "line-c", 10),
+            directory(
+                "line-c",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-1", Some("main"), Some(2), 5),
+                    branch("line-c", Some("main"), Some(2), 11),
+                ],
+            ),
+        ));
+        second.methods.push("session.question.pending");
+        second.questions = vec![(10, vec![question_batch(9, "r-q", "c-ask")])];
+        second.pages = vec![
+            display_caught_up("line-1", 5),
+            display_caught_up("main", 6),
+            FakePage {
+                branch: "line-c".into(),
+                through: 11,
+                catch_up: true,
+                value: display_page(
+                    11,
+                    None,
+                    vec![question_result(11, "r-q", "c-ask", "call-9", "answered")],
+                ),
+            },
+            FakePage {
+                branch: "line-c".into(),
+                through: 11,
+                catch_up: false,
+                value: display_page(
+                    11,
+                    Some(1),
+                    vec![
+                        question_call(9, "r-q", "c-ask"),
+                        question_result(11, "r-q", "c-ask", "call-9", "answered"),
+                    ],
+                ),
+            },
+            FakePage {
+                branch: "line-c".into(),
+                through: 10,
+                catch_up: false,
+                value: display_page(10, Some(1), vec![question_call(9, "r-q", "c-ask")]),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![message(1, "root-q", "shared parent"), applied(2, "root-q")],
+                ),
+            },
+        ];
+        second.models = vec![FakeReply::Value(model_reply("line-c", 11, "model-b"))];
+        second.permissions = vec![permission_reply("read-only")];
+        second.notices = vec![live_event(
+            "line-c",
+            question_result(11, "r-q", "c-ask", "call-9", "answered"),
+        )];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup.attach().await;
+        let _ = setup.drive().await;
+        assert_eq!(
+            setup.worker.projection.questions().len(),
+            1,
+            "the question is pending before the disconnect"
+        );
+
+        setup.disconnect().await;
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "line-c");
+        assert!(
+            snapshot.questions.is_empty(),
+            "the answered question does not return: {:?}",
+            snapshot.questions
+        );
+        let line = setup.worker.lines.get("line-c").expect("the focus line");
+        assert!(
+            line.projection.questions().is_empty(),
+            "the line question list stays empty: {:?}",
+            line.projection.questions()
+        );
+        assert_eq!(
+            snapshot
+                .rows
+                .iter()
+                .filter(|row| row.result_text.as_deref() == Some("answered"))
+                .count(),
+            1,
+            "the answer result appears once: {:#?}",
+            snapshot.rows
+        );
+        setup
+            .worker
+            .command(Command::Submit {
+                text: "next".into(),
+                mode: crate::model::session::SubmitMode::Queue,
+                line: "line-c".into(),
+                session: Origin::Session("s1".into()),
+            })
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        assert_eq!(
+            setup.submits().last().unwrap()["params"]["branchId"],
+            json!("line-c")
+        );
+        assert_eq!(
+            setup
+                .daemon
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.attach")
+                .count(),
+            1,
+            "the reconnect attaches once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_followed_reconnect_keeps_workflow_details_unread_lines_and_finished_tasks() {
+        let mut first = with_display(FakePlan::new(
+            "instance-1",
+            attached(6, "main", 6),
+            directory(
+                "main",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-b", Some("main"), Some(2), 6),
+                    branch("line-d", Some("main"), Some(2), 4),
+                    branch("line-e", Some("main"), Some(2), 7),
+                ],
+            ),
+        ));
+        first.created = vec!["line-b".into()];
+        first.pages = vec![
+            FakePage {
+                branch: "main".into(),
+                through: 6,
+                catch_up: false,
+                value: display_page(6, Some(1), vec![message(1, "root-q", "root")]),
+            },
+            FakePage {
+                branch: "line-b".into(),
+                through: 6,
+                catch_up: false,
+                value: display_page(
+                    6,
+                    Some(1),
+                    vec![
+                        consumed(1, "root-q"),
+                        message(2, "b-q", "B question"),
+                        applied(3, "b-q"),
+                        text(4, "b-a", "B answer"),
+                    ],
+                ),
+            },
+            FakePage {
+                branch: "line-d".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![message(1, "d-q", "D question"), applied(2, "d-q")],
+                ),
+            },
+        ];
+        first
+            .features
+            .extend(["session.exec.finished", "session.collaboration.finished"]);
+        first
+            .methods
+            .extend(["session.exec.finished", "session.collaboration.finished"]);
+        first.features.push("workflow.status");
+        first.methods.push("workflow.status");
+        first.workflow = Some(workflow_run("run-r", "completed", 5));
+        first.notices = vec![
+            live_event("line-d", exec_started(5, "task-d")),
+            live_event("line-d", exec_ended(6, "task-d")),
+            live_text_on("line-e", 7, "E answer"),
+        ];
+        first.permissions = vec![permission_reply("read-only")];
+
+        let mut ended = branch("line-d", Some("main"), Some(2), 4);
+        ended["state"] = json!("ended");
+        let mut second = with_display(FakePlan::new(
+            "instance-2",
+            attached(5, "line-c", 5),
+            directory(
+                "line-c",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-b", Some("main"), Some(2), 6),
+                    branch("line-c", Some("main"), Some(2), 5),
+                    ended,
+                    branch("line-e", Some("main"), Some(2), 7),
+                ],
+            ),
+        ));
+        second.pages = vec![
+            display_caught_up("main", 6),
+            display_caught_up("line-b", 6),
+            display_caught_up("line-d", 6),
+            display_caught_up("line-e", 7),
+            FakePage {
+                branch: "line-c".into(),
+                through: 5,
+                catch_up: false,
+                value: display_page(
+                    5,
+                    Some(1),
+                    vec![
+                        consumed(3, "root-q"),
+                        message(4, "c-q", "C question"),
+                        applied(5, "c-q"),
+                    ],
+                ),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![message(1, "root-q", "shared parent"), applied(2, "root-q")],
+                ),
+            },
+        ];
+        second
+            .features
+            .extend(["session.exec.finished", "session.collaboration.finished"]);
+        second
+            .methods
+            .extend(["session.exec.finished", "session.collaboration.finished"]);
+        second.features.push("workflow.status");
+        second.methods.push("workflow.status");
+        second.workflow = Some(workflow_run("run-r", "completed", 5));
+        second.permissions = vec![permission_reply("read-only")];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup.attach().await;
+        let _ = setup.drive().await;
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        setup
+            .worker
+            .command(Command::OpenLine {
+                session_id: "s1".into(),
+                projection_id: snapshot.projection_id,
+                parent: "main".into(),
+                at: 2,
+                prompt: "side task".into(),
+                title: None,
+            })
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        setup.worker.discover_workflows();
+        let updates = setup.drive().await;
+        let initial = setup.last_snapshot(&updates);
+        assert!(
+            setup
+                .worker
+                .projection
+                .tasks()
+                .iter()
+                .any(|task| task.branch_id == "line-d"),
+            "the hidden branch task is in the root projection: {:?}",
+            setup.worker.projection.tasks()
+        );
+        assert!(
+            initial.unread_lines.contains("line-e"),
+            "the hidden reply is unread: {:?}",
+            initial.unread_lines
+        );
+        assert!(
+            initial.tasks.iter().any(|task| {
+                task.id == "run-r" && task.branch_id == "main" && task.finished.is_some()
+            }),
+            "the completed workflow is listed: {:?}",
+            initial.tasks
+        );
+        assert!(
+            initial.tasks.iter().any(|task| {
+                task.id == "exec-started-5" && task.branch_id == "line-d" && task.finished.is_some()
+            }),
+            "the hidden branch task is listed: {:?}",
+            initial.tasks
+        );
+
+        setup.disconnect().await;
+        let updates = setup.drive().await;
+        let mut frames = 0;
+        for update in &updates {
+            let Update::Snapshot(snapshot) = update else {
+                continue;
+            };
+            frames += 1;
+            assert!(
+                snapshot
+                    .tasks
+                    .iter()
+                    .any(|task| task.id == "run-r" && task.finished.is_some()),
+                "the workflow stays in every frame: {:?}",
+                snapshot.tasks
+            );
+            assert!(
+                snapshot
+                    .tasks
+                    .iter()
+                    .any(|task| { task.id == "exec-started-5" && task.branch_id == "line-d" }),
+                "the hidden branch task stays in every frame: {:?}",
+                snapshot.tasks
+            );
+        }
+        assert!(frames > 0, "the recovery publishes frames");
+
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "line-c");
+        assert_eq!(snapshot.default_branch_id, "line-c");
+        let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
+        assert_eq!(texts, vec!["shared parent", "C question"]);
+        let side = snapshot.side.as_ref().expect("the side line stays");
+        assert_eq!(side.id, "line-b");
+        let side_texts: Vec<String> = side.rows.iter().map(|row| row.text.clone()).collect();
+        assert_ordered(&side_texts, &["B question", "B answer"]);
+        assert!(
+            snapshot.unread_lines.contains("line-e"),
+            "the unread reply survives: {:?}",
+            snapshot.unread_lines
+        );
+        assert!(
+            !snapshot.unread_lines.contains("line-b") && !snapshot.unread_lines.contains("line-c"),
+            "the visible lines are read: {:?}",
+            snapshot.unread_lines
+        );
+        assert!(
+            snapshot.tasks.iter().any(|task| {
+                task.id == "run-r" && task.branch_id == "main" && task.finished.is_some()
+            }),
+            "the completed workflow survives: {:?}",
+            snapshot.tasks
+        );
+        assert!(
+            snapshot.tasks.iter().any(|task| {
+                task.id == "exec-started-5" && task.branch_id == "line-d" && task.finished.is_some()
+            }),
+            "the hidden branch task survives: {:?}",
+            snapshot.tasks
+        );
+        let requests = setup.daemon.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "workflow.status")
+                .count(),
+            0,
+            "a settled workflow is not polled on the new connection"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["connection"] == 1)
+                .filter(|request| request["method"] == "session.attach")
+                .count(),
+            1,
+            "the reconnect attaches once"
+        );
+    }
+
+    fn tool_origin_page() -> serde_json::Value {
+        display_page(
+            12,
+            Some(7),
+            vec![
+                consumed(7, "root-q"),
+                message(8, "b-q", "B question"),
+                applied(9, "b-q"),
+                tool_result(10, "r1", "c1", "first detail"),
+                tool_result(11, "r2", "c2", "second detail"),
+                tool_result(12, "r3", "c3", "third detail"),
+            ],
+        )
+    }
+
+    fn side_directory_with_a_long_line() -> serde_json::Value {
+        directory(
+            "line-1",
+            vec![
+                branch("main", None, None, 6),
+                branch("line-1", Some("main"), Some(2), 5),
+                branch("line-2", Some("main"), Some(6), 12),
+            ],
+        )
+    }
+
+    async fn queue_three_tool_origins(setup: &mut FakeSetup) {
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        for (request, call) in [("r1", "c1"), ("r2", "c2"), ("r3", "c3")] {
+            setup
+                .worker
+                .command(Command::ToolOrigin {
+                    session_id: "s1".into(),
+                    projection_id: snapshot.projection_id,
+                    branch_id: "line-2".into(),
+                    request_id: request.into(),
+                    call_id: call.into(),
+                    inherited: false,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            setup.worker.tool_origins.len(),
+            3,
+            "the expanded tools queue their detail reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_tool_origin_backlog_does_not_block_the_first_window() {
+        let mut first = with_display(FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            side_directory_with_a_long_line(),
+        ));
+        first.pages = vec![
+            FakePage {
+                branch: "line-1".into(),
+                through: 5,
+                catch_up: false,
+                value: display_page(
+                    5,
+                    Some(1),
+                    vec![consumed(3, "parent-q"), message(4, "a-only", "A only")],
+                ),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![
+                        message(1, "parent-q", "shared parent"),
+                        applied(2, "parent-q"),
+                    ],
+                ),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 12,
+                catch_up: false,
+                value: tool_origin_page(),
+            },
+        ];
+        first.models = vec![FakeReply::Value(model_reply("line-1", 5, "model-a"))];
+        first.permissions = vec![permission_reply("workspace-write")];
+
+        let mut second = with_display(FakePlan::new(
+            "instance-2",
+            attached(12, "line-2", 12),
+            directory(
+                "line-2",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-2", Some("main"), Some(6), 12),
+                ],
+            ),
+        ));
+        second.pages = vec![
+            display_caught_up("main", 6),
+            display_caught_up("line-1", 5),
+            display_caught_up("line-2", 12),
+            FakePage {
+                branch: "line-2".into(),
+                through: 12,
+                catch_up: false,
+                value: tool_origin_page(),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 6,
+                catch_up: false,
+                value: display_page(
+                    6,
+                    Some(1),
+                    vec![message(1, "root-q", "shared parent"), applied(2, "root-q")],
+                ),
+            },
+        ];
+        second.models = vec![FakeReply::Value(model_reply("line-2", 12, "model-b"))];
+        second.permissions = vec![permission_reply("read-only")];
+
+        let mut setup = fake_setup(vec![first, second]).await;
+        setup.attach().await;
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        setup
+            .worker
+            .command(Command::OpenLine {
+                session_id: "s1".into(),
+                projection_id: snapshot.projection_id,
+                parent: "main".into(),
+                at: 6,
+                prompt: "side task".into(),
+                title: None,
+            })
+            .await
+            .unwrap();
+        queue_three_tool_origins(&mut setup).await;
+
+        setup.disconnect().await;
+        assert_eq!(
+            setup.worker.tool_origins.len(),
+            3,
+            "the reconnect keeps the queued detail reads"
+        );
+        setup.worker.poll_task_history().await.unwrap();
+        assert!(
+            setup.worker.tool_origins.is_empty(),
+            "one poll skips every stale detail read"
+        );
+        assert!(
+            setup
+                .worker
+                .task_history_request
+                .as_ref()
+                .is_some_and(|request| {
+                    request.branch_id == "line-2" && matches!(request.stage, ReadStage::History)
+                }),
+            "the first window of the new focus goes out in the same poll"
+        );
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "line-2");
+        let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
+        let visible: Vec<&str> = texts
+            .iter()
+            .map(String::as_str)
+            .filter(|text| !text.is_empty())
+            .collect();
+        assert_eq!(visible, vec!["shared parent", "B question"]);
+        setup
+            .worker
+            .command(Command::Submit {
+                text: "to-b".into(),
+                mode: crate::model::session::SubmitMode::Queue,
+                line: "line-2".into(),
+                session: Origin::Session("s1".into()),
+            })
+            .await
+            .unwrap();
+        let _ = setup.drive().await;
+        assert_eq!(
+            setup.submits().last().unwrap()["params"]["branchId"],
+            json!("line-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lagged_resync_clears_the_stale_tool_origin_backlog() {
+        let mut plan = with_display(FakePlan::new(
+            "instance-1",
+            attached(5, "line-1", 5),
+            side_directory_with_a_long_line(),
+        ));
+        plan.attaches = vec![attached(5, "line-1", 5), attached(12, "line-2", 12)];
+        plan.directories = vec![
+            side_directory_with_a_long_line(),
+            directory(
+                "line-2",
+                vec![
+                    branch("main", None, None, 6),
+                    branch("line-2", Some("main"), Some(6), 12),
+                ],
+            ),
+        ];
+        plan.pages = vec![
+            FakePage {
+                branch: "line-1".into(),
+                through: 5,
+                catch_up: false,
+                value: display_page(
+                    5,
+                    Some(1),
+                    vec![consumed(3, "parent-q"), message(4, "a-only", "A only")],
+                ),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 2,
+                catch_up: false,
+                value: display_page(
+                    2,
+                    Some(1),
+                    vec![
+                        message(1, "parent-q", "shared parent"),
+                        applied(2, "parent-q"),
+                    ],
+                ),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 12,
+                catch_up: false,
+                value: tool_origin_page(),
+            },
+            FakePage {
+                branch: "line-2".into(),
+                through: 12,
+                catch_up: false,
+                value: tool_origin_page(),
+            },
+            FakePage {
+                branch: "main".into(),
+                through: 6,
+                catch_up: false,
+                value: display_page(
+                    6,
+                    Some(1),
+                    vec![message(1, "root-q", "shared parent"), applied(2, "root-q")],
+                ),
+            },
+        ];
+        plan.models = vec![FakeReply::Value(model_reply("line-2", 12, "model-b"))];
+        plan.permissions = vec![permission_reply("read-only"), permission_reply("read-only")];
+
+        let mut setup = fake_setup(vec![plan]).await;
+        setup.attach().await;
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        setup
+            .worker
+            .command(Command::OpenLine {
+                session_id: "s1".into(),
+                projection_id: snapshot.projection_id,
+                parent: "main".into(),
+                at: 6,
+                prompt: "side task".into(),
+                title: None,
+            })
+            .await
+            .unwrap();
+        queue_three_tool_origins(&mut setup).await;
+
+        setup.worker.message(lagged()).await.unwrap();
+        assert!(
+            setup.worker.tool_origins.is_empty(),
+            "the full rebuild drops the queued detail reads"
+        );
+        let reads: Vec<_> = setup
+            .daemon
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["connection"] == 0)
+            .filter(|request| request["method"] == "session.history.display")
+            .filter(|request| request["params"]["branchId"] == "line-2")
+            .cloned()
+            .collect();
+        assert!(
+            !reads.is_empty(),
+            "the new focus reads its window instead of the old queue"
+        );
+        let updates = setup.drive().await;
+        let snapshot = setup.last_snapshot(&updates);
+        assert_eq!(snapshot.focus, "line-2");
+        let texts: Vec<String> = snapshot.rows.iter().map(|row| row.text.clone()).collect();
+        let visible: Vec<&str> = texts
+            .iter()
+            .map(String::as_str)
+            .filter(|text| !text.is_empty())
+            .collect();
+        assert_eq!(visible, vec!["shared parent", "B question"]);
     }
 }
