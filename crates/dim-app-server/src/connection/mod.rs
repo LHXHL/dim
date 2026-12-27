@@ -901,6 +901,13 @@ impl Connection {
                                         if self.hub.config().session_execution
                                             && (trusted || !self.hub.config().protected_profile())
                                         {
+                                            if dim_agent_runtime::has_part(
+                                                &self.hub.parts,
+                                                dim_agent_runtime::PartScope::Session,
+                                                "GoalSession",
+                                            ) {
+                                                features.push("session.goal");
+                                            }
                                             features.extend([
                                                 "session.history",
                                                 "session.branches",
@@ -909,6 +916,7 @@ impl Connection {
                                                 "session.model.get",
                                                 "session.turn.get",
                                                 "session.turn.get.inputId",
+                                                "session.turn.get.replacedBy",
                                                 "session.input.pending.blockPresence",
                                                 "session.submit",
                                                 "session.submit.webSearch",
@@ -3980,6 +3988,7 @@ impl DynPlugin for ConnectionPlugin {
                 control,
                 ctx.clone(),
                 ui.clone(),
+                parts.clone(),
             ));
             ui.connect(&hub);
             let owner = hub.clone();

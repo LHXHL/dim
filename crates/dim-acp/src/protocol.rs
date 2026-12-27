@@ -1,6 +1,8 @@
 use agent_client_protocol::{Error, v1::schema as acp};
 use serde_json::{Value, json};
 
+pub(crate) const PROMPT_SUGGESTIONS: &str = "promptSuggestions";
+pub(crate) const GOAL: &str = "goal";
 pub(crate) const LODY: &str = "lody";
 pub(crate) const TERMINAL_AUTH: &str = "terminal-auth";
 pub(crate) const ELICITATION: &str = "ai.lody/elicitation";

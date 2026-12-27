@@ -1874,6 +1874,440 @@ impl Peer {
     }
 }
 
+fn queued_replacement_submit(wire: &mut Wire, links: bool) -> (Value, Value) {
+    let mut features = METHODS.to_vec();
+    features.push("session.turn.get.inputId");
+    if links {
+        features.push("session.turn.get.replacedBy");
+    }
+    wire.hello(&features);
+    wire.created();
+    let attach = wire.read("session.attach");
+    wire.reply(&attach, json!({}));
+    let history = wire.read("session.history");
+    wire.reply(
+        &history,
+        json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+    );
+    let submit = wire.read("session.submit");
+    let input = event(
+        9,
+        "original",
+        "input",
+        "message",
+        json!({
+            "submission_id":submit["params"]["submissionId"],
+            "user":submit["params"]["user"],"mode":"queue"
+        }),
+    );
+    (submit, input)
+}
+
+fn prompt_for_queued_replacement(home: &Home) -> Peer {
+    let mut peer = approval_prompt(home);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"original"}]}),
+    );
+    peer
+}
+
+#[test]
+fn acp_queued_replacement_survives_late_submit_and_cancel_racing_another_edit() {
+    let home = Home::new();
+    let daemon =
+        home.daemon(move |wire| {
+            let (submit, input) = queued_replacement_submit(wire, true);
+            session_event(wire, input.clone());
+            for (seq, old, new) in [(10, "original", "second"), (12, "second", "third")] {
+                session_event(
+                    wire,
+                    event(
+                        seq,
+                        new,
+                        "input",
+                        "message",
+                        json!({"user":{"content":[{"type":"text","text":new}]},"mode":"queue"}),
+                    ),
+                );
+                let mut deleted = event(
+                    seq + 1,
+                    "deleted",
+                    "input",
+                    "deleted",
+                    json!({"input_id":old}),
+                );
+                deleted["replacedBy"] = json!(new);
+                session_event(wire, deleted);
+            }
+            wire.reply(&submit, json!({"event":input}));
+            session_event(
+                wire,
+                event(14, "start", "turn", "start", json!({"turn_id":"other"})),
+            );
+            session_event(
+                wire,
+                event(
+                    15,
+                    "text",
+                    "step",
+                    "text",
+                    json!({"turn_id":"other","request_id":"model","delta":"still running"}),
+                ),
+            );
+            let withdraw = wire.read("session.input.withdraw");
+            assert_eq!(withdraw["params"]["inputId"], "third");
+            wire.reply(&withdraw, json!({"status":"notHeld"}));
+            let read = wire.read("session.turn.get");
+            assert_eq!(read["params"]["inputId"], "third");
+            wire.reply(&read,json!({
+            "branchId":"main","through":17,"turn":null,"inputDeleted":true,"replacedBy":"fourth"
+        }));
+            let retry = wire.read("session.input.withdraw");
+            assert_eq!(retry["params"]["inputId"], "fourth");
+            wire.reply(&retry, json!({"status":"deleted","sequence":19}));
+            detached_eof(wire);
+        });
+    let mut peer = prompt_for_queued_replacement(&home);
+    peer.wait_update("edits before cancellation", &|frame| {
+        frame["params"]["update"]["content"]["text"] == "still running"
+    });
+    writeln!(
+        peer.input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session"}})
+    )
+    .unwrap();
+    peer.input.flush().unwrap();
+    assert_eq!(peer.response(3)["result"]["stopReason"], "cancelled");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_queued_replacement_absent_on_withdrawal_and_older_servers_still_cancels() {
+    for links in [false, true] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            let (submit, input) = queued_replacement_submit(wire, links);
+            wire.reply(&submit, json!({"event":input}));
+            session_event(
+                wire,
+                event(
+                    10,
+                    "delete",
+                    "input",
+                    "deleted",
+                    json!({"input_id":"original"}),
+                ),
+            );
+            detached_eof(wire);
+        });
+        let mut peer = prompt_for_queued_replacement(&home);
+        assert_eq!(peer.response(3)["result"]["stopReason"], "cancelled");
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_queued_replacement_recovers_missed_edits_at_the_history_cut_without_resubmitting() {
+    let home = Home::new();
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon =
+        thread::spawn(move || {
+            let mut wire = accept_native(&listener);
+            let (submit, input) = queued_replacement_submit(&mut wire, true);
+            drop(wire);
+            let mut wire = accept_native(&listener);
+            let mut features = METHODS.to_vec();
+            features.extend(["session.turn.get.inputId", "session.turn.get.replacedBy"]);
+            wire.hello(&features);
+            let lookup = wire.read("session.input_lookup");
+            assert_eq!(
+                lookup["params"]["submissionId"],
+                submit["params"]["submissionId"]
+            );
+            wire.reply(&lookup, json!({"status":"accepted","event":input}));
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, json!({}));
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":20,"nextAfter":20,"done":true}),
+            );
+            let current = wire.read("session.turn.get");
+            assert!(current["params"].get("inputId").is_none());
+            wire.reply(
+                &current,
+                json!({"branchId":"main","through":20,"turn":null}),
+            );
+            for (old, new) in [("original", "second"), ("second", "third")] {
+                let read = wire.read("session.turn.get");
+                assert_eq!(read["params"]["inputId"], old);
+                assert_eq!(read["params"]["through"], 20);
+                wire.reply(&read,json!({
+                "branchId":"main","through":20,"turn":null,"inputDeleted":true,"replacedBy":new
+            }));
+            }
+            let turn = wire.read("session.turn.get");
+            assert_eq!(turn["params"]["inputId"], "third");
+            assert_eq!(turn["params"]["through"], 20);
+            wire.reply(
+                &turn,
+                json!({"branchId":"main","through":20,"turn":{
+                    "turnId":"owned","sequence":20,"ended":true,
+                    "outcome":{"status":"completed","reason":"output_limit"}
+                }}),
+            );
+            detached_eof(&mut wire);
+        });
+    let mut peer = prompt_for_queued_replacement(&home);
+    let response = peer.response(3);
+    assert_eq!(response["result"]["stopReason"], "max_tokens", "{response}");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+fn recovered_queued_turn_without_start(replaced: bool) {
+    let home = Home::new();
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon = thread::spawn(move || {
+        let mut wire = accept_native(&listener);
+        let (submit, input) = queued_replacement_submit(&mut wire, true);
+        drop(wire);
+        let mut wire = accept_native(&listener);
+        let mut features = METHODS.to_vec();
+        features.extend(["session.turn.get.inputId", "session.turn.get.replacedBy"]);
+        wire.hello(&features);
+        let lookup = wire.read("session.input_lookup");
+        assert_eq!(
+            lookup["params"]["submissionId"],
+            submit["params"]["submissionId"]
+        );
+        wire.reply(&lookup, json!({"status":"accepted","event":input}));
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        let id = if replaced { "replacement" } else { "original" };
+        let text = event(
+            19,
+            "text",
+            "step",
+            "text",
+            json!({"turn_id":"owned","request_id":"in-progress","delta":"still working"}),
+        );
+        let consumed = event(20, "consume", "input", "consumed", json!({"input_id":id}));
+        wire.reply(
+            &history,
+            json!({
+                "events":[text,consumed],"through":20,"nextBefore":19,"nextAfter":20,"done":true
+            }),
+        );
+        let running = json!({
+            "branchId":"main","through":20,"turn":{"turnId":"owned","sequence":7,"ended":false}
+        });
+        let current = wire.read("session.turn.get");
+        assert!(current["params"].get("inputId").is_none());
+        wire.reply(&current, running.clone());
+        if replaced {
+            let original = wire.read("session.turn.get");
+            assert_eq!(original["params"]["inputId"], "original");
+            wire.reply(
+                &original,
+                json!({
+                    "branchId":"main","through":20,"inputDeleted":true,"replacedBy":id
+                }),
+            );
+        }
+        let selected = wire.read("session.turn.get");
+        assert_eq!(selected["params"]["inputId"], id);
+        wire.reply(&selected, running);
+        finish_queued_turn(&mut wire, 21);
+        detached_eof(&mut wire);
+    });
+    let mut peer = prompt_for_queued_replacement(&home);
+    let mut replies = Vec::new();
+    loop {
+        let frame = peer.frame();
+        if frame["id"] == 3 {
+            replies.push(frame["result"]["stopReason"].clone());
+        } else if frame["params"]["update"]["content"]["text"] == "next turn" {
+            break;
+        }
+    }
+    peer.close();
+    daemon.join().unwrap();
+    assert_eq!(
+        replies,
+        [json!("end_turn")],
+        "prompt replies before the next turn"
+    );
+}
+
+fn finish_queued_turn(wire: &mut Wire, sequence: u64) {
+    session_event(
+        wire,
+        event(
+            sequence,
+            "end",
+            "turn",
+            "end",
+            json!({"turn_id":"owned","status":"completed","reason":"end_turn"}),
+        ),
+    );
+    session_event(
+        wire,
+        event(
+            sequence + 1,
+            "start-next",
+            "turn",
+            "start",
+            json!({"turn_id":"other"}),
+        ),
+    );
+    session_event(
+        wire,
+        event(
+            sequence + 2,
+            "next",
+            "step",
+            "text",
+            json!({"turn_id":"other","request_id":"next","delta":"next turn"}),
+        ),
+    );
+}
+
+#[test]
+fn acp_queued_turn_replays_consumption_without_start_after_replacement() {
+    recovered_queued_turn_without_start(true);
+}
+
+#[test]
+fn acp_queued_turn_replays_consumption_without_start_for_original_input() {
+    recovered_queued_turn_without_start(false);
+}
+
+#[derive(Clone, Copy)]
+enum CancelAt {
+    KnownTurn,
+    EndedDuringLookup,
+    LookupFailure,
+}
+
+fn cancel_queued_turn(at: CancelAt) {
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        let (submit,input) = queued_replacement_submit(wire,true);
+        wire.reply(&submit,json!({"event":input}));
+        session_event(wire,input);
+        session_event(wire,event(10,"edited","input","message",
+            json!({"user":{"content":[{"type":"text","text":"edited"}]},"mode":"queue"})));
+        let mut deleted = event(11,"delete","input","deleted",json!({"input_id":"original"}));
+        deleted["replacedBy"] = json!("edited");
+        session_event(wire,deleted);
+        session_event(wire,event(12,"start","turn","start",json!({"turn_id":"owned"})));
+        let consumed = |seq| event(seq,"consume","input","consumed",json!({"input_id":"edited"}));
+        if matches!(at,CancelAt::KnownTurn) {
+            session_event(wire,consumed(13));
+        }
+        session_event(wire,event(14,"text","step","text",
+            json!({"turn_id":"owned","request_id":"first","delta":"before cancel"})));
+        let withdraw = wire.read("session.input.withdraw");
+        assert_eq!(withdraw["params"]["inputId"],"edited");
+        wire.reply(&withdraw,json!({"status":"notHeld"}));
+        wire.2 = false;
+        let mut calls = Vec::new();
+        while let Some(line) = wire.trailing_request() {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let method = request["method"].as_str().unwrap();
+            match method {
+                "session.detach" => {
+                    wire.reply(&request,json!({}));
+                    continue;
+                }
+                "session.turn.get" => {
+                    assert_eq!(request["params"]["inputId"],"edited");
+                    match at {
+                        CancelAt::EndedDuringLookup => {
+                            session_event(wire,consumed(15));
+                            finish_queued_turn(wire,16);
+                            wire.reply(&request,json!({"branchId":"main","through":18,"turn":{
+                                "turnId":"owned","sequence":16,"ended":true,
+                                "outcome":{"status":"completed","reason":"end_turn"}
+                            }}));
+                        }
+                        CancelAt::KnownTurn => wire.reply(&request,json!({
+                            "branchId":"main","through":14,
+                            "turn":{"turnId":"owned","sequence":12,"ended":false}
+                        })),
+                        CancelAt::LookupFailure => wire.send(json!({
+                            "jsonrpc":"2.0","id":request["id"],"error":{
+                                "code":-32000,"message":"Reloading","data":{"appError":"service_reloading"}
+                            }
+                        })),
+                    }
+                }
+                "session.stop" => {
+                    wire.reply(&request,json!({}));
+                    if matches!(at,CancelAt::KnownTurn) {
+                        session_event(wire,event(15,"end","turn","end",
+                            json!({"turn_id":"owned","status":"cancelled","reason":"interrupted"})));
+                    }
+                }
+                _ => panic!("unexpected request {request}"),
+            }
+            calls.push(method.to_owned());
+        }
+        let expected = match at {
+            CancelAt::KnownTurn => "session.stop",
+            CancelAt::EndedDuringLookup | CancelAt::LookupFailure => "session.turn.get",
+        };
+        assert_eq!(calls, [expected], "requests after notHeld");
+    });
+    let mut peer = prompt_for_queued_replacement(&home);
+    peer.wait_update("before cancel", &|frame| {
+        frame["params"]["update"]["content"]["text"] == "before cancel"
+    });
+    writeln!(
+        peer.input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session"}})
+    )
+    .unwrap();
+    peer.input.flush().unwrap();
+    let reply = response_within(&mut peer, 3, PATIENCE);
+    assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    if matches!(at, CancelAt::LookupFailure) {
+        assert_eq!(
+            reply["result"]["_meta"]["dim"]["nativeCancellation"],
+            "unconfirmed"
+        );
+    }
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_queued_turn_cancel_skips_lookup_after_consumption() {
+    cancel_queued_turn(CancelAt::KnownTurn);
+}
+
+#[test]
+fn acp_queued_turn_cancel_does_not_stop_another_turn_after_lookup() {
+    cancel_queued_turn(CancelAt::EndedDuringLookup);
+}
+
+#[test]
+fn acp_queued_turn_cancel_reports_unconfirmed_on_lookup_error_without_stopping() {
+    cancel_queued_turn(CancelAt::LookupFailure);
+}
+
 #[test]
 fn acp_stdio_cancels_a_held_input_after_a_late_submit_reply() {
     let home = Home::new();
@@ -4136,7 +4570,7 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
         result
     }
 
-    fn expected(result: &Value, history: bool) -> Value {
+    fn expected(result: &Value, history: bool, suggestions: bool) -> Value {
         let version = result["agentInfo"]["version"].as_str().unwrap();
         let mut lody = json!({
             "compaction":{"version":1},
@@ -4144,6 +4578,9 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
             "subagentEvents":{"version":1},
             "forkAtTurn":{"version":1}
         });
+        if suggestions {
+            lody["promptSuggestions"] = json!({"version":1});
+        }
         if history {
             lody["sessionHistory"] = json!({"version":2});
         }
@@ -4200,11 +4637,12 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
             "clientInfo":{"name":"lody","title":"Lody","version":"1"}
         })
     };
-    for (case, params, history) in [
+    for (case, params, history, suggestions) in [
         (
             "the released Lody session handshake",
             mixed(capabilities.clone(), client.clone()),
             false,
+            true,
         ),
         (
             "the released Lody short-lived connection",
@@ -4215,16 +4653,19 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
                 "clientCapabilities":{"terminal":false,"fs":{"readTextFile":false,"writeTextFile":false}}
             }),
             false,
+            false,
         ),
         (
             "a mixed handshake that asks in the v2 capabilities",
             mixed(asking_capabilities, client),
+            true,
             true,
         ),
         (
             "a mixed handshake that asks only in the dropped v1 capabilities",
             mixed(capabilities, asking_client),
             false,
+            true,
         ),
         (
             "a version one handshake that asks in its client capabilities",
@@ -4233,6 +4674,7 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
                 "clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1},"sessionHistory":{"version":2}}}}
             }),
             true,
+            false,
         ),
         (
             "a version one handshake that declares version one",
@@ -4241,12 +4683,13 @@ fn acp_stdio_lody_session_history_follows_the_client_declaration() {
                 "clientCapabilities":{"_meta":{"lody":{"sessionHistory":{"version":1}}}}
             }),
             false,
+            false,
         ),
     ] {
         let result = initialize(params);
         assert_eq!(
             result,
-            expected(&result, history),
+            expected(&result, history, suggestions),
             "{case}: the whole initialize result"
         );
     }
@@ -7936,6 +8379,160 @@ fn replayed_text(updates: &[Value]) -> Vec<(String, String)> {
             Some((kind.to_owned(), text))
         })
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_acp_prompt_waits_for_its_turn_after_an_earlier_queued_message_is_edited() {
+    use dim_agent_capabilities::{defaults, prompt::testing::hold_first_preparation};
+    use dim_agent_runtime::{AgentBuilder, AgentConfig};
+    use dim_agent_types::ROOT_BRANCH_ID;
+    use dim_app_server::{ServerConfig, serve};
+
+    async fn next_tests_input(client: &mut dim_client::Client) -> String {
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                if let dim_client::Message::Notice { method, params } = client.next().await.unwrap()
+                    && method == "session.event"
+                {
+                    let event = &params["event"];
+                    if event["type"] == "input"
+                        && event["name"] == "message"
+                        && event["data"]["user"]["content"][0]["text"] == "run tests"
+                    {
+                        return event["id"].as_str().unwrap().to_owned();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the other client sees the queued run tests message")
+    }
+
+    let home = Home::new();
+    let project = home.0.join("work");
+    fs::create_dir(&project).unwrap();
+    let project = fs::canonicalize(project).unwrap();
+    let socket = home.0.join("rust/daemon.sock");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::mock_hosts(&mut builder);
+    defaults::install(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(socket.clone()),
+            database_path: Some(home.0.join("rust/dimcode.sqlite")),
+            daemon_profile: dim_app_server::protocol::DaemonProfile::Product,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+        endpoint: socket,
+        server: dim_client::Server {
+            program: std::env::current_exe().unwrap(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "cli",
+        client_name: "dim-acp-queue-test",
+        protocol_version: 3,
+    })
+    .await
+    .unwrap();
+    let created = client
+        .rpc("session.create", json!({"cwd":project}))
+        .await
+        .unwrap();
+    let sid = created["sessionId"].as_str().unwrap();
+    client
+        .rpc("session.attach", json!({"sessionId":sid}))
+        .await
+        .unwrap();
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":sid,"cwd":project,"mcpServers":[]}),
+    );
+    let loaded = peer.response(2);
+    assert!(loaded.get("error").is_none(), "{loaded}");
+
+    let queued =
+        |text: &str| json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID,"mode":"queue","text":text});
+    let mut running = hold_first_preparation(sid, ROOT_BRANCH_ID);
+    client
+        .rpc("session.submit", queued("in progress"))
+        .await
+        .unwrap();
+    tokio::time::timeout(HANG_GUARD, running.arrived())
+        .await
+        .unwrap();
+    let first = client.rpc("session.submit", queued("first")).await.unwrap();
+    peer.send(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId":sid,"prompt":[{"type":"text","text":"run tests"}]
+        }),
+    );
+    let old = next_tests_input(&mut client).await;
+    let edit = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":first["event"]["id"],
+                "user":{"content":[{"type":"text","text":"edited first"}]}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit["status"], "updated", "{edit}");
+    let replacement = next_tests_input(&mut client).await;
+    assert_ne!(old, replacement);
+    running.release();
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID}),
+        )
+        .await
+        .unwrap();
+    let executed = client
+        .rpc(
+            "session.turn.get",
+            json!({
+                "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":replacement
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        executed["turn"]["outcome"]["status"], "completed",
+        "{executed}"
+    );
+    let reply = peer.response(3);
+    let before_reply = replayed_text(&peer.updates);
+    peer.close();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        reply["result"]["stopReason"], "end_turn",
+        "the replacement ran in {executed}, but ACP replied {reply} after {before_reply:?}"
+    );
+    assert!(
+        before_reply
+            .iter()
+            .any(|(role, text)| role == "agent" && text == "Echo: run tests"),
+        "the prompt must wait for its own response: {before_reply:?}"
+    );
+    assert!(
+        !before_reply
+            .iter()
+            .any(|(role, text)| role == "user" && text == "run tests"),
+        "the replacement must stay silent for its sender: {before_reply:?}"
+    );
 }
 
 #[test]
@@ -13613,3 +14210,9 @@ fn acp_stdio_rate_limits_stay_quiet_when_reload_keeps_the_provider() {
     daemon.join().unwrap();
     assert!(!updates.iter().any(rate_limits_notification), "{updates:?}");
 }
+
+#[path = "acp_goal.rs"]
+mod session_goal;
+
+#[path = "acp_suggestion.rs"]
+mod prompt_suggestion;

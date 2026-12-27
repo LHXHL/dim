@@ -18,6 +18,7 @@ pub(crate) struct Declarations {
     pub(crate) subagents: bool,
     pub(crate) elicitation: bool,
     pub(crate) history: bool,
+    pub(crate) suggestions: bool,
 }
 impl Declarations {
     pub(crate) fn read(meta: Option<&acp::Meta>) -> Self {
@@ -39,6 +40,7 @@ impl Declarations {
                     .and_then(|capability| capability.get("version"))
                     == Some(&json!(1)),
             history: version("sessionHistory") == Some(&json!(2)),
+            suggestions: version(crate::protocol::PROMPT_SUGGESTIONS) == Some(&json!(1)),
         }
     }
 }
@@ -47,18 +49,77 @@ impl Declarations {
 pub(crate) struct Controls {
     pub configuration: SessionConfigExpectation,
     pub fork_turn: Option<String>,
+    pub goal: Option<Action>,
 }
-pub(crate) fn controls(method: &str, value: &Value) -> Result<Controls, Error> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct GoalControl {
+    pub session_id: String,
+    pub action: ActionName,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ActionName {
+    Set,
+    Pause,
+    Resume,
+    Clear,
+}
+
+impl ActionName {
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Set => "session.goal.set",
+            Self::Pause => "session.goal.pause",
+            Self::Resume => "session.goal.resume",
+            Self::Clear => "session.goal.clear",
+        }
+    }
+
+    pub fn driving(self) -> bool {
+        matches!(self, Self::Set | Self::Resume)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Action {
+    version: u32,
+    pub action: ActionName,
+    pub objective: Option<String>,
+}
+
+pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Controls, Error> {
     let Some(lody) = value.get("_meta").and_then(|meta| meta.get("lody")) else {
         return Ok(Controls::default());
     };
     let meta = lody.as_object().ok_or_else(Error::invalid_params)?;
-    for field in ["steer", "goalControl", "worktreeProject"] {
+    for field in ["steer", "worktreeProject"] {
         if meta.contains_key(field) {
             return Err(unsupported(field));
         }
     }
     let mut controls = Controls::default();
+    if let Some(value) = meta.get("goalControl") {
+        if !goals || method != "session/prompt" {
+            return Err(unsupported("goalControl"));
+        }
+        let control: Action =
+            serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
+        if control.version != 1
+            || match control.action {
+                ActionName::Set => control
+                    .objective
+                    .as_ref()
+                    .is_none_or(|text| text.trim().is_empty() || text.chars().count() > 4000),
+                _ => value.get("objective").is_some(),
+            }
+        {
+            return Err(Error::invalid_params());
+        }
+        controls.goal = Some(control);
+    }
     if let Some(value) = meta.get("sessionConfig") {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -256,15 +317,25 @@ pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option
 
 pub(crate) fn capabilities(
     fork: bool,
-    history_version_two: bool,
+    declarations: &Declarations,
     session_title: bool,
     rate_limits: bool,
+    goals: bool,
 ) -> Value {
     let mut value = json!({"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+    if goals {
+        let actions = ["set", "pause", "resume", "clear"];
+        value[crate::protocol::GOAL] = json!({
+            "version":1, "actions":actions, "controlActions":["pause","clear"], "promptActions":actions
+        });
+    }
     if session_title {
         value["sessionTitle"] = json!({"version":1});
     }
-    if history_version_two {
+    if declarations.suggestions {
+        value[crate::protocol::PROMPT_SUGGESTIONS] = json!({"version":1});
+    }
+    if declarations.history {
         value["sessionHistory"] = json!({"version":2});
     }
     if fork {
@@ -468,5 +539,71 @@ impl Subagents {
         }
         *self = Self::default();
         output
+    }
+}
+
+pub(crate) fn goal(read: &dim_agent_types::GoalRead) -> Value {
+    use dim_agent_types::GoalViewStatus::*;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Snapshot<'a> {
+        objective: &'a str,
+        status: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_reason: Option<&'a str>,
+    }
+    let snapshot = read.goal.as_ref().map(|view| {
+        let (status, last_reason) = match &view.status {
+            Active => ("active", Option::None),
+            Completed => ("complete", Option::None),
+            Blocked => ("blocked", Option::None),
+            Paused(reason) => ("paused", Some(reason.as_str())),
+            None => ("paused", Option::None),
+        };
+        Snapshot {
+            objective: &view.objective,
+            status,
+            last_reason,
+        }
+    });
+    json!({(crate::protocol::GOAL):snapshot})
+}
+
+pub(crate) fn goal_update(read: &dim_agent_types::GoalRead) -> acp::SessionUpdate {
+    acp::SessionUpdate::SessionInfoUpdate(
+        acp::SessionInfoUpdate::new().meta(crate::protocol::lody(goal(read))),
+    )
+}
+
+impl crate::outbox::Outbox {
+    pub(crate) fn suggestion(
+        &self,
+        cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>,
+        session_id: &str,
+        source_turn_id: &str,
+        text: Option<String>,
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Suggestion<'a> {
+            session_id: &'a str,
+            source_turn_id: &'a str,
+            result: Prediction,
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum Prediction {
+            Completed { text: Option<String> },
+        }
+        let params = Suggestion {
+            session_id,
+            source_turn_id,
+            result: Prediction::Completed { text },
+        };
+        self.notify(
+            cx,
+            "_lody/session/prompt_suggestion",
+            serde_json::to_value(params).map_err(|_| Error::internal_error())?,
+        )
     }
 }

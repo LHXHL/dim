@@ -7,6 +7,7 @@ pub(super) struct UiPresence {
 }
 
 pub(crate) struct ConnectionHub {
+    pub(super) parts: Arc<dim_agent_runtime::PartRegistry>,
     config: Arc<ServerConfig>,
     pub(crate) control: Arc<ProcessActivity>,
     pub(crate) ctx: Ctx,
@@ -133,8 +134,10 @@ impl ConnectionHub {
         control: Arc<ProcessActivity>,
         ctx: Ctx,
         ui: Arc<crate::ui::host::UiHost>,
+        parts: Arc<dim_agent_runtime::PartRegistry>,
     ) -> Self {
         Self {
+            parts,
             web: crate::web::entry::WebEntry::new(config.web_assets.clone()),
             ui,
             ui_presence: Mutex::new(UiPresence::default()),
