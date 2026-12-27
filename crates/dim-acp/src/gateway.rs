@@ -504,6 +504,24 @@ fn cancelled_prompt(unconfirmed: bool) -> acp::PromptResponse {
     }
 }
 
+fn submission_rejected(error: &Error) -> bool {
+    error.data.as_ref().is_some_and(|data| {
+        data["code"] == "request_too_large"
+            || matches!(
+                data["nativeAppError"].as_str(),
+                Some(
+                    "invalid_params"
+                        | "session_invalid_input"
+                        | "session_closed"
+                        | "session_build_failed"
+                        | "service_reloading"
+                        | "unknown_method"
+                        | "input_blocked"
+                )
+            )
+    })
+}
+
 fn submission_unknown(session: &str, submission: &str) -> Error {
     Error::new(
         -32001,
@@ -3185,27 +3203,19 @@ impl Gateway {
                             }
                             let prompt = session.prompt.take().unwrap();
                             let rejected = !sent
-                                || error.data.as_ref().is_some_and(|data| {
-                                    data["code"] == "request_too_large"
-                                        || prompt.goal.is_some()
-                                            && data["nativeAppError"].is_string()
-                                        || matches!(
-                                            data["nativeAppError"].as_str(),
-                                            Some(
-                                                "invalid_params"
-                                                    | "session_invalid_input"
-                                                    | "session_closed"
-                                                    | "session_build_failed"
-                                                    | "service_reloading"
-                                                    | "unknown_method"
-                                                    | "input_blocked"
-                                            )
-                                        )
-                                });
+                                || submission_rejected(&error)
+                                || prompt.goal.is_some()
+                                    && error
+                                        .data
+                                        .as_ref()
+                                        .is_some_and(|data| data["nativeAppError"].is_string());
                             if prompt.cancelled {
                                 prompt.reply.respond(cancelled_prompt(false))?;
                             } else if !rejected {
-                                prompt.reply.respond_with_error(Error::new(-32001,"Submission outcome is unknown; load this Session before sending again").data(json!({"code":"submission_unknown","sessionId":id,"submissionId":prompt.submission})))?;
+                                prompt.reply.respond_with_error(submission_unknown(
+                                    &id,
+                                    &prompt.submission,
+                                ))?;
                             } else if error
                                 .data
                                 .as_ref()

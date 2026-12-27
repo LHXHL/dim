@@ -18,6 +18,7 @@ pub(super) struct State {
 enum KeyState {
     Inserted(String),
     NextAttempt(u32),
+    Uncertain(u32),
 }
 #[derive(Default, PartialEq)]
 enum Stop {
@@ -253,6 +254,14 @@ impl State {
             }
         }
     }
+    fn next_slot(&self, key: Option<&v2::IdempotencyKey>) -> (u32, Stage) {
+        match key.and_then(|k| self.keys.get(k)) {
+            Some(KeyState::Uncertain(n)) => (*n, Stage::Checking(Check::Cold)),
+            Some(KeyState::NextAttempt(n)) => (*n, Stage::Queued),
+            None if key.is_some() && self.restored => (0, Stage::Checking(Check::Cold)),
+            _ => (0, Stage::Queued),
+        }
+    }
     pub(super) fn closed(&mut self) {
         self.stop = Stop::None;
     }
@@ -323,6 +332,12 @@ impl State {
                 self.keys.insert(key, KeyState::Inserted(mid.clone()));
             } else if deleted {
                 self.keys.insert(key, KeyState::NextAttempt(p.attempt + 1));
+            } else if matches!(
+                p.stage,
+                Stage::Reading(Check::Confirm | Check::Recover(_) | Check::Redirect)
+                    | Stage::Withdrawing(_)
+            ) {
+                self.keys.insert(key, KeyState::Uncertain(p.attempt));
             }
         }
         for reply in p.replies {
@@ -401,14 +416,10 @@ impl Gateway {
         } else {
             let token = Uuid::new_v4();
             let done = CancellationToken::new();
-            let attempt = match recorded {
-                Some(KeyState::NextAttempt(n)) => *n,
-                _ => 0,
-            };
+            let (attempt, stage) = s.v2.next_slot(key.as_ref());
             let sid = key
                 .as_ref()
                 .map_or_else(|| token.to_string(), |k| submission(&id, k, attempt));
-            let check = key.is_some() && recorded.is_none() && s.v2.restored;
             s.v2.pending.push(Pending {
                 token,
                 key,
@@ -420,13 +431,7 @@ impl Gateway {
                 done: done.clone(),
                 early: HashMap::new(),
                 redirected: false,
-                stage: if waiting {
-                    Stage::Waiting
-                } else if check {
-                    Stage::Checking(Check::Cold)
-                } else {
-                    Stage::Queued
-                },
+                stage: if waiting { Stage::Waiting } else { stage },
             });
             (token, done)
         };
@@ -529,18 +534,12 @@ impl Gateway {
                     v.finish(i, Ok(mid.clone()), false)?;
                     return self.drive_v2(id);
                 }
-                if let Some(KeyState::NextAttempt(n)) = v.keys.get(key) {
-                    let sid = submission(&id, key, *n);
-                    v.pending[i].attempt = *n;
-                    v.pending[i].submission = sid;
-                    v.pending[i].stage = Stage::Queued;
-                } else {
-                    v.pending[i].stage = if v.restored {
-                        Stage::Checking(Check::Cold)
-                    } else {
-                        Stage::Queued
-                    };
-                }
+                let (attempt, stage) = v.next_slot(Some(key));
+                let sid = submission(&id, key, attempt);
+                let p = &mut v.pending[i];
+                p.attempt = attempt;
+                p.submission = sid;
+                p.stage = stage;
             }
             let p = &mut v.pending[i];
             if let Stage::Checking(check) = p.stage {
@@ -682,9 +681,6 @@ impl Gateway {
                     _ = cancel.cancelled() => return Err(Error::request_cancelled()),
                     user = prepare => user?,
                 };
-                if claimed.swap(true, Ordering::AcqRel) {
-                    return Err(rpc::unavailable());
-                }
                 let target = Target {
                     session_id: &id,
                     branch_id: &branch,
@@ -693,16 +689,16 @@ impl Gateway {
                     target,
                     submission_id: &sid,
                 };
-                rpc.typed(
-                    "session.submit",
-                    encode_native(Submit {
-                        lookup,
-                        user,
-                        mode: dim_agent_types::InputMode::Queue,
-                        require_default: true,
-                    })?,
-                )
-                .await
+                let args = encode_native(Submit {
+                    lookup,
+                    user,
+                    mode: dim_agent_types::InputMode::Queue,
+                    require_default: true,
+                })?;
+                if claimed.swap(true, Ordering::AcqRel) {
+                    return Err(rpc::unavailable());
+                }
+                rpc.typed("session.submit", args).await
             }
             .await;
             Work::PromptV2(id, Action::Submitted(token, branch, result))
@@ -828,10 +824,12 @@ impl Gateway {
             }
             Action::Submitted(token, branch, result) => {
                 if let Some(i) = find(token)
-                    && matches!(v.pending[i].stage, Stage::Sending(_))
+                    && let Stage::Sending(claimed) = &v.pending[i].stage
                 {
+                    let sent = claimed.load(Ordering::Acquire);
                     match result {
                         Ok(r) => v.bind(i, branch, r.event.id)?,
+                        Err(e) if !sent || submission_rejected(&e) => v.finish(i, Err(e), false)?,
                         Err(e)
                             if e.data
                                 .as_ref()
@@ -851,14 +849,7 @@ impl Gateway {
                             v.pending[i].redirected = true;
                             v.pending[i].stage = Stage::Checking(Check::Redirect);
                         }
-                        Err(e)
-                            if e.data
-                                .as_ref()
-                                .is_some_and(|d| d["nativeAppError"] == "submission_unknown") =>
-                        {
-                            v.pending[i].stage = Stage::Checking(Check::Confirm);
-                        }
-                        Err(e) => v.finish(i, Err(e), false)?,
+                        Err(_) => v.pending[i].stage = Stage::Checking(Check::Confirm),
                     }
                 }
             }

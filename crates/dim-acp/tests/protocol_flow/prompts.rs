@@ -153,6 +153,9 @@ async fn default_switch_retries_only_once_and_close_failure_unblocks_prompts() {
         submit["params"]["submissionId"]
     );
     c.reject(&retry, "branch_not_default");
+    c.directory("main").await;
+    c.answer("session.input_lookup", json!({"status":"unknown"}))
+        .await;
     assert_eq!(h.answer(3).await["error"]["code"], -32001);
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
@@ -430,7 +433,7 @@ async fn retry_during_withdrawal_keeps_the_next_slot_after_a_rejection() {
         retry["params"]["submissionId"],
         first["params"]["submissionId"]
     );
-    c.reject(&retry, "busy");
+    c.reject(&retry, "input_blocked");
     assert_eq!(h.answer(4).await["error"]["code"], -32001);
     h.prompt(5, "key").await;
     let again = c.call("session.submit").await;
