@@ -542,7 +542,7 @@ fn the_daemon_closes_leaves_and_restores_their_terminals() {
     wait_new_online(&mut rpc, &third_pty, &[first_id, second_id]);
     assert_raw(&third_pty);
     let _ = rpc.call("daemon.shutdown", json!({}));
-    third_pty.read_until("Reconnecting to App Server");
+    third_pty.read_until("Reconnecting to App Server…");
     third_pty.write(b"\x03");
     let shown = wait_exit(&mut third, &third_pty);
     assert!(shown.contains("SHELL-RETURNED:130"), "{shown:?}");
