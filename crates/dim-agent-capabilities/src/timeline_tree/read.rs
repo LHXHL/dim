@@ -182,7 +182,11 @@ impl SubmissionMatch {
     }
 }
 
-pub async fn submission(tree: &TimelineTree, id: &str) -> Result<Option<SubmissionMatch>> {
+pub async fn submission(
+    tree: &TimelineTree,
+    id: &str,
+    checked: Option<&mut BTreeMap<String, u64>>,
+) -> Result<Option<SubmissionMatch>> {
     const BRANCHES_PER_QUERY: usize = 1024;
     let mut publishing = BTreeMap::new();
     let mut segments = {
@@ -210,6 +214,28 @@ pub async fn submission(tree: &TimelineTree, id: &str) -> Result<Option<Submissi
         }
         segments
     };
+    if let Some(checked) = checked {
+        if checked.is_empty() {
+            checked.extend(
+                segments
+                    .iter()
+                    .map(|line| (line.branch_id.clone(), line.through)),
+            );
+        } else {
+            segments.retain_mut(|line| {
+                let through = checked.get(&line.branch_id).copied().unwrap_or(0);
+                if through >= line.through {
+                    return false;
+                }
+                line.from = through + 1;
+                line.tail.retain(|event| event.sequence >= line.from);
+                true
+            });
+        }
+    }
+    if segments.is_empty() {
+        return Ok(None);
+    }
     let conditions =
         [("kind", "input/message"), ("data.submission_id", id)].map(|(path, value)| {
             QueryFilter::In {

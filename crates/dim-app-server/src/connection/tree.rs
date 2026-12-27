@@ -23,6 +23,12 @@ use dim_agent_types::{
 };
 use std::collections::{BTreeMap, HashMap};
 
+enum SubmissionRead {
+    Search,
+    Matched,
+    Lookup,
+}
+
 fn publication_unknown() -> RpcError {
     RpcError::app(
         -32000,
@@ -44,60 +50,80 @@ async fn submission_receipt(
     branch_id: String,
     input_id: &str,
 ) -> Result<SubmissionReceipt, RpcError> {
-    let result = tree
-        .read(
-            branch_id.clone(),
-            TimelineQuery {
-                scope: TimelineQueryScope::Branch,
-                from: None,
-                through: None,
-                include_publishing: false,
-                query: QuerySpec {
-                    filter: Some(QueryFilter::And {
-                        conditions: vec![
-                            QueryFilter::In {
-                                value: QueryOperand::Field {
-                                    path: "kind".into(),
+    let mut through = None;
+    let mut replaced_by = None;
+    let state = loop {
+        let current = replaced_by.as_deref().unwrap_or(input_id);
+        let result = tree
+            .read(
+                branch_id.clone(),
+                TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: None,
+                    through,
+                    include_publishing: false,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: vec![
+                                QueryFilter::In {
+                                    value: QueryOperand::Field {
+                                        path: "kind".into(),
+                                    },
+                                    values: vec![
+                                        "input/applied".into(),
+                                        "input/consumed".into(),
+                                        "input/deleted".into(),
+                                    ],
                                 },
-                                values: vec![
-                                    "input/applied".into(),
-                                    "input/consumed".into(),
-                                    "input/deleted".into(),
-                                ],
-                            },
-                            QueryFilter::In {
-                                value: QueryOperand::Field {
-                                    path: "data.input_id".into(),
+                                QueryFilter::In {
+                                    value: QueryOperand::Field {
+                                        path: "data.input_id".into(),
+                                    },
+                                    values: vec![current.into()],
                                 },
-                                values: vec![input_id.into()],
-                            },
-                        ],
+                            ],
+                        }),
+                        select: QuerySelect::Events,
+                        group_by: vec![],
+                        pick: Some(QueryPick::First),
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: std::num::NonZeroU64::MIN,
+                        after: None,
                     }),
-                    select: QuerySelect::Events,
-                    group_by: vec![],
-                    pick: Some(QueryPick::Last),
-                    order_by: vec![],
                 },
-                page: Some(QueryPage {
-                    limit: std::num::NonZeroU64::MIN,
-                    after: None,
-                }),
-            },
-        )
-        .await?;
-    let QueryOutput::Events { events } = result.result else {
-        unreachable!("input disposition selects events")
-    };
-    let state = match events.first().map(|row| &row.event.kind) {
-        None => SubmissionState::Queued,
-        Some(EventKind::InputApplied(_) | EventKind::InputConsumed(_)) => SubmissionState::Released,
-        Some(EventKind::InputDeleted(_)) => SubmissionState::Deleted,
-        _ => unreachable!("only input releases and deletions were selected"),
+            )
+            .await?;
+        let QueryOutput::Events { events } = result.result else {
+            unreachable!("input disposition selects events")
+        };
+        let Some(row) = events.first() else {
+            break SubmissionState::Queued;
+        };
+        match &row.event.kind {
+            EventKind::InputApplied(_) | EventKind::InputConsumed(_) => {
+                break SubmissionState::Released;
+            }
+            EventKind::InputDeleted(_) => {
+                let deleted = row.position.sequence;
+                let Some(next) = input_replacements(tree, &branch_id, deleted)
+                    .await?
+                    .remove(&deleted)
+                else {
+                    break SubmissionState::Deleted;
+                };
+                through = Some(result.through);
+                replaced_by = Some(next);
+            }
+            _ => unreachable!("only input releases and deletions were selected"),
+        }
     };
     Ok(SubmissionReceipt {
         branch_id,
         inserted: false,
         state: Some(state),
+        replaced_by,
     })
 }
 
@@ -321,13 +347,40 @@ impl Connection {
         Ok(event.map(|event| self.submitted(event, Vec::new(), None)))
     }
 
+    async fn submission_read<T, E: Into<RpcError>>(
+        &self,
+        rpc: &RpcService,
+        stage: SubmissionRead,
+        read: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, RpcError> {
+        let disconnected = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => true,
+            _ = rpc.unloading.cancelled() => false,
+            result = read => return result.map_err(Into::into),
+        };
+        Err(match stage {
+            SubmissionRead::Search => RpcError::interrupted(),
+            SubmissionRead::Matched => publication_unknown(),
+            SubmissionRead::Lookup if disconnected => RpcError::wire(-32000, "Connection closed"),
+            SubmissionRead::Lookup => RpcError::reloading(),
+        })
+    }
+
     async fn existing_submission(
         &self,
+        rpc: &RpcService,
         tree: &TimelineTree,
         branch: String,
         event: Arc<AgentEvent>,
     ) -> Result<Reply, RpcError> {
-        let receipt = submission_receipt(tree, branch, &event.id).await?;
+        let receipt = self
+            .submission_read(
+                rpc,
+                SubmissionRead::Matched,
+                submission_receipt(tree, branch, &event.id),
+            )
+            .await?;
         Ok(self.submitted(event, Vec::new(), Some(receipt)))
     }
 
@@ -343,13 +396,20 @@ impl Connection {
         let require_default = params.require_default;
         let submission = params.submission_id.clone();
         let across = submission.as_deref().filter(|_| params.across_branches);
+        let mut checked_through = BTreeMap::new();
         let (line, tree) = if let Some(id) = across {
             let tree = crate::agents::session_tree::tree(&session)?;
             let stale = tree.directory().default != branch;
-            if let Some(found) = session_submission(&tree, id).await? {
-                let row = found.published().await?;
+            let search = session_submission(&tree, id, Some(&mut checked_through));
+            if let Some(found) = self
+                .submission_read(rpc, SubmissionRead::Search, search)
+                .await?
+            {
+                let row = self
+                    .submission_read(rpc, SubmissionRead::Matched, found.published())
+                    .await?;
                 return self
-                    .existing_submission(&tree, row.position.branch_id, row.event)
+                    .existing_submission(rpc, &tree, row.position.branch_id, row.event)
                     .await;
             }
             if stale {
@@ -421,7 +481,7 @@ impl Connection {
         {
             PreparedInput::Ready(ready) => (ready.data, ready.warnings, ready.target),
             PreparedInput::AlreadyQueued(event) if across.is_some() => {
-                return self.existing_submission(&tree, branch, event).await;
+                return self.existing_submission(rpc, &tree, branch, event).await;
             }
             PreparedInput::AlreadyQueued(event) => {
                 return Ok(self.submitted(event, Vec::new(), None));
@@ -467,17 +527,17 @@ impl Connection {
                 admitted = lock_default(&tree, &branch) => admitted,
             };
             if let Some(id) = across {
-                let found = tokio::select! {
-                    biased;
-                    _ = self.closed.cancelled() => return Err(RpcError::interrupted()),
-                    _ = rpc.unloading.cancelled() => return Err(RpcError::interrupted()),
-                    found = session_submission(&tree, id) => found?,
-                };
-                if let Some(found) = found {
+                let search = session_submission(&tree, id, Some(&mut checked_through));
+                if let Some(found) = self
+                    .submission_read(rpc, SubmissionRead::Search, search)
+                    .await?
+                {
                     drop(admitted);
-                    let row = found.published().await?;
+                    let row = self
+                        .submission_read(rpc, SubmissionRead::Matched, found.published())
+                        .await?;
                     return self
-                        .existing_submission(&tree, row.position.branch_id, row.event)
+                        .existing_submission(rpc, &tree, row.position.branch_id, row.event)
                         .await;
                 }
             } else if admitted.is_none() {
@@ -541,12 +601,13 @@ impl Connection {
         }
         let receipt = if across.is_some() {
             if !written.written {
-                return self.existing_submission(&tree, branch, event).await;
+                return self.existing_submission(rpc, &tree, branch, event).await;
             }
             Some(SubmissionReceipt {
                 branch_id: branch,
                 inserted: true,
                 state: None,
+                replaced_by: None,
             })
         } else {
             None
@@ -562,11 +623,20 @@ impl Connection {
         let session = self.session(rpc, &params.session_id)?;
         let (event, receipt) = if params.across_branches {
             let tree = crate::agents::session_tree::tree(&session)?;
-            let Some(found) = session_submission(&tree, &params.submission_id).await? else {
+            let search = session_submission(&tree, &params.submission_id, None);
+            let Some(found) = self
+                .submission_read(rpc, SubmissionRead::Lookup, search)
+                .await?
+            else {
                 return Ok(Reply::InputLookup(InputLookupResult::Unknown));
             };
-            let row = found.published().await?;
-            let receipt = submission_receipt(&tree, row.position.branch_id, &row.event.id).await?;
+            let row = self
+                .submission_read(rpc, SubmissionRead::Lookup, found.published())
+                .await?;
+            let receipt = submission_receipt(&tree, row.position.branch_id, &row.event.id);
+            let receipt = self
+                .submission_read(rpc, SubmissionRead::Lookup, receipt)
+                .await?;
             (row.event, Some(receipt))
         } else {
             let branch = params.branch_id.as_deref().expect("validated branchId");
