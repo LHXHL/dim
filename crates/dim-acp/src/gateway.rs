@@ -625,16 +625,6 @@ fn replace_config(session: &mut Session, config: Config) -> bool {
 impl Gateway {
     fn capabilities(&self, session_title: bool) -> acp::AgentCapabilities {
         let fork = self.rpc.supports("session.fork") && self.rpc.supports("session.turn.get");
-        let mut lody = acp::Meta::new();
-        lody.insert(
-            "lody".into(),
-            crate::lody::capabilities(
-                fork,
-                self.declarations.history,
-                session_title,
-                self.rate_limits_supported(),
-            ),
-        );
         acp::AgentCapabilities::new()
             .load_session(true)
             .prompt_capabilities(
@@ -660,7 +650,12 @@ impl Gateway {
                     .sse(self.mcp.supported()),
             )
             .providers(crate::providers::supported(&self.rpc).then(acp::ProvidersCapabilities::new))
-            .meta(lody)
+            .meta(crate::protocol::lody(crate::lody::capabilities(
+                fork,
+                self.declarations.history,
+                session_title,
+                self.rate_limits_supported(),
+            )))
     }
 
     #[expect(
@@ -1051,13 +1046,7 @@ impl Gateway {
                     crate::auth::discover(
                         &rpc,
                         login.as_ref(),
-                        initialize.client_capabilities.auth.terminal
-                            || initialize
-                                .client_capabilities
-                                .meta
-                                .as_ref()
-                                .and_then(|meta| meta.get("terminal-auth"))
-                                == Some(&json!(true)),
+                        crate::protocol::terminal_auth(&initialize.client_capabilities),
                     )
                 );
                 Work::Initialized {
@@ -1371,7 +1360,7 @@ impl Gateway {
                                     )
                                 })
                                 .flatten()
-                                .map(|lody| acp::Meta::from_iter([("lody".to_owned(), lody)]));
+                                .map(crate::protocol::lody);
                             self.commands(&id)?;
                             return reply.respond(
                                 acp::ResumeSessionResponse::new()
@@ -1521,8 +1510,7 @@ impl Gateway {
                 };
                 let id = request.session_id.to_string();
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply
-                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
                 };
                 if session.prompt.is_some()
                     || session.command.is_some()
@@ -1651,7 +1639,7 @@ impl Gateway {
                             .await
                             .and_then(|result| {
                                 if result["deleted"] == false {
-                                    Err(acp::Error::resource_not_found(Some(id.clone())).into())
+                                    Err(crate::protocol::session_not_found(id.clone()))
                                 } else {
                                     Ok(result)
                                 }
@@ -1666,9 +1654,8 @@ impl Gateway {
                     return Ok(());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply.respond_with_error(
-                        acp::Error::resource_not_found(Some(args.session_id)).into(),
-                    );
+                    return reply
+                        .respond_with_error(crate::protocol::session_not_found(args.session_id));
                 };
                 if session.removing || session.configuring {
                     return reply.respond_with_error(busy());
@@ -1727,8 +1714,7 @@ impl Gateway {
                     return Ok(());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply
-                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
                 };
                 if session.configuring
                     || session.removing
@@ -1903,8 +1889,7 @@ impl Gateway {
             return reply.respond_with_error(Error::invalid_params());
         }
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-            return reply
-                .respond_with_error(acp::Error::resource_not_found(Some(args.session_id)).into());
+            return reply.respond_with_error(crate::protocol::session_not_found(args.session_id));
         };
         if session.prompt.is_some() || session.configuring || session.removing || session.stopping {
             return reply.respond_with_error(busy());
@@ -2014,8 +1999,7 @@ impl Gateway {
                     None => return reply.respond(crate::lody::Snapshot::default()),
                 },
                 _ => {
-                    return reply
-                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
                 }
             },
             None => None,
@@ -2247,8 +2231,7 @@ impl Gateway {
                     return reply.respond_with_error(Error::request_cancelled());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply
-                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
                 };
                 match result {
                     Ok(HistoryOutcome::Page(page)) => {
@@ -2490,7 +2473,7 @@ impl Gateway {
                             acp::Meta::new()
                         };
                         if let Some(lody) = &lody {
-                            meta.insert("lody".into(), lody.clone());
+                            meta.extend(crate::protocol::lody(lody.clone()));
                         }
                         let meta = (!meta.is_empty()).then_some(meta);
                         for waiter in loading.waiters {
@@ -2754,8 +2737,7 @@ impl Gateway {
                     }));
                 };
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply
-                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
                 };
                 session.configuring = false;
                 match result {
@@ -3304,9 +3286,11 @@ impl Gateway {
                 }
                 Some(Slot::Loading(loading)) => {
                     for waiter in loading.waiters {
-                        waiter.reply.respond_with_error(
-                            acp::Error::resource_not_found(Some(closed.session_id.clone())).into(),
-                        )?;
+                        waiter
+                            .reply
+                            .respond_with_error(crate::protocol::session_not_found(
+                                closed.session_id.clone(),
+                            ))?;
                     }
                 }
                 None => {}
@@ -3492,9 +3476,7 @@ impl Gateway {
             session.title_revision = Some(revision);
             let mut update = acp::SessionInfoUpdate::new().title(title);
             if let Some(source) = source {
-                let mut meta = acp::Meta::new();
-                meta.insert("lody".into(), json!({"titleSource":source}));
-                update = update.meta(meta);
+                update = update.meta(crate::protocol::lody(json!({"titleSource":source})));
             }
             self.update(id, acp::SessionUpdate::SessionInfoUpdate(update))
                 .await?;
@@ -4422,7 +4404,7 @@ async fn read_history(
                 .as_ref()
                 .is_some_and(|data| data["nativeAppError"] == "session_closed")
             {
-                acp::Error::resource_not_found(Some(id.to_owned())).into()
+                crate::protocol::session_not_found(id)
             } else {
                 error
             }

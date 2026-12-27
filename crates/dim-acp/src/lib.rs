@@ -8,6 +8,7 @@ mod lody;
 mod mcp;
 mod outbox;
 mod projection;
+mod protocol;
 mod providers;
 mod rpc;
 
