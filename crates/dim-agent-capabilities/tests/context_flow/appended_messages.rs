@@ -1,0 +1,1349 @@
+use super::*;
+use dim_agent_capabilities::{
+    context::model::ProductContextModel,
+    context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
+};
+
+const WINDOW: u64 = 1_000_000;
+const OUTPUT: u64 = 131_072;
+const THRESHOLD: f64 = 782_035.2;
+
+fn usage(prompt_tokens: f64) -> Usage {
+    Usage {
+        prompt_tokens,
+        completion_tokens: 1.,
+        total_tokens: prompt_tokens + 1.,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+        cost: None,
+        currency: None,
+    }
+}
+
+fn stream(text: &str, usage: Usage) -> ModelStream {
+    Box::pin(futures_util::stream::iter(vec![
+        Ok(ModelChunk::MessageStart {
+            message_id: "reply".into(),
+        }),
+        Ok(ModelChunk::Text(text.into())),
+        Ok(ModelChunk::Usage(usage)),
+        Ok(ModelChunk::MessageStop {
+            message_id: "reply".into(),
+            reason: ModelStopReason::EndTurn,
+        }),
+    ]))
+}
+
+fn local_tokens(request: &ModelRequest) -> f64 {
+    dim_agent_capabilities::context::model::window_facts(1, 1., request).count_tokens(request)
+}
+
+fn is_summarizer(request: &ModelRequest) -> bool {
+    matches!(request.system.as_deref(),
+        Some(SystemPrompt::Text(text)) if text.starts_with("You summarize a coding session"))
+}
+
+struct Doubling {
+    reported: std::sync::Mutex<Vec<f64>>,
+}
+impl Doubling {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            reported: Default::default(),
+        })
+    }
+    fn reported(&self) -> Vec<f64> {
+        self.reported.lock().unwrap().clone()
+    }
+}
+impl ModelDriver for Doubling {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let real = 2. * serde_json::to_vec(&request).unwrap().len() as f64 / 4.;
+        if !is_summarizer(&request) {
+            self.reported.lock().unwrap().push(real);
+        }
+        Box::pin(async move { Ok(stream("好", usage(real))) })
+    }
+}
+
+struct Frugal;
+impl ModelDriver for Frugal {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async { Ok(stream("好", usage(200.))) })
+    }
+}
+
+struct Local;
+impl ResolveModelConnection for Local {
+    fn resolve(
+        &self,
+        _: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ResolvedModelConnection> {
+        Box::pin(async {
+            Ok(ResolvedModelConnection {
+                connection: ModelConnection::Local,
+                failure_policy: None,
+                recovery: None,
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Algorithm {
+    name: &'static str,
+    window: f64,
+    output: f64,
+}
+impl Algorithm {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            window: 100_000.,
+            output: 8_000.,
+        }
+    }
+}
+impl ContextModel for Algorithm {
+    fn context_window(&self) -> f64 {
+        self.window
+    }
+    fn output_tokens(&self) -> f64 {
+        self.output
+    }
+    fn threshold_tokens(&self) -> f64 {
+        76_000.
+    }
+    fn count_tokens(&self, request: &ModelRequest) -> f64 {
+        let fixed = self.fixed(
+            request.system.as_deref(),
+            request.tools.as_deref().map(Vec::as_slice),
+        );
+        let messages =
+            request
+                .messages
+                .iter()
+                .fold(ContextContribution::default(), |total, message| {
+                    let message = self.message(message);
+                    ContextContribution {
+                        serialized_bytes: total.serialized_bytes + message.serialized_bytes,
+                        images: total.images + message.images,
+                    }
+                });
+        self.estimate(ContextContribution {
+            serialized_bytes: fixed.serialized_bytes + messages.serialized_bytes,
+            images: fixed.images + messages.images,
+        })
+    }
+    fn contribution_counter(&self) -> Option<&dyn ContextCounter> {
+        Some(self)
+    }
+}
+impl ContextCounter for Algorithm {
+    fn algorithm(&self) -> &str {
+        self.name
+    }
+    fn fixed(&self, _: Option<&SystemPrompt>, _: Option<&[ToolDefinition]>) -> ContextContribution {
+        ContextContribution {
+            serialized_bytes: 1,
+            images: 0,
+        }
+    }
+    fn message(&self, message: &Message) -> ContextContribution {
+        ContextContribution {
+            serialized_bytes: serde_json::to_vec(message).unwrap().len() as u64 + 1,
+            images: 0,
+        }
+    }
+    fn estimate(&self, contribution: ContextContribution) -> f64 {
+        contribution.serialized_bytes.max(2) as f64
+    }
+}
+
+struct Routing;
+impl ResolveContextModel for Routing {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        let name = algorithm_name(&request);
+        Box::pin(async move { Ok(Arc::new(Algorithm::new(name)) as Arc<dyn ContextModel>) })
+    }
+}
+
+fn algorithm_name(request: &ModelRequest) -> &'static str {
+    match request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extensions.get("route"))
+        .and_then(|route| route.as_str())
+    {
+        Some("b") => "test/counter-b",
+        _ => "test/counter-a",
+    }
+}
+
+fn algorithm_tokens(request: &ModelRequest) -> f64 {
+    Algorithm::new(algorithm_name(request)).count_tokens(request)
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    None,
+    Same,
+    MatchingTools,
+    Once,
+    Varied,
+    RequestId,
+    FixedExtension,
+    SampledRecording,
+    SameWithExtension,
+    ImagesOnce,
+    Route(&'static [&'static str]),
+}
+
+struct Editing {
+    edit: Edit,
+    calls: AtomicUsize,
+}
+impl Editing {
+    fn new(edit: Edit) -> Arc<Self> {
+        Arc::new(Self {
+            edit,
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+const IMAGE_DATA: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+
+fn appended_image() -> Message {
+    Message {
+        role: Role::User,
+        content: MessageContent::Parts(vec![MessagePart::Image {
+            source: ImageSource {
+                file_id: None,
+                source_type: ImageSourceType::Base64,
+                media_type: "image/png".into(),
+                data: Some(IMAGE_DATA.into()),
+                url: None,
+            },
+        }]),
+        response_output: None,
+    }
+}
+impl PrepareContext for Editing {
+    fn prepare(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ContextSource,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<ModelRequest>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut request = (*request).clone();
+        match self.edit {
+            Edit::None => {}
+            Edit::Same => request
+                .messages
+                .push(Arc::new(Message::text(Role::User, "host context"))),
+            Edit::MatchingTools => {
+                request.tools = None;
+                request.messages.push(Arc::new(Message::text(
+                    Role::User,
+                    "x".repeat(200 + call * 37),
+                )));
+            }
+            Edit::Once if call == 1 => request
+                .messages
+                .push(Arc::new(Message::text(Role::User, "host context"))),
+            Edit::Once => {}
+            Edit::Varied => {
+                request.messages.push(Arc::new(Message::text(
+                    Role::User,
+                    "x".repeat(200 + call * 37),
+                )));
+                if call == 2 {
+                    request.messages.push(Arc::new(appended_image()));
+                }
+            }
+            Edit::RequestId => {
+                request
+                    .metadata
+                    .get_or_insert_default()
+                    .extensions
+                    .insert("requestId".into(), format!("call-{call}").into());
+            }
+            Edit::SampledRecording => {
+                let fields = &mut request.metadata.get_or_insert_default().extensions;
+                fields.clear();
+                for key in match call % 4 {
+                    0 => &["project", "mode"][..],
+                    1 => &["requestId", "project", "mode"],
+                    2 => &["mode", "project", "requestId"],
+                    _ => &["project", "requestId", "mode"],
+                } {
+                    let value = match *key {
+                        "requestId" => format!("sample-{call}").into(),
+                        "project" if call.is_multiple_of(2) => {
+                            serde_json::json!({"name": "p", "id": 7})
+                        }
+                        "project" => serde_json::json!({"id": 7, "name": "p"}),
+                        _ => "mode".into(),
+                    };
+                    fields.insert((*key).into(), value);
+                }
+            }
+            Edit::FixedExtension => {
+                request.metadata.get_or_insert_default().extensions.insert(
+                    "variant".into(),
+                    if call < 2 { "stable" } else { "changed" }.into(),
+                );
+            }
+            Edit::SameWithExtension => {
+                request
+                    .messages
+                    .push(Arc::new(Message::text(Role::User, "host context")));
+                request
+                    .metadata
+                    .get_or_insert_default()
+                    .extensions
+                    .insert("variant".into(), "stable".into());
+            }
+            Edit::ImagesOnce if call == 1 => {
+                for _ in 0..3 {
+                    request.messages.push(Arc::new(appended_image()));
+                }
+            }
+            Edit::ImagesOnce => {}
+            Edit::Route(routes) => {
+                let route = routes
+                    .get(call)
+                    .copied()
+                    .unwrap_or_else(|| routes[routes.len() - 1]);
+                request
+                    .metadata
+                    .get_or_insert_default()
+                    .extensions
+                    .insert("route".into(), route.into());
+                request
+                    .messages
+                    .push(Arc::new(Message::text(Role::User, "host context")));
+            }
+        }
+        Box::pin(async move { Ok(Arc::new(request)) })
+    }
+}
+
+fn session_builder(
+    edit: Edit,
+    resolver: Arc<dyn ResolveContextModel>,
+    window: u64,
+    output: u64,
+    store: Option<Arc<super::context_reads::CountContextReads>>,
+    metadata: Option<RequestMetadata>,
+) -> AgentBuilder {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    if let Some(store) = store {
+        builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+    }
+    builder
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Editing::new(edit))))
+        .session_value(Arc::new(ContextModelHost(Some(resolver))));
+    builder.require_feature(Feature::new("ProductSummaryStrategy").session(
+        "ProductSummaryStrategy",
+        move |names| {
+            Ok(Box::new(ProductSummaryStrategyPlugin::new(
+                names,
+                ProductSummaryStrategyConfig::default(),
+            )?))
+        },
+    ));
+    builder.require_feature(
+        Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+            Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+        }),
+    );
+    defaults::install_with_prompt(
+        &mut builder,
+        Arc::new(EmptyPromptHost),
+        Some(ConfigureUpdate {
+            sources: Vec::new(),
+            model: Some(selection(window, output, metadata)),
+        }),
+    );
+    builder
+}
+
+fn selection(window: u64, output: u64, metadata: Option<RequestMetadata>) -> ModelSelection {
+    let snapshot = serde_json::json!({
+        "target": {"providerId": "local", "modelId": "small"},
+        "capabilities": {"modalities": ["text"], "toolCalling": false, "streaming": true,
+            "structuredOutput": false, "vision": false, "audio": false, "reasoning": false,
+            "contextWindow": window, "maxOutputTokens": output}
+    });
+    let snapshot: ModelCapabilitySnapshot = serde_json::from_value(snapshot).unwrap();
+    ModelSelection {
+        provider_id: "local".into(),
+        model_id: "small".into(),
+        capability_snapshot: Some(snapshot),
+        config: None,
+        metadata,
+    }
+}
+
+async fn start_agent(builder: AgentBuilder, driver: Arc<dyn ModelDriver>) -> MinimalHost {
+    MinimalHost::start_with(&builder, |root, _| {
+        root.provide(ModelHost(driver))?;
+        root.provide(ProviderConnectionResolver(Arc::new(Local)))?;
+        Ok(())
+    })
+    .await
+    .unwrap()
+}
+
+async fn start(
+    builder: AgentBuilder,
+    driver: Arc<dyn ModelDriver>,
+) -> (MinimalHost, dim_agent_runtime::Session) {
+    let agent = start_agent(builder, driver).await;
+    let session = agent
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["echo".into()]),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    (agent, session)
+}
+
+async fn session_with(
+    edit: Edit,
+    driver: Arc<dyn ModelDriver>,
+    window: u64,
+    output: u64,
+) -> (MinimalHost, dim_agent_runtime::Session) {
+    let builder = session_builder(
+        edit,
+        Arc::new(ProductContextModel),
+        window,
+        output,
+        None,
+        None,
+    );
+    start(builder, driver).await
+}
+
+#[derive(Clone, Debug, Default)]
+struct Turn {
+    budget: Option<ContextBudgetData>,
+    usage: Option<f64>,
+    local: Option<f64>,
+    tail: Option<String>,
+    appended: usize,
+    start: Option<CompactionTrigger>,
+    result: Option<&'static str>,
+    ended: Option<&'static str>,
+    error: Option<String>,
+}
+impl Turn {
+    fn from_with(tail: &[Arc<AgentEvent>], local: fn(&ModelRequest) -> f64) -> Self {
+        let mut turn = Self::default();
+        for event in tail {
+            match &event.kind {
+                EventKind::ContextBudget(data) => turn.budget = Some(data.clone()),
+                EventKind::ModelUsage(data) => turn.usage = Some(data.usage.prompt_tokens),
+                EventKind::ModelCall(data) => {
+                    turn.local = Some(local(&data.request));
+                    turn.tail =
+                        data.request
+                            .messages
+                            .last()
+                            .and_then(|message| match &message.content {
+                                MessageContent::Text(text) => Some(text.clone()),
+                                _ => None,
+                            });
+                    turn.appended = data
+                        .request
+                        .messages
+                        .iter()
+                        .rev()
+                        .take_while(|message| {
+                            matches!(&message.content, MessageContent::Text(text) if text == "host context")
+                        })
+                        .count();
+                }
+                EventKind::ContextCompactionStart(data) => turn.start = Some(data.trigger),
+                EventKind::ContextCompaction(data) => {
+                    turn.result = Some(match &data.outcome {
+                        ContextCompactionResult::Completed { .. } => "completed",
+                        ContextCompactionResult::Failed { .. } => "failed",
+                        ContextCompactionResult::Skipped { .. } => "skipped",
+                        ContextCompactionResult::Cancelled { .. } => "cancelled",
+                    });
+                }
+                EventKind::TurnEnd(data) => {
+                    turn.ended = Some(match &data.outcome {
+                        TurnOutcome::Completed { .. } => "completed",
+                        TurnOutcome::Failed { error } => {
+                            turn.error = Some(error.clone());
+                            "failed"
+                        }
+                        TurnOutcome::Cancelled { .. } => "cancelled",
+                    });
+                }
+                _ => {}
+            }
+        }
+        turn
+    }
+    fn source(&self) -> BaselineSource {
+        self.budget
+            .as_ref()
+            .expect("the turn reports a context budget")
+            .baseline_source
+    }
+    fn estimate(&self) -> f64 {
+        self.budget
+            .as_ref()
+            .expect("the turn reports a context budget")
+            .estimated_input_tokens
+    }
+}
+
+struct Fed {
+    session: dim_agent_runtime::Session,
+    turns: Vec<Turn>,
+    seen: usize,
+    local: fn(&ModelRequest) -> f64,
+}
+impl Fed {
+    fn new(session: dim_agent_runtime::Session) -> Self {
+        Self::new_with(session, local_tokens)
+    }
+    fn new_with(session: dim_agent_runtime::Session, local: fn(&ModelRequest) -> f64) -> Self {
+        Self {
+            session,
+            turns: Vec::new(),
+            seen: 0,
+            local,
+        }
+    }
+    async fn feed(&mut self, text: String) -> &Turn {
+        self.session
+            .submit(text, InputMode::Queue, "main")
+            .await
+            .unwrap();
+        self.session.idle("main").await.unwrap();
+        let events = chain_events(&self.session, "main", ..).await.unwrap();
+        self.turns
+            .push(Turn::from_with(&events[self.seen..], self.local));
+        self.seen = events.len();
+        self.turns.last().unwrap()
+    }
+    async fn usage(&self) -> dim_agent_capabilities::context::preparation::ContextUsage {
+        self.session
+            .line("main")
+            .unwrap()
+            .service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
+            .unwrap()
+            .usage()
+            .await
+            .unwrap()
+    }
+}
+
+fn text(index: usize) -> String {
+    format!("turn-{index} {}", "x".repeat(2_000))
+}
+
+fn printed(turns: &[Turn]) {
+    for (index, turn) in turns.iter().enumerate() {
+        println!(
+            "turn {index}: estimate={:?} source={:?} delta={:?} baseline={:?} start={:?} result={:?} ended={:?} local={:?} usage={:?}",
+            turn.budget
+                .as_ref()
+                .map(|budget| budget.estimated_input_tokens.round()),
+            turn.budget.as_ref().map(|budget| budget.baseline_source),
+            turn.budget.as_ref().and_then(|budget| budget.delta_tokens),
+            turn.budget
+                .as_ref()
+                .and_then(|budget| budget.baseline_prompt_tokens),
+            turn.start,
+            turn.result,
+            turn.ended,
+            turn.local,
+            turn.usage
+        );
+    }
+}
+
+fn assert_provider_delta(turns: &[Turn], index: usize) {
+    let turn = &turns[index];
+    let budget = turn
+        .budget
+        .as_ref()
+        .expect("the turn reports a context budget");
+    assert_eq!(
+        budget.baseline_source,
+        BaselineSource::ProviderBaseline,
+        "turn {index} uses the reported usage: {budget:?}"
+    );
+    let previous = &turns[index - 1];
+    let reported = previous.usage.expect("the previous request reports usage");
+    assert_eq!(
+        budget.baseline_prompt_tokens,
+        Some(reported),
+        "turn {index} starts from the usage the provider reported for turn {}",
+        index - 1
+    );
+    let local = turn.local.expect("the request is recorded");
+    let previous_local = previous.local.expect("the previous request is recorded");
+    assert_eq!(
+        budget.delta_tokens,
+        Some(local - previous_local),
+        "turn {index} adds the local difference including appended messages: {budget:?}"
+    );
+    assert_eq!(
+        budget.estimated_input_tokens,
+        reported + local - previous_local,
+        "turn {index} is the reported usage plus the local difference: {budget:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_adds_nothing_keeps_the_provider_baseline() {
+    let driver = Doubling::new();
+    let (agent, session) = session_with(Edit::None, driver.clone(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..5 {
+        fed.feed(text(index)).await;
+    }
+    let sources: Vec<_> = fed.turns.iter().map(Turn::source).collect();
+    assert_eq!(
+        sources,
+        [
+            BaselineSource::FullEstimate,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline
+        ]
+    );
+    for index in 1..fed.turns.len() {
+        assert_provider_delta(&fed.turns, index);
+    }
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_always_appends_the_same_message_keeps_the_provider_baseline() {
+    let driver = Doubling::new();
+    let (agent, session) = session_with(Edit::Same, driver.clone(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..5 {
+        fed.feed(text(index)).await;
+    }
+    let sources: Vec<_> = fed.turns.iter().map(Turn::source).collect();
+    assert_eq!(
+        sources,
+        [
+            BaselineSource::FullEstimate,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline
+        ]
+    );
+    assert_eq!(
+        fed.turns[0].estimate(),
+        fed.turns[0].local.expect("the first request is recorded"),
+        "the first request estimates its whole local value including the appended message"
+    );
+    for index in 1..fed.turns.len() {
+        assert_provider_delta(&fed.turns, index);
+    }
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn appended_messages_of_a_request_that_matches_the_configuration_are_counted() {
+    let driver = Doubling::new();
+    let (agent, session) = session_with(Edit::MatchingTools, driver.clone(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..5 {
+        fed.feed(text(index)).await;
+    }
+    let sources: Vec<_> = fed.turns.iter().map(Turn::source).collect();
+    assert_eq!(
+        sources,
+        [
+            BaselineSource::FullEstimate,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline
+        ]
+    );
+    for index in 1..fed.turns.len() {
+        assert_provider_delta(&fed.turns, index);
+    }
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_appends_different_lengths_counts_each_one() {
+    let driver = Doubling::new();
+    let (agent, session) = session_with(Edit::Varied, driver.clone(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..5 {
+        fed.feed(text(index)).await;
+    }
+    printed(&fed.turns);
+    let sources: Vec<_> = fed.turns.iter().map(Turn::source).collect();
+    assert_eq!(
+        sources,
+        [
+            BaselineSource::FullEstimate,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline
+        ]
+    );
+    for index in 1..fed.turns.len() {
+        assert_provider_delta(&fed.turns, index);
+    }
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_append_still_advances_the_baseline() {
+    let driver = Doubling::new();
+    let (agent, session) = session_with(Edit::Once, driver.clone(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..5 {
+        fed.feed(text(index)).await;
+    }
+    let sources: Vec<_> = fed.turns.iter().map(Turn::source).collect();
+    assert_eq!(
+        sources,
+        [
+            BaselineSource::FullEstimate,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline
+        ],
+        "the request after the append uses the usage of the appended request, not the one before it"
+    );
+    for index in 1..fed.turns.len() {
+        assert_provider_delta(&fed.turns, index);
+    }
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_id_that_changes_every_request_keeps_the_provider_baseline() {
+    let driver = Doubling::new();
+    let (agent, session) = session_with(Edit::RequestId, driver.clone(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..4 {
+        fed.feed(text(index)).await;
+    }
+    let sources: Vec<_> = fed.turns.iter().map(Turn::source).collect();
+    assert_eq!(
+        sources,
+        [
+            BaselineSource::FullEstimate,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline
+        ]
+    );
+    for index in 1..fed.turns.len() {
+        assert_provider_delta(&fed.turns, index);
+    }
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fixed_extension_keeps_the_provider_baseline_until_it_changes() {
+    let driver = Doubling::new();
+    let (agent, session) = session_with(Edit::FixedExtension, driver.clone(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..4 {
+        fed.feed(text(index)).await;
+    }
+    let sources: Vec<_> = fed.turns.iter().map(Turn::source).collect();
+    assert_eq!(
+        sources,
+        [
+            BaselineSource::FullEstimate,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::FullEstimate,
+            BaselineSource::ProviderBaseline
+        ],
+        "the same extension keeps the baseline; a changed value starts a new one"
+    );
+    assert_provider_delta(&fed.turns, 1);
+    assert_provider_delta(&fed.turns, 3);
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::FullEstimate,
+        "an idle read cannot know the extensions of the next request"
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn appended_messages_and_a_fixed_extension_are_counted_together() {
+    let driver = Doubling::new();
+    let (agent, session) =
+        session_with(Edit::SameWithExtension, driver.clone(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..4 {
+        fed.feed(text(index)).await;
+    }
+    let sources: Vec<_> = fed.turns.iter().map(Turn::source).collect();
+    assert_eq!(
+        sources,
+        [
+            BaselineSource::FullEstimate,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline,
+            BaselineSource::ProviderBaseline
+        ]
+    );
+    for index in 1..fed.turns.len() {
+        assert_provider_delta(&fed.turns, index);
+    }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shrinking_append_falls_back_to_the_local_estimate() {
+    let (agent, session) = session_with(Edit::ImagesOnce, Arc::new(Frugal), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..4 {
+        fed.feed(text(index)).await;
+    }
+    printed(&fed.turns);
+    assert_provider_delta(&fed.turns, 1);
+    assert!(
+        fed.turns[1].local.unwrap() - fed.turns[0].local.unwrap() >= 4_800.,
+        "the appended images are part of the request that the provider counts at 200 tokens"
+    );
+    let second = &fed.turns[2];
+    assert_eq!(
+        second.ended,
+        Some("completed"),
+        "a non-positive corrected value does not fail the request: {second:?}"
+    );
+    assert_eq!(
+        second.source(),
+        BaselineSource::FullEstimate,
+        "a non-positive corrected value falls back instead of failing: {second:?}"
+    );
+    assert!(
+        fed.turns[1].usage.unwrap() + second.local.unwrap() - fed.turns[1].local.unwrap() <= 0.,
+        "the corrected value would not be positive"
+    );
+    assert_eq!(
+        second.estimate(),
+        second.local.expect("the third request is recorded"),
+        "the fallback is the local estimate of the third request"
+    );
+    let budget = second
+        .budget
+        .as_ref()
+        .expect("the third budget is reported");
+    assert_eq!(
+        budget.baseline_prompt_tokens, None,
+        "the fallback omits the baseline value"
+    );
+    assert_eq!(
+        budget.delta_tokens, None,
+        "the fallback omits the local difference"
+    );
+    assert_provider_delta(&fed.turns, 3);
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn appended_messages_compact_before_the_provider_window() {
+    let driver = Doubling::new();
+    let (agent, session) = session_with(Edit::Same, driver.clone(), WINDOW, OUTPUT).await;
+    let mut fed = Fed::new(session);
+    let mut start = None;
+    for index in 0..30 {
+        let turn = fed
+            .feed(format!(
+                "turn-{index} {}",
+                "压缩上下文".repeat(100_000 / 15)
+            ))
+            .await;
+        if turn.start.is_some() {
+            start = Some(fed.turns.len() - 1);
+            break;
+        }
+        assert_ne!(turn.ended, Some("failed"), "{turn:?}");
+    }
+    let start = start.expect("the calibrated session compacts");
+    assert_eq!(fed.turns[start].start, Some(CompactionTrigger::Threshold));
+    assert_eq!(fed.turns[start].result, Some("completed"));
+    assert_eq!(
+        fed.turns[start].tail.as_deref(),
+        Some("host context"),
+        "the compacting request ends with the host message"
+    );
+    assert_eq!(
+        fed.turns[start].appended, 1,
+        "the compacting request carries exactly one appended message"
+    );
+    assert!(
+        fed.turns[start].estimate() >= THRESHOLD,
+        "the trigger is at the shaped threshold: {start}"
+    );
+    assert!(
+        start + 1 < 20,
+        "compaction starts before the request that used to be rejected: turn {}",
+        start + 1
+    );
+    let largest = driver.reported().into_iter().fold(0., f64::max);
+    assert!(
+        largest < WINDOW as f64,
+        "every request stayed inside the declared window: {largest}"
+    );
+    assert!(
+        !fed.turns.iter().any(|turn| turn.ended == Some("failed")),
+        "no request was rejected"
+    );
+
+    fed.feed("after compaction".into()).await;
+    fed.feed("after compaction again".into()).await;
+    assert_eq!(
+        fed.turns[start + 2].source(),
+        BaselineSource::ProviderBaseline,
+        "the calibration resumes after the compaction"
+    );
+    println!(
+        "compaction at turn {}, estimate {:.0}, largest provider prompt {largest:.0}",
+        start + 1,
+        fed.turns[start].estimate()
+    );
+    printed(&fed.turns);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_another_counter_algorithm_still_sends_and_recovers() {
+    let driver = Doubling::new();
+    let metadata: RequestMetadata =
+        serde_json::from_value(serde_json::json!({"route": "a"})).unwrap();
+    let builder = session_builder(
+        Edit::Route(&["b", "b", "a", "a"]),
+        Arc::new(Routing),
+        100_000,
+        8_000,
+        None,
+        Some(metadata),
+    );
+    let (agent, session) = start(builder, driver).await;
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    for index in 0..4 {
+        fed.feed(text(index)).await;
+    }
+    printed(&fed.turns);
+    for turn in &fed.turns[..3] {
+        assert_eq!(
+            turn.ended,
+            Some("completed"),
+            "a request with another counter still reaches the provider: {turn:?}"
+        );
+        assert_eq!(
+            turn.source(),
+            BaselineSource::FullEstimate,
+            "the other counter skips calibration without failing: {turn:?}"
+        );
+    }
+    assert_eq!(
+        fed.turns[0].estimate(),
+        fed.turns[0].local.expect("the first request is recorded"),
+        "the first mismatched request is counted locally as a whole"
+    );
+    assert_provider_delta(&fed.turns, 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_counter_algorithm_in_the_middle_keeps_the_earlier_baseline() {
+    let driver = Doubling::new();
+    let metadata: RequestMetadata =
+        serde_json::from_value(serde_json::json!({"route": "a"})).unwrap();
+    let builder = session_builder(
+        Edit::Route(&["a", "b", "a"]),
+        Arc::new(Routing),
+        100_000,
+        8_000,
+        None,
+        Some(metadata),
+    );
+    let (agent, session) = start(builder, driver).await;
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    for index in 0..3 {
+        fed.feed(text(index)).await;
+    }
+    printed(&fed.turns);
+    assert_eq!(fed.turns[0].source(), BaselineSource::FullEstimate);
+    assert_eq!(fed.turns[1].ended, Some("completed"));
+    assert_eq!(
+        fed.turns[1].source(),
+        BaselineSource::FullEstimate,
+        "the request counted by another algorithm uses its own local estimate"
+    );
+    let budget = fed.turns[2]
+        .budget
+        .as_ref()
+        .expect("the third request reports a budget");
+    assert_eq!(
+        budget.baseline_source,
+        BaselineSource::ProviderBaseline,
+        "the third request goes back to the reported usage: {budget:?}"
+    );
+    assert_eq!(
+        budget.baseline_prompt_tokens,
+        Some(fed.turns[0].usage.expect("the first request reports usage")),
+        "the third request keeps the first reported usage across the other algorithm"
+    );
+    assert_eq!(
+        budget.delta_tokens,
+        Some(
+            fed.turns[2].local.expect("the third request is recorded")
+                - fed.turns[0].local.expect("the first request is recorded")
+        ),
+        "the local difference skips the other algorithm's request"
+    );
+    assert_eq!(
+        budget.estimated_input_tokens,
+        fed.turns[0].usage.unwrap() + fed.turns[2].local.unwrap() - fed.turns[0].local.unwrap()
+    );
+    assert!(
+        fed.turns[1].usage.is_some(),
+        "the other algorithm's provider usage is still observed"
+    );
+    assert_ne!(
+        fed.turns[1].usage,
+        Some(budget.baseline_prompt_tokens.unwrap()),
+        "the other algorithm's usage never becomes the baseline"
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_fixed_recording_id_uses_the_saved_provider_usage() {
+    let driver = Doubling::new();
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let metadata: RequestMetadata =
+        serde_json::from_value(serde_json::json!({"requestId": "fixed-call"})).unwrap();
+    let builder = session_builder(
+        Edit::None,
+        Arc::new(ProductContextModel),
+        100_000,
+        8_000,
+        Some(store.clone()),
+        Some(metadata.clone()),
+    );
+    let (agent, session) = start(builder, driver.clone()).await;
+    let id = session.id().to_owned();
+    let mut fed = Fed::new(session);
+    for index in 0..3 {
+        fed.feed(text(index)).await;
+    }
+    printed(&fed.turns);
+    assert_eq!(fed.turns[0].source(), BaselineSource::FullEstimate);
+    assert_provider_delta(&fed.turns, 1);
+    assert_provider_delta(&fed.turns, 2);
+    let before = fed.turns[2].usage.expect("the third request reports usage");
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    agent.close().await.unwrap();
+
+    let builder = session_builder(
+        Edit::None,
+        Arc::new(ProductContextModel),
+        100_000,
+        8_000,
+        Some(store),
+        Some(metadata),
+    );
+    let agent = start_agent(builder, driver).await;
+    let session = agent
+        .restore_session(id, RestoreSessionOptions::default())
+        .await
+        .unwrap();
+    let mut fed = Fed::new(session);
+    let restored = fed.feed("restored".into()).await.clone();
+    printed(std::slice::from_ref(&restored));
+    assert_eq!(restored.ended, Some("completed"), "{restored:?}");
+    assert_eq!(
+        restored.source(),
+        BaselineSource::ProviderBaseline,
+        "a fixed recording id in the configuration keeps the saved baseline after restore: {restored:?}"
+    );
+    let budget = restored
+        .budget
+        .as_ref()
+        .expect("the restored request reports a budget");
+    assert_eq!(
+        budget.baseline_prompt_tokens,
+        Some(before),
+        "the reported usage from before the restore is still the baseline"
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_after_a_mismatched_counter_initializes_on_the_first_matching_request() {
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let builder = |route| {
+        session_builder(
+            Edit::Route(route),
+            Arc::new(Routing),
+            100_000,
+            8_000,
+            Some(store.clone()),
+            Some(serde_json::from_value(serde_json::json!({"route": "a"})).unwrap()),
+        )
+    };
+    let (agent, session) = start(builder(&["b"]), Doubling::new()).await;
+    let id = session.id().to_owned();
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    assert_eq!(fed.feed(text(0)).await.ended, Some("completed"));
+    agent.close().await.unwrap();
+
+    let agent = start_agent(builder(&["a"]), Doubling::new()).await;
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    assert_eq!(
+        fed.feed(text(1)).await.source(),
+        BaselineSource::FullEstimate
+    );
+    fed.feed(text(2)).await;
+    assert_provider_delta(&fed.turns, 1);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sampled_recording_and_reordered_extensions_keep_the_baseline() {
+    for metadata in [
+        None,
+        Some(
+            serde_json::from_str(
+                r#"{"requestId":"fixed","project":{"name":"p","id":7},"mode":"mode"}"#,
+            )
+            .unwrap(),
+        ),
+    ] {
+        let builder = session_builder(
+            Edit::SampledRecording,
+            Arc::new(ProductContextModel),
+            100_000,
+            8_000,
+            None,
+            metadata,
+        );
+        let (agent, session) = start(builder, Doubling::new()).await;
+        let mut fed = Fed::new(session);
+        for index in 0..5 {
+            fed.feed(text(index)).await;
+            if index > 0 {
+                assert_provider_delta(&fed.turns, index);
+            }
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+async fn fork(session: &Session, parent: &str, cut: u64) -> String {
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+    let child = session
+        .branch(
+            parent.into(),
+            cut,
+            BranchOptions {
+                prompt: "child".into(),
+                source: BranchSource::Host {
+                    operation_id: format!("fork-{parent}"),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    session.idle(&child).await.unwrap();
+    child
+}
+
+async fn configure_branch(session: &Session, branch: &str) {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+    session
+        .line(branch)
+        .unwrap()
+        .service::<Prompt>()
+        .unwrap()
+        .configure(PromptConfigure {
+            model: Some(selection(100_000, 8_000, None)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+}
+
+async fn branch_usage(session: &Session, branch: &str) -> f64 {
+    use dim_agent_capabilities::context::preparation::ContextPreparation;
+    let usage = session
+        .line(branch)
+        .unwrap()
+        .service::<ContextPreparation>()
+        .unwrap()
+        .usage()
+        .await
+        .unwrap();
+    assert_eq!(usage.baseline_source, BaselineSource::ProviderBaseline);
+    usage.estimated_input_tokens
+}
+
+async fn branch_turn(session: &Session, branch: &str, index: usize) -> Turn {
+    let through = session.sequence(branch).unwrap();
+    session
+        .submit(text(index), InputMode::Queue, branch)
+        .await
+        .unwrap();
+    session.idle(branch).await.unwrap();
+    let events = dim_agent_runtime::testing::branch_events(session, branch, through + 1..)
+        .await
+        .unwrap();
+    let turn = Turn::from_with(&events, local_tokens);
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    turn
+}
+
+async fn restored_child(edit: Edit, cut_at_zero: bool) {
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let builder = || {
+        session_builder(
+            edit,
+            Arc::new(ProductContextModel),
+            100_000,
+            8_000,
+            Some(store.clone()),
+            None,
+        )
+    };
+    let (agent, session) = start(builder(), Doubling::new()).await;
+    let id = session.id().to_owned();
+    let cut = if cut_at_zero {
+        0
+    } else {
+        session.sequence("main").unwrap()
+    };
+    branch_turn(&session, "main", 0).await;
+    let child = fork(&session, "main", cut).await;
+    configure_branch(&session, &child).await;
+    let first = branch_turn(&session, &child, 1).await;
+    let second = branch_turn(&session, &child, 2).await;
+    let before = branch_usage(&session, &child).await;
+    let events = dim_agent_runtime::testing::branch_events(&session, &child, ..)
+        .await
+        .unwrap();
+    let initial = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Extension(data) if data.key() == "context-usage/recovered" => {
+                Some(data.data())
+            }
+            _ => None,
+        })
+        .expect("the child saves its initial history");
+    assert_eq!(
+        initial["current"]["totals"]["last_entry"]["at"]["branch"],
+        initial["initialized"]["branch"]
+    );
+    agent.close().await.unwrap();
+
+    let agent = start_agent(builder(), Doubling::new()).await;
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
+    assert_eq!(branch_usage(&session, &child).await, before);
+    let third = branch_turn(&session, &child, 3).await;
+    let turns = [first, second, third];
+    assert_provider_delta(&turns, 1);
+    assert_provider_delta(&turns, 2);
+    if cut_at_zero {
+        let descendant = fork(&session, &child, session.sequence(&child).unwrap()).await;
+        branch_turn(&session, &descendant, 4).await;
+        branch_usage(&session, &descendant).await;
+    }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zero_cut_child_restores_usage_and_continues() {
+    restored_child(Edit::None, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zero_cut_child_with_appends_restores_usage_and_continues() {
+    restored_child(Edit::Same, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_positive_cut_child_with_appends_restores_usage_and_continues() {
+    restored_child(Edit::Same, false).await;
+}
