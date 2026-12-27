@@ -78,15 +78,34 @@ fn configure(native: &mut Wire, enabled: bool, limit: u32) {
     response(native, 3);
 }
 
-fn observe_requests(gateway: &mut Wire, mut server: UnixStream, replies: mpsc::Sender<Value>) {
+fn observe_requests(gateway: &mut Wire, server: UnixStream, replies: mpsc::Sender<Value>) {
+    relay(gateway, server, replies, false);
+}
+
+fn relay(
+    gateway: &mut Wire,
+    mut server: UnixStream,
+    replies: mpsc::Sender<Value>,
+    defer_goal: bool,
+) {
+    let set = Arc::new(Mutex::new(None));
+    let delayed = set.clone();
     let mut output = gateway.0.get_ref().try_clone().unwrap();
     let incoming = BufReader::new(server.try_clone().unwrap());
     let pending = Arc::new(Mutex::new(std::collections::HashSet::new()));
     let waiting = pending.clone();
     let reader = thread::spawn(move || {
+        let mut held = None;
+        let mut ends = 0;
         for line in incoming.lines() {
             let line = line.unwrap();
             let frame: Value = serde_json::from_str(&line).unwrap();
+            if let Some(id) = frame["id"].as_u64()
+                && *delayed.lock().unwrap() == Some(id)
+            {
+                held = Some(line);
+                continue;
+            }
             if let Some(id) = frame["id"].as_u64()
                 && waiting.lock().unwrap().remove(&id)
             {
@@ -95,10 +114,20 @@ fn observe_requests(gateway: &mut Wire, mut server: UnixStream, replies: mpsc::S
             if writeln!(output, "{line}").is_err() {
                 break;
             }
+            let event = &frame["params"]["event"];
+            if defer_goal && event["type"] == "turn" && event["name"] == "end" {
+                ends += 1;
+                if ends == 2 {
+                    writeln!(output, "{}", held.take().expect("held goal receipt")).unwrap();
+                }
+            }
         }
     });
     while let Some(line) = gateway.trailing_request() {
         let frame: Value = serde_json::from_str(&line).unwrap();
+        if defer_goal && frame["method"] == "session.goal.set" {
+            *set.lock().unwrap() = frame["id"].as_u64();
+        }
         if frame["method"] == REQUEST {
             pending
                 .lock()
@@ -482,6 +511,174 @@ fn a_goal_continuation_started_during_disconnect_does_not_request_a_prediction()
     observer.join().unwrap();
     assert!(rx.try_recv().is_err(), "unexpected suggestion request");
     assert!(model.requests.try_recv().is_err(), "unexpected model call");
+}
+
+#[test]
+fn goal_receipt_after_a_replacement_finishes_cannot_claim_its_turn() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/model.sock");
+    let _server = model_server(&home, &endpoint);
+    let mut native = native_client(&endpoint);
+    configure(&mut native, true, 20);
+    let (tx, rx) = mpsc::channel();
+    let observer = home.daemon(move |wire| {
+        relay(wire, UnixStream::connect(endpoint).unwrap(), tx, true);
+    });
+    let mut peer = suggestion_peer(&home);
+    let session = open(&mut peer, &home);
+    native.send(
+        json!({"jsonrpc":"2.0","id":4,"method":"session.attach","params":{"sessionId":session}}),
+    );
+    response(&mut native, 4);
+    session_goal::prompt(&mut peer, 3, &session, "set");
+    let first = model.next("Reach Venus");
+    native.send(json!({"jsonrpc":"2.0","id":5,"method":"session.goal.set",
+        "params":{"sessionId":session,"branchId":"main","objective":"Reach Pluto"}}));
+    response(&mut native, 5);
+    peer.wait_update("replacement goal", &|f| {
+        session_goal::snapshot(f).is_some_and(|goal| goal["objective"] == "Reach Pluto")
+    });
+    answer(first, "At Venus");
+    let second = model.next("Reach Pluto");
+    native.send(json!({"jsonrpc":"2.0","id":6,"method":"session.goal.pause",
+        "params":{"sessionId":session,"branchId":"main"}}));
+    response(&mut native, 6);
+    session_goal::wait_status(&mut peer, 0, "paused");
+    answer(second, "At Pluto");
+    peer.wait_update("replacement reply", &|f| {
+        f["params"]["update"]["content"]["text"] == "At Pluto"
+    });
+    completed(&mut peer, 3);
+    session_goal::barrier(&mut peer, 4);
+    peer.close();
+    observer.join().unwrap();
+    assert!(rx.try_recv().is_err(), "unexpected prediction request");
+    assert!(model.requests.try_recv().is_err(), "unexpected model call");
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FinalGoal {
+    Original,
+    Continuation,
+    Replacement,
+}
+
+fn goal_events(first: u64, last: FinalGoal) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut push = |kind, name, data| {
+        let n = first + events.len() as u64;
+        let id = format!("event-{n}");
+        events.push(event(n, &id, kind, name, data));
+        id
+    };
+    let goal = |kind: &str| {
+        json!({"mode":"queue","blocks":[
+            {"type":"raw","text":format!("<dim-goal kind=\"{kind}\">")}
+        ]})
+    };
+    let mut input = push("input", "message", goal("goal"));
+    let turns = if last == FinalGoal::Original { 1 } else { 2 };
+    for i in 0..turns {
+        if i == 1 && last == FinalGoal::Continuation {
+            input = push("input", "message", goal("continuation"));
+        }
+        let turn = format!("turn-{first}-{i}");
+        push("input", "applied", json!({"input_id":input,"mode":"queue"}));
+        push("turn", "start", json!({"turn_id":turn}));
+        push("input", "consumed", json!({"input_id":input}));
+        if i == 0 && last == FinalGoal::Replacement {
+            input = push("input", "message", goal("goal"));
+        }
+        if i + 1 == turns {
+            push(
+                "input",
+                "message",
+                json!({"mode":"append","blocks":[
+                    {"type":"raw","key":"goal:state","text":"paused"}
+                ]}),
+            );
+        }
+        push(
+            "turn",
+            "end",
+            json!({"turn_id":turn,"status":"completed","reason":"end_turn"}),
+        );
+    }
+    events
+}
+
+#[test]
+fn goal_receipt_at_every_event_boundary_only_predicts_for_the_matching_goal() {
+    let home = Home::new();
+    let cases: Vec<_> = [
+        FinalGoal::Original,
+        FinalGoal::Continuation,
+        FinalGoal::Replacement,
+    ]
+    .into_iter()
+    .flat_map(|last| (0..=goal_events(0, last).len()).map(move |split| (last, split)))
+    .collect();
+    let count = cases.len();
+    let (sent, received) = mpsc::channel();
+    let (release, ready) = mpsc::channel();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&[METHODS, &["session.goal"]].concat());
+        wire.created();
+        command_session(wire, &[REQUEST, "session.goal.get", "session.goal.set"]);
+        session_goal::read(wire, 8, Value::Null);
+        let mut first = 9;
+        for (last, split) in cases {
+            let events = goal_events(first, last);
+            let set = wire.read("session.goal.set");
+            for fact in &events[..split] {
+                session_event(wire, fact.clone());
+            }
+            wire.reply(&set, json!({"sequence":first}));
+            let get = wire.read("session.goal.get");
+            sent.send(()).unwrap();
+            session_goal::listed(wire);
+            for fact in &events[split..] {
+                session_event(wire, fact.clone());
+            }
+            session_goal::listed(wire);
+            ready.recv_timeout(PATIENCE).unwrap();
+            let end = events.last().unwrap();
+            wire.reply(
+                &get,
+                json!({"branchId":"main","through":end["sequence"],
+                    "goal":session_goal::view("user")}),
+            );
+            if last != FinalGoal::Replacement {
+                let req = wire.read(REQUEST);
+                assert_eq!(
+                    req["params"]["turnId"], end["data"]["turn_id"],
+                    "split {split}"
+                );
+                wire.reply(&req, json!({"accepted":false,"reason":"disabled"}));
+            }
+            sent.send(()).unwrap();
+            session_goal::listed(wire);
+            first += events.len() as u64;
+        }
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    initialize(&mut peer, Some(1));
+    let session = open(&mut peer, &home);
+    for id in 0..count {
+        let n = 3 + 4 * id as i64;
+        session_goal::prompt(&mut peer, n, &session, "set");
+        received.recv_timeout(PATIENCE).unwrap();
+        session_goal::barrier(&mut peer, n + 1);
+        session_goal::barrier(&mut peer, n + 2);
+        release.send(()).unwrap();
+        completed(&mut peer, n);
+        received.recv_timeout(PATIENCE).unwrap();
+        session_goal::barrier(&mut peer, n + 3);
+    }
+    peer.close();
+    daemon.join().unwrap();
 }
 
 fn notice(wire: &mut Wire, turn: &str, kind: &str, detail: &str) {

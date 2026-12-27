@@ -371,7 +371,6 @@ struct Loading {
 type PromptResult = Result<acp::PromptResponse, Error>;
 struct Prompt {
     generation: u64,
-    goal_turn: Option<String>,
     goal: Option<goal::Run>,
     reply: Responder,
     submission: String,
@@ -1625,7 +1624,6 @@ impl Gateway {
                 let uploading = CancellationToken::new();
                 session.prompt = Some(Prompt {
                     generation: rpc.generation(),
-                    goal_turn: None,
                     goal: controls
                         .goal
                         .as_ref()
@@ -3964,16 +3962,15 @@ impl Gateway {
             self.outbox
                 .suggestion(&self.cx, &notice.session_id, &turn, None)?;
         }
+        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
+        session
+            .goal
+            .event(&notice.event, run, session.projection.turn.as_deref());
         let mut finish = None;
         if let Some(prompt) = &mut session.prompt {
             prompt.model.event(&notice.event.content, None);
             match &notice.event.content {
                 EventContent::TurnEnd(data) if prompt.goal.is_some() => {
-                    let owned = prompt
-                        .goal
-                        .as_ref()
-                        .is_some_and(|run| run.owns_turn(&data.turn_id));
-                    prompt.goal_turn = owned.then(|| data.turn_id.clone());
                     let failure = prompt.model.failure(&data.turn_id, &data.outcome);
                     prompt.terminal = Some(prompt_outcome(false, &data.outcome, failure));
                 }
@@ -4024,10 +4021,6 @@ impl Gateway {
                 _ => {}
             }
         }
-        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
-        session
-            .goal
-            .event(&notice.event, run, session.projection.turn.as_deref());
         let updates = session.projection.event(&notice.event);
         let snapshots = session.subagents.event(
             &notice.session_id,
@@ -4103,7 +4096,11 @@ impl Gateway {
     ) -> Result<(), Error> {
         let completed = matches!(&result, Ok(r) if r.stop_reason == acp::StopReason::EndTurn);
         prompt.reply.respond_with_result(result)?;
-        if completed && let Some(turn) = prompt.turn.or(prompt.goal_turn) {
+        if completed
+            && let Some(turn) = prompt
+                .turn
+                .or_else(|| prompt.goal.and_then(goal::Run::suggestion_turn))
+        {
             self.suggest(id, turn, prompt.generation)?;
         }
         Ok(())
