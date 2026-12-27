@@ -64,6 +64,17 @@ impl Peer {
             self.update(frame);
         }
     }
+    async fn ended_after_message(&mut self, message: &str) {
+        self.wait_update(|u| u["messageId"] == message).await;
+        let previous = self
+            .updates
+            .iter()
+            .take_while(|u| u["messageId"] != message)
+            .filter(|u| u.get("stopReason").is_some())
+            .count();
+        self.ended(previous + 1).await;
+        assert_eq!(self.updates.last().unwrap()["stopReason"], "end_turn");
+    }
     async fn accepted(&mut self, request: u64) -> String {
         let frame = self.reply(request).await;
         frame["result"]["messageId"]
@@ -857,16 +868,7 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
         let next = f.send("next").await;
         assert_eq!(f.peer.accepted(retry).await, original["messageId"]);
         let new = f.peer.accepted(next).await;
-        f.peer.wait_update(|u| u["messageId"] == new).await;
-        let previous = f
-            .peer
-            .updates
-            .iter()
-            .take_while(|u| u["messageId"] != new)
-            .filter(|u| u.get("stopReason").is_some())
-            .count();
-        f.peer.ended(previous + 1).await;
-        assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
+        f.peer.ended_after_message(&new).await;
         let inputs = f.inputs("main", 1).await;
         assert_eq!(inputs.last(), Some(&new));
         assert_eq!(inputs.len(), if moved { 1 } else { 2 });
@@ -1083,8 +1085,8 @@ async fn cross_connection(before: bool) {
     release.send(()).unwrap();
     let answer = f.peer.accepted(k).await;
     assert_eq!(answer, original["messageId"]);
-    f.peer.accepted(l).await;
-    f.peer.ended(if before { 1 } else { 2 }).await;
+    let later = f.peer.accepted(l).await;
+    f.peer.ended_after_message(&later).await;
     session.idle(child).await.unwrap();
     let total = f.inputs("main", 0).await.len() + f.inputs(child, 1).await.len();
     assert_eq!(total, initial + 2);
