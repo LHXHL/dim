@@ -1,5 +1,5 @@
 use crate::rpc::Rpc;
-use agent_client_protocol::{Error, schema::v1 as acp};
+use agent_client_protocol::{Error, v1::schema as acp};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{ContentBlock, ImageSource, ImageSourceType, UserInput};
 use serde::Deserialize;

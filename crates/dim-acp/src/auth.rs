@@ -1,5 +1,5 @@
 use crate::rpc::Rpc;
-use agent_client_protocol::{Error, RequestCancellation, schema::v1 as acp};
+use agent_client_protocol::{Error, RequestCancellation, v1::schema as acp};
 use dim_client::{Client, callback::Capture};
 use serde::Deserialize;
 use serde_json::{Value, json};

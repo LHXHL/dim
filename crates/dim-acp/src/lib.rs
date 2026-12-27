@@ -161,14 +161,14 @@ async fn serve(
     let reply_stop = stop.clone();
     let requests = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
     let connection = Agent
-        .builder()
+        .v1()
         .name("Dim ACP Gateway")
         .on_receive_request(
             async move |request: UntypedMessage, responder, _cx| {
                 let permit = requests.clone().try_acquire_owned().ok();
                 let admitted = permit.is_some();
                 let responder = outbox::Reply::new(
-                    responder,
+                    responder.into_raw(),
                     replies.clone(),
                     &reply_tasks,
                     reply_stop.clone(),
