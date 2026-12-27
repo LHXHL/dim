@@ -939,14 +939,17 @@ fn generic_code(code: &str) -> bool {
 
 fn generic_rejection(data: &Value) -> Option<&Value> {
     let error = error_view(data);
-    let codes = ["code", "type", "__type", "status", "statusCode"]
+    let codes = ["code", "__type", "status", "statusCode", "status_code"]
         .into_iter()
-        .filter_map(|key| error.get(key));
+        .flat_map(|key| [data.get(key), error.get(key)])
+        .flatten();
+    let outer_type = data
+        .get("type")
+        .filter(|kind| !matches!(kind.as_str(), Some("error" | "response.failed")));
     error_types(data, error)
         .chain(codes)
-        .chain(data.get("code"))
-        .chain(data.get("status"))
-        .chain(data.get("statusCode"))
+        .chain(error.get("type"))
+        .chain(outer_type)
         .chain(error.pointer("/metadata/provider_code"))
         .all(|code| match code {
             Value::Null => true,
@@ -975,7 +978,15 @@ fn reports_overflow(detail: &aimux_provider::ApiCallError) -> bool {
     {
         return false;
     }
-    let Some(error) = detail.data.as_ref().and_then(generic_rejection) else {
+    let event;
+    let data = match (detail.origin, detail.response_body.as_deref()) {
+        (ApiCallErrorOrigin::StreamEvent, Some(body)) => {
+            event = serde_json::from_str::<Value>(body).ok();
+            event.as_ref()
+        }
+        _ => detail.data.as_ref(),
+    };
+    let Some(error) = data.and_then(generic_rejection) else {
         return false;
     };
     let matches = |error: &Value| {
@@ -1028,17 +1039,20 @@ fn overflow_message(message: &str) -> bool {
 }
 
 fn matches_token_counts(mut message: &str, mut pattern: &str) -> bool {
+    let mut counts = Vec::new();
     while let Some((prefix, rest)) = pattern.split_once('#') {
         let Some(tail) = message.strip_prefix(prefix) else {
             return false;
         };
         message = tail.trim_start_matches(|c: char| c.is_ascii_digit());
-        if message.len() == tail.len() {
+        let Ok(count) = tail[..tail.len() - message.len()].parse::<u64>() else {
             return false;
-        }
+        };
+        counts.push(count);
         pattern = rest;
     }
     message == pattern
+        && !matches!(counts.as_slice(), [window, _, _, completion] if completion >= window)
 }
 
 fn stream_event_status(code: &Value) -> Option<u16> {

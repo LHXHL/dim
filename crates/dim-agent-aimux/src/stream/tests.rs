@@ -1855,6 +1855,22 @@ fn specific_codes_and_http_status_take_precedence_over_overflow_messages() {
 }
 
 #[test]
+fn completion_budgets_that_fill_the_window_remain_invalid_requests() {
+    use aimux_provider::ApiCallErrorOrigin::HttpResponse as Http;
+    let raw = json!({"object":"error","type":"BadRequestError","param":null,"code":400,
+        "message":"Requested token count exceeds the model's maximum context length of 98304 tokens. You requested a total of 115623 tokens: 10527 tokens from the input messages and 105096 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit."});
+    for body in [
+        json!({"error":{"message":"Provider returned error","code":400,"metadata":{"raw":raw.to_string()}}}),
+        raw,
+        json!({"error":{"message":"This model's maximum context length is 8192 tokens. However, you requested 8193 tokens (1 in the messages, 8192 in the completion). Please reduce the length of the messages or completion."}}),
+        json!({"error":{"message":"This model's maximum context length is 18446744073709551616 tokens. However, you requested 8193 tokens (8192 in the messages, 1 in the completion). Please reduce the length of the messages or completion."}}),
+    ] {
+        let (_, facts) = classified(call_failure(Http, Some(400), body.clone(), None));
+        assert_eq!(facts.kind, ModelFailureKind::InvalidRequest, "{body}");
+    }
+}
+
+#[test]
 fn quoted_messages_and_unrelated_limits_remain_invalid_requests() {
     use aimux_provider::ApiCallErrorOrigin::HttpResponse as Http;
     let message = "prompt is too long: 209375 tokens > 200000 maximum";
@@ -1872,6 +1888,8 @@ fn quoted_messages_and_unrelated_limits_remain_invalid_requests() {
         json!({"error":{"message":format!("{message} per minute")}}),
         json!({"error":{"message":"Invalid parameter","param":message},"message":message}),
         json!({"error":{"code":429,"message":message}}),
+        json!({"type":"rate_limit_error","error":{"message":message}}),
+        json!({"error":{"status_code":429,"message":message}}),
         json!({"error":{"status":"RESOURCE_EXHAUSTED","message":message}}),
         json!({"error":{"code":"other","type":"invalid_request_error","message":message}}),
         json!({"error":{"metadata":{"error_type":"token_limit_exceeded","raw":raw.to_string()}}}),

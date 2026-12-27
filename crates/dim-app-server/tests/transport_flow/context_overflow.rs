@@ -473,19 +473,28 @@ fn stream(frames: &[Value]) -> Response {
         .unwrap()
 }
 
-async fn overflow_turn(format: &str, responses: Vec<Response>, input: &str) -> (Vec<Value>, usize) {
+async fn overflow_turn(
+    format: &str,
+    responses: Vec<Response>,
+    input: &str,
+) -> (Vec<Value>, usize, usize) {
     use axum::http::Uri;
-    let requests = Arc::new(std::sync::Mutex::new((0, responses.into_iter())));
+    let requests = Arc::new(std::sync::Mutex::new((0, 0, responses.into_iter())));
     let app = Router::new().fallback(post({
         let requests = requests.clone();
         move |uri: Uri, Json(body): Json<Value>| {
             let response = {
-                let mut state = requests.lock().unwrap();
+                let (main_requests, summaries, responses) = &mut *requests.lock().unwrap();
                 if body.to_string().contains(SUMMARIZER) {
+                    *summaries += 1;
                     None
                 } else {
-                    state.0 += 1;
-                    if state.0 >= 3 { state.1.next() } else { None }
+                    *main_requests += 1;
+                    if *main_requests >= 3 {
+                        responses.next()
+                    } else {
+                        None
+                    }
                 }
             };
             async move {
@@ -508,12 +517,12 @@ async fn overflow_turn(format: &str, responses: Vec<Response>, input: &str) -> (
     let events = history(&mut client, &sid).await;
     server.child.kill().await.unwrap();
     http.abort();
-    let count = requests.lock().unwrap().0;
-    (events, count)
+    let (main_requests, summaries, _) = *requests.lock().unwrap();
+    (events, main_requests, summaries)
 }
 
 async fn assert_recovery(format: &str, response: Response) {
-    let (events, requests) = overflow_turn(format, vec![response], &big(2, 8_000.)).await;
+    let (events, requests, _) = overflow_turn(format, vec![response], &big(2, 8_000.)).await;
     let failures = failed_outputs(&events);
     assert_eq!(failures.len(), 1, "{format}: {failures:?}");
     let data = &failures[0]["data"];
@@ -608,6 +617,51 @@ async fn an_upstream_overflow_recovers_once_before_or_during_a_stream() {
 }
 
 #[tokio::test]
+async fn completion_alone_exceeding_the_window_does_not_start_recovery() {
+    use axum::response::IntoResponse;
+    let body = json!({"object":"error","type":"BadRequestError","param":null,"code":400,
+        "message":"Requested token count exceeds the model's maximum context length of 98304 tokens. You requested a total of 115623 tokens: 10527 tokens from the input messages and 105096 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit."});
+    let response = (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    assert_invalid_request(CHAT, response).await;
+}
+
+async fn assert_invalid_request(format: &str, response: Response) {
+    let (events, requests, summaries) =
+        overflow_turn(format, vec![response], &big(2, 8_000.)).await;
+    assert_eq!(requests, 3, "two setup turns and one rejected request");
+    assert_eq!(summaries, 0);
+    assert!(compaction_starts(&events).is_empty());
+    let failures = failed_outputs(&events);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0]["data"]["failure"]["kind"], "invalid_request");
+    assert_eq!(last_turn_end(&events)["data"]["status"], "failed");
+}
+
+#[tokio::test]
+async fn anthropic_stream_errors_take_precedence_over_attached_data() {
+    for error in [
+        json!({"type":"invalid_request_error","message":"quota exceeded","code":"insufficient_quota"}),
+        json!({"type":"invalid_request_error","message":"quota exceeded"}),
+        json!({"type":"invalid_request_error","message":"prompt is too long","code":"insufficient_quota"}),
+        json!({"type":"invalid_request_error","message":"prompt is too long","statusCode":500}),
+    ] {
+        let mut frame = json!({"type":"error","error":error});
+        frame["error"]["data"] = json!({"message":"prompt is too long"});
+        assert_invalid_request(MESSAGES, stream(&[frame])).await;
+    }
+    let frame = json!({"type":"error","error":{"type":"invalid_request_error",
+        "message":"prompt is too long","data":{"message":"other"}}});
+    assert_recovery(MESSAGES, stream(&[frame])).await;
+}
+
+#[tokio::test]
+async fn responses_stream_overflow_without_a_code_recovers_once() {
+    let frame = json!({"type":"response.failed","response":{"status":"failed",
+        "error":{"message":"prompt is too long"}}});
+    assert_recovery(RESPONSES, stream(&[frame])).await;
+}
+
+#[tokio::test]
 async fn an_exact_echo_of_an_overflow_message_can_only_compact_once() {
     use axum::response::IntoResponse;
     let input = "prompt is too long";
@@ -615,7 +669,7 @@ async fn an_exact_echo_of_an_overflow_message_can_only_compact_once() {
         let echo = json!({"error":{"type":"invalid_request_error","message":input}});
         (StatusCode::BAD_REQUEST, Json(echo)).into_response()
     };
-    let (events, requests) = overflow_turn(CHAT, vec![rejection(), rejection()], input).await;
+    let (events, requests, _) = overflow_turn(CHAT, vec![rejection(), rejection()], input).await;
     let failures = failed_outputs(&events);
     assert_eq!(failures.len(), 2, "{failures:?}");
     for failure in &failures {
@@ -650,7 +704,7 @@ async fn a_full_window_without_output_or_usage_recovers_once() {
 }
 
 async fn assert_window_stop(format: &str, frames: &[Value], text: &str) {
-    let (events, requests) = overflow_turn(format, vec![stream(frames)], &big(2, 8_000.)).await;
+    let (events, requests, _) = overflow_turn(format, vec![stream(frames)], &big(2, 8_000.)).await;
     let end = last_turn_end(&events);
     assert_eq!(end["data"]["status"], "completed", "{end}");
     assert_eq!(end["data"]["reason"], "output_limit", "{end}");
@@ -725,7 +779,7 @@ async fn assert_tool_window_stop(arguments: &str, after_recovery: bool) {
     } else {
         vec![reply]
     };
-    let (events, requests) = overflow_turn(CHAT, responses, &big(2, 8_000.)).await;
+    let (events, requests, _) = overflow_turn(CHAT, responses, &big(2, 8_000.)).await;
     let compactions = usize::from(after_recovery);
     let failures = failed_outputs(&events);
     if after_recovery {
