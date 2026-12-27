@@ -861,7 +861,7 @@ fn workspace_boundary_from_roots(
 ) -> Result<
     (
         Vec<PathBuf>,
-        dim_agent_capabilities::workspace_tools::FileToolBoundary,
+        dim_agent_capabilities::host_platform::FileToolBoundary,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -881,15 +881,15 @@ fn workspace_boundary_from_roots(
     let home = platform_home
         .and_then(|home| {
             let absolute = std::path::absolute(home).ok()?;
-            std::fs::canonicalize(&absolute).ok().or_else(|| {
-                dim_agent_capabilities::workspace_tools::files::canonical_prefix(absolute).ok()
-            })
+            std::fs::canonicalize(&absolute)
+                .ok()
+                .or_else(|| dim_agent_capabilities::host_platform::canonical_prefix(absolute).ok())
         })
         .filter(|home| canonical.iter().any(|root| home.starts_with(root)))
         .unwrap_or_else(|| workspace.clone());
     Ok((
         canonical,
-        dim_agent_capabilities::workspace_tools::FileToolBoundary {
+        dim_agent_capabilities::host_platform::FileToolBoundary {
             workspace,
             home,
             write_roots,

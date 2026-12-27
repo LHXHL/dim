@@ -14,8 +14,9 @@ use dim_agent_capabilities::{
         HostError, HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
         ModelStream,
     },
+    host_platform::FileToolBoundary,
     model_provider::ModelProviderPlugin,
-    workspace_tools::{FileToolBoundary, WorkspaceToolsConfig},
+    workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, CollaborationRole, Session as RuntimeSession, testing::chain_events,

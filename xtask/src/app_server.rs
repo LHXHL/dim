@@ -50,7 +50,7 @@ pub struct RunSettings {
     pub defaults: Option<PathBuf>,
     pub node: Option<PathBuf>,
     pub js_runtime: Option<PathBuf>,
-    pub boundary: Option<dim_agent_capabilities::workspace_tools::FileToolBoundary>,
+    pub boundary: Option<dim_agent_capabilities::host_platform::FileToolBoundary>,
     pub plugin_tools: bool,
     pub stall_cleanup: bool,
     pub cleanup_budget_ms: Option<u64>,

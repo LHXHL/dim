@@ -5,9 +5,9 @@ use crate::settings::{self, Settings};
 use dim_agent_capabilities::{
     file_storage::FileStorage,
     host::cancelled_on,
+    host_platform::FileToolBoundary,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     workspace_tools::{
-        FileToolBoundary,
         mentions::{self, MentionIndex},
         repository::repository_workspaces,
     },

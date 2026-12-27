@@ -115,11 +115,11 @@ pub fn resolve_grant_path_with_home(
     } else {
         PathBuf::new()
     };
-    crate::workspace_tools::files::resolve_path(
+    crate::host_platform::path::resolve_path(
         cwd,
         &resolved_home,
         None,
-        crate::workspace_tools::files::Access::Write,
+        crate::host_platform::path::Access::Write,
         path,
     )
     .map_err(String::from)

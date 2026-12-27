@@ -15,7 +15,8 @@ use uuid::Uuid;
 pub mod plugin_files;
 mod service;
 pub(crate) mod workspace;
-use crate::workspace_tools::files::{FileToolBoundary, WorkspaceFs};
+use crate::host_platform::FileToolBoundary;
+use crate::workspace_tools::files::WorkspaceFs;
 use crate::workspace_tools::mentions::MentionIndex;
 pub use service::{
     AddRoot, AddedRoot, Bytes, CHUNK_LIMIT, Entry, FileError, FileStorageRoots, ImportRequest,
@@ -1451,8 +1452,7 @@ pub fn check_workspace_boundary(
         return Ok(());
     };
     let canonical = std::fs::canonicalize(path).or_else(|_| {
-        crate::workspace_tools::files::canonical_prefix(path.to_path_buf())
-            .map_err(std::io::Error::other)
+        crate::host_platform::canonical_prefix(path.to_path_buf()).map_err(std::io::Error::other)
     })?;
     if boundary
         .write_space()

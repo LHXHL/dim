@@ -17604,8 +17604,7 @@ mod decoupled_and_on_demand_wake {
     use super::*;
     use dim_agent_capabilities::environment::{EnvManifestPlugin, EnvService, EnvironmentManifest};
     use dim_agent_capabilities::file_storage::FileStoragePlugin;
-    use dim_agent_capabilities::host_platform::{HostPlatformPlugin, Os};
-    use dim_agent_capabilities::workspace_tools::FileToolBoundary;
+    use dim_agent_capabilities::host_platform::{FileToolBoundary, HostPlatformPlugin, Os};
     use dim_app_server::environment::{
         ExecutionBackend, ExecutionProviderError, ExecutionProviderTargetStatus,
         ExecutionProvisionRequest, ExecutionProvisionedTarget, ExecutionWakeOutcome,

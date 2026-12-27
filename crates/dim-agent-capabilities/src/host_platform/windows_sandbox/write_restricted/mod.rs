@@ -128,7 +128,7 @@ pub(crate) fn spawn_pty(
 }
 
 fn prune_missing_root_sid(product_home: &Path, root: &Path) -> io::Result<bool> {
-    let key_path = crate::workspace_tools::files::canonical_prefix(root.to_path_buf())
+    let key_path = crate::host_platform::canonical_prefix(root.to_path_buf())
         .unwrap_or_else(|_| root.to_path_buf());
     let _ = cap::remove_sid_for_root(product_home, &strip_verbatim_prefix(&key_path))?;
     Ok(false)

@@ -142,7 +142,7 @@ pub async fn mount_endpoint_plugins(
             _ => Vec::new(),
         };
         files_plugin = files_plugin.workspace_boundary(
-            dim_agent_capabilities::workspace_tools::FileToolBoundary {
+            dim_agent_capabilities::host_platform::FileToolBoundary {
                 workspace: workspace.clone(),
                 home: boundary_home,
                 write_roots: config.roots[1..].to_vec(),
