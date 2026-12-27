@@ -1046,3 +1046,56 @@ async fn a_live_default_change_adopts_and_cancels_a_running_child_without_a_prom
     session.idle(child).await.unwrap();
     f.finish().await;
 }
+
+async fn cross_connection(before: bool) {
+    let mut f = Fixture::start().await;
+    f.model.1.store(false, Ordering::SeqCst);
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    let session = f.session();
+    let result=native.rpc("session.branch_create",json!({"sessionId":f.id,"parentBranchId":"main","at":session.sequence("main").unwrap(),"prompt":"branch"})).await;
+    let child = result["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let target = json!({"sessionId":f.id,"branchId":child});
+    if before {
+        assert_ok(
+            &native
+                .rpc("session.branch_set_default", target.clone())
+                .await,
+        );
+    }
+    let mut other = Peer::connect(&f.server).await;
+    other.initialize().await;
+    other
+        .ok("session/resume", json!({"sessionId":f.id,"cwd":f.store.0}))
+        .await;
+    let initial = f.inputs("main", 0).await.len() + f.inputs(child, 0).await.len();
+    let (paused, release) = dim_acp::lookup_gate::install(f.id.clone());
+    let k = f.send("cross").await;
+    settled("first lookup", paused).await.unwrap();
+    let l = f.send("later").await;
+    let original = other.ok("session/prompt", prompt(&f.id, "cross")).await;
+    other.ended(1).await;
+    other.finish().await;
+    if !before {
+        f.peer.ended(1).await;
+        assert_ok(&native.rpc("session.branch_set_default", target).await);
+    }
+    release.send(()).unwrap();
+    let answer = f.peer.accepted(k).await;
+    assert_eq!(answer, original["messageId"]);
+    f.peer.accepted(l).await;
+    f.peer.ended(if before { 1 } else { 2 }).await;
+    session.idle(child).await.unwrap();
+    let total = f.inputs("main", 0).await.len() + f.inputs(child, 1).await.len();
+    assert_eq!(total, initial + 2);
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_connection_move_after_lookup() {
+    cross_connection(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_connection_move_before_lookup() {
+    cross_connection(true).await;
+}

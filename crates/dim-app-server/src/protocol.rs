@@ -124,6 +124,7 @@ impl BoundAccess {
             | "session.catalog.archived"
             | "session.attach.expectedCwd"
             | "session.history.latestTurn"
+            | "session.input.acrossBranches"
             | "session.submit.authorization.binding"
             | dim_agent_types::SESSION_LAGGED_FEATURE => Self::Read,
             "session.create.launchId"
@@ -1244,6 +1245,8 @@ pub struct Submit {
     pub branch_id: Option<String>,
     #[serde(default)]
     pub require_default: bool,
+    #[serde(default)]
+    pub across_branches: bool,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub text: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -1259,7 +1262,7 @@ pub struct Submit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputLookup {
     #[serde(default)]
-    pub include_ended: bool,
+    pub across_branches: bool,
     pub session_id: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch_id: Option<String>,
@@ -1565,6 +1568,13 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 }
                 if input.require_default && input.branch_id.as_deref().is_none_or(str::is_empty) {
                     return Err(RpcError::invalid("requireDefault requires a branch"));
+                }
+                if input.across_branches
+                    && (!input.require_default || input.submission_id.is_none())
+                {
+                    return Err(RpcError::invalid(
+                        "acrossBranches requires requireDefault and submissionId",
+                    ));
                 }
                 Call::Submit(input)
             }
@@ -2161,7 +2171,26 @@ pub struct AgentDetail {
     pub profile: crate::agents::AgentProfile,
 }
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubmissionState {
+    Queued,
+    Released,
+    Deleted,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionReceipt {
+    pub branch_id: String,
+    pub inserted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<SubmissionState>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SubmitResult {
+    #[serde(flatten)]
+    pub receipt: Option<SubmissionReceipt>,
     pub event: crate::connection::tree_protocol::ProductEvent,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<dim_agent_types::SubmitWarning>,
@@ -2170,6 +2199,8 @@ pub struct SubmitResult {
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum InputLookupResult {
     Accepted {
+        #[serde(flatten)]
+        receipt: Option<SubmissionReceipt>,
         #[serde(
             rename = "executionAuthorized",
             skip_serializing_if = "std::ops::Not::not"

@@ -2,7 +2,7 @@ use super::*;
 use std::sync::mpsc::{self, Receiver};
 use tokio::sync::oneshot;
 
-fn snapshot(frame: &Value) -> Option<&Value> {
+pub(super) fn snapshot(frame: &Value) -> Option<&Value> {
     let update = &frame["params"]["update"];
     let goal = update["_meta"]["lody"].get("goal")?;
     assert_eq!(update["sessionUpdate"], "session_info_update");
@@ -17,7 +17,7 @@ fn latest(peer: &Peer) -> &Value {
         .expect("a goal update")
 }
 
-fn open(peer: &mut Peer, home: &Home) -> String {
+pub(super) fn open(peer: &mut Peer, home: &Home) -> String {
     peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
     let result = peer.response(2);
     result["result"]["sessionId"]
@@ -44,7 +44,7 @@ fn initialize(peer: &mut Peer, declared: bool, enabled: bool) {
     }
 }
 
-fn prompt(peer: &mut Peer, id: i64, session: &str, action: &str) {
+pub(super) fn prompt(peer: &mut Peer, id: i64, session: &str, action: &str) {
     let mut control = json!({"version":1,"action":action});
     if action == "set" {
         control["objective"] = json!("Reach Venus");
@@ -71,7 +71,7 @@ fn expect_stop(peer: &mut Peer, id: i64, reason: &str) {
     assert_eq!(response["result"]["stopReason"], reason, "{response}");
 }
 
-fn wait_status(peer: &mut Peer, start: usize, status: &str) {
+pub(super) fn wait_status(peer: &mut Peer, start: usize, status: &str) {
     peer.wait_update_after(start, status, &|frame| {
         snapshot(frame).is_some_and(|goal| goal["status"] == status)
     });
@@ -87,13 +87,13 @@ fn close(peer: Peer) {
     assert!(wait(peer.child).status.success());
 }
 
-struct Model {
-    requests: Receiver<(Value, oneshot::Sender<String>)>,
+pub(super) struct Model {
+    pub(super) requests: Receiver<(Value, oneshot::Sender<String>)>,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Model {
-    fn new(home: &Home) -> Self {
+    pub(super) fn new(home: &Home) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -112,7 +112,9 @@ impl Model {
                     let Some((_, _, body)) = http_request(&mut stream).await else {
                         return;
                     };
-                    let data = if title_request_input(&body).is_some() {
+                    let data = if body["messages"].as_array().is_some_and(|m| m.len() == 2)
+                        && title_request_input(&body).is_some()
+                    {
                         model_frame(json!({"content":"Fixture title"}), json!("stop"))
                     } else {
                         let (reply, rx) = oneshot::channel();
@@ -142,7 +144,7 @@ impl Model {
         }
     }
 
-    fn next(&self, marker: &str) -> oneshot::Sender<String> {
+    pub(super) fn next(&self, marker: &str) -> oneshot::Sender<String> {
         let (body, reply) = self.requests.recv_timeout(PATIENCE).expect("model request");
         let content = body["messages"].to_string();
         assert!(!content.contains("FALLBACK_ONLY"));
@@ -162,7 +164,7 @@ fn real(home: &Home, declared: bool) -> Peer {
     peer
 }
 
-fn answer(reply: oneshot::Sender<String>, text: &str) {
+pub(super) fn answer(reply: oneshot::Sender<String>, text: &str) {
     reply
         .send(
             model_frame(json!({"role":"assistant","content":text}), Value::Null)
@@ -330,15 +332,11 @@ fn cancelling_a_held_goal_leaves_the_other_client_running() {
     close(other);
 }
 
-#[test]
-fn new_load_and_resume_refresh_the_goal_after_daemon_restart() {
-    let home = Home::new();
-    let model = Model::new(&home);
-    let endpoint = home.0.join("rust/daemon.sock");
+pub(super) fn model_server(home: &Home, endpoint: &std::path::Path) -> OwnedChild {
     let mut server = OwnedChild::spawn(
         Command::new(env!("CARGO_BIN_EXE_dimcode"))
             .args(["app-server", "--unix"])
-            .arg(&endpoint)
+            .arg(endpoint)
             .args(["--no-ws", "--home"])
             .arg(home.0.join("rust"))
             .arg("--model-config")
@@ -352,6 +350,15 @@ fn new_load_and_resume_refresh_the_goal_after_daemon_restart() {
         serde_json::from_str::<Value>(&line).unwrap()["unixPath"],
         json!(endpoint)
     );
+    server
+}
+
+#[test]
+fn new_load_and_resume_refresh_the_goal_after_daemon_restart() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let server = model_server(&home, &endpoint);
     let mut peer = real(&home, true);
     let id = open(&mut peer, &home);
     assert!(latest(&peer).is_null());
@@ -389,7 +396,7 @@ const GOALS: &[&str] = &[
     "session.goal.pause",
 ];
 
-fn view(status: &str) -> Value {
+pub(super) fn view(status: &str) -> Value {
     if status == "clear" {
         return Value::Null;
     }
@@ -400,7 +407,7 @@ fn view(status: &str) -> Value {
     json!({"objective":"Reach Venus","status":state,"evaluator":false})
 }
 
-fn read(wire: &mut Wire, through: u64, goal: Value) {
+pub(super) fn read(wire: &mut Wire, through: u64, goal: Value) {
     let get = wire.read("session.goal.get");
     wire.reply(
         &get,
@@ -433,7 +440,7 @@ fn notify(wire: &mut Wire, evt: Value) {
     );
 }
 
-fn marker(wire: &mut Wire, n: u64, mode: &str) {
+pub(super) fn marker(wire: &mut Wire, n: u64, mode: &str) {
     let block = if mode == "queue" {
         json!({"type":"raw","text":"<dim-goal kind=\"continuation\">"})
     } else {
@@ -663,7 +670,7 @@ fn cancellation_between_turns_settles_even_if_the_read_fails() {
     daemon.join().unwrap();
 }
 
-fn reject_read(wire: &mut Wire) {
+pub(super) fn reject_read(wire: &mut Wire) {
     let get = wire.read("session.goal.get");
     wire.send(json!({"jsonrpc":"2.0","id":get["id"],"error":{"code":-32000,"message":"Goal read failed"}}));
 }
@@ -884,12 +891,182 @@ fn cancel_before_set_returns_pauses_then_withdraws_and_stops_if_already_released
     daemon.join().unwrap();
 }
 
-fn barrier(peer: &mut Peer, id: i64) {
+fn begin_with_replacements(wire: &mut Wire, status: &str) {
+    let mut features = METHODS.to_vec();
+    features.extend([
+        "session.methods",
+        "session.goal",
+        "session.turn.get.inputId",
+        "session.turn.get.replacedBy",
+    ]);
+    wire.hello(&features);
+    wire.created();
+    command_session(wire, GOALS);
+    read(wire, 8, view(status));
+}
+
+pub(super) fn replace(wire: &mut Wire, old: &str, mode: &str) {
+    notify(
+        wire,
+        event(
+            11,
+            "new",
+            "input",
+            "message",
+            json!({"mode":mode,"user":{"content":[{"type":"text","text":"edited"}]}}),
+        ),
+    );
+    let mut deleted = event(12, "deleted", "input", "deleted", json!({"input_id":old}));
+    deleted["replacedBy"] = json!("new");
+    notify(wire, deleted);
+}
+
+#[test]
+fn queued_replacement_waits_for_its_own_turn_during_an_active_goal() {
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        begin_with_replacements(wire, "active");
+        notify(
+            wire,
+            event(9, "start", "turn", "start", json!({"turn_id":"goal"})),
+        );
+        let submit = wire.read("session.submit");
+        let input = event(
+            10,
+            "original",
+            "input",
+            "message",
+            json!({
+                "submission_id":submit["params"]["submissionId"],
+                "user":submit["params"]["user"],"mode":"queue"
+            }),
+        );
+        notify(wire, input.clone());
+        replace(wire, "original", "queue");
+        wire.reply(&submit, json!({"event":input}));
+        notify(
+            wire,
+            event(
+                13,
+                "goal-end",
+                "turn",
+                "end",
+                json!({"turn_id":"goal","status":"completed","reason":"end_turn"}),
+            ),
+        );
+        notify(
+            wire,
+            event(14, "next", "turn", "start", json!({"turn_id":"own"})),
+        );
+        notify(
+            wire,
+            event(
+                15,
+                "consume",
+                "input",
+                "consumed",
+                json!({"input_id":"new"}),
+            ),
+        );
+        notify(
+            wire,
+            event(
+                16,
+                "end",
+                "turn",
+                "end",
+                json!({"turn_id":"own","status":"completed","reason":"output_limit"}),
+            ),
+        );
+        read(wire, 16, view("completed"));
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    wait_status(&mut peer, 0, "active");
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"original"}]}),
+    );
+    expect_stop(&mut peer, 3, "max_tokens");
+    wait_status(&mut peer, 0, "complete");
+    assert!(
+        replayed_text(&peer.updates)
+            .iter()
+            .all(|(role, _)| role != "user")
+    );
+    close(peer);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn goal_cancel_stops_the_turn_that_consumed_a_steered_replacement() {
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        begin_with_replacements(wire, "clear");
+        notify(
+            wire,
+            event(9, "start", "turn", "start", json!({"turn_id":"turn"})),
+        );
+        let set = wire.read("session.goal.set");
+        marker(wire, 10, "queue");
+        replace(wire, "goal-10", "steer");
+        notify(
+            wire,
+            event(
+                13,
+                "apply",
+                "input",
+                "applied",
+                json!({"input_id":"new","mode":"steer"}),
+            ),
+        );
+        notify(
+            wire,
+            event(
+                14,
+                "consume",
+                "input",
+                "consumed",
+                json!({"input_id":"new"}),
+            ),
+        );
+        wire.reply(&set, json!({"sequence":10}));
+        read(wire, 14, view("active"));
+        notify(
+            wire,
+            event(
+                15,
+                "answer",
+                "step",
+                "text",
+                json!({"turn_id":"turn","request_id":"model","delta":"ready"}),
+            ),
+        );
+        change(wire, "session.stop", 16);
+        notify(wire, ended(16, "turn"));
+        read(wire, 16, view("interrupted"));
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    prompt(&mut peer, 3, "session", "set");
+    wait_status(&mut peer, 0, "active");
+    peer.wait_update("text after consumption", &|frame| {
+        frame["params"]["update"]["content"]["text"] == "ready"
+    });
+    cancel(&mut peer, "session");
+    expect_stop(&mut peer, 3, "cancelled");
+    wait_status(&mut peer, 0, "paused");
+    close(peer);
+    daemon.join().unwrap();
+}
+
+pub(super) fn barrier(peer: &mut Peer, id: i64) {
     peer.send(id, "session/list", json!({}));
     assert!(response_within(peer, id, PATIENCE)["error"].is_null());
 }
 
-fn listed(wire: &mut Wire) {
+pub(super) fn listed(wire: &mut Wire) {
     let list = wire.read("session.list");
     wire.reply(&list, json!([]));
 }
@@ -2423,4 +2600,246 @@ fn interruption_after_consumption_is_an_unknown_outcome() {
         close(b);
         daemon.join().unwrap();
     }
+}
+
+fn waiting_question(home: &Home, model: &Model) -> (Peer, String, Value) {
+    let mut a = Peer::spawn(
+        home.command()
+            .arg("--model-config")
+            .arg(home.0.join("model.json"))
+            .arg("acp"),
+    );
+    a.send(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}
+        }),
+    );
+    assert!(a.response(1)["error"].is_null());
+    let id = open(&mut a, home);
+    a.send(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId":id,"prompt":[{"type":"text","text":"Ask me"}]
+        }),
+    );
+    let arguments = ask_user_input(&[(false, false)]).to_string();
+    let call = json!({"index":0,"id":"choice","type":"function",
+        "function":{"name":"ask_user","arguments":arguments}});
+    model
+        .next("Ask me")
+        .send(
+            model_frame(json!({"role":"assistant","tool_calls":[call]}), Value::Null)
+                + &model_frame(json!({}), json!("tool_calls")),
+        )
+        .unwrap();
+    let question = loop {
+        let frame = a.frame();
+        if frame["method"] == "elicitation/create" {
+            break frame;
+        }
+        assert_eq!(frame["method"], "session/update", "{frame}");
+    };
+    (a, id, question)
+}
+
+fn steer(model: &Model, c: &mut dim_client::Client, id: &str, input: &Value) -> Value {
+    let result = native(
+        model,
+        c,
+        "session.input.withdraw",
+        id,
+        json!({
+            "inputId":input,"steer":{"content":[{"type":"text","text":"Steered answer"}]}
+        }),
+    );
+    assert_eq!(result["status"], "deleted", "{result}");
+    result["steer"]["inputId"].clone()
+}
+
+fn race_withdrawal(reply_first: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let (mut a, id, question) = waiting_question(&home, &model);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let listener = listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (withdraw, waiting) = mpsc::sync_channel(0);
+    let (release, ready) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let mut client = listener.accept().unwrap().0;
+        let mut server = UnixStream::connect(endpoint).unwrap();
+        let requests = BufReader::new(client.try_clone().unwrap());
+        let replies = BufReader::new(server.try_clone().unwrap());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut first = true;
+                for line in requests.lines().map_while(Result::ok) {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if first && frame["method"] == "session.input.withdraw" {
+                        first = false;
+                        withdraw.send(frame["params"]["inputId"].clone()).unwrap();
+                        ready.recv_timeout(PATIENCE).unwrap();
+                    }
+                    if writeln!(server, "{line}").is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(Shutdown::Both);
+            });
+            let mut held = Vec::new();
+            let mut replaced = false;
+            let mut answered = false;
+            for line in replies.lines().map_while(Result::ok) {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                replaced |= frame["params"]["event"]["replacedBy"].is_string();
+                answered |= frame["result"]["status"] == "notHeld";
+                if (reply_first && replaced && !answered) || (!reply_first && answered && !replaced)
+                {
+                    held.push(line);
+                    continue;
+                }
+                if writeln!(client, "{line}").is_err() {
+                    break;
+                }
+                for line in held.drain(..) {
+                    writeln!(client, "{line}").unwrap();
+                }
+            }
+            assert!(replaced && answered && held.is_empty());
+        });
+    });
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    wait_status(&mut b, 0, "active");
+    cancel(&mut b, &id);
+    let old = waiting.recv_timeout(PATIENCE).unwrap();
+    steer(&model, &mut c, &id, &old);
+    release.send(()).unwrap();
+    let response = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+    assert_eq!(
+        response["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+        "{response}"
+    );
+    let pending = native(&model, &mut c, "session.question.pending", &id, json!({}));
+    assert_eq!(pending["batches"].as_array().unwrap().len(), 1, "{pending}");
+    a.answer(&question, json!({"action":"accept","content":{"q0":"A"}}));
+    answer(model.next("Steered answer"), "Answered");
+    expect_stop(&mut a, 3, "end_turn");
+    close(b);
+    daemon.join().unwrap();
+    close(a);
+}
+
+#[test]
+fn steered_goal_replacement_before_not_held_keeps_the_question_open() {
+    race_withdrawal(false);
+}
+
+#[test]
+fn steered_goal_not_held_before_replacement_keeps_the_question_open() {
+    race_withdrawal(true);
+}
+
+fn cancel_after_steer(reconnect: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let (mut a, id, question) = waiting_question(&home, &model);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let listener = listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (go, ready) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        tx.send(stream.try_clone().unwrap()).unwrap();
+        bridge(stream, &endpoint);
+        if reconnect {
+            let stream = listener.accept().unwrap().0;
+            ready.recv_timeout(PATIENCE).unwrap();
+            bridge(stream, &endpoint);
+        }
+    });
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    wait_status(&mut b, 0, "active");
+    let queue = native(&model, &mut c, "session.input.pending", &id, json!({}));
+    let old = &queue["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["mode"] == "queue")
+        .unwrap()["inputId"];
+    if reconnect {
+        native(
+            &model,
+            &mut c,
+            "session.goal.edit",
+            &id,
+            json!({"objective":"Before disconnect"}),
+        );
+        b.wait_update("queued goal before disconnect", &|f| {
+            snapshot(f).is_some_and(|g| g["objective"] == "Before disconnect")
+        });
+        rx.recv_timeout(PATIENCE)
+            .unwrap()
+            .shutdown(Shutdown::Both)
+            .unwrap();
+    }
+    let new = steer(&model, &mut c, &id, old);
+    a.answer(&question, json!({"action":"accept","content":{"q0":"A"}}));
+    let running = model.next("Steered answer");
+    let count = if reconnect { 12 } else { 1 };
+    for i in 1..=count {
+        native(
+            &model,
+            &mut c,
+            "session.goal.edit",
+            &id,
+            json!({"objective":format!("Orbit {i}")}),
+        );
+    }
+    if reconnect {
+        native(
+            &model,
+            &mut c,
+            "session.submit",
+            &id,
+            json!({"text":"Later","mode":"queue"}),
+        );
+        go.send(()).unwrap();
+    }
+    b.wait_update("goal after consumption", &|f| {
+        snapshot(f).is_some_and(|g| g["objective"] == format!("Orbit {count}"))
+    });
+    let turn = |c: &mut dim_client::Client| {
+        native(&model, c, "session.turn.get", &id, json!({"inputId":new}))["turn"].clone()
+    };
+    let before = turn(&mut c);
+    assert_eq!(before["ended"], false, "{before}");
+    cancel(&mut b, &id);
+    expect_stop(&mut b, 3, "cancelled");
+    let after = turn(&mut c);
+    assert_eq!(after["turnId"], before["turnId"]);
+    assert_eq!(after["ended"], true, "{after}");
+    expect_stop(&mut a, 3, "cancelled");
+    drop(running);
+    close(b);
+    daemon.join().unwrap();
+    close(a);
+}
+
+#[test]
+fn steered_goal_consumed_while_connected_stops_its_turn() {
+    cancel_after_steer(false);
+}
+
+#[test]
+fn steered_goal_consumed_outside_replay_stops_its_turn() {
+    cancel_after_steer(true);
 }

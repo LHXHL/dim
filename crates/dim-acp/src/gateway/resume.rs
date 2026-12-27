@@ -112,16 +112,6 @@ impl prompts::State {
             switch.stale = true;
             self.recheck();
         }
-        if event["type"] == "input"
-            && event["name"] == "message"
-            && let (Some(branch), Some(input), Some(sid)) = (
-                params["branchId"].as_str(),
-                event["id"].as_str(),
-                event["data"]["submission_id"].as_str(),
-            )
-        {
-            self.observe_input(branch, input, sid);
-        }
         Ok(true)
     }
 }
@@ -331,12 +321,12 @@ impl<'a> Read<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Page<'a> {
+struct Page<'a> {
     #[serde(flatten)]
-    pub(super) target: Target<'a>,
-    pub(super) after: u64,
+    target: Target<'a>,
+    after: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) through: Option<u64>,
+    through: Option<u64>,
 }
 
 async fn forward(
@@ -359,10 +349,7 @@ async fn forward(
 }
 
 impl Page<'_> {
-    pub(super) async fn read(
-        &self,
-        rpc: &Rpc,
-    ) -> Result<(dim_client::wire::History, Option<u64>), Error> {
+    async fn read(&self, rpc: &Rpc) -> Result<(dim_client::wire::History, Option<u64>), Error> {
         let args = encode_native(self)?;
         let page: dim_client::wire::History =
             if rpc.supports("session.history.display") && rpc.supports("session.history.detail") {
@@ -396,51 +383,6 @@ pub(super) async fn scan(
         after = cursor;
     }
     Ok(false)
-}
-
-pub(super) async fn recover_compactions(
-    rpc: &Rpc,
-    id: &str,
-    prepared: &mut Prepared,
-    (after, mut outstanding): (u64, HashSet<u64>),
-    same_instance: bool,
-) -> Result<HashSet<u64>, Error> {
-    let child = prepared.history.last_mut().expect("a history window");
-    let through = child
-        .events
-        .first()
-        .map_or(prepared.through, |event| event.sequence.saturating_sub(1));
-    let start = |event: &Event| match &event.content {
-        EventContent::Compaction(end) => end.start,
-        EventContent::CompactionSummary(end) => end.start,
-        _ => None,
-    };
-    let mut started = HashMap::new();
-    let mut missing = Vec::new();
-    scan(rpc, id, &prepared.branch, after, through, |event| {
-        if let Some(sequence) = start(&event) {
-            started.remove(&sequence);
-            if outstanding.remove(&sequence) {
-                missing.push(event);
-            }
-        } else if same_instance && matches!(event.content, EventContent::CompactionStart(_)) {
-            started.insert(event.sequence, event);
-        }
-        false
-    })
-    .await?;
-    for sequence in child.events.iter().filter_map(start) {
-        outstanding.remove(&sequence);
-    }
-    if !missing.is_empty() || !started.is_empty() {
-        child.events.extend(missing);
-        child.events.extend(started.into_values());
-        child.events.sort_by_key(|event| event.sequence);
-    }
-    if same_instance {
-        outstanding.clear();
-    }
-    Ok(outstanding)
 }
 
 pub(super) async fn directory(rpc: &Rpc, id: &str) -> Result<BranchDirectory, Error> {
@@ -530,6 +472,7 @@ async fn snapshot(
 ) -> Result<Snapshot, Error> {
     let mut session = Box::new(Session {
         v2: prompts::State::default(),
+        suggestion: suggestion::State::Idle,
         goal: goal::State::default(),
         grantable: false,
         projection: Projection::new(branch, cwd.clone(), false),
@@ -918,6 +861,7 @@ impl Gateway {
                 .get(id)
                 .is_some_and(|c| c.method == "session.delete")
             {
+                self.closing.get_mut(id).unwrap().stage = CloseStage::Sent;
                 let id = id.to_owned();
                 let rpc = self.rpc.clone();
                 #[derive(Serialize)]

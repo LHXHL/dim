@@ -667,6 +667,8 @@ impl Part {
         let Ok(settings) = self.read_settings(self.stopping.child_token()).await else {
             return;
         };
+        #[cfg(feature = "testing")]
+        testing::before_settings(&self.session_id).await;
         let mut state = self.state.lock().unwrap();
         let before = state.enabled.replace(settings.enabled);
         #[cfg(feature = "testing")]
@@ -675,9 +677,6 @@ impl Part {
             if before != Some(true) {
                 state.unused = 0;
             }
-            return;
-        }
-        if before == Some(false) {
             return;
         }
         let cleared = state.take_offer().map(|turn_id| (turn_id, "disabled"));
@@ -815,7 +814,7 @@ impl Part {
         let mut registered = None;
         let shared = {
             let mut state = self.state.lock().unwrap();
-            state.enabled = Some(settings.enabled);
+            state.enabled.get_or_insert(settings.enabled);
             if state.line.is_none() {
                 state.line = Some(line.clone());
             }
@@ -837,7 +836,6 @@ impl Part {
                 Decision::Ready(_, _) => {
                     let invocation = state.next_invocation();
                     let _ = state.cancel_in_flight();
-                    state.take_offer();
                     let (sender, outcome) = watch::channel(None);
                     state.in_flight = Some(InFlight {
                         turn_id: params.turn_id.clone(),
@@ -911,7 +909,7 @@ impl Part {
                     Decision::Shared => unreachable!("a request never shares its own flight"),
                     Decision::Ready(call, content) => (call, content),
                 };
-            state.enabled = Some(settings.enabled);
+            state.take_offer();
             if let Some(flight) = state.in_flight.as_mut() {
                 flight.started = true;
                 sender.send_replace(Some(Settled::Started));
@@ -1017,7 +1015,8 @@ impl Part {
         {
             return Decision::Shared;
         }
-        if state.unused >= settings.max_unused.clamp(1, 100) {
+        let unused = state.unused + u32::from(state.offer.is_some());
+        if unused >= settings.max_unused.clamp(1, 100) {
             return Decision::Refused("throttled");
         }
         if let Some(reason) = self.refuse(state, turn_id) {
@@ -1258,9 +1257,11 @@ fn breaks_line(text: &str) -> bool {
 
 #[cfg(feature = "testing")]
 pub mod testing {
-    use std::sync::{Arc, Mutex};
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
     use tokio::sync::Notify;
 
+    #[derive(Default)]
     pub struct Completion {
         entered: Notify,
         release: Notify,
@@ -1380,14 +1381,30 @@ pub mod testing {
         }
     }
 
+    static SETTINGS: LazyLock<Mutex<HashMap<String, Arc<Completion>>>> =
+        LazyLock::new(Default::default);
+
+    pub fn hold_next_settings(session_id: &str) -> Arc<Completion> {
+        let held = Arc::new(Completion::default());
+        SETTINGS
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), held.clone());
+        held
+    }
+
+    pub(crate) async fn before_settings(session_id: &str) {
+        let Some(held) = SETTINGS.lock().unwrap().remove(session_id) else {
+            return;
+        };
+        held.entered.notify_one();
+        held.release.notified().await;
+    }
+
     static NEXT: Mutex<Option<(String, Arc<Completion>)>> = Mutex::new(None);
 
     pub fn hold_next_completion(session_id: &str) -> Arc<Completion> {
-        let completion = Arc::new(Completion {
-            entered: Notify::new(),
-            release: Notify::new(),
-            passed: Notify::new(),
-        });
+        let completion = Arc::new(Completion::default());
         *NEXT.lock().unwrap() = Some((session_id.to_owned(), completion.clone()));
         completion
     }

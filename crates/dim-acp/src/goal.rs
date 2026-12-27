@@ -1,5 +1,5 @@
 use dim_agent_types::{GoalRead, GoalViewStatus, InputBlock, InputMode};
-use dim_client::wire::{Event, EventContent};
+use dim_client::wire::{Event, EventContent, TurnRead};
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -17,6 +17,7 @@ pub(crate) struct Run {
     trigger: u64,
     inputs: std::collections::HashMap<String, (u64, Input)>,
     pub turn: Option<String>,
+    ended: Option<(String, u64)>,
     pub paused: Option<u64>,
     stopped: Option<Option<String>>,
     pub recovered: bool,
@@ -27,7 +28,8 @@ pub(crate) struct Run {
 enum Input {
     Queued,
     Withdrawing,
-    Applied,
+    StartingTurn,
+    AppliedDuringTurn,
     Consumed,
 }
 
@@ -54,8 +56,42 @@ impl Run {
         }
     }
 
-    pub fn deleted(&mut self, id: &str) {
-        self.inputs.remove(id);
+    pub fn deleted(&mut self, id: &str, replacement: Option<&str>) {
+        if let Some((trigger, _)) = self.inputs.remove(id)
+            && let Some(next) = replacement
+        {
+            self.inputs
+                .insert(next.to_owned(), (trigger, Input::Queued));
+        }
+    }
+
+    pub fn unconsumed(&self) -> Vec<String> {
+        self.inputs
+            .iter()
+            .filter(|(_, (_, status))| *status != Input::Consumed)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn restore_input(
+        &mut self,
+        old: &str,
+        latest: String,
+        read: TurnRead,
+        current: Option<&str>,
+    ) {
+        if old != latest {
+            self.deleted(old, Some(&latest));
+        }
+        if read.input_deleted || read.turn.as_ref().is_some_and(|turn| turn.ended) {
+            self.inputs.remove(&latest);
+        } else if let Some(turn) = read.turn
+            && current == Some(turn.turn_id.as_str())
+            && let Some((_, status)) = self.inputs.get_mut(&latest)
+        {
+            *status = Input::Consumed;
+            self.turn = Some(turn.turn_id);
+        }
     }
 
     pub fn cancel(&mut self, through: u64, turn: Option<&str>) -> Option<Cancel> {
@@ -70,9 +106,9 @@ impl Run {
         if !self.recovered && through < self.paused.unwrap_or(sequence) {
             return None;
         }
-        let applied = self.inputs.values().any(|(_, s)| *s == Input::Applied);
+        let starting = self.inputs.values().any(|(_, s)| *s == Input::StartingTurn);
         if turn.is_some() && self.turn.as_deref() == turn
-            || !self.recovered && self.paused.is_some() && applied
+            || !self.recovered && self.paused.is_some() && starting
         {
             self.stopped = Some(turn.map(str::to_owned));
             return Some(Cancel::Stop);
@@ -86,7 +122,17 @@ impl Run {
                 return Some(Cancel::Withdraw(id.clone()));
             }
         }
-        (self.recovered || self.inputs.is_empty()).then_some(Cancel::Finish(self.recovered))
+        (self.recovered
+            || self
+                .inputs
+                .values()
+                .all(|(_, s)| *s == Input::AppliedDuringTurn))
+        .then_some(Cancel::Finish(self.recovered || !self.inputs.is_empty()))
+    }
+
+    pub fn suggestion_turn(self) -> Option<String> {
+        let (turn, trigger) = self.ended?;
+        (self.driving && self.sequence == Some(trigger)).then_some(turn)
     }
 
     pub fn finished(&self, state: &State) -> bool {
@@ -142,7 +188,11 @@ impl State {
             }
             (EventContent::InputApplied(data), Some(run)) => {
                 if let Some((_, status)) = run.inputs.get_mut(&data.input_id) {
-                    *status = Input::Applied;
+                    *status = if turn.is_some() {
+                        Input::AppliedDuringTurn
+                    } else {
+                        Input::StartingTurn
+                    };
                 }
                 return;
             }
@@ -153,13 +203,19 @@ impl State {
                 }
                 return;
             }
-            (EventContent::TurnEnd(_), Some(run)) => {
-                run.turn = None;
+            (EventContent::TurnEnd(data), Some(run)) => {
+                run.ended = None;
+                if let Some(turn) = run.turn.take().filter(|id| *id == data.turn_id)
+                    && let Some((trigger, _)) =
+                        run.inputs.values().find(|(_, s)| *s == Input::Consumed)
+                {
+                    run.ended = Some((turn, *trigger));
+                }
                 run.inputs.retain(|_, (_, s)| *s != Input::Consumed);
             }
             (EventContent::InputDeleted(data), run) => {
                 if let Some(run) = run {
-                    run.deleted(&data.input_id);
+                    run.deleted(&data.input_id, data.replaced_by.as_deref());
                 }
             }
             _ => return,

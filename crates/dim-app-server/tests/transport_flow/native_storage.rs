@@ -167,11 +167,27 @@ async fn product_submit_acknowledges_only_a_committed_input() {
             .await
             .is_err()
     );
+    let across = observer
+        .send(
+            "session.input_lookup",
+            json!({
+                "sessionId":sid, "submissionId":submission, "acrossBranches":true
+            }),
+        )
+        .await;
+    let absent = observer.rpc("session.input_lookup", json!({
+        "sessionId":sid, "submissionId":uuid::Uuid::new_v4().to_string(), "acrossBranches":true
+    })).await;
+    assert_eq!(absent["result"], json!({"status":"unknown"}), "{absent}");
+    assert!(!observer.notices.iter().any(|notice| notice["id"] == across));
     lock.execute_batch("COMMIT").unwrap();
+    let recovered = observer.response(across).await;
     let found = observer.response(looked_up).await;
     let receipt = client.response(request).await;
     assert_ok(&receipt);
     let event = &receipt["result"]["event"];
+    assert_eq!(recovered["result"]["event"], *event, "{recovered}");
+    assert_eq!(recovered["result"]["inserted"], false);
     assert_eq!(found["result"]["status"], "accepted");
     assert_eq!(found["result"]["event"], *event);
     let stored: String = lock.query_row(

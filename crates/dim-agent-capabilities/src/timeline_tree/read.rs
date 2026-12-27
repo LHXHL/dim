@@ -167,3 +167,93 @@ pub(crate) async fn adopted_configuration(
         through: reply.through,
     })
 }
+
+pub struct SubmissionMatch {
+    row: QueryEvent,
+    timeline: Option<Timeline>,
+}
+
+impl SubmissionMatch {
+    pub async fn published(self) -> Result<QueryEvent> {
+        if let Some(timeline) = self.timeline {
+            TimelineTree::published(&timeline, self.row.position.sequence).await?;
+        }
+        Ok(self.row)
+    }
+}
+
+pub async fn submission(tree: &TimelineTree, id: &str) -> Result<Option<SubmissionMatch>> {
+    const BRANCHES_PER_QUERY: usize = 1024;
+    let mut publishing = BTreeMap::new();
+    let mut segments = {
+        let state = tree.state.lock().unwrap();
+        let mut segments = Vec::with_capacity(state.nodes.len() + state.ended.len());
+        for node in state.nodes.values() {
+            if let Some(Ok(context)) = &*node.ready.borrow() {
+                let timeline = context.timeline();
+                let segment =
+                    dim_agent_runtime::TimelineReadSegment::from_timeline(timeline, None, true)?;
+                if !segment.tail.is_empty() {
+                    publishing.insert(segment.branch_id.clone(), timeline.clone());
+                }
+                segments.push(segment);
+            }
+        }
+        for line in state.ended.values() {
+            segments.push(dim_agent_runtime::TimelineReadSegment {
+                branch_id: line.info.id.clone(),
+                from: 1,
+                through: line.head,
+                stored_through: line.head,
+                tail: Vec::new(),
+            });
+        }
+        segments
+    };
+    let conditions =
+        [("kind", "input/message"), ("data.submission_id", id)].map(|(path, value)| {
+            QueryFilter::In {
+                value: QueryOperand::Field { path: path.into() },
+                values: vec![value.into()],
+            }
+        });
+    let query = QuerySpec {
+        filter: Some(QueryFilter::And {
+            conditions: conditions.into(),
+        }),
+        select: QuerySelect::Events,
+        group_by: vec![],
+        pick: None,
+        order_by: vec![],
+    };
+    let page = QueryPage {
+        limit: NonZeroU64::new(2).unwrap(),
+        after: None,
+    };
+    let mut found = None;
+    while !segments.is_empty() {
+        let batch = segments.split_off(segments.len().saturating_sub(BRANCHES_PER_QUERY));
+        let last = batch.last().expect("non-empty branch batch");
+        let scope = dim_agent_runtime::TimelineReadScope {
+            key: TimelineKey {
+                session_id: tree.session_id.clone(),
+                branch_id: last.branch_id.clone(),
+            },
+            through: last.through,
+            segments: batch,
+        };
+        let reply = tree.store.query(&scope, &query, Some(&page)).await?;
+        let QueryOutput::Events { events } = reply.result else {
+            unreachable!("submission lookup selects events")
+        };
+        for row in events {
+            if found.replace(row).is_some() {
+                return Err(AgentError::AmbiguousSubmission(id.into()));
+            }
+        }
+    }
+    Ok(found.map(|row| SubmissionMatch {
+        timeline: publishing.remove(&row.position.branch_id),
+        row,
+    }))
+}

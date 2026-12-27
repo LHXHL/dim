@@ -149,7 +149,7 @@ async fn ordinary_tool_traffic_does_not_delay_switch_cancel_or_prompt() {
     let queued = input(&submit, "queued", 23);
     c.event("child", queued.clone());
     c.event("child", terminal("queued", 24, "applied"));
-    c.ok(&submit, json!({"event":queued}));
+    c.ok(&submit, inserted(&submit, queued));
     assert_eq!(h.answer(3).await["result"]["messageId"], "queued");
     h.finish().await;
 }

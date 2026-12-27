@@ -143,13 +143,7 @@ impl Session {
         id: &str,
         outcome: &TurnOutcome,
     ) -> Vec<Update> {
-        if sequence <= self.v2.activity.ended_through
-            || self
-                .projection
-                .turn
-                .as_deref()
-                .is_some_and(|active| active != id)
-        {
+        if sequence <= self.v2.activity.ended_through {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
@@ -173,7 +167,7 @@ impl Session {
         updates
     }
 
-    pub(in crate::gateway) fn pending_compactions(&self) -> (u64, HashSet<u64>) {
+    pub(in crate::gateway) fn replay_from(&self) -> (u64, HashSet<u64>) {
         (self.projection.through, self.v2.activity.compacting.clone())
     }
     pub(in crate::gateway) fn retire_compactions(
@@ -272,9 +266,7 @@ impl Session {
         let mut settled = None;
         let activity = &mut self.v2.activity;
         let projection = &mut self.projection;
-        activity
-            .model
-            .event(&event.content, projection.turn.as_deref());
+        activity.model.event(&event.content, None);
         match &event.content {
             EventContent::Input(d) => {
                 if let Some(user) = &d.user {
@@ -308,7 +300,11 @@ impl Session {
                     .v2
                     .pending
                     .iter()
-                    .find(|p| p.holds(&d.input_id))
+                    .find(|p| {
+                        p.input.as_ref().is_some_and(|input| {
+                            input.id == d.input_id && input.origin != Origin::Replacement
+                        })
+                    })
                     .map(|p| p.blocks.clone())
                     .or_else(|| user.map(external));
                 if let Some(content) = blocks.filter(|b| !b.is_empty()) {
@@ -332,8 +328,21 @@ impl Session {
             EventContent::TurnEnd(d) => {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
-            EventContent::CompactionStart(_) => {
+            EventContent::CompactionStart(data) => {
                 activity.compacting.insert(event.sequence);
+                if data.command.is_some()
+                    && self
+                        .v2
+                        .commands
+                        .front()
+                        .is_some_and(|local| local.server_compact && local.cancel.is_cancelled())
+                {
+                    match self.v2.stop {
+                        Stop::Returned => self.v2.stop = Stop::Withdraw,
+                        Stop::Sent => self.v2.stop = Stop::RepeatCompact(event.sequence),
+                        _ => {}
+                    }
+                }
             }
             EventContent::Compaction(d)
                 if d.start
@@ -385,4 +394,56 @@ impl Session {
         }
         updates
     }
+}
+
+pub(in crate::gateway) async fn recover_gap(
+    rpc: &Rpc,
+    session_id: &str,
+    prepared: &mut Prepared,
+    (after, mut outstanding): (u64, HashSet<u64>),
+    same_instance: bool,
+) -> Result<HashSet<u64>, Error> {
+    let child = prepared.history.last_mut().expect("a history window");
+    let start = |event: &Event| match &event.content {
+        EventContent::Compaction(end) => end.start,
+        EventContent::CompactionSummary(end) => end.start,
+        _ => None,
+    };
+    for sequence in child.events.iter().filter_map(start) {
+        outstanding.remove(&sequence);
+    }
+    let original = child.events.len();
+    let through = child
+        .events
+        .first()
+        .map_or(prepared.through, |e| e.sequence.saturating_sub(1));
+    let mut started = HashMap::new();
+    resume::scan(rpc, session_id, &prepared.branch, after, through, |event| {
+        if let Some(sequence) = start(&event) {
+            started.remove(&sequence);
+            if outstanding.remove(&sequence) {
+                child.events.push(event);
+            }
+        } else if same_instance && matches!(event.content, EventContent::CompactionStart(_)) {
+            started.insert(event.sequence, event);
+        } else if matches!(&event.content, EventContent::TurnEnd(_))
+            || matches!(
+                &event.content,
+                EventContent::ModelEnd(m)
+                    if matches!(&m.outcome, ModelOutputOutcome::Failed { .. })
+            )
+        {
+            child.events.push(event);
+        }
+        false
+    })
+    .await?;
+    child.events.extend(started.into_values());
+    if original != child.events.len() {
+        child.events.sort_by_key(|event| event.sequence);
+    }
+    if same_instance {
+        outstanding.clear();
+    }
+    Ok(outstanding)
 }

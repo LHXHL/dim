@@ -435,13 +435,13 @@ async fn held_release(h: &mut Harness, c: &mut Controls, session: &str) -> Value
 
 async fn prompt_and_cancel(h: &mut Harness, c: &mut Controls) {
     h.prompt(6, "independent").await;
-    c.unseen("main").await;
+    c.unseen().await;
     let submit = c.call("session.submit").await;
     assert_eq!(submit["params"]["sessionId"], "session");
     let event = input(&submit, "accepted", 9);
     c.event("main", event.clone());
     c.event("main", terminal("accepted", 10, "applied"));
-    c.ok(&submit, json!({"event":event}));
+    c.ok(&submit, inserted(&submit, event));
     assert_eq!(update(h, "user_message").await["messageId"], "accepted");
     let reply = h.frame().await;
     assert_eq!(reply["id"], 6);
@@ -512,7 +512,7 @@ async fn a_stalled_resume_cleanup_allows_another_session_to_prompt_and_cancel() 
             let running = h.frame().await;
             assert_eq!(running["params"]["sessionId"], "other");
             assert_eq!(running["params"]["update"]["state"], "running");
-            let lookup = c.call("session.branches").await;
+            let lookup = c.call("session.input_lookup").await;
             assert_eq!(lookup["params"]["sessionId"], "other");
             c.reject(&lookup, "lookup_failed");
             let action = h.frame().await;
@@ -688,7 +688,7 @@ async fn shared_close_ignores_earlier_inputs_and_filters_closed_sessions() {
     let earlier = input(&submit, "earlier", 9);
     c.event("main", earlier.clone());
     c.event("main", terminal("earlier", 10, "applied"));
-    c.ok(&submit, json!({"event":earlier}));
+    c.ok(&submit, inserted(&submit, earlier));
     assert_eq!(h.answer(3).await["result"]["messageId"], "earlier");
     c.event("main", turn("mine", 11, None));
     c.event("main", terminal("earlier", 12, "consumed"));
@@ -739,21 +739,19 @@ async fn shared_close_does_not_claim_an_existing_input() {
         let (mut h, mut c) = open(true).await;
         h.prompt(3, "existing").await;
         if returned_by_submit {
-            c.unseen("main").await;
+            c.unseen().await;
             let submit = c.call("session.submit").await;
-            c.ok(&submit, json!({"event":input(&submit,"old",2)}));
+            c.ok(
+                &submit,
+                receipt("main", input(&submit, "old", 2), "released"),
+            );
+        } else {
+            let lookup = c.call("session.input_lookup").await;
+            c.ok(
+                &lookup,
+                accepted("main", input(&lookup, "old", 2), "released"),
+            );
         }
-        c.directory("main").await;
-        let lookup = c.call("session.input_lookup").await;
-        c.ok(
-            &lookup,
-            json!({"status":"accepted","event":input(&lookup,"old",2)}),
-        );
-        c.answer(
-            "session.history",
-            page(8, json!([terminal("old", 3, "applied")])),
-        )
-        .await;
         assert_eq!(h.answer(3).await["result"]["messageId"], "old");
         c.event("main", turn("other", 9, None));
         c.event("main", terminal("old", 10, "consumed"));
@@ -825,12 +823,12 @@ async fn overflowing_a_live_switch_refreshes_state_and_rechecks_queued_inputs() 
     );
     let stalled = c.call("session.branches").await;
     for (submit, event) in &queued {
-        c.ok(submit, json!({"event":event}));
+        c.ok(submit, inserted(submit, event.clone()));
     }
     let released = terminal("released", 12, "applied");
     let withdrawn = terminal("withdrawn", 13, "deleted");
-    notice("main", released.clone());
-    notice("main", withdrawn.clone());
+    notice("main", released);
+    notice("main", withdrawn);
     for i in 0..64 {
         for n in 0..32 {
             let seq = 9 + i * 64 + n * 2;
@@ -861,25 +859,23 @@ async fn overflowing_a_live_switch_refreshes_state_and_rechecks_queued_inputs() 
     let running = update(&mut h, "state_update").await;
     assert_eq!(running["state"], "running");
     assert_eq!(update(&mut h, "user_message").await["messageId"], "live");
-    for (id, (_, event)) in (4..=5).zip(queued) {
-        c.answer(
-            "session.branches",
-            json!({"defaultBranchId":"child","branches":[
-            {"branchId":"main","head":13,"state":"open"},
-            {"branchId":"child","head":4107,"state":"open"}]}),
-        )
-        .await;
+    for _ in 0..2 {
         let check = c.call("session.input_lookup").await;
-        assert_eq!(
-            check["params"]["submissionId"],
-            event["data"]["submission_id"]
+        let index = queued
+            .iter()
+            .position(|(_, event)| {
+                event["data"]["submission_id"] == check["params"]["submissionId"]
+            })
+            .unwrap();
+        let (_, event) = queued.remove(index);
+        let released = event["id"] == "released";
+        c.ok(
+            &check,
+            accepted("main", event, if released { "released" } else { "deleted" }),
         );
-        c.ok(&check, json!({"status":"accepted","event":event}));
-        c.answer("session.history", page(13, json!([released, withdrawn])))
-            .await;
         let answer = h.frame().await;
-        assert_eq!(answer["id"], id, "{answer}");
-        if id == 4 {
+        assert_eq!(answer["id"], if released { 4 } else { 5 }, "{answer}");
+        if released {
             assert_eq!(answer["result"]["messageId"], "released");
         } else {
             assert_eq!(answer["error"]["code"], -32800);
@@ -965,7 +961,7 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
             let submit = c.call("session.submit").await;
             let queued = input(&submit, "queued", 10);
             c.event("main", queued.clone());
-            c.ok(&submit, json!({"event":queued}));
+            c.ok(&submit, inserted(&submit, queued));
             c.event("main", changed("middle", 11));
             c.answer(
                 "session.turn.get",

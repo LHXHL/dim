@@ -609,6 +609,14 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     assert_eq!(lookup["executionAuthorized"], true);
     assert_eq!(lookup["event"]["id"], receipt["event"]["id"]);
 
+    let mut query = target(&structured_id);
+    query["acrossBranches"] = json!(true);
+    let recovered = mobile.rpc("session.input_lookup", query).await.unwrap();
+    assert_eq!(recovered["executionAuthorized"], true);
+    assert_eq!(recovered["event"], receipt["event"]);
+    assert_eq!(recovered["state"], "released");
+    assert_eq!(recovered["inserted"], false);
+
     let moved = uuid::Uuid::new_v4().to_string();
     fixture.service.store_wait.store(true, Ordering::SeqCst);
     let (reply, ()) = tokio::join!(

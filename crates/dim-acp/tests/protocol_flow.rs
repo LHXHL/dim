@@ -23,7 +23,7 @@ const FEATURES: &[&str] = &[
     "session.history",
     "session.history.latestTurn",
     "session.input_lookup",
-    "session.input_lookup.ended",
+    "session.input.acrossBranches",
     "session.submit.requireDefault",
     "session.stop",
     "provider.routes.list",
@@ -46,7 +46,7 @@ enum Daemon {
     Questions,
     Script,
     HoldFirstDetach,
-    NoEndedLookup,
+    NoAcrossBranches,
     HoldProviders,
     RecordAndReject,
     BeforeFirstPacket {
@@ -124,9 +124,9 @@ async fn greeted(
         features.extend(["session.branches", "session.turn.get"]);
     }
     match daemon {
-        Daemon::NoEndedLookup => {
+        Daemon::NoAcrossBranches => {
             features.extend(["session.branches", "session.turn.get"]);
-            features.retain(|name| *name != "session.input_lookup.ended");
+            features.retain(|name| *name != "session.input.acrossBranches");
         }
         Daemon::Script | Daemon::HoldFirstDetach | Daemon::CloseCommands | Daemon::Questions => {
             features.retain(|name| name.starts_with("session."));

@@ -1,9 +1,15 @@
-use dim_agent_runtime::{BranchLifecycle, Dispatcher, Names, SessionLifecycle, SessionScope};
-use dim_agent_types::{AgentEvent, ApprovalRespondData};
+use dim_agent_runtime::{
+    BranchLifecycle, Dispatcher, Names, SessionLifecycle, SessionScope, Timeline,
+};
+use dim_agent_types::{AgentEvent, ApprovalRespondData, EventKind};
+use futures_util::FutureExt;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Event};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 pub enum SessionBroadcastEvent {
     Event {
@@ -24,11 +30,13 @@ pub enum SessionBroadcastEvent {
 pub struct SessionBroadcast {
     channel: String,
     pub record: SessionBroadcastEvent,
+    pub replaced_by: Option<String>,
 }
 impl SessionBroadcast {
     pub fn new(session_id: &str, record: SessionBroadcastEvent) -> Self {
         Self {
             channel: session_channel(session_id),
+            replaced_by: None,
             record,
         }
     }
@@ -49,6 +57,7 @@ impl<'de> Deserialize<'de> for SessionBroadcast {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(Self {
             channel: String::new(),
+            replaced_by: None,
             record: SessionBroadcastEvent::deserialize(deserializer)?,
         })
     }
@@ -181,12 +190,14 @@ pub fn notify(ctx: &Ctx, session_id: &str, notice: SessionNotice) {
 
 pub struct SessionBroadcastPlugin {
     dispatcher: Key<Dispatcher>,
+    timeline: Key<Timeline>,
     lifecycle: Key<BranchLifecycle>,
 }
 impl SessionBroadcastPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             dispatcher: names.key()?,
+            timeline: names.key()?,
             lifecycle: names.key()?,
         })
     }
@@ -196,11 +207,17 @@ impl DynPlugin for SessionBroadcastPlugin {
         "SessionBroadcast"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.dispatcher.erase(), self.lifecycle.erase()]
+        vec![
+            self.dispatcher.erase(),
+            self.lifecycle.erase(),
+            self.timeline.erase(),
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
+            let timeline = ctx.require_at(&self.timeline)?;
+            let messages = Mutex::new((0, VecDeque::new()));
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let session_id = lifecycle.identity().session_id;
             let branch_id = lifecycle.identity().branch_id;
@@ -210,11 +227,35 @@ impl DynPlugin for SessionBroadcastPlugin {
                 "SessionBroadcast".to_owned(),
                 vec!["*".to_owned()],
                 Arc::new(move |event| {
+                    let mut replaced_by = None;
+                    if matches!(
+                        event.kind,
+                        EventKind::InputMessage(_) | EventKind::InputDeleted(_)
+                    ) {
+                        let end = timeline
+                            .batch_end_at(event.sequence)
+                            .now_or_never()
+                            .expect("dispatched events remain in memory")
+                            .expect("the dispatched sequence is in bounds");
+                        let mut batch = messages.lock().unwrap();
+                        let (previous_end, pending) = &mut *batch;
+                        if *previous_end != end {
+                            pending.clear();
+                            *previous_end = end;
+                        }
+                        if matches!(event.kind, EventKind::InputDeleted(_)) {
+                            replaced_by = pending.pop_front();
+                        } else if event.sequence < end {
+                            pending.push_back(event.id.clone());
+                        }
+                    }
                     let record = SessionBroadcastEvent::Event {
                         branch_id: branch_id.clone(),
                         event,
                     };
-                    let _ = emitter.emit(SessionBroadcast::new(&session_id, record));
+                    let mut broadcast = SessionBroadcast::new(&session_id, record);
+                    broadcast.replaced_by = replaced_by;
+                    let _ = emitter.emit(broadcast);
                     Box::pin(async { Ok(()) })
                 }),
             )?;

@@ -5032,6 +5032,110 @@ async fn queued_file_shell_and_injected_inputs_are_not_stepped_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_input_replacement_in_the_default_child_survives_a_flattened_fork() {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+    use dim_agent_types::{InputBlock, InputMessageData, InputMode, ROOT_BRANCH_ID};
+
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    turn(&mut client, &sid, "prefix").await;
+    let old = turn_on(&mut client, &sid, ROOT_BRANCH_ID, "old").await;
+    let (child, _) = replace_message(&mut client, &sid, ROOT_BRANCH_ID, old, "new").await;
+    let source = agent.get_session(&sid).unwrap();
+    source.idle(&child).await.unwrap();
+    let file = put_attachment(&mut client, &sid, "tail.txt", "notes").await;
+    let mut running = hold_first_preparation(&sid, &child);
+    source
+        .submit("running".into(), InputMode::Queue, &child)
+        .await
+        .unwrap();
+    settled("the child is running", running.arrived()).await;
+    let first = source
+        .submit("first".into(), InputMode::Queue, &child)
+        .await
+        .unwrap();
+    let hidden = source
+        .input(
+            InputMessageData {
+                blocks: vec![InputBlock::Raw {
+                    text: "automation".into(),
+                    key: None,
+                    retire: false,
+                }],
+                mode: Some(InputMode::Queue),
+                ..Default::default()
+            },
+            &child,
+        )
+        .await
+        .unwrap();
+    let (tail, _) = submit_blocks(
+        &mut client,
+        &sid,
+        &child,
+        vec![json!({"type":"text","text":"tail"}), file],
+    )
+    .await;
+    let edit = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId":sid,"branchId":child,"inputId":first.id,
+                "user":{"content":[{"type":"text","text":"edited"}]}
+            }),
+        )
+        .await;
+    assert_eq!(edit["result"]["status"], "updated", "{edit}");
+    let pending = client
+        .rpc(
+            "session.input.pending",
+            json!({"sessionId":sid,"branchId":child}),
+        )
+        .await;
+    let inputs = pending["result"]["inputs"].as_array().unwrap();
+    assert_eq!(inputs.len(), 3);
+    assert_eq!(inputs[0]["inputId"], hidden.id);
+    assert_eq!(inputs[1]["inputId"], edit["result"]["inputId"]);
+    let new_tail = inputs[2]["inputId"].as_str().unwrap();
+    assert_ne!(new_tail, tail);
+    running.release();
+    let at = source.idle(&child).await.unwrap();
+    let copy = forked(
+        &client
+            .rpc(
+                "session.fork",
+                json!({"sessionId":sid,"branchId":child,"at":at}),
+            )
+            .await,
+    );
+    let copied = agent.get_session(&copy).unwrap();
+    let events = history(&copied, ROOT_BRANCH_ID).await;
+    assert!(attachment_companion(&events, new_tail).is_some());
+    for (id, successor) in [
+        (&first.id, &inputs[1]["inputId"]),
+        (&tail, &inputs[2]["inputId"]),
+    ] {
+        let read = client
+            .rpc(
+                "session.turn.get",
+                json!({
+                    "sessionId":copy,"branchId":ROOT_BRANCH_ID,"inputId":id
+                }),
+            )
+            .await;
+        assert_eq!(read["result"]["inputDeleted"], true, "{read}");
+        assert_eq!(read["result"]["replacedBy"], *successor, "{read}");
+    }
+    assert!(events.iter().any(
+        |event| matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == hidden.id)
+    ));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_fork_steps_back_over_its_own_attachment_record() {
     let store = Store::new();
     let (server, agent) = attachment_server(&store).await;
