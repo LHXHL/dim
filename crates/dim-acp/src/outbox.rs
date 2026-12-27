@@ -195,9 +195,12 @@ impl Reply {
         outbox: Outbox,
         tasks: &tokio_util::task::TaskTracker,
         stop: CancellationToken,
+        protocol: agent_client_protocol::schema::ProtocolVersion,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Self {
         let read = permit.is_some()
+            && !(protocol == agent_client_protocol::schema::ProtocolVersion::V2
+                && responder.method() == "session/resume")
             && matches!(
                 responder.method(),
                 "session/list"

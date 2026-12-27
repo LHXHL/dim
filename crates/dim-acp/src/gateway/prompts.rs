@@ -8,9 +8,9 @@ use v2::ContentBlock as Block;
 
 #[derive(Default)]
 pub(super) struct State {
-    activity: activity::Activity,
+    pub(super) activity: activity::Activity,
     commands: std::collections::VecDeque<Local>,
-    restored: bool,
+    pub(super) restored: bool,
     pending: Vec<Pending>,
     keys: HashMap<v2::IdempotencyKey, KeyState>,
     stop: Stop,
@@ -121,6 +121,25 @@ struct Page<'a> {
     after: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     through: Option<u64>,
+}
+
+pub(super) async fn forward(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    after: u64,
+    through: Option<u64>,
+) -> Result<(dim_client::wire::History, Option<u64>), Error> {
+    Page {
+        target: Target {
+            session_id: id,
+            branch_id: branch,
+        },
+        after,
+        through,
+    }
+    .read(rpc)
+    .await
 }
 
 impl Page<'_> {
@@ -275,8 +294,8 @@ async fn lookup(
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionId<'a> {
-    session_id: &'a str,
+pub(super) struct SessionId<'a> {
+    pub(super) session_id: &'a str,
 }
 
 impl State {
@@ -671,6 +690,9 @@ impl Gateway {
             }
             Stop::None => {}
             _ => return Ok(()),
+        }
+        if self.resumes.contains_key(&id) {
+            return Ok(());
         }
         if let Some((i, local)) = v.pending.iter().enumerate().find_map(|(i, p)| {
             let [Block::Text(t)] = p.blocks.as_slice() else {

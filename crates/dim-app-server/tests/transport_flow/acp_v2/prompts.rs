@@ -138,7 +138,7 @@ impl Fixture {
     async fn attach(&mut self) {
         self.peer
             .ok(
-                "_test/attach",
+                "session/resume",
                 json!({"sessionId":self.id,"cwd":self.store.0}),
             )
             .await;

@@ -112,11 +112,11 @@ async fn greeted(
         daemon,
         Daemon::V2Close | Daemon::Script | Daemon::V2Auth | Daemon::Answer
     ) {
-        features.push("session.branches");
+        features.extend(["session.branches", "session.turn.get"]);
     }
     match daemon {
         Daemon::NoEndedLookup => {
-            features.push("session.branches");
+            features.extend(["session.branches", "session.turn.get"]);
             features.retain(|name| *name != "session.input_lookup.ended");
         }
         Daemon::Script => features.retain(|name| name.starts_with("session.")),
@@ -1052,7 +1052,6 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
         for method in [
             "session/load",
             "session/set_mode",
-            "session/resume",
             "session/fork",
             "authenticate",
             "auth/login",

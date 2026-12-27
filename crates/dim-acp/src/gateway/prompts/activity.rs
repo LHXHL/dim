@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
 
 #[derive(Default)]
-pub(super) struct Activity {
+pub(in crate::gateway) struct Activity {
+    pub(in crate::gateway) reported: bool,
     pub(super) echoed: HashSet<String>,
     pub(super) released: HashSet<String>,
     pub(super) compacting: HashSet<u64>,
@@ -182,7 +183,7 @@ impl Session {
             || !self.v2.activity.compacting.is_empty()
             || !self.v2.commands.is_empty()
     }
-    pub(super) fn snapshot(&self, reason: Option<Reason>) -> Update {
+    pub(in crate::gateway) fn snapshot(&self, reason: Option<Reason>) -> Update {
         let background: Vec<_> = self
             .v2
             .activity

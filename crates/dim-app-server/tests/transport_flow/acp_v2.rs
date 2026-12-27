@@ -240,6 +240,37 @@ async fn session_configuration_title_listing_close_and_delete() {
     );
     let id = opened["sessionId"].as_str().unwrap();
     let session = json!({"sessionId":id});
+    let mut reader = Peer::connect(&server).await;
+    reader.initialize().await;
+    reader
+        .error(
+            "session/resume",
+            json!({"sessionId":id,"cwd":cwd,"configOptions":[mode,mode]}),
+            -32602,
+        )
+        .await;
+    let resumed = reader
+        .ok(
+            "session/resume",
+            json!({"sessionId":id,"cwd":cwd,"configOptions":[
+                {"configId":"mode","type":"id","value":"read-only"},
+                {"configId":"unknown","type":"id","value":"ignored"}
+            ]}),
+        )
+        .await;
+    assert_eq!(option(&resumed, "mode")["currentValue"], "read-only");
+    assert!(resumed.get("sessionId").is_none());
+    assert!(resumed["availableCommands"].is_array());
+    assert_eq!(reader.updates.len(), 1, "{:?}", reader.updates);
+    assert_eq!(reader.updates[0]["state"], "idle");
+    reader.finish().await;
+    peer.wait_update(|u| u["sessionUpdate"] == "config_option_update")
+        .await;
+    peer.ok(
+        "session/set_config_option",
+        json!({"sessionId":id,"configId":"mode","type":"id","value":"workspace-write"}),
+    )
+    .await;
     peer.error(
         "session/set_config_option",
         json!({"sessionId":id,"configId":"mode","type":"boolean","value":true}),

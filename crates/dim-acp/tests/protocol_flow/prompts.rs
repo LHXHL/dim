@@ -64,7 +64,7 @@ async fn open(restored: bool) -> (Harness, Controls) {
     if restored {
         h.request(
             2,
-            "_test/attach",
+            "session/resume",
             json!({"sessionId":"session","cwd":"/tmp"}),
         )
         .await;
@@ -73,9 +73,22 @@ async fn open(restored: bool) -> (Harness, Controls) {
         c.answer("session.create", json!({"sessionId":"session"}))
             .await;
     }
-    c.attach("main").await;
-    let opened = h.reply(2).await;
-    assert_eq!(opened["result"]["sessionId"], "session", "{opened}");
+    if restored {
+        c.answer("session.attach", json!({"sequence":5})).await;
+        c.directory("main").await;
+        c.answer("session.turn.get",json!({"branchId":"main","through":8,"turn":{"turnId":"last","sequence":8,"ended":true}})).await;
+        c.directory("main").await;
+        h.state("idle").await;
+        let opened = h.answer(2).await;
+        assert!(
+            opened["result"].is_object() && opened["result"].get("sessionId").is_none(),
+            "{opened}"
+        );
+    } else {
+        c.attach("main").await;
+        let opened = h.reply(2).await;
+        assert_eq!(opened["result"]["sessionId"], "session", "{opened}");
+    }
     (h, c)
 }
 impl Harness {

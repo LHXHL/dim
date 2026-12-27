@@ -1,4 +1,5 @@
 mod prompts;
+mod resume;
 use crate::outbox::{Outbox, Reply as Responder};
 use crate::{
     config::{Config, Initial, InitialPolicy, SelectedModel},
@@ -53,6 +54,7 @@ pub(crate) struct Refreshed {
 
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
+    Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     Response {
         reply: Responder,
         result: Result<Value, Error>,
@@ -617,6 +619,7 @@ struct Closing {
 
 pub(crate) struct Gateway {
     closing: HashMap<String, Closing>,
+    resumes: HashMap<String, resume::Pending>,
     rpc: Rpc,
     cx: ConnectionTo<Client>,
     protocol: ProtocolVersion,
@@ -890,6 +893,7 @@ impl Gateway {
             agent_id,
             version,
             closing: HashMap::new(),
+            resumes: HashMap::new(),
             initialized: false,
             provider_routes_used: false,
             pending_provider_routes: 0,
@@ -1217,6 +1221,10 @@ impl Gateway {
                 if ![
                     "session.create",
                     "session.history",
+                    "session.attach.expectedCwd",
+                    "session.turn.get",
+                    "session.detach",
+                    "session.attach",
                     "session.history.latestTurn",
                     "session.input_lookup.ended",
                     "session.submit.requireDefault",
@@ -1289,31 +1297,7 @@ impl Gateway {
         let rpc = self.rpc.clone();
         let controls = if v2 {
             match request.method.as_str() {
-                #[cfg(feature = "testing")]
-                "_test/attach" => {
-                    #[derive(Deserialize)]
-                    #[serde(rename_all = "camelCase")]
-                    struct Attach {
-                        session_id: String,
-                        cwd: String,
-                    }
-                    let args = read!(Attach);
-                    if self.sessions.contains_key(&args.session_id) {
-                        return reply.respond_with_error(busy());
-                    }
-                    self.prepare(
-                        args.session_id,
-                        args.cwd,
-                        Waiter {
-                            reply,
-                            kind: Preparation::Resume,
-                        },
-                        false,
-                        None,
-                        None,
-                    );
-                    return Ok(());
-                }
+                "session/resume" => return self.resume_v2(read!(v2::ResumeSessionRequest), reply),
                 "session/prompt" => return self.prompt_v2(read!(v2::PromptRequest), reply),
                 "session/set_title" if rpc.supports("session.rename") => {
                     let args = read!(v2::SetSessionTitleRequest);
@@ -1552,7 +1536,7 @@ impl Gateway {
                         "sessionConfig.configOptionValues.effort",
                     ));
                 }
-                if self.sessions.len() + self.creating >= 128 {
+                if self.sessions.len() + self.resumes.len() + self.creating >= 128 {
                     return reply.respond_with_error(busy());
                 }
                 self.creating += 1;
@@ -2677,6 +2661,7 @@ impl Gateway {
             }
         }
         match work {
+            Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::PromptV2(id, action) => return self.action_v2(id, action),
             Work::Goal {
                 id,
@@ -3940,6 +3925,9 @@ impl Gateway {
                 reason: Option<String>,
             }
             let closed: Closed = decode_native(params)?;
+            if let Some(pending) = self.resumes.remove(&closed.session_id) {
+                pending.abort(self.missing(closed.session_id.clone()))?;
+            }
             self.release_interactions(&closed.session_id);
             self.mcp.forget(&closed.session_id);
             match self.sessions.remove(&closed.session_id) {
@@ -3978,14 +3966,28 @@ impl Gateway {
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if let Some(Slot::Loading(loading)) = id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
+        if let Some(id) = id
+            && let Some(pending) = self.resumes.get_mut(&id)
+        {
+            if pending.hold(&method, &params)? {
+                return Ok(());
+            }
+            let token = pending.token;
+            self.finish_resume(id, token, Err(busy())).await?;
+        }
+        self.deliver_notice(method, params).await
+    }
+
+    async fn deliver_notice(&mut self, method: String, params: Value) -> Result<(), Error> {
+        let id = params.get("sessionId").and_then(Value::as_str);
+        if let Some(Slot::Loading(loading)) = id.and_then(|id| self.sessions.get_mut(id)) {
             if loading.buffered.len() >= 256 {
                 return Err(Error::new(-32001, "Native replay buffer overflow"));
             }
             loading.buffered.push((method, params));
             return Ok(());
         }
-        if let Some(Slot::Ready(session)) = id.as_ref().and_then(|id| self.sessions.get_mut(id))
+        if let Some(Slot::Ready(session)) = id.and_then(|id| self.sessions.get_mut(id))
             && let Some(buffered) = &mut session.recovery
         {
             if buffered.len() >= 256 {
@@ -4101,6 +4103,7 @@ impl Gateway {
     }
 
     fn fail_connection(&mut self) -> Result<(), Error> {
+        self.abort_resumes()?;
         self.outbox.fail(&rpc::unavailable());
         self.recovering = true;
         for (_, interaction) in self.interactions.drain() {
@@ -4187,6 +4190,7 @@ impl Gateway {
     }
 
     fn lost(&mut self) -> Result<(), Error> {
+        self.abort_resumes()?;
         for (_, closing) in self.closing.drain() {
             for reply in closing.replies {
                 reply.respond_with_error(rpc::unavailable())?;
@@ -4533,6 +4537,9 @@ impl Gateway {
             }
             let updates = session.project_v2(&notice.event);
             for update in updates {
+                if matches!(&update, v2::SessionUpdate::StateUpdate(_)) {
+                    session.v2.activity.reported = true;
+                }
                 self.outbox.notify(
                     &self.cx,
                     "session/update",

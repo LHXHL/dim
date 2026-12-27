@@ -198,6 +198,25 @@ impl Bindings {
             result = operation => result,
         }
     }
+    pub(crate) fn stage(&self, id: &str, servers: Servers) -> Result<Self, Error> {
+        let staged = Self {
+            entries: Default::default(),
+            ..self.clone()
+        };
+        staged.plan(id, servers)?;
+        Ok(staged)
+    }
+    pub(crate) fn replace(
+        &self,
+        id: &str,
+        staged: Self,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let retired = self.release(id);
+        if let Some(binding) = staged.entries.lock().unwrap().remove(id) {
+            self.entries.lock().unwrap().insert(id.into(), binding);
+        }
+        retired
+    }
     pub(crate) fn forget(&self, id: &str) {
         self.entries.lock().unwrap().remove(id);
     }
