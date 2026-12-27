@@ -5,6 +5,7 @@ use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status
 
 #[derive(Default)]
 pub(super) struct Activity {
+    pub(super) echoed: HashSet<String>,
     pub(super) released: HashSet<String>,
     pub(super) compacting: HashSet<u64>,
     background: BTreeSet<String>,
@@ -26,7 +27,7 @@ fn chunk(id: String, delta: String, thought: bool) -> Option<Update> {
     })
 }
 
-pub(super) fn failure(message: &str, auth: bool) -> Reason {
+pub(in crate::gateway) fn failure(message: &str, auth: bool) -> Reason {
     let error = v2::Error::new(if auth { -32000 } else { -32603 }, message)
         .data(json!({"code":"turn_failed"}));
     Reason::Error(v2::ErrorStopReason::new().error(error))
@@ -48,17 +49,81 @@ fn external(user: UserInput) -> Vec<Block> {
         .collect()
 }
 
+fn started(id: String, title: String) -> Update {
+    Update::ToolCallUpdate(
+        v2::ToolCallUpdate::new(id)
+            .title(title)
+            .kind(v2::ToolKind::Execute)
+            .status(Status::InProgress),
+    )
+}
+
 impl Session {
+    pub(in crate::gateway) fn end_v2(&mut self, id: &str, outcome: &TurnOutcome) -> Option<Update> {
+        if self.projection.turn.as_deref() != Some(id) {
+            return None;
+        }
+        self.projection.turn = None;
+        if self.active_v2() {
+            return None;
+        }
+        let reason = match outcome {
+            TurnOutcome::Completed { reason } if reason == "output_limit" => Reason::MaxTokens,
+            TurnOutcome::Completed { .. } => Reason::EndTurn,
+            TurnOutcome::Cancelled { .. } => Reason::Cancelled,
+            TurnOutcome::Failed { .. } if self.v2.stop != Stop::None => Reason::Cancelled,
+            TurnOutcome::Failed { error } => failure(
+                error,
+                self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
+            ),
+        };
+        Some(self.snapshot(Some(reason)))
+    }
+
+    pub(in crate::gateway) fn sync_v2(
+        &mut self,
+        tasks: &[dim_agent_types::PendingExec],
+        inputs: &[dim_agent_types::PendingInput],
+        turn: Option<String>,
+        moved: bool,
+    ) -> Vec<Update> {
+        let active = self.active_v2();
+        self.projection.turn = turn;
+        if self.config.methods.contains("session.input.pending") {
+            self.v2.activity.released = inputs
+                .iter()
+                .filter(|i| i.applied)
+                .map(|i| i.input_id.clone())
+                .collect();
+        }
+        let mut updates = Vec::new();
+        let mut current = BTreeSet::new();
+        for task in tasks {
+            let id = json!(["background", task.task_id]).to_string();
+            if !self.v2.activity.background.contains(&id) {
+                updates.push(started(id.clone(), task.description.clone()));
+            }
+            current.insert(id);
+        }
+        if moved || self.v2.activity.background != current || active != self.active_v2() {
+            self.v2.activity.background = current;
+            updates.push(self.snapshot(None));
+        }
+        updates
+    }
+    pub(in crate::gateway) fn switch_v2(&mut self) {
+        self.v2.activity = Activity::default();
+    }
     pub(in crate::gateway) fn progress_v2(&mut self, progress: Progress) -> Option<Update> {
         let (id, delta) = self.projection.progress_text(progress)?;
         chunk(id, delta, false)
     }
-    pub(super) fn active_v2(&self) -> bool {
+    pub(in crate::gateway) fn active_v2(&self) -> bool {
         self.projection.turn.is_some()
             || !self.v2.activity.compacting.is_empty()
             || !self.v2.commands.is_empty()
     }
-    pub(super) fn snapshot(&self, reason: Option<Reason>) -> Update {
+    pub(in crate::gateway) fn snapshot(&self, reason: Option<Reason>) -> Update {
         let background: Vec<_> = self
             .v2
             .activity
@@ -101,7 +166,16 @@ impl Session {
             EventContent::InputApplied(d) => {
                 activity.released.insert(d.input_id.clone());
                 let user = projection.inputs.remove(&d.input_id);
-                let blocks=self.v2.pending.iter().find(|p|matches!(&p.stage,Stage::Held(_,mid)|Stage::Withdrawing(mid) if mid==&d.input_id)).map(|p|p.blocks.clone()).or_else(||user.map(external));
+                if activity.echoed.remove(&d.input_id) {
+                    return updates;
+                }
+                let blocks = self
+                    .v2
+                    .pending
+                    .iter()
+                    .find(|p| p.holds(&d.input_id))
+                    .map(|p| p.blocks.clone())
+                    .or_else(|| user.map(external));
                 if let Some(content) = blocks.filter(|b| !b.is_empty()) {
                     updates.push(Update::UserMessage(
                         v2::UserMessage::new(d.input_id.clone()).content(content),
@@ -120,21 +194,8 @@ impl Session {
             )),
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
             EventContent::TurnStart(d) => projection.turn = Some(d.turn_id.clone()),
-            EventContent::TurnEnd(d) if projection.turn.as_ref() == Some(&d.turn_id) => {
-                projection.turn = None;
-                reason = match &d.outcome {
-                    TurnOutcome::Completed { reason } if reason == "output_limit" => {
-                        Reason::MaxTokens
-                    }
-                    TurnOutcome::Completed { .. } => Reason::EndTurn,
-                    TurnOutcome::Cancelled { .. } => Reason::Cancelled,
-                    TurnOutcome::Failed { .. } if self.v2.stop != Stop::None => Reason::Cancelled,
-                    TurnOutcome::Failed { error } => failure(
-                        error,
-                        activity.model.failure(&d.turn_id, &d.outcome)
-                            == Some(FailureReason::AuthRejected),
-                    ),
-                };
+            EventContent::TurnEnd(d) => {
+                return self.end_v2(&d.turn_id, &d.outcome).into_iter().collect();
             }
             EventContent::CompactionStart(_) => {
                 activity.compacting.insert(event.sequence);
@@ -157,12 +218,7 @@ impl Session {
             EventContent::ExecStarted(d) => {
                 let id = json!(["background", d.task_id]).to_string();
                 if activity.background.insert(id.clone()) {
-                    updates.push(Update::ToolCallUpdate(
-                        v2::ToolCallUpdate::new(id)
-                            .title(d.description.clone())
-                            .kind(v2::ToolKind::Execute)
-                            .status(Status::InProgress),
-                    ));
+                    updates.push(started(id, d.description.clone()));
                     updates.push(self.snapshot(None));
                 }
             }

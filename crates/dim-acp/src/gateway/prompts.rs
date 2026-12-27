@@ -1,6 +1,8 @@
-mod activity;
+pub(super) mod activity;
 use super::*;
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::time::Instant;
 use uuid::Uuid;
 use v2::ContentBlock as Block;
 
@@ -10,8 +12,12 @@ pub(super) struct State {
     commands: std::collections::VecDeque<Local>,
     restored: bool,
     pending: Vec<Pending>,
-    keys: HashMap<v2::IdempotencyKey, Result<String, u32>>,
+    keys: HashMap<v2::IdempotencyKey, KeyState>,
     stop: Stop,
+}
+enum KeyState {
+    Inserted(String),
+    NextAttempt(u32),
 }
 #[derive(Default, PartialEq)]
 enum Stop {
@@ -42,12 +48,18 @@ struct Pending {
     early: HashMap<String, bool>,
     redirected: bool,
 }
+impl Pending {
+    fn holds(&self, input: &str) -> bool {
+        matches!(&self.stage, Stage::Held(_,id)|Stage::Withdrawing(id) if id==input)
+    }
+}
+
 enum Stage {
     Queued,
     Checking(Check),
     Reading(Check),
     Waiting,
-    Sending,
+    Sending(Arc<AtomicBool>),
     Held(String, String),
     Withdrawing(String),
 }
@@ -56,6 +68,7 @@ enum Check {
     Cold,
     Redirect,
     Confirm,
+    Recover(Option<Instant>),
 }
 pub(crate) enum Action {
     Cancel(Uuid),
@@ -68,7 +81,7 @@ pub(crate) enum Action {
 pub(crate) enum Receipt {
     Free(u32, String, Option<String>),
     Held(u32, String, String, String),
-    Applied(String),
+    Applied(String, String),
     Deleted,
 }
 
@@ -122,70 +135,82 @@ async fn lookup(
         #[serde(skip_serializing_if = "Option::is_none")]
         through: Option<u64>,
     }
-    let tree: dim_client::wire::BranchDirectory = rpc
-        .typed(
-            "session.branches",
-            encode_native(SessionId { session_id: id })?,
-        )
-        .await?;
-    'slot: loop {
-        for line in &tree.branches {
-            let branch = &line.branch_id;
-            let target = || Target {
-                session_id: id,
-                branch_id: branch,
-            };
-            let query = Lookup {
-                target: target(),
-                submission_id: &sid,
-            };
-            let Found::Accepted { event } = rpc
-                .typed("session.input_lookup", encode_native(query)?)
-                .await?
-            else {
-                continue;
-            };
-            let mut after = event.sequence;
-            let mut through = None;
-            loop {
-                let page: dim_client::wire::History = rpc
-                    .typed(
-                        "session.history",
-                        encode_native(Page {
-                            target: target(),
-                            after,
-                            through,
-                        })?,
-                    )
-                    .await?;
-                let next = page.next(after, through).map_err(cursor_error)?;
-                for raw in page.events {
-                    match decode_native::<Event>(raw)?.content {
-                        EventContent::InputApplied(d) if d.input_id == event.id => {
-                            return Ok(Receipt::Applied(event.id));
-                        }
-                        EventContent::InputDeleted(d) if d.input_id == event.id => {
-                            let Some(key) = key.as_ref().filter(|_| check == Check::Cold) else {
-                                return Ok(Receipt::Deleted);
-                            };
-                            n += 1;
-                            sid = submission(id, key, n);
-                            continue 'slot;
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(at) = next else {
-                    return Ok(Receipt::Held(n, sid, branch.clone(), event.id));
+    let generation = rpc.generation();
+    'retry: loop {
+        if rpc.generation() != generation {
+            return Err(rpc::unavailable());
+        }
+        let tree: dim_client::wire::BranchDirectory = rpc
+            .typed(
+                "session.branches",
+                encode_native(SessionId { session_id: id })?,
+            )
+            .await?;
+        'slot: loop {
+            for line in &tree.branches {
+                let branch = &line.branch_id;
+                let target = || Target {
+                    session_id: id,
+                    branch_id: branch,
                 };
-                after = at;
-                through = Some(page.through);
+                let query = Lookup {
+                    target: target(),
+                    submission_id: &sid,
+                };
+                let Found::Accepted { event } = rpc
+                    .typed("session.input_lookup", encode_native(query)?)
+                    .await?
+                else {
+                    continue;
+                };
+                let mut after = event.sequence;
+                let mut through = None;
+                loop {
+                    let page: dim_client::wire::History = rpc
+                        .typed(
+                            "session.history",
+                            encode_native(Page {
+                                target: target(),
+                                after,
+                                through,
+                            })?,
+                        )
+                        .await?;
+                    let next = page.next(after, through).map_err(cursor_error)?;
+                    for raw in page.events {
+                        match decode_native::<Event>(raw)?.content {
+                            EventContent::InputApplied(d) if d.input_id == event.id => {
+                                return Ok(Receipt::Applied(branch.clone(), event.id));
+                            }
+                            EventContent::InputDeleted(d) if d.input_id == event.id => {
+                                let Some(key) = key.as_ref().filter(|_| check == Check::Cold)
+                                else {
+                                    return Ok(Receipt::Deleted);
+                                };
+                                n += 1;
+                                sid = submission(id, key, n);
+                                continue 'slot;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let Some(at) = next else {
+                        return Ok(Receipt::Held(n, sid, branch.clone(), event.id));
+                    };
+                    after = at;
+                    through = Some(page.through);
+                }
+            }
+            match check {
+                Check::Recover(Some(deadline)) if Instant::now() + RETRY < deadline => {
+                    tokio::time::sleep(RETRY).await;
+                    continue 'retry;
+                }
+                Check::Recover(Some(_)) => return Err(rpc::unavailable()),
+                Check::Confirm => return Err(submission_unknown(id, &sid)),
+                _ => return Ok(Receipt::Free(n, sid, tree.default_branch_id)),
             }
         }
-        if check == Check::Confirm {
-            return Err(submission_unknown(id, &sid));
-        }
-        return Ok(Receipt::Free(n, sid, tree.default_branch_id));
     }
 }
 #[derive(Serialize)]
@@ -199,6 +224,33 @@ impl State {
         Self {
             restored,
             ..Self::default()
+        }
+    }
+    pub(super) fn lost(&mut self, closing: bool) {
+        self.restored = true;
+        for local in self.commands.drain(..) {
+            local.cancel.cancel();
+        }
+        if closing {
+            self.stop = Stop::None;
+        } else if self.stop == Stop::Sent {
+            self.stop = Stop::Withdraw;
+        }
+        for p in &mut self.pending {
+            p.stage = match &p.stage {
+                Stage::Sending(claimed) if !claimed.swap(true, Ordering::AcqRel) => Stage::Queued,
+                Stage::Sending(_) => Stage::Checking(Check::Recover(None)),
+                Stage::Held(..) | Stage::Withdrawing(_) => Stage::Checking(Check::Confirm),
+                Stage::Reading(check) => Stage::Checking(*check),
+                _ => continue,
+            };
+        }
+    }
+    pub(super) fn restore(&mut self, same: bool, deadline: Instant) {
+        for p in &mut self.pending {
+            if matches!(p.stage, Stage::Checking(Check::Recover(_))) {
+                p.stage = Stage::Checking(Check::Recover(same.then_some(deadline)));
+            }
         }
     }
     pub(super) fn closed(&mut self) {
@@ -228,7 +280,7 @@ impl State {
                     && let Some(p) = self
                         .pending
                         .iter_mut()
-                        .find(|p| p.submission == *sid && matches!(p.stage, Stage::Sending))
+                        .find(|p| p.submission == *sid && matches!(p.stage, Stage::Sending(_)))
                 {
                     p.stage = Stage::Held(branch.into(), event.id.clone());
                 }
@@ -238,9 +290,7 @@ impl State {
             EventContent::InputDeleted(d) => (&d.input_id, true),
             _ => return Ok(()),
         };
-        if let Some(i) = self.pending.iter().position(
-            |p| matches!(&p.stage, Stage::Held(_, id) | Stage::Withdrawing(id) if id == input),
-        ) {
+        if let Some(i) = self.pending.iter().position(|p| p.holds(input)) {
             let result = if deleted {
                 Err(Error::request_cancelled())
             } else {
@@ -249,7 +299,10 @@ impl State {
             self.finish(i, result, deleted)?;
         } else {
             for p in &mut self.pending {
-                if matches!(p.stage, Stage::Sending | Stage::Reading(_)) {
+                if matches!(
+                    p.stage,
+                    Stage::Sending(_) | Stage::Reading(_) | Stage::Checking(_)
+                ) {
                     p.early.entry(input.clone()).or_insert(deleted);
                 }
             }
@@ -265,15 +318,11 @@ impl State {
     ) -> Result<(), Error> {
         let p = self.pending.remove(i);
         p.done.cancel();
-        if let Some(key) = p.key
-            && !matches!(p.stage, Stage::Waiting)
-        {
+        if let Some(key) = p.key {
             if let Ok(mid) = &result {
-                self.keys.insert(key, Ok(mid.clone()));
+                self.keys.insert(key, KeyState::Inserted(mid.clone()));
             } else if deleted {
-                self.keys.insert(key, Err(p.attempt + 1));
-            } else {
-                self.keys.remove(&key);
+                self.keys.insert(key, KeyState::NextAttempt(p.attempt + 1));
             }
         }
         for reply in p.replies {
@@ -282,8 +331,18 @@ impl State {
         Ok(())
     }
     pub(super) fn abandon(&mut self) -> Result<(), Error> {
-        while !self.pending.is_empty() {
-            self.finish(0, Err(rpc::unavailable()), false)?;
+        for local in self.commands.drain(..) {
+            local.cancel.cancel();
+        }
+        while let Some(p) = self.pending.first() {
+            let error = if matches!(p.stage, Stage::Queued | Stage::Waiting)
+                && p.cancelled.is_cancelled()
+            {
+                Error::request_cancelled()
+            } else {
+                rpc::unavailable()
+            };
+            self.finish(0, Err(error), false)?;
         }
         Ok(())
     }
@@ -318,7 +377,7 @@ impl Gateway {
         }
         let key = r.idempotency_key;
         let recorded = key.as_ref().and_then(|k| s.v2.keys.get(k));
-        if let Some(Ok(mid)) = recorded {
+        if let Some(KeyState::Inserted(mid)) = recorded {
             return reply.respond(v2::PromptResponse::new(mid.clone()));
         }
         let cancel = reply.cancellation();
@@ -327,19 +386,25 @@ impl Gateway {
                 .iter_mut()
                 .rev()
                 .find(|p| key.is_some() && p.key == key);
-        let waiting = previous
-            .as_ref()
-            .is_some_and(|p| p.cancelled.is_cancelled());
+        let waiting = previous.as_ref().is_some_and(|p| {
+            if p.replies
+                .iter()
+                .any(|reply| reply.cancellation().is_cancelled())
+            {
+                p.cancelled.cancel();
+            }
+            p.cancelled.is_cancelled()
+        });
         let (token, done) = if let Some(p) = previous.filter(|_| !waiting) {
             p.replies.push(reply);
             (p.token, p.done.clone())
         } else {
             let token = Uuid::new_v4();
             let done = CancellationToken::new();
-            let attempt = recorded
-                .and_then(|r| r.as_ref().err())
-                .copied()
-                .unwrap_or_default();
+            let attempt = match recorded {
+                Some(KeyState::NextAttempt(n)) => *n,
+                _ => 0,
+            };
             let sid = key
                 .as_ref()
                 .map_or_else(|| token.to_string(), |k| submission(&id, k, attempt));
@@ -460,17 +525,21 @@ impl Gateway {
                 && !v.pending[..i].iter().any(|p| p.key == v.pending[i].key)
             {
                 let key = v.pending[i].key.as_ref().unwrap();
-                if let Some(Ok(mid)) = v.keys.get(key) {
+                if let Some(KeyState::Inserted(mid)) = v.keys.get(key) {
                     v.finish(i, Ok(mid.clone()), false)?;
                     return self.drive_v2(id);
                 }
-                if let Some(Err(n)) = v.keys.get(key) {
+                if let Some(KeyState::NextAttempt(n)) = v.keys.get(key) {
                     let sid = submission(&id, key, *n);
                     v.pending[i].attempt = *n;
                     v.pending[i].submission = sid;
                     v.pending[i].stage = Stage::Queued;
                 } else {
-                    v.pending[i].stage = Stage::Checking(Check::Cold);
+                    v.pending[i].stage = if v.restored {
+                        Stage::Checking(Check::Cold)
+                    } else {
+                        Stage::Queued
+                    };
                 }
             }
             let p = &mut v.pending[i];
@@ -583,7 +652,8 @@ impl Gateway {
         let blocks = p.blocks.clone();
         let config = s.config.clone();
         let cancel = p.cancelled.clone();
-        p.stage = Stage::Sending;
+        let claimed = Arc::new(AtomicBool::new(false));
+        p.stage = Stage::Sending(claimed.clone());
         let mcp = self.mcp.clone();
         let managed = self.managed();
         self.spawn(async move {
@@ -612,6 +682,9 @@ impl Gateway {
                     _ = cancel.cancelled() => return Err(Error::request_cancelled()),
                     user = prepare => user?,
                 };
+                if claimed.swap(true, Ordering::AcqRel) {
+                    return Err(rpc::unavailable());
+                }
                 let target = Target {
                     session_id: &id,
                     branch_id: &branch,
@@ -640,6 +713,9 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
+        if s.recovery.is_some() && !matches!(action, Action::Cancel(_)) {
+            return Ok(());
+        }
         let v = &mut s.v2;
         let find = |token| v.pending.iter().position(|p| p.token == token);
         match action {
@@ -710,7 +786,30 @@ impl Gateway {
                             p.submission = sid;
                             v.bind(i, branch, input)?;
                         }
-                        Ok(Receipt::Applied(input)) => v.finish(i, Ok(input), false)?,
+                        Ok(Receipt::Applied(branch, input)) => {
+                            if matches!(check, Check::Confirm | Check::Recover(_))
+                                && branch == s.projection.branch
+                                && !p.early.contains_key(&input)
+                            {
+                                let echo = v2::SessionUpdate::UserMessage(
+                                    v2::UserMessage::new(input.clone())
+                                        .content(std::mem::take(&mut p.blocks)),
+                                );
+                                self.outbox.notify(
+                                    &self.cx,
+                                    "session/update",
+                                    encode_native(v2::UpdateSessionNotification::new(
+                                        id.clone(),
+                                        echo,
+                                    ))?,
+                                )?;
+                                v.activity.echoed.insert(input.clone());
+                                if p.cancelled.is_cancelled() {
+                                    v.activity.released.insert(input.clone());
+                                }
+                            }
+                            v.finish(i, Ok(input), false)?
+                        }
                         Ok(Receipt::Deleted) => {
                             v.finish(i, Err(Error::request_cancelled()), true)?
                         }
@@ -729,7 +828,7 @@ impl Gateway {
             }
             Action::Submitted(token, branch, result) => {
                 if let Some(i) = find(token)
-                    && matches!(v.pending[i].stage, Stage::Sending)
+                    && matches!(v.pending[i].stage, Stage::Sending(_))
                 {
                     match result {
                         Ok(r) => v.bind(i, branch, r.event.id)?,
@@ -743,7 +842,10 @@ impl Gateway {
                         Err(e)
                             if !v.pending[i].redirected
                                 && e.data.as_ref().is_some_and(|d| {
-                                    d["nativeAppError"] == "branch_not_default"
+                                    matches!(
+                                        d["nativeAppError"].as_str(),
+                                        Some("branch_not_default" | "branch_ended")
+                                    )
                                 }) =>
                         {
                             v.pending[i].redirected = true;

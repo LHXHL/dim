@@ -43,6 +43,7 @@ enum Daemon {
     V2Auth,
     V2Close,
     Script,
+    NoEndedLookup,
     HoldProviders,
     RecordAndReject,
     BeforeFirstPacket {
@@ -114,6 +115,10 @@ async fn greeted(
         features.push("session.branches");
     }
     match daemon {
+        Daemon::NoEndedLookup => {
+            features.push("session.branches");
+            features.retain(|name| *name != "session.input_lookup.ended");
+        }
         Daemon::Script => features.retain(|name| name.starts_with("session.")),
         Daemon::V2Auth => {
             features.retain(|name| !name.starts_with("provider.routes."));
