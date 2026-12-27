@@ -7,7 +7,7 @@
 #[path = "daemon.rs"]
 pub mod daemon_cleanup;
 
-pub use dim_agent_capabilities::images::{MAX_BASE64_BYTES, MAX_EDGE, base64_len};
+pub use dim_agent_capabilities::file_storage::images::{MAX_BASE64_BYTES, MAX_EDGE, base64_len};
 pub use serde_json::{Value, json};
 pub use std::{
     fs,

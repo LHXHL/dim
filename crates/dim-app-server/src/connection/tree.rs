@@ -2,11 +2,11 @@ use super::*;
 use crate::mcp::identity::ToolIdentities;
 use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
-use dim_agent_capabilities::host::{InputFileError, SessionFiles, cancelled_on};
-use dim_agent_capabilities::images::RequestImageBudget;
-use dim_agent_capabilities::input_queue::{
+use dim_agent_capabilities::agent_loop::input_queue::{
     SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
 };
+use dim_agent_capabilities::file_storage::images::RequestImageBudget;
+use dim_agent_capabilities::host::{InputFileError, SessionFiles, cancelled_on};
 use dim_agent_capabilities::prompt::Prompt;
 use dim_agent_capabilities::timeline_tree::{TimelineTree, lock_default};
 use dim_agent_runtime::{
@@ -297,7 +297,7 @@ impl Connection {
             (Some(config), Some((through, authorization)))
         } else {
             (
-                line.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                line.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
                     .and_then(|state| state.configuration),
                 None,
             )

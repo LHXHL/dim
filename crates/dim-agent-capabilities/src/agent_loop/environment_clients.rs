@@ -1,5 +1,5 @@
 use crate::{
-    branch_input::{append_own, append_own_dispatched},
+    agent_loop::branch_input::{append_own, append_own_dispatched},
     context::block as context_block,
 };
 use dim_agent_runtime::{

@@ -2619,7 +2619,7 @@ async fn extension_events_keep_their_own_rows_and_restore_unchanged() {
 
 #[tokio::test]
 async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_inputs() {
-    use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
+    use dim_agent_capabilities::agent_loop::input_queue::{InputQueue, Withdrawal};
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());

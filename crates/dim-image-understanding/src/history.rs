@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_capabilities::{images::image_reference, session_files};
+use dim_agent_capabilities::{file_storage::images::image_reference, file_storage::session_files};
 use dim_agent_runtime::{
     QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
     TimelineQuery, TimelineQueryScope,

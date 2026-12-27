@@ -3,8 +3,8 @@ use crate::connection::{configuration_outcome, port_error};
 use crate::protocol::BranchCursor;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    prompt_sources,
-    provider_service::ResolveRequest,
+    model_provider::service::ResolveRequest,
+    prompt::sources as prompt_sources,
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{

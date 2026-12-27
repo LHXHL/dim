@@ -8,7 +8,7 @@ use crate::{
         HostPlatform, HostPlatformError, OutputFileRequest, OutputPageReply, OutputRequest,
         TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
     },
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, Dispatcher, Names, QueryComparison, QueryFilter, QueryOperand,

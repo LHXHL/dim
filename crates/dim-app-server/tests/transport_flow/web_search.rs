@@ -1,6 +1,6 @@
 use super::*;
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
+    defaults::adapters::DefaultPrepareModelPlugin,
     history::HistoryRenderer,
     host::{
         CompactionStrategyHost, ContextModelHost, HostError, IdentityContext, ModelChunk,

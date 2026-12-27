@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
-    EnvManifestPlugin, EnvironmentManifest, MountTarget, MountTargetError, SERVICE_FS_HOST,
+    EnvManifestPlugin, EnvironmentManifest, MountTarget, MountTargetError, SERVICE_FILE_STORAGE,
     SERVICE_HOST_PLATFORM,
 };
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
@@ -169,7 +169,7 @@ pub async fn mount_endpoint_plugins(
             .iter()
             .map(|root| root.to_string_lossy().into_owned())
             .collect(),
-        services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+        services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
     };
     let manifest = ctx.plugin(EnvManifestPlugin::new(config.target.clone(), manifest_data));
     if let Err(error) = wait_fiber_active(&manifest, PLUGIN_WAIT_TIMEOUT).await {

@@ -1,16 +1,16 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    approval::{Approval, DecideRequest},
     defaults,
-    execution_settings::{ExecutionSettings, Switches},
     history::HistoryRenderer,
     host::*,
+    host_platform::execution_settings::{ExecutionSettings, Switches},
     host_platform::{
         ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
         ShellStatus, testing,
     },
     model_provider::ModelProviderPlugin,
+    permission::approval::{Approval, DecideRequest},
     permission::{Permission, PermissionRules},
     skills::SkillsCatalogPlugin,
     workspace_tools::WorkspaceToolsConfig,
@@ -50,7 +50,9 @@ async fn product(dirs: &Dirs) -> Product {
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
                 Ok(Box::new(
-                    dim_agent_capabilities::adapters::DefaultPrepareModelPlugin::new(names)?,
+                    dim_agent_capabilities::defaults::adapters::DefaultPrepareModelPlugin::new(
+                        names,
+                    )?,
                 ))
             }),
         );

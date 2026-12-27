@@ -22,9 +22,9 @@ const cargoManifest=/(?:^|\/)Cargo\.toml$/;
 // daily sweep or through another matching file; without a `flows` entry, the test
 // never runs, the daily sweep included.
 const windowsNative=[
-  /^crates\/dim-agent-capabilities\/src\/(?:file_storage\.rs|file_storage\/|host_platform\.rs|host_platform\/|bin\/dim_windows_sandbox_helper\.rs|execution_settings\/prompt\.rs$)/,
+  /^crates\/dim-agent-capabilities\/src\/(?:file_storage\.rs|file_storage\/|host_platform\.rs|host_platform\/|bin\/dim_windows_sandbox_helper\.rs)/,
   /^crates\/dim-agent-capabilities\/src\/workspace_tools\/files(?:\.rs|\/(?:edit|read|search|write)\.rs)$/,
-  /^crates\/dim-agent-capabilities\/src\/(?:permission|session_grants)\.rs$/,
+  /^crates\/dim-agent-capabilities\/src\/permission(?:\.rs|\/session_grants\.rs)$/,
   /^crates\/dim-agent-capabilities\/src\/workspace_tools\/(?:mod|resource_request)\.rs$/,
   /^crates\/dim-agent-capabilities\/tests\/(?:capabilities_flow|file_storage_flow|host_platform_windows_flow|workspace_files)\.rs$/,
   /^crates\/dim-app-server\/src\/(?:lib|transport|cli\/(?:mod|pipe_client)|worktrees|permission_rules|session_grants)\.rs$/,

@@ -271,14 +271,15 @@ pub struct EverySchedule {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AtSchedule {
-    #[serde(with = "dim_agent_capabilities::timestamp")]
+    #[serde(with = "dim_agent_capabilities::host_platform::timestamp")]
     pub at: Timestamp,
 }
 
 pub fn canonical_instant(text: &str) -> Option<Timestamp> {
-    let instant = dim_agent_capabilities::timestamp::parse(text).ok()?;
+    let instant = dim_agent_capabilities::host_platform::timestamp::parse(text).ok()?;
     (format_instant(instant) == text
-        || dim_agent_capabilities::timestamp::leap_second_form(instant).as_deref() == Some(text))
+        || dim_agent_capabilities::host_platform::timestamp::leap_second_form(instant).as_deref()
+            == Some(text))
     .then_some(instant)
 }
 
@@ -496,7 +497,10 @@ impl Schedule {
             Self::Every(EverySchedule { every_minutes }) => {
                 format!("every {every_minutes} minutes")
             }
-            Self::At(at) => format!("at {}", dim_agent_capabilities::timestamp::format(at.at)),
+            Self::At(at) => format!(
+                "at {}",
+                dim_agent_capabilities::host_platform::timestamp::format(at.at)
+            ),
         }
     }
 

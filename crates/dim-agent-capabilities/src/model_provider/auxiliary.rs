@@ -1,5 +1,5 @@
+use crate::file_storage::images::takes_image_format;
 use crate::host::{HostError, HostErrorKind, ModelChunk, ModelStopReason, ModelStream};
-use crate::images::takes_image_format;
 use dim_agent_types::Usage;
 use dim_agent_types::{
     ImageSource, MessageContent, MessagePart, ModelCapabilitySnapshot, ModelConfig, ModelId,
@@ -50,7 +50,7 @@ pub async fn collect(mut stream: ModelStream) -> Result<Collected, HostError> {
 
 pub fn explicit_images<'a>(request: &'a ModelRequest) -> Result<Vec<&'a ImageSource>, HostError> {
     let mut images = Vec::new();
-    let mut budget = crate::images::RequestImageBudget::new(
+    let mut budget = crate::file_storage::images::RequestImageBudget::new(
         request
             .capability_snapshot
             .as_ref()

@@ -2,7 +2,7 @@ use crate::{
     context::block as context_block,
     environment::{
         EnvService, MountTarget, REMOTE_DESCRIBE_TIMEOUT, RemoteFsClient, RemoteHostInfo,
-        RemotePlatformClient, RemoteShellStatus, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
+        RemotePlatformClient, RemoteShellStatus, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM,
         SessionEnvSnapshot, SessionEnvironments, describe_env, env_service_online,
         resolve_managed_session_environments, resolve_remote_path, resolve_session_environments,
     },
@@ -14,8 +14,8 @@ use crate::{
         ExecShellRuntime, HostInfo, HostPlatform, Os, OutputEncoding, ShellEdition, ShellStatus,
     },
     prompt::Prompt,
-    prompt_settings::{PromptSettingsError, PromptTexts, read_texts},
-    prompt_state::PromptSnapshot,
+    prompt::settings::{PromptSettingsError, PromptTexts, read_texts},
+    prompt::state::PromptSnapshot,
     tool_registry::{
         ToolRegistry,
         host_config::{self, BasePromptError, InstructionGate, InstructionSource},
@@ -439,7 +439,7 @@ async fn render_session_environments(
                 }
             }
             MountTarget::Remote(_) => {
-                let has_fs = env_service_online(ctx, target, EnvService::FsHost);
+                let has_fs = env_service_online(ctx, target, EnvService::FileStorage);
                 let has_platform = env_service_online(ctx, target, EnvService::HostPlatform);
                 let on_demand = snapshot.on_demand_envs.contains(target);
                 if has_fs || has_platform {
@@ -472,7 +472,7 @@ async fn render_session_environments(
                         has_partial = true;
                         let absent = if on_demand { "not_started" } else { "offline" };
                         let services = if has_fs {
-                            SERVICE_FS_HOST
+                            SERVICE_FILE_STORAGE
                         } else {
                             SERVICE_HOST_PLATFORM
                         };
@@ -725,9 +725,9 @@ impl PromptSetting {
     pub(crate) async fn read(
         self,
         ctx: &Ctx,
-        key: Option<&Key<crate::prompt_settings::PromptSettings>>,
+        key: Option<&Key<crate::prompt::settings::PromptSettings>>,
         cancel: CancellationToken,
-    ) -> std::result::Result<Option<String>, crate::prompt_settings::PromptSettingsError> {
+    ) -> std::result::Result<Option<String>, crate::prompt::settings::PromptSettingsError> {
         let Some(settings) = key.and_then(|key| ctx.get_at(key)) else {
             return Ok(None);
         };
@@ -1328,7 +1328,7 @@ struct Sources {
     today: Today,
     stopped: CancellationToken,
     policy: PromptSourcesConfig,
-    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
+    settings: Option<Key<crate::prompt::settings::PromptSettings>>,
     initial_base: Arc<str>,
     language: Arc<SessionLanguage>,
     environments: Arc<SessionEnvironments>,
@@ -1727,7 +1727,7 @@ pub struct PromptSourcesPlugin {
     registry: Key<PromptRegistryReady>,
     language: Key<SessionLanguage>,
     environments: Key<SessionEnvironments>,
-    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
+    settings: Option<Key<crate::prompt::settings::PromptSettings>>,
     pub today: Today,
     policy: PromptSourcesConfig,
 }
@@ -1750,8 +1750,8 @@ impl PromptSourcesPlugin {
             language: names.key()?,
             environments: names.key()?,
             settings: names
-                .registered::<crate::prompt_settings::PromptSettings>()
-                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
+                .registered::<crate::prompt::settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt::settings::PromptSettings>())
                 .transpose()?,
             today,
             policy,

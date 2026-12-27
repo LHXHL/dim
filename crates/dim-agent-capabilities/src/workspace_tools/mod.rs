@@ -6,6 +6,8 @@ pub mod mentions;
 mod pending;
 pub mod repository;
 pub mod resource_request;
+pub mod tool_binding;
+pub mod tool_executor;
 pub use pending::call_positions;
 pub use resource_request::{
     REQUEST_RESOURCE_ACCESS_TOOL, ResourceAccessRequest, is_human_required_tool,
@@ -89,8 +91,11 @@ impl DynPlugin for WorkspaceToolsOwner {
             let parts = ctx.require_at(&self.parts)?;
             ctx.provide_as::<mentions::MentionIndex>(Arc::new(mentions::MentionIndex::default()))?;
             ctx.provide_as::<FileWriteCoordinator>(Arc::new(FileWriteCoordinator::default()))?;
-            if ctx.get::<crate::images::ImageDecodeBudget>().is_none() {
-                ctx.provide_as::<crate::images::ImageDecodeBudget>(Arc::default())?;
+            if ctx
+                .get::<crate::file_storage::images::ImageDecodeBudget>()
+                .is_none()
+            {
+                ctx.provide_as::<crate::file_storage::images::ImageDecodeBudget>(Arc::default())?;
             }
             ctx.provide_as::<ConfiguredToolBoundary>(Arc::new(ConfiguredToolBoundary(
                 self.config.boundary.clone(),
@@ -119,14 +124,14 @@ impl DynPlugin for WorkspaceToolsOwner {
 
 pub(crate) struct WorkspaceTools {
     ctx: Ctx,
-    facts: Key<crate::file_access::FileAccessFacts>,
-    grants: Option<Key<crate::session_grants::SessionGrantsHost>>,
+    facts: Key<crate::permission::file_access::FileAccessFacts>,
+    grants: Option<Key<crate::permission::session_grants::SessionGrants>>,
     platform: Arc<HostPlatform>,
     host: HostInfo,
     cwd: PathBuf,
     output_dir: PathBuf,
     owner: Option<Arc<SessionFiles>>,
-    image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+    image_decode_budget: Arc<crate::file_storage::images::ImageDecodeBudget>,
     session_id: String,
     member: bool,
     interactive: bool,
@@ -152,12 +157,12 @@ impl WorkspaceTools {
         cancel: CancellationToken,
     ) -> Result<Vec<crate::host_platform::SandboxGrant>, HostError> {
         let active = match self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) {
-            Some(grants) => grants.0.grants(cancel).await?,
+            Some(grants) => crate::permission::session_grants::read_grants(&grants, cancel).await?,
             None => Vec::new(),
         };
-        let mut entries = crate::session_grants::sandbox_grants(&active);
+        let mut entries = crate::permission::session_grants::sandbox_grants(&active);
         entries.extend(
-            crate::session_grants::session_file_grants(
+            crate::permission::session_grants::session_file_grants(
                 self.owner.as_deref(),
                 &self.session_id,
                 &self.output_dir,
@@ -306,7 +311,7 @@ impl WorkspaceTools {
             result => result?,
         };
         if let Some(owner) = &self.owner {
-            crate::session_files::store_result(
+            crate::file_storage::session_files::store_result(
                 owner,
                 &self.session_id,
                 &mut result,
@@ -431,8 +436,8 @@ impl ToolDriver for WorkspaceTools {
 }
 
 struct WorkspaceToolsPlugin {
-    facts: Key<crate::file_access::FileAccessFacts>,
-    grants: Option<Key<crate::session_grants::SessionGrantsHost>>,
+    facts: Key<crate::permission::file_access::FileAccessFacts>,
+    grants: Option<Key<crate::permission::session_grants::SessionGrants>>,
     host: Key<ToolHost>,
     platform: Key<HostPlatform>,
     session_config: Key<SessionScope>,
@@ -449,8 +454,8 @@ impl WorkspaceToolsPlugin {
         Ok(Self {
             facts: names.key()?,
             grants: names
-                .registered::<crate::session_grants::SessionGrantsHost>()
-                .then(|| names.key::<crate::session_grants::SessionGrantsHost>())
+                .registered::<crate::permission::session_grants::SessionGrants>()
+                .then(|| names.key::<crate::permission::session_grants::SessionGrants>())
                 .transpose()?,
             host: names.key()?,
             platform: names.key()?,
@@ -539,7 +544,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 &config,
             )?);
             let image_decode_budget = ctx
-                .get::<crate::images::ImageDecodeBudget>()
+                .get::<crate::file_storage::images::ImageDecodeBudget>()
                 .unwrap_or_default();
             let tools = Arc::new(WorkspaceTools {
                 ctx: ctx.clone(),

@@ -3,11 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dim_agent_capabilities::agent_loop::narrative::{self, Person};
 use dim_agent_capabilities::environment::{
     MountTarget, parse_env_service_name, provide_targeted_marked_service,
 };
-use dim_agent_capabilities::narrative::{self, Person};
-use dim_agent_capabilities::provider_service::{
+use dim_agent_capabilities::model_provider::service::{
     ProviderService, ResolveRequest, RetainStartupRequest,
 };
 use dim_agent_capabilities::timeline_tree::TimelineTree;
@@ -436,9 +436,11 @@ impl PeerMemberService {
                     }
                     InputFate::Consumed(None) | InputFate::Deleted => return Ok(MemberReply::Ack),
                     InputFate::Pending if attempt == 0 => {
+                        use dim_agent_capabilities::agent_loop::input_queue::{
+                            InputQueue, Withdrawal,
+                        };
                         if let Ok(owner) = usage.session.line(&line)
-                            && let Ok(queue) =
-                                owner.service::<dim_agent_capabilities::input_queue::InputQueue>()
+                            && let Ok(queue) = owner.service::<InputQueue>()
                             && let Ok(withdrawn) = queue
                                 .withdraw(InputWithdrawData {
                                     input_id: input_id.clone(),
@@ -446,10 +448,7 @@ impl PeerMemberService {
                                     steer: None,
                                 })
                                 .await
-                            && matches!(
-                                withdrawn.withdrawal,
-                                dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. }
-                            )
+                            && matches!(withdrawn.withdrawal, Withdrawal::Deleted { .. })
                         {
                             return Ok(MemberReply::Ack);
                         }

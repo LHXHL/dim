@@ -1,6 +1,6 @@
 use crate::support;
 use axum::{Router, routing::post};
-use dim_agent_capabilities::{adapters::MockTools, defaults};
+use dim_agent_capabilities::{defaults, defaults::adapters::MockTools};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
@@ -192,7 +192,7 @@ fn title_builder(provider: &str) -> AgentBuilder {
     dim_session_title::install(&mut builder);
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         Some(dim_agent_runtime::ConfigureUpdate {
             sources: vec![],
             model: Some(dim_agent_types::ModelSelection {

@@ -464,7 +464,7 @@ async fn an_idle_unloaded_session_answers_session_closing_until_it_loads_again()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_failure_keeps_its_code_through_the_route() {
-    use dim_agent_capabilities::input_queue::InputQueue;
+    use dim_agent_capabilities::agent_loop::input_queue::InputQueue;
     use dim_agent_types::{InputMessageData, InputWithdrawData};
 
     let rig = Rig::start().await;

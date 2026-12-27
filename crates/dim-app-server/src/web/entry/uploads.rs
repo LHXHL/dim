@@ -170,8 +170,10 @@ pub(super) async fn download(
                 );
             }
         };
-    let media = match dim_agent_capabilities::images::sniff(&first) {
-        Some(dim_agent_capabilities::images::Sniffed::Image(kind)) => kind.media_type(),
+    let media = match dim_agent_capabilities::file_storage::images::sniff(&first) {
+        Some(dim_agent_capabilities::file_storage::images::Sniffed::Image(kind)) => {
+            kind.media_type()
+        }
         _ => "application/octet-stream",
     };
     let stream = futures_util::stream::try_unfold(

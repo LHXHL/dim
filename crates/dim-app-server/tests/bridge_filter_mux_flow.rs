@@ -10,9 +10,9 @@ use dim_agent_capabilities::host::{
     HostError, HostFuture, ModelChunk, ModelConnection, ModelStopReason, ModelStream,
 };
 use dim_agent_capabilities::{
-    adapters::EchoModel,
     defaults,
-    environment::{EnvironmentManifest, MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM},
+    defaults::adapters::EchoModel,
+    environment::{EnvironmentManifest, MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM},
     file_storage::ReadReply,
     history::HistoryRenderer,
     host::ModelDriver,
@@ -247,7 +247,7 @@ async fn try_start_bridge_server(
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     builder.catalog_mut().register_shared("bridgeProbe");
     builder.catalog_mut().register_shared("bridgeDeniedProbe");
     builder.catalog_mut().register_shared("swappableProbe");
@@ -790,14 +790,14 @@ fn default_two_peer_policy(token_a: &str, token_b: &str) -> BridgePolicy {
                     "bridgeProbe".to_owned(),
                     "bridgeDeniedProbe".to_owned(),
                 ]),
-                deny_services: BTreeSet::from(["fsHost@local".to_owned()]),
+                deny_services: BTreeSet::from(["fileStorage@local".to_owned()]),
                 allow_plugins: BTreeSet::new(),
                 deny_plugins: BTreeSet::from(["DeniedProbePlugin".to_owned()]),
             },
             inbound: InboundPolicy {
                 allow_service_families: BTreeSet::from([
                     "env".to_owned(),
-                    "fsHost".to_owned(),
+                    "fileStorage".to_owned(),
                     "hostPlatform".to_owned(),
                 ]),
                 deny_service_families: BTreeSet::new(),
@@ -895,14 +895,14 @@ async fn two_role_peers_share_single_mux_port_and_enforce_outbound_filter() {
     let target_b = MountTarget::remote("worker-b").unwrap();
     envs.wait_target(
         &target_a,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
     .expect("worker-a mounted over single multiplexed port");
     envs.wait_target(
         &target_b,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -916,7 +916,7 @@ async fn two_role_peers_share_single_mux_port_and_enforce_outbound_filter() {
         let reply: ReadReply = envs
             .call(
                 target,
-                SERVICE_FS_HOST,
+                SERVICE_FILE_STORAGE,
                 "read",
                 (json!({ "path": dir.join("marker.txt").to_string_lossy() }),),
             )
@@ -1010,8 +1010,8 @@ async fn two_role_peers_share_single_mux_port_and_enforce_outbound_filter() {
     assert_eq!(pong, "pong-from-host");
 
     let forbidden_for_both = [
-        "fsHost",
-        "fsHost@local",
+        "fileStorage",
+        "fileStorage@local",
         "hostPlatform",
         "hostPlatform@local",
         "env@local",
@@ -1047,14 +1047,14 @@ async fn two_role_peers_share_single_mux_port_and_enforce_outbound_filter() {
     assert!(
         peer_a
             .root
-            .get_at::<dyn HostDispatch>(&host_key("fsHost@worker-b"))
+            .get_at::<dyn HostDispatch>(&host_key("fileStorage@worker-b"))
             .is_none(),
         "peer-a must not discover peer-b services"
     );
     assert!(
         peer_b
             .root
-            .get_at::<dyn HostDispatch>(&host_key("fsHost@worker-a"))
+            .get_at::<dyn HostDispatch>(&host_key("fileStorage@worker-a"))
             .is_none(),
         "peer-b must not discover peer-a services"
     );
@@ -1121,15 +1121,15 @@ async fn restricted_peer_direct_invoke_cannot_bypass_service_filter_and_records_
     let (conn_a, _) = connect_raw_peer(bridge_addr, "/rutis", "peer-a", token_a).await;
 
     let blocked_direct_calls = [
-        ("fsHost@local", "read", "default_deny"),
+        ("fileStorage@local", "read", "default_deny"),
         ("hostPlatform@local", "info", "default_deny"),
         ("env@local", "describe", "default_deny"),
         ("store", "storageReport", "default_deny"),
         ("providerService", "list", "default_deny"),
         ("managementMethods", "listed", "default_deny"),
-        ("row:fsHost@local", "read", "control_method_denied"),
+        ("row:fileStorage@local", "read", "control_method_denied"),
         ("host:hostPlatform@local", "info", "default_deny"),
-        ("fsHost@worker-b", "read", "default_deny"),
+        ("fileStorage@worker-b", "read", "default_deny"),
         ("bridgeProbe", "ping", "default_deny"),
         ("", "rows.load", "control_method_denied"),
         ("", "mount", "control_method_denied"),
@@ -1190,9 +1190,9 @@ async fn restricted_peer_direct_invoke_cannot_bypass_service_filter_and_records_
     );
 
     let denylisted_fs_err = conn_b
-        .invoke_async("fsHost@local", "read", SessionValue::List(Vec::new()))
+        .invoke_async("fileStorage@local", "read", SessionValue::List(Vec::new()))
         .await
-        .expect_err("denylisted fsHost@local must be rejected");
+        .expect_err("denylisted fileStorage@local must be rejected");
     assert_eq!(denylisted_fs_err.code(), Some(BRIDGE_FILTER_DENIED_CODE));
     assert_eq!(
         denylisted_fs_err.data().unwrap()["reason"],
@@ -1206,7 +1206,7 @@ async fn restricted_peer_direct_invoke_cannot_bypass_service_filter_and_records_
     );
     assert!(rejections.iter().any(|entry| {
         entry.peer_id.as_deref() == Some("peer-a")
-            && entry.service.as_deref() == Some("fsHost@local")
+            && entry.service.as_deref() == Some("fileStorage@local")
             && entry.direction == FilterDirection::OutboundInvoke
             && entry.reason == FilterDenialReason::DefaultDeny
     }));
@@ -1292,7 +1292,7 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
     let target_b = MountTarget::remote("worker-b").unwrap();
     envs.wait_target(
         &target_b,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -1303,15 +1303,15 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
 
     let rejected_announces = [
         (
-            "fsHost@worker-b",
+            "fileStorage@worker-b",
             "FileStorage@worker-b",
             1,
             "target_mismatch",
         ),
         ("env@worker-b", "EnvManifest@worker-b", 2, "target_mismatch"),
-        ("fsHost@local", "FileStorage", 3, "target_mismatch"),
+        ("fileStorage@local", "FileStorage", 3, "target_mismatch"),
         ("store", "RogueStorage", 4, "untargeted_service_denied"),
-        ("fsHost", "RogueFs", 5, "untargeted_service_denied"),
+        ("fileStorage", "RogueFs", 5, "untargeted_service_denied"),
         (
             "collaborationMember@worker-a",
             "PeerMember@worker-a",
@@ -1325,12 +1325,17 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
             "service_denylisted",
         ),
         (
-            "fsHost@worker-a",
+            "fileStorage@worker-a",
             "EvilPlugin@worker-a",
             8,
             "plugin_denylisted",
         ),
-        ("fsHost@worker-a", "BlockedExact", 9, "plugin_denylisted"),
+        (
+            "fileStorage@worker-a",
+            "BlockedExact",
+            9,
+            "plugin_denylisted",
+        ),
     ];
     for (service_name, plugin_name, version, expected_reason) in rejected_announces {
         let error = match conn_a
@@ -1364,7 +1369,7 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
             "",
             "services.withdraw",
             SessionValue::List(vec![
-                json!({ "name": "fsHost@worker-b", "version": 99 }).into(),
+                json!({ "name": "fileStorage@worker-b", "version": 99 }).into(),
             ]),
         )
         .await
@@ -1378,12 +1383,12 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
     let read_b: ReadReply = envs
         .call(
             &target_b,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": worker_b_dir.join("marker.txt").to_string_lossy() }),),
         )
         .await
-        .expect("peer-b fsHost remains intact after peer-a hijack attempts");
+        .expect("peer-b fileStorage remains intact after peer-a hijack attempts");
     assert_eq!(
         String::from_utf8(read_b.data.unwrap().decode().unwrap()).unwrap(),
         "authentic-worker-b"
@@ -1395,7 +1400,7 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
         arch: std::env::consts::ARCH.to_owned(),
         home: "/tmp/spoof".to_owned(),
         roots: vec!["/tmp/spoof".to_owned()],
-        services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+        services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
     };
     let manifest_cb = SessionValue::callback(move |_| {
         Ok(SessionValue::Data(
@@ -1446,7 +1451,7 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
     let mut forged_row_fields = BTreeMap::from([
         (
             "name".to_owned(),
-            SessionValue::Data(json!("fsHost@worker-a")),
+            SessionValue::Data(json!("fileStorage@worker-a")),
         ),
         (
             "service".to_owned(),
@@ -1475,7 +1480,8 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
         .unwrap()
         .await;
     assert!(announce_v10.is_ok(), "{announce_v10:?}");
-    let _fs_a = wait_host_service_visible(server.root(), "fsHost@worker-a", WAIT_TIMEOUT).await;
+    let _fs_a =
+        wait_host_service_visible(server.root(), "fileStorage@worker-a", WAIT_TIMEOUT).await;
     let remote_plugin = server
         .diagnostics()
         .plugins
@@ -1492,7 +1498,7 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
             "",
             "services.withdraw",
             SessionValue::List(vec![
-                json!({ "name": "fsHost@worker-a", "version": 5 }).into(),
+                json!({ "name": "fileStorage@worker-a", "version": 5 }).into(),
             ]),
         )
         .unwrap()
@@ -1501,7 +1507,7 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
     assert!(
         server
             .root()
-            .get_at::<dyn HostDispatch>(&host_key("fsHost@worker-a"))
+            .get_at::<dyn HostDispatch>(&host_key("fileStorage@worker-a"))
             .is_some(),
         "stale withdraw version must not remove newer inbound service"
     );
@@ -1511,7 +1517,7 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
             "",
             "services.withdraw",
             SessionValue::List(vec![
-                json!({ "name": "fsHost@worker-a", "version": 11 }).into(),
+                json!({ "name": "fileStorage@worker-a", "version": 11 }).into(),
             ]),
         )
         .unwrap()
@@ -1520,12 +1526,12 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
     let gone_deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
     while server
         .root()
-        .get_at::<dyn HostDispatch>(&host_key("fsHost@worker-a"))
+        .get_at::<dyn HostDispatch>(&host_key("fileStorage@worker-a"))
         .is_some()
     {
         assert!(
             tokio::time::Instant::now() < gone_deadline,
-            "timed out waiting for fsHost@worker-a withdraw"
+            "timed out waiting for fileStorage@worker-a withdraw"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1544,7 +1550,7 @@ async fn peer_a_rejected_claiming_peer_b_target_global_service_or_spoofed_manife
     assert!(
         server
             .root()
-            .get_at::<dyn HostDispatch>(&host_key("fsHost@worker-a"))
+            .get_at::<dyn HostDispatch>(&host_key("fileStorage@worker-a"))
             .is_none(),
         "stale announce version must not resurrect withdrawn inbound service"
     );
@@ -1620,14 +1626,14 @@ async fn revoking_reconnecting_and_tightening_policy_for_peer_a_leaves_peer_b_un
 
     envs.wait_target(
         &target_a,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
     .unwrap();
     envs.wait_target(
         &target_b,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -1695,7 +1701,7 @@ async fn revoking_reconnecting_and_tightening_policy_for_peer_a_leaves_peer_b_un
         if let Ok(reply) = envs
             .call::<ReadReply>(
                 &target_a,
-                SERVICE_FS_HOST,
+                SERVICE_FILE_STORAGE,
                 "read",
                 (json!({ "path": worker_a_gen2_dir.join("marker.txt").to_string_lossy() }),),
             )
@@ -1814,7 +1820,7 @@ async fn revoking_reconnecting_and_tightening_policy_for_peer_a_leaves_peer_b_un
     let read_b_during_revoke: ReadReply = envs
         .call(
             &target_b,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": worker_b_dir.join("marker.txt").to_string_lossy() }),),
         )
@@ -1913,7 +1919,7 @@ async fn revoking_reconnecting_and_tightening_policy_for_peer_a_leaves_peer_b_un
     let read_b_after_policy: ReadReply = envs
         .call(
             &target_b,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": worker_b_dir.join("marker.txt").to_string_lossy() }),),
         )
@@ -1935,7 +1941,7 @@ async fn revoking_reconnecting_and_tightening_policy_for_peer_a_leaves_peer_b_un
     .await;
     envs.wait_target(
         &target_a,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -1943,7 +1949,7 @@ async fn revoking_reconnecting_and_tightening_policy_for_peer_a_leaves_peer_b_un
     let read_a_gen3: ReadReply = envs
         .call(
             &target_a,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": worker_a_gen3_dir.join("marker.txt").to_string_lossy() }),),
         )
@@ -2070,7 +2076,7 @@ async fn transport_auth_and_bridge_policy_validation_fail_closed() {
         .unwrap()
         .outbound
         .allow_services
-        .insert("fsHost@*".to_owned());
+        .insert("fileStorage@*".to_owned());
     assert!(matches!(
         ValidatedBridgePolicy::compile(wildcard_outbound, Some(&local_id)),
         Err(BridgePolicyError::OutboundWildcardForbidden { .. })
@@ -2403,7 +2409,7 @@ async fn graceful_shutdown_keeps_mounted_relay_alive_to_kill_remote_command() {
     if let Err(error) = envs
         .wait_target(
             &target_a,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -2619,7 +2625,7 @@ async fn audit_log_bounds_oversized_rejections_and_credential_rotation_blocks_st
     .await;
     envs.wait_target(
         &MountTarget::remote("worker-a").unwrap(),
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2766,14 +2772,14 @@ async fn tls_and_mtls_multiplexing_enforces_client_cert_pin_and_bearer_auth() {
     let target_bearer = MountTarget::remote("worker-bearer").unwrap();
     envs.wait_target(
         &target_cert,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
     .expect("worker-cert mounted over mTLS");
     envs.wait_target(
         &target_bearer,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2782,7 +2788,7 @@ async fn tls_and_mtls_multiplexing_enforces_client_cert_pin_and_bearer_auth() {
     let cert_read: ReadReply = envs
         .call(
             &target_cert,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": worker_cert_dir.join("marker.txt").to_string_lossy() }),),
         )
@@ -2796,7 +2802,7 @@ async fn tls_and_mtls_multiplexing_enforces_client_cert_pin_and_bearer_auth() {
     let bearer_read: ReadReply = envs
         .call(
             &target_bearer,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": worker_bearer_dir.join("marker.txt").to_string_lossy() }),),
         )

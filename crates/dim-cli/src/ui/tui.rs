@@ -16522,11 +16522,12 @@ mod tests {
         ));
         app.apply(Update::SuggestionSetting(Ok(SuggestionSetting {
             revision: "r1".into(),
-            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig {
-                enabled: false,
-                max_chars: 80,
-                max_unused: 20,
-            },
+            document:
+                dim_agent_capabilities::agent_loop::prompt_suggestion::PromptSuggestionConfig {
+                    enabled: false,
+                    max_chars: 80,
+                    max_unused: 20,
+                },
         })));
         let row = |app: &mut App| {
             let live =
@@ -16558,11 +16559,12 @@ mod tests {
         ));
         app.apply(Update::SuggestionSetting(Ok(SuggestionSetting {
             revision: "r2".into(),
-            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig {
-                enabled: true,
-                max_chars: 80,
-                max_unused: 20,
-            },
+            document:
+                dim_agent_capabilities::agent_loop::prompt_suggestion::PromptSuggestionConfig {
+                    enabled: true,
+                    max_chars: 80,
+                    max_unused: 20,
+                },
         })));
         assert!(row(&mut app).starts_with("on"));
     }
@@ -30021,7 +30023,7 @@ mod tests {
 
     #[test]
     fn a_pasted_image_path_inserts_its_token_after_the_read() {
-        use dim_agent_capabilities::images::MAX_EDGE;
+        use dim_agent_capabilities::file_storage::images::MAX_EDGE;
         let width = MAX_EDGE * 2;
         let work = tempfile::tempdir().unwrap();
         let image = work.path().join("wide.png");

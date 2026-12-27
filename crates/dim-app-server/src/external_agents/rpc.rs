@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use dim_agent_capabilities::external_agent::{
+use dim_agent_capabilities::agent_loop::external_agent::{
     ConfigListReply, ConfigListRequest, ConfigPatchReply, ConfigPatchRequest, DescribeReply,
     ExternalAgentError, ProbeReply, ProbeRequest, external_agent_service_name, normalize_utf8_path,
 };

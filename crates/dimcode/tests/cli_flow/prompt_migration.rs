@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_capabilities::{defaults, prompt::Prompt, prompt_state::PromptSnapshot};
+use dim_agent_capabilities::{defaults, prompt::Prompt, prompt::state::PromptSnapshot};
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, ConfigureOutcome, PromptSourceTarget, SessionConfig,
 };

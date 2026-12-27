@@ -139,9 +139,10 @@ fn stamp(instant: Timestamp) -> String {
 fn recurrence(job: &ScheduledJob) -> Result<Value> {
     let invalid =
         || Error::Unsupported("Legacy recurrence has no exact native calendar equivalent".into());
-    let created: Zoned = dim_agent_capabilities::timestamp::parse_civil(&job.created_at)
-        .map_err(|_| invalid())?
-        .to_zoned(TimeZone::system());
+    let created: Zoned =
+        dim_agent_capabilities::host_platform::timestamp::parse_civil(&job.created_at)
+            .map_err(|_| invalid())?
+            .to_zoned(TimeZone::system());
     let mut fields = BTreeMap::new();
     let upper = job.rrule.trim().to_uppercase();
     let rule = upper.trim_prefix("RRULE:");
@@ -237,7 +238,8 @@ fn recurrence(job: &ScheduledJob) -> Result<Value> {
                 None
             })
             .ok_or_else(invalid)?;
-        let at = dim_agent_capabilities::timestamp::parse(occurrence).map_err(|_| invalid())?;
+        let at = dim_agent_capabilities::host_platform::timestamp::parse(occurrence)
+            .map_err(|_| invalid())?;
         return Ok(json!({"at": stamp(at)}));
     }
     let slots = |first: u32, end: u32, step: u32| {

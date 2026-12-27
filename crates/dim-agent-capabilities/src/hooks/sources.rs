@@ -1,5 +1,5 @@
 use super::document::HooksDocument;
-use crate::host::{HostError, HostFuture};
+use crate::host::{CancelledFn, HostError, HostFuture, read_until_cancelled};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -53,6 +53,31 @@ pub struct HookSourcesSnapshot {
     pub sources: Vec<HookSourceSnapshot>,
 }
 
+#[derive(Debug, Default, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadHookSourcesRequest {
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum HookSourcesError {
+    #[error("{message}")]
+    Failed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+}
+
+impl From<HostError> for HookSourcesError {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::Cancelled(message) => Self::Cancelled { message },
+            HostError::Failed { message, .. } => Self::Failed { message },
+        }
+    }
+}
+
 mod option_path {
     use std::path::PathBuf;
 
@@ -61,7 +86,7 @@ mod option_path {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         match path {
-            Some(path) => crate::os_string::serialize(path, serializer),
+            Some(path) => crate::host_platform::os_string::serialize(path, serializer),
             None => serializer.serialize_none(),
         }
     }
@@ -73,10 +98,13 @@ pub trait ReadHookSources: Send + Sync + 'static {
     fn home(&self) -> Option<PathBuf>;
 }
 
-pub struct HookSourcesHost(pub Arc<dyn ReadHookSources>);
-impl std::fmt::Debug for HookSourcesHost {
+pub struct HookSources {
+    reader: Arc<dyn ReadHookSources>,
+    cwd: Arc<dyn Fn() -> PathBuf + Send + Sync + 'static>,
+}
+impl std::fmt::Debug for HookSources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HookSourcesHost").finish_non_exhaustive()
+        f.debug_struct("HookSources").finish_non_exhaustive()
     }
 }
 
@@ -90,12 +118,54 @@ impl ReadHookSources for NoHookSources {
     }
 }
 
-impl HookSourcesHost {
+impl HookSources {
+    pub fn new(reader: Arc<dyn ReadHookSources>) -> Self {
+        Self::with_workspace_cwd(reader, Arc::new(PathBuf::new))
+    }
+
+    pub fn with_workspace_cwd(
+        reader: Arc<dyn ReadHookSources>,
+        cwd: Arc<dyn Fn() -> PathBuf + Send + Sync + 'static>,
+    ) -> Self {
+        Self { reader, cwd }
+    }
+
+    pub fn empty() -> Self {
+        Self::new(Arc::new(NoHookSources))
+    }
+}
+
+pub(crate) fn hook_sources_home(sources: &HookSources) -> Option<PathBuf> {
+    sources.reader.home()
+}
+
+pub(crate) async fn read_hook_sources(
+    sources: &HookSources,
+    cwd: &Path,
+    cancel: &CancellationToken,
+) -> Result<HookSourcesSnapshot, HostError> {
+    sources.reader.sources(cwd, cancel.clone()).await
+}
+
+impl dim_agent_runtime::PublicService for HookSources {}
+
+#[rutis::service(name = "hookSources")]
+impl HookSources {
     pub async fn read(
         &self,
-        cwd: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<HookSourcesSnapshot, HostError> {
-        self.0.sources(cwd, cancel.clone()).await
+        request: ReadHookSourcesRequest,
+        cancelled: CancelledFn,
+    ) -> Result<HookSourcesSnapshot, HookSourcesError> {
+        let target = request
+            .cwd
+            .map(PathBuf::from)
+            .unwrap_or_else(|| (self.cwd)());
+        read_until_cancelled(
+            cancelled,
+            || HostError::Cancelled("hook sources read cancelled".into()),
+            |cancel| self.reader.sources(&target, cancel),
+        )
+        .await
+        .map_err(HookSourcesError::from)
     }
 }

@@ -3,7 +3,7 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
-    provider_service::{
+    model_provider::service::{
         CredentialReply, CredentialRequest, InvokeReply, InvokeRequest, MediaRouteReply,
         MediaRouteRequest, PreferencesRequest, ProviderOperations, ProviderService, ResolveRequest,
         RetainStartupRequest, SelectableReply, SelectableRequest, cancelled_on,
@@ -859,7 +859,7 @@ fn question() -> Value {
     json!({"image":REFERENCE, "question":"What is visible?"})
 }
 fn gif_reference() -> String {
-    dim_agent_capabilities::images::image_reference(&ImageSource {
+    dim_agent_capabilities::file_storage::images::image_reference(&ImageSource {
         source_type: ImageSourceType::Base64,
         media_type: "image/gif".into(),
         data: Some(GIF.into()),
@@ -869,7 +869,7 @@ fn gif_reference() -> String {
     .expect("the GIF fixture has a content reference")
 }
 fn webp_reference() -> String {
-    dim_agent_capabilities::images::image_reference(&ImageSource {
+    dim_agent_capabilities::file_storage::images::image_reference(&ImageSource {
         source_type: ImageSourceType::Base64,
         media_type: "image/webp".into(),
         data: Some(WEBP.into()),
@@ -2097,7 +2097,7 @@ async fn a_restored_image_becomes_known_to_the_image_tool_on_the_same_branch() {
 
 fn stored_reference(bytes: &[u8]) -> String {
     use base64::Engine;
-    dim_agent_capabilities::images::image_reference(&ImageSource {
+    dim_agent_capabilities::file_storage::images::image_reference(&ImageSource {
         source_type: ImageSourceType::Base64,
         media_type: "image/png".into(),
         data: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),

@@ -7,8 +7,8 @@ mod content_encoding;
 mod launch_server;
 
 use dim_agent_capabilities::{
-    adapters::MockTools,
     defaults,
+    defaults::adapters::MockTools,
     history::HistoryRenderer,
     host::{HostFuture, ModelDriver, ToolDriver, ToolExecutionContext},
 };
@@ -2125,7 +2125,7 @@ impl dim_agent_capabilities::host::ModelDriver for LargeModel {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_live_event_has_no_32mib_outbound_cap_and_slow_client_is_local() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
             PrepareContextHost,
