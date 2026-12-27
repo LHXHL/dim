@@ -710,6 +710,9 @@ impl Gateway {
                 p.stage = stage;
             }
             let p = &mut v.pending[i];
+            if matches!(p.stage, Stage::Reading(Check::Cold)) {
+                break;
+            }
             if let Stage::Checking(check) = p.stage {
                 if check == Check::Cold && v.stop != Stop::None && !p.cancelled.is_cancelled() {
                     continue;

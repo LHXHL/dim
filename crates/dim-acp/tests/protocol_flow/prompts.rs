@@ -1144,3 +1144,26 @@ async fn receipt_read_failures_do_not_reject_an_accepted_input() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn keyed_commands_keep_their_order_while_the_first_lookup_is_pending() {
+    let (mut h, mut c) = open(false).await;
+    for id in [3, 4] {
+        h.request(id,"session/prompt",json!({"sessionId":"session","idempotencyKey":format!("key-{id}"),"prompt":[{"type":"text","text":"/usage"}]})).await;
+    }
+    let first = c.call("session.branches").await;
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    h.answer(5).await;
+    c.ok(
+        &first,
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":8,"state":"open"}]}),
+    );
+    c.answer("session.input_lookup", json!({"status":"unknown"}))
+        .await;
+    c.unseen("main").await;
+    let a = h.answer(3).await;
+    let b = h.answer(4).await;
+    assert_ne!(a["result"]["messageId"], b["result"]["messageId"]);
+    h.finish().await;
+}
