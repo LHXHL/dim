@@ -1257,6 +1257,71 @@ fn across_branches(session: &str, branch: &str, text: &str) -> Value {
     })
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn across_branches_skips_unchanged_lines_under_the_default_lock() {
+    let store = Arc::new(super::collaboration::CountingTimelineStore::default());
+    let (server, agent) =
+        super::launch_with(Arc::new(MockTools), ServerConfig::default(), |builder| {
+            builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+        })
+        .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let (id, session) = create_session(&mut client, &agent).await;
+    let child = open_child(&mut client, &id, "child").await;
+    session.idle(&child).await.unwrap();
+    session.idle("main").await.unwrap();
+    let reply = client
+        .rpc("session.submit", across_branches(&id, "main", "once"))
+        .await;
+    assert_ok(&reply);
+    assert_eq!(reply["result"]["inserted"], true);
+    {
+        let reads = store.submission_reads.lock().unwrap();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!(reads[0].segments.len(), 2);
+        assert!(reads[0].segments.iter().any(|line| line.branch_id == child));
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn across_branches_rechecks_a_branch_created_during_admission() {
+    let check = Arc::new(TestCheck::default());
+    let (server, agent, _) = launch(check.clone()).await;
+    let mut first = Client::new_version(&server, false, 3).await;
+    let mut second = Client::new_version(&server, false, 3).await;
+    let (id, session) = create_session(&mut first, &agent).await;
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *check.entered.lock().unwrap() = Some(entered);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *check.gate.lock().unwrap() = Some(gate.clone());
+    let mut request = across_branches(&id, "main", "once");
+    let sent = first.send("session.submit", request.clone()).await;
+    settled("the first submission entered admission", started.recv())
+        .await
+        .unwrap();
+    *check.gate.lock().unwrap() = None;
+    let child = open_child(&mut second, &id, "new branch").await;
+    switch_default(&mut second, &id, &child).await;
+    request["branchId"] = json!(child);
+    let winner = second.rpc("session.submit", request.clone()).await;
+    assert_ok(&winner);
+    assert_eq!(winner["result"]["inserted"], true);
+    switch_default(&mut second, &id, "main").await;
+    gate.add_permits(1);
+    let other = first.response(sent).await;
+    assert_ok(&other);
+    assert_eq!(other["result"]["event"], winner["result"]["event"]);
+    assert_eq!(other["result"]["branchId"], child);
+    assert_eq!(other["result"]["inserted"], false);
+    let key = request["submissionId"].as_str().unwrap();
+    assert_eq!(submission_inputs(&session, "main", key).await, 0);
+    assert_eq!(submission_inputs(&session, &child, key).await, 1);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn across_branches_rechecks_after_a_concurrent_submit_and_default_moves() {
     let check = Arc::new(TestCheck::default());

@@ -342,10 +342,11 @@ impl Connection {
         let require_default = params.require_default;
         let submission = params.submission_id.clone();
         let across = submission.as_deref().filter(|_| params.across_branches);
+        let mut checked_through = BTreeMap::new();
         let (line, tree) = if let Some(id) = across {
             let tree = crate::agents::session_tree::tree(&session)?;
             let stale = tree.directory().default != branch;
-            if let Some(found) = session_submission(&tree, id).await? {
+            if let Some(found) = session_submission(&tree, id, Some(&mut checked_through)).await? {
                 let row = found.published().await?;
                 return self
                     .existing_submission(&tree, row.position.branch_id, row.event)
@@ -470,7 +471,7 @@ impl Connection {
                     biased;
                     _ = self.closed.cancelled() => return Err(RpcError::interrupted()),
                     _ = rpc.unloading.cancelled() => return Err(RpcError::interrupted()),
-                    found = session_submission(&tree, id) => found?,
+                    found = session_submission(&tree, id, Some(&mut checked_through)) => found?,
                 };
                 if let Some(found) = found {
                     drop(admitted);
@@ -561,7 +562,7 @@ impl Connection {
         let session = self.session(rpc, &params.session_id)?;
         let (event, receipt) = if params.across_branches {
             let tree = crate::agents::session_tree::tree(&session)?;
-            let Some(found) = session_submission(&tree, &params.submission_id).await? else {
+            let Some(found) = session_submission(&tree, &params.submission_id, None).await? else {
                 return Ok(Reply::InputLookup(InputLookupResult::Unknown));
             };
             let row = found.published().await?;
