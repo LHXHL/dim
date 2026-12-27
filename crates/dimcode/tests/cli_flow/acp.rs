@@ -14201,3 +14201,6 @@ fn acp_stdio_rate_limits_stay_quiet_when_reload_keeps_the_provider() {
     daemon.join().unwrap();
     assert!(!updates.iter().any(rate_limits_notification), "{updates:?}");
 }
+
+#[path = "acp_goal.rs"]
+mod session_goal;

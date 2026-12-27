@@ -63,6 +63,14 @@ pub struct PartRegistry {
     shared: Arc<Shared>,
 }
 
+pub fn has_part(registry: &PartRegistry, scope: PartScope, name: &str) -> bool {
+    let state = registry.shared.state.lock().unwrap();
+    state
+        .entries
+        .iter()
+        .any(|entry| entry.scope == scope && entry.name == name)
+}
+
 struct Shared {
     state: Mutex<State>,
     version: watch::Sender<u64>,

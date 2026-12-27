@@ -1,7 +1,7 @@
 use dim_agent_types::{PermissionPolicy, PermissionPreset};
 
+use crate::args::permission::PRESETS;
 use crate::model::session::{Area, ExecutionSnapshot, SandboxBackend};
-use crate::permission::PRESETS;
 use crate::ui::i18n::{t, tf};
 use crate::ui::list_panel::{Event, Item, ListPanel};
 use crate::ui::prompts::Effect;
@@ -426,7 +426,7 @@ impl ApprovalsPanel {
 }
 
 fn preset_name(preset: PermissionPreset) -> &'static str {
-    crate::permission::name(preset)
+    crate::args::permission::name(preset)
 }
 
 pub(crate) fn preset_label(preset: PermissionPreset) -> &'static str {

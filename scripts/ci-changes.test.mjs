@@ -81,8 +81,8 @@ test('source areas select their groups',()=>{
 test('native sharing follows the shutdown fixture and CLI sharing sources',()=>{
   assert.deepEqual(classify(['crates/dim-app-server/tests/fixtures/sharing_shutdown.rs']),only('rust','node','sharing'));
   for (const file of [
-    'crates/dim-cli/src/sharing.rs',
-    'crates/dim-cli/src/sharing/account.rs',
+    'crates/dim-cli/src/commands/sharing.rs',
+    'crates/dim-cli/src/commands/sharing/account.rs',
     'crates/dim-cli/src/ui/remote_access.rs',
   ]) assert.deepEqual(classify([file]),only('rust','windows','sharing'),file);
   assert.deepEqual(classify(['crates/dim-app-server/tests/fixtures/launch_server.rs']),only('rust','node'));
@@ -160,12 +160,12 @@ test('debug-only CLI tests follow their owning modules',()=>{
   assert.deepEqual(classify(['crates/dimcode/Cargo.toml']),only('rust','debug','dependencies'));
   assert.deepEqual(classify(['crates/dimcode/src/main.rs']),only('rust','debug'));
   for (const file of [
-    'crates/dim-cli/src/client.rs',
-    'crates/dim-cli/src/update.rs',
-    'crates/dim-cli/src/update/staged.rs',
+    'crates/dim-cli/src/client/mod.rs',
+    'crates/dim-cli/src/commands/update.rs',
+    'crates/dim-cli/src/commands/update/staged.rs',
     'crates/dim-cli/src/lib.rs',
-    'crates/dim-cli/src/plugins.rs',
-    'crates/dim-cli/src/ui/tui.rs',
+    'crates/dim-cli/src/commands/plugins.rs',
+    'crates/dim-cli/src/ui/tui/mod.rs',
   ]) assert.deepEqual(classify([file]),only('rust','windows','debug'),file);
   assert.deepEqual(classify(['crates/dim-app-server/src/storage/sqlite/schema.rs']),only('rust','node','scripts','macos_scripts','debug'));
   assert.deepEqual(classify(['crates/dim-app-server/src/cli/mod.rs']),only('rust','node','debug','windows_native'));
@@ -173,11 +173,11 @@ test('debug-only CLI tests follow their owning modules',()=>{
   assert.deepEqual(classify(['crates/dim-agent-capabilities/src/build.rs']),only('rust','node','debug'));
   assert.deepEqual(classify(['crates/dimcode/src/main.rs']),only('rust','debug'));
   assert.deepEqual(classify(['crates/dimcode/tests/support/daemon.rs']),only('rust','node','debug'));
-  assert.deepEqual(classify(['crates/dim-cli/src/session_host.rs']),only('rust','windows','debug'));
+  assert.deepEqual(classify(['crates/dim-cli/src/session_host/mod.rs']),only('rust','windows','debug'));
 });
 
 test('bridge, evaluation and wall-clock flows follow their owning paths',()=>{
-  assert.deepEqual(classify(['crates/dim-cli/src/ui/tui.rs']),only('rust','windows','debug'));
+  assert.deepEqual(classify(['crates/dim-cli/src/ui/tui/mod.rs']),only('rust','windows','debug'));
   assert.deepEqual(classify(['crates/dimcode/tests/cli_flow/models.rs']),only('rust'));
   assert.deepEqual(classify(['crates/dim-agent-types/src/lib.rs']),only('rust','windows','node','web','scripts'));
   assert.deepEqual(classify(['crates/dim-agent-types/src/tool.rs']),only('rust','windows','node'));

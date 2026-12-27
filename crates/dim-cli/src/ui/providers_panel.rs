@@ -629,7 +629,7 @@ fn build_rows(providers: &[ProviderEntry]) -> Vec<Item> {
                 _ => "not connected",
             }
         });
-        let detail = if provider.id == crate::login::LEGACY_CODEX_ID {
+        let detail = if provider.id == crate::commands::login::LEGACY_CODEX_ID {
             format!("{detail} · {}", t("Legacy"))
         } else {
             detail.to_owned()

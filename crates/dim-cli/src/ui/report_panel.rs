@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::report::{
+use crate::projection::report::{
     Action, Draft, EMAIL, EMAIL_SUBJECT, EvidenceUnavailable, GeneratedReport, MailScope, Plan,
     Reply, ReportFiles, Target, mailto,
 };
@@ -289,7 +289,7 @@ impl Panel {
     }
 
     pub fn key(&mut self, key: KeyEvent, workspace: &Path) -> Input {
-        self.key_with_opener(key, workspace, crate::browser::open)
+        self.key_with_opener(key, workspace, crate::commands::browser::open)
     }
 
     pub(super) fn key_with_opener(
@@ -520,7 +520,7 @@ impl Panel {
                 });
                 self.note = if valid.is_some_and(|url| open(url.as_str())) {
                     if control == Discord {
-                        crate::clipboard::copy_local(&report.sharing.description);
+                        crate::media::clipboard::copy_local(&report.sharing.description);
                         t("Opened Discord")
                     } else {
                         t("Opened GitHub issue draft")

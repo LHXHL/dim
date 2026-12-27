@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::StatefulWidgetRef;
 use xai_ratatui_textarea::{ElementId, ElementKind, TextArea, TextAreaState};
 
-use crate::attachments::{MAX_IMAGES, file_link};
+use crate::media::attachments::{MAX_IMAGES, file_link};
 use crate::model::session::DraftPart;
 use crate::ui::i18n::{t, tf};
 use crate::ui::render::markdown::{Cell, cells_to_ansi};
@@ -282,7 +282,11 @@ impl Composer {
         }
     }
 
-    pub fn set_remote(&mut self, target: std::sync::Arc<crate::devices::Target>, cwd: String) {
+    pub fn set_remote(
+        &mut self,
+        target: std::sync::Arc<crate::commands::devices::Target>,
+        cwd: String,
+    ) {
         self.remote = Some(mentions::Remote::new(target, cwd));
     }
     pub fn set_remote_cwd(&mut self, cwd: &str) {
@@ -1310,7 +1314,7 @@ impl Composer {
                             if self.remote.is_some()
                                 && (!self.accepts_images
                                     || (token.block.is_none()
-                                        && !crate::images::is_image(path))) =>
+                                        && !crate::media::images::is_image(path))) =>
                         {
                             DraftPart::File {
                                 path: path.clone(),
@@ -1341,13 +1345,13 @@ impl Composer {
                             continue;
                         }
                         (None, Some(path))
-                            if self.accepts_images && crate::images::is_image(path) =>
+                            if self.accepts_images && crate::media::images::is_image(path) =>
                         {
-                            match crate::images::file(path) {
-                                Ok(crate::images::Item::Image(image)) => {
+                            match crate::media::images::file(path) {
+                                Ok(crate::media::images::Item::Image(image)) => {
                                     DraftPart::Block(image.block())
                                 }
-                                Ok(crate::images::Item::Text(_)) => {
+                                Ok(crate::media::images::Item::Text(_)) => {
                                     DraftPart::Text(token.content.clone())
                                 }
                                 Err(error) => return Err(format!("{}: {error}", token.label)),
@@ -1390,7 +1394,7 @@ impl Composer {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            let is_image = crate::images::is_image(&path);
+            let is_image = crate::media::images::is_image(&path);
             if is_image {
                 images += 1;
                 if images > MAX_IMAGES {
@@ -1409,21 +1413,21 @@ impl Composer {
     pub fn insert_files(
         &mut self,
         plan: Vec<PlannedFile>,
-        images: Vec<Option<crate::images::Attached>>,
+        images: Vec<Option<crate::media::images::Attached>>,
     ) {
         for (planned, image) in plan.into_iter().zip(images) {
             let content = file_link(&planned.name, &planned.path);
             self.insert_token(
                 format!("[{}]", planned.name),
                 content,
-                image.as_ref().map(crate::images::Attached::block),
+                image.as_ref().map(crate::media::images::Attached::block),
                 Some(planned.path),
                 image.as_ref().map(image_details).unwrap_or_default(),
             );
         }
     }
 
-    pub fn attach_image(&mut self, image: crate::images::Attached) -> Result<(), String> {
+    pub fn attach_image(&mut self, image: crate::media::images::Attached) -> Result<(), String> {
         if self.image_count() >= MAX_IMAGES {
             return Err(t("A submission accepts at most 20 images").to_owned());
         }
@@ -1442,8 +1446,11 @@ impl Composer {
             .iter()
             .filter(|t| {
                 matches!(t.block, Some(dim_agent_types::ContentBlock::Image { .. }))
-                    || t.target_image
-                        .unwrap_or_else(|| t.file.as_deref().is_some_and(crate::images::is_image))
+                    || t.target_image.unwrap_or_else(|| {
+                        t.file
+                            .as_deref()
+                            .is_some_and(crate::media::images::is_image)
+                    })
             })
             .count()
     }
@@ -1627,7 +1634,7 @@ impl Composer {
         match (&token.block, &token.file) {
             (Some(block), None) => matches!(block, dim_agent_types::ContentBlock::Image { .. }),
             (Some(_), Some(_)) => self.accepts_images,
-            (None, Some(path)) => self.accepts_images && crate::images::is_image(path),
+            (None, Some(path)) => self.accepts_images && crate::media::images::is_image(path),
             (None, None) => false,
         }
     }
@@ -1644,7 +1651,7 @@ impl Composer {
             };
             let label = if self.is_image(token) {
                 images += 1;
-                crate::images::marker(images, &token.details)
+                crate::media::images::marker(images, &token.details)
             } else {
                 let (stem, close) = match token.buffer.strip_suffix(']') {
                     Some(stem) if token.buffer.starts_with('[') => (stem, "]"),
@@ -1831,25 +1838,27 @@ pub struct PlannedFile {
     pub read: bool,
 }
 
-pub fn read_planned(plan: &[PlannedFile]) -> Result<Vec<Option<crate::images::Attached>>, String> {
+pub fn read_planned(
+    plan: &[PlannedFile],
+) -> Result<Vec<Option<crate::media::images::Attached>>, String> {
     let mut images = Vec::with_capacity(plan.len());
     for planned in plan {
         if !planned.read {
             images.push(None);
             continue;
         }
-        let image = match crate::images::file(&planned.path)
+        let image = match crate::media::images::file(&planned.path)
             .map_err(|error| format!("{}: {error}", planned.name))?
         {
-            crate::images::Item::Image(image) => Some(image),
-            crate::images::Item::Text(_) => None,
+            crate::media::images::Item::Image(image) => Some(image),
+            crate::media::images::Item::Text(_) => None,
         };
         images.push(image);
     }
     Ok(images)
 }
 
-fn image_details(image: &crate::images::Attached) -> String {
+fn image_details(image: &crate::media::images::Attached) -> String {
     let mut details = String::new();
     if image.resized() {
         details.push_str(" · ");
@@ -1899,8 +1908,8 @@ mod tests {
         }
     }
 
-    fn bitmap() -> crate::images::Attached {
-        crate::images::from_pixels(image::DynamicImage::new_rgb8(12, 8)).unwrap()
+    fn bitmap() -> crate::media::images::Attached {
+        crate::media::images::from_pixels(image::DynamicImage::new_rgb8(12, 8)).unwrap()
     }
 
     fn animated_gif() -> Vec<u8> {
@@ -2291,7 +2300,7 @@ mod tests {
             c.handle_key(key(KeyCode::Enter)),
             Outcome::Submit(format!("{link} {link}"))
         );
-        let image = crate::images::from_bytes(std::fs::read(&image).unwrap()).unwrap();
+        let image = crate::media::images::from_bytes(std::fs::read(&image).unwrap()).unwrap();
         c.attach_image(image).unwrap();
         assert_eq!(c.display_text(), "[Image #1]");
         assert!(matches!(
@@ -2338,7 +2347,7 @@ mod tests {
 
     #[test]
     fn an_animated_image_says_its_first_frame_is_sent() {
-        let image = crate::images::from_bytes(animated_gif()).unwrap();
+        let image = crate::media::images::from_bytes(animated_gif()).unwrap();
         assert!(image.animated && image.scaled && !image.resized());
         let mut c = Composer::new(Vec::new());
         c.attach_image(image).unwrap();
@@ -2350,7 +2359,7 @@ mod tests {
 
     #[test]
     fn a_reencoded_image_shows_both_media_types_in_its_marker() {
-        let image = crate::images::from_bytes(noise_png(1500, 1500)).unwrap();
+        let image = crate::media::images::from_bytes(noise_png(1500, 1500)).unwrap();
         assert!(image.scaled && !image.resized());
         let mut c = Composer::new(Vec::new());
         c.attach_image(image).unwrap();
@@ -2360,7 +2369,8 @@ mod tests {
     #[test]
     fn an_exif_rotation_reencoded_at_the_same_size_says_reencoded() {
         for orientation in [3, 6] {
-            let image = crate::images::from_bytes(oriented_jpeg(40, 20, orientation)).unwrap();
+            let image =
+                crate::media::images::from_bytes(oriented_jpeg(40, 20, orientation)).unwrap();
             assert!(
                 image.scaled && !image.resized() && image.media_types().is_none(),
                 "orientation {orientation}"
@@ -2380,7 +2390,7 @@ mod tests {
             "{}",
             bytes.len()
         );
-        let image = crate::images::from_bytes(bytes).unwrap();
+        let image = crate::media::images::from_bytes(bytes).unwrap();
         assert!(image.scaled && !image.resized() && image.media_types().is_none());
         let mut c = Composer::new(Vec::new());
         c.attach_image(image).unwrap();
@@ -2394,7 +2404,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("wide.png");
         wide_png(&image, width);
-        let image = crate::images::from_bytes(std::fs::read(&image).unwrap()).unwrap();
+        let image = crate::media::images::from_bytes(std::fs::read(&image).unwrap()).unwrap();
         let mut c = Composer::new(Vec::new());
         c.attach_image(image).unwrap();
         assert_eq!(
@@ -2409,7 +2419,8 @@ mod tests {
 
     #[test]
     fn a_small_clipboard_bitmap_keeps_its_plain_marker() {
-        let image = crate::images::from_pixels(image::DynamicImage::new_rgb8(12, 8)).unwrap();
+        let image =
+            crate::media::images::from_pixels(image::DynamicImage::new_rgb8(12, 8)).unwrap();
         assert!(image.scaled && !image.resized());
         let mut c = Composer::new(Vec::new());
         c.attach_image(image).unwrap();
@@ -2440,7 +2451,7 @@ mod tests {
         png(&image);
         let mut c = Composer::new(Vec::new());
         typed(&mut c, "/branch look at ");
-        let image = crate::images::from_bytes(std::fs::read(&image).unwrap()).unwrap();
+        let image = crate::media::images::from_bytes(std::fs::read(&image).unwrap()).unwrap();
         c.attach_image(image).unwrap();
         assert!(matches!(
             c.handle_key(key(KeyCode::Enter)),
@@ -2457,9 +2468,9 @@ mod tests {
         let mut c = Composer::new(Vec::new());
         typed(&mut c, "这是什么？");
         let entries =
-            crate::attachments::pasted_entries(path.to_str().unwrap(), dir.path()).unwrap();
+            crate::media::attachments::pasted_entries(path.to_str().unwrap(), dir.path()).unwrap();
         attach(&mut c, &entries).unwrap();
-        c.attach_image(crate::images::from_bytes(std::fs::read(&path).unwrap()).unwrap())
+        c.attach_image(crate::media::images::from_bytes(std::fs::read(&path).unwrap()).unwrap())
             .unwrap();
         let draft = c.display_text();
         assert_eq!(draft, "这是什么？ [Image #1] [Image #2]");
@@ -2508,7 +2519,7 @@ mod tests {
         let previous = crate::ui::i18n::active();
         crate::ui::i18n::set(crate::ui::i18n::Locale::ZhCn);
         let mut c = Composer::new(Vec::new());
-        c.attach_image(crate::images::from_bytes(animated_gif()).unwrap())
+        c.attach_image(crate::media::images::from_bytes(animated_gif()).unwrap())
             .unwrap();
         let draft = c.display_text();
         assert!(draft.starts_with("[Image #1"), "{draft}");
