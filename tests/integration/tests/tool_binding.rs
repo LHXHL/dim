@@ -230,7 +230,7 @@ async fn env_named(
     defaults::tool_host(&mut builder, Arc::new(GateTools(Arc::new(Gate::default()))));
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(selection("scripted")),
@@ -788,7 +788,7 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     defaults::mock_hosts(&mut builder);
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(selection("scripted")),
@@ -1377,7 +1377,7 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
         defaults::tool_host(&mut builder, Arc::new(GateTools(Arc::new(Gate::default()))));
         defaults::install_with_prompt(
             &mut builder,
-            Arc::new(EmptyPromptHost),
+            Arc::new(EmptyPrompt),
             Some(ConfigureUpdate {
                 sources: Vec::new(),
                 model: Some(selection("scripted")),
@@ -1671,7 +1671,7 @@ async fn a_persisted_contributed_version_names_one_generation_across_restores() 
         defaults::mock_hosts(&mut builder);
         defaults::install_with_prompt(
             &mut builder,
-            Arc::new(EmptyPromptHost),
+            Arc::new(EmptyPrompt),
             Some(ConfigureUpdate {
                 sources: Vec::new(),
                 model: Some(selection("scripted")),

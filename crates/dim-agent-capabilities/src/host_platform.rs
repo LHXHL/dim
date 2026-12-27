@@ -1,7 +1,7 @@
 use crate::execution_settings::{ExecutionSettings, Switches};
 use crate::file_storage::{FileStorage, ReadRequest, RootRef};
 use crate::host::cancelled_on;
-use crate::toolchain::{InstalledToolchain, ToolchainSourceHost};
+use crate::toolchain::{InstalledToolchain, Toolchains};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_runtime::Names;
 use rutis::Ctx;
@@ -47,7 +47,7 @@ pub use confined::{
     ConfinedError, ConfinedOutput, ConfinedSpec, ConfinedStream, Confinement, SystemServices,
 };
 pub use exec_shell_settings::{
-    ExecShellSettings, ExecShellSettingsError, ExecShellSettingsHost, ShellChoice,
+    ExecShellSettings, ExecShellSettingsError, ExecShellSettingsService, ShellChoice,
     UpdateExecShellSettings,
 };
 
@@ -361,7 +361,7 @@ pub struct HostFacts {
     pub platform_roots: Vec<PathBuf>,
     pub shell: ShellStatus,
     pub execution: Option<Arc<ExecutionSettings>>,
-    pub toolchain: Option<ToolchainSourceHost>,
+    pub toolchain: Option<Toolchains>,
 }
 
 pub(crate) fn process_home() -> PathBuf {
@@ -412,7 +412,7 @@ pub struct HostPlatform {
     shell: Arc<Mutex<ResolvedShell>>,
     shell_file: Option<(Arc<FileStorage>, usize, PathBuf)>,
     execution: Option<Arc<ExecutionSettings>>,
-    toolchain: Option<Arc<ToolchainSourceHost>>,
+    toolchain: Option<Arc<Toolchains>>,
     product_home: Option<PathBuf>,
     protected_files: Vec<PathBuf>,
     strict_boundary: bool,
@@ -3623,7 +3623,7 @@ impl Drop for ProcessTree {
 #[derive(Debug, Clone)]
 pub struct HostPlatformConfig {
     pub execution: Key<ExecutionSettings>,
-    pub toolchain: Key<ToolchainSourceHost>,
+    pub toolchain: Key<Toolchains>,
     pub exec_shell_file: Option<(usize, PathBuf)>,
     pub home: Option<PathBuf>,
 }
@@ -3632,7 +3632,7 @@ pub struct HostPlatformPlugin {
     config: HostPlatformConfig,
     storage: Option<Key<FileStorage>>,
     execution: Option<Key<ExecutionSettings>>,
-    toolchain: Option<Key<ToolchainSourceHost>>,
+    toolchain: Option<Key<Toolchains>>,
     product_home: Option<PathBuf>,
     child_home: Option<PathBuf>,
     protected_files: Vec<PathBuf>,
@@ -3666,7 +3666,7 @@ impl HostPlatformPlugin {
         Self {
             config: HostPlatformConfig {
                 execution: Key::<ExecutionSettings>::of(),
-                toolchain: Key::<ToolchainSourceHost>::of(),
+                toolchain: Key::<Toolchains>::of(),
                 exec_shell_file: None,
                 home,
             },
@@ -3743,8 +3743,11 @@ impl DynPlugin for HostPlatformPlugin {
             let shell = resolve_shell(config.clone(), &env).await;
             if self.target.is_local() {
                 ctx.provide_at(
-                    Key::<ExecShellSettingsHost>::of(),
-                    Arc::new(ExecShellSettingsHost::new(shell_file.clone(), env.clone())),
+                    Key::<ExecShellSettingsService>::of(),
+                    Arc::new(ExecShellSettingsService::new(
+                        shell_file.clone(),
+                        env.clone(),
+                    )),
                 )?;
             }
             let mut platform = HostPlatform::current(shell)
@@ -3787,7 +3790,7 @@ impl DynPlugin for HostPlatformPlugin {
             platform.execution = Some(execution);
             let toolchain = match &self.toolchain {
                 Some(key) => ctx.require_at(key)?,
-                None => Arc::new(ToolchainSourceHost::fixed(Vec::new())),
+                None => Arc::new(Toolchains::fixed(Vec::new())),
             };
             platform.toolchain = Some(toolchain);
             platform.shell.lock().await.config = config;
@@ -6770,7 +6773,7 @@ mod tests {
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value)))
             .collect();
-        facts.toolchain = toolchains.map(ToolchainSourceHost::fixed);
+        facts.toolchain = toolchains.map(Toolchains::fixed);
         testing::platform_with(facts)
     }
 
@@ -6894,9 +6897,7 @@ mod tests {
 
         let mut facts = HostFacts::from_process(shell).unwrap();
         facts.env = vec![];
-        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![toolchain(
-            "/runtimes/node/bin",
-        )]));
+        facts.toolchain = Some(Toolchains::fixed(vec![toolchain("/runtimes/node/bin")]));
         let installed = testing::platform_with(facts);
         let (spec, _) = installed
             .build_process_spec("true", Path::new("/"))
@@ -6939,7 +6940,7 @@ mod tests {
             strict: false,
             env: Vec::new(),
         })));
-        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+        facts.toolchain = Some(Toolchains::fixed(vec![InstalledToolchain {
             bin: bin.clone(),
             root: archive.clone(),
         }]));

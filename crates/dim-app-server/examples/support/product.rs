@@ -95,7 +95,7 @@ pub fn product(builder: &mut AgentBuilder) -> std::result::Result<(), Error> {
     }))?;
     defaults::install_with_prompt(
         builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(ModelSelection {

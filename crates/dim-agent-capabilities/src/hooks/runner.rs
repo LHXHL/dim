@@ -3,8 +3,7 @@ use crate::{
     branch_input::append_own,
     context::block::{element, raw},
     hooks::{
-        HookEvent, HookHandler, HookSourceId, HookSourcesHost, HookSourcesSnapshot, OnFailure,
-        handlers,
+        HookEvent, HookHandler, HookSourceId, HookSources, HookSourcesSnapshot, OnFailure, handlers,
     },
     host::HostError,
     host_platform::{
@@ -75,7 +74,7 @@ pub struct HookRun {
 type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
 
 pub struct HooksRuntime {
-    sources: Arc<HookSourcesHost>,
+    sources: Arc<HookSources>,
     platform: Arc<HostPlatform>,
     host: HostInfo,
     config: Arc<SessionConfig>,
@@ -86,9 +85,7 @@ pub struct HooksRuntime {
 
 impl HooksRuntime {
     async fn snapshot(&self) -> Option<HookSourcesSnapshot> {
-        match self
-            .sources
-            .read(Path::new(&self.config.cwd), &self.cancel)
+        match super::read_hook_sources(&self.sources, Path::new(&self.config.cwd), &self.cancel)
             .await
         {
             Ok(snapshot) => Some(snapshot),
@@ -433,7 +430,7 @@ impl HooksRuntime {
             .into_iter()
             .map(|key| (key.to_owned(), None))
             .collect();
-        let home = match self.sources.0.home() {
+        let home = match super::hook_sources_home(&self.sources) {
             Some(home) => Some(
                 home.to_str()
                     .ok_or_else(|| "DIMCODE_HOME is not UTF-8".to_owned())?
@@ -873,7 +870,7 @@ impl PromptSubmitCheck {
 }
 
 pub struct HooksSessionPlugin {
-    sources: Key<HookSourcesHost>,
+    sources: Key<HookSources>,
     platform: Key<HostPlatform>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionScope>,
@@ -3148,7 +3145,7 @@ mod tests {
         );
         let host = platform.info().await.unwrap();
         Arc::new(HooksRuntime {
-            sources: Arc::new(HookSourcesHost(sources)),
+            sources: Arc::new(HookSources::new(sources)),
             platform: Arc::new(platform),
             host,
             config: Arc::new(SessionConfig {

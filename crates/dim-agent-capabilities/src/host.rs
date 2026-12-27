@@ -193,8 +193,8 @@ pub trait LoadPrompt: Send + Sync + 'static {
     ) -> HostFuture<'_, Option<PromptEntry>>;
 }
 
-pub struct EmptyPromptHost;
-impl LoadPrompt for EmptyPromptHost {
+pub struct EmptyPrompt;
+impl LoadPrompt for EmptyPrompt {
     fn load(
         &self,
         target: PromptSourceTarget,
@@ -715,16 +715,16 @@ pub struct CredentialVariablesReply {
     pub variables: std::collections::BTreeSet<String>,
 }
 
-pub struct CredentialVariablesHost(CredentialVariableNames);
+pub struct CredentialVariables(CredentialVariableNames);
 
-impl CredentialVariablesHost {
+impl CredentialVariables {
     pub fn new(variables: CredentialVariableNames) -> Self {
         Self(variables)
     }
 }
 
 #[rutis::service]
-impl CredentialVariablesHost {
+impl CredentialVariables {
     pub fn variables(&self) -> CredentialVariablesReply {
         CredentialVariablesReply {
             variables: (self.0)(),

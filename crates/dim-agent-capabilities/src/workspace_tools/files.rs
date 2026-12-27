@@ -220,7 +220,7 @@ pub(crate) fn env_service_unavailable_result(
     service: EnvService,
 ) -> ToolResult {
     let capability = match service {
-        EnvService::FsHost => "file access",
+        EnvService::FileStorage => "file access",
         EnvService::HostPlatform => "command execution",
     };
     failed(

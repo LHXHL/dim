@@ -9,7 +9,7 @@ import type {
   MethodDecl,
   PluginFiles,
   SkillsCatalog,
-  ToolchainSourceHost,
+  Toolchains,
 } from '../../../npm/plugin.js'
 import { isRecord } from './fs-utils.mts'
 import {
@@ -201,7 +201,7 @@ export default Object.freeze({
     'skillsCatalog',
     'mcpService',
     'hooksService',
-    'toolchainSourceHost',
+    'toolchains',
   ],
   optional: [],
   announces: true,
@@ -215,7 +215,7 @@ export default Object.freeze({
     const skillsCatalog = ctx.use<SkillsCatalog>('skillsCatalog')
     const mcpService = ctx.use<McpService>('mcpService')
     const hooksService = ctx.use<HooksService>('hooksService')
-    const toolchainSource = ctx.use<ToolchainSourceHost>('toolchainSourceHost')
+    const toolchainSource = ctx.use<Toolchains>('toolchains')
 
     const info = await hostPlatform.info()
     const bundlesDir = await pluginFiles.createDirectory({ name: `${STATE_PREFIX}/bundles` })

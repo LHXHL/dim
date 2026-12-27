@@ -3163,7 +3163,7 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     );
     dim_agent_capabilities::prompt_sources::install_fixed(
         &mut builder,
-        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         None,
     );
     builder
@@ -3262,6 +3262,116 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn a_session_typescript_part_reads_hook_sources_and_session_grants() {
+    struct StaticHooks;
+    impl dim_agent_capabilities::hooks::ReadHookSources for StaticHooks {
+        fn sources(
+            &self,
+            _: &std::path::Path,
+            _: CancellationToken,
+        ) -> dim_agent_capabilities::host::HostFuture<
+            '_,
+            dim_agent_capabilities::hooks::HookSourcesSnapshot,
+        > {
+            Box::pin(async {
+                Ok(dim_agent_capabilities::hooks::HookSourcesSnapshot {
+                    sources: vec![dim_agent_capabilities::hooks::HookSourceSnapshot {
+                        id: dim_agent_capabilities::hooks::HookSourceId::User,
+                        path: None,
+                        enabled: true,
+                        state: dim_agent_capabilities::hooks::HookSourceState::Ok,
+                        document: None,
+                    }],
+                })
+            })
+        }
+        fn home(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+    struct StaticGrants;
+    impl dim_agent_capabilities::session_grants::ReadSessionGrants for StaticGrants {
+        fn grants(
+            &self,
+            _: CancellationToken,
+        ) -> dim_agent_capabilities::host::HostFuture<'_, Vec<dim_agent_types::grant::SessionGrant>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn revision(&self) -> u64 {
+            7
+        }
+    }
+    let home =
+        PathBuf::from("/tmp").join(format!("dim-session-port-reads-{}", uuid::Uuid::new_v4()));
+    let mut parts = fixture();
+    parts.rows = vec![json!({
+        "id": "session-port-reads",
+        "name": parts.anchor.parent().unwrap().join("fixtures/session-port-reads.ts"),
+        "provides": {},
+        "config": {}
+    })];
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_with_prompt_capability(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+    );
+    dim_agent_capabilities::prompt_sources::install_fixed(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
+        None,
+    );
+    builder
+        .session_value(Arc::new(dim_agent_capabilities::hooks::HookSources::new(
+            Arc::new(StaticHooks),
+        )))
+        .session_value(Arc::new(
+            dim_agent_capabilities::session_grants::SessionGrants::new(Arc::new(StaticGrants)),
+        ))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            unix_path: Some(home.join("server.sock")),
+            session_typescript: Some(parts.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    plugin_active(&server, &parts.rows[0]).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    process_typescript::select_model(&mut client).await;
+    let session = new_session(&mut client, json!([])).await;
+    let reply = when_served(
+        &mut client,
+        "session.ports.read",
+        json!({"sessionId": session}),
+    )
+    .await;
+    assert_eq!(reply["result"]["sessionId"], session);
+    assert_eq!(reply["result"]["hooks"]["sources"][0]["id"], "user");
+    assert_eq!(reply["result"]["grants"]["revision"], 7);
+    assert_eq!(reply["result"]["grants"]["grants"], json!([]));
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -297,7 +297,7 @@ struct Inner {
 
 pub struct ShellSession {
     facts: Option<(Ctx, Key<crate::file_access::FileAccessFacts>)>,
-    grants: Option<(Ctx, Key<crate::session_grants::SessionGrantsHost>)>,
+    grants: Option<(Ctx, Key<crate::session_grants::SessionGrants>)>,
     permission: Option<(Ctx, Key<crate::permission::Permission>)>,
     env_routing: Option<(
         Ctx,
@@ -972,7 +972,7 @@ impl ShellSession {
         self.grants
             .as_ref()
             .and_then(|(ctx, key)| ctx.get_at(key))
-            .map_or(0, |grants| grants.0.revision())
+            .map_or(0, |grants| crate::session_grants::grants_revision(&grants))
     }
 
     async fn local_sandbox_grants(
@@ -984,8 +984,8 @@ impl ShellSession {
         let Some(grants) = self.grants.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) else {
             return Ok((0, Vec::new()));
         };
-        let revision = grants.0.revision();
-        let active = grants.0.grants(self.lifecycle.clone()).await?;
+        let revision = crate::session_grants::grants_revision(&grants);
+        let active = crate::session_grants::read_grants(&grants, self.lifecycle.clone()).await?;
         let entries = crate::session_grants::sandbox_grants(&active);
         Ok((revision, entries))
     }
@@ -2150,7 +2150,7 @@ impl ShellSession {
 pub struct ShellSessionPlugin {
     background: Key<BackgroundExec>,
     facts: Key<crate::file_access::FileAccessFacts>,
-    grants: Option<Key<crate::session_grants::SessionGrantsHost>>,
+    grants: Option<Key<crate::session_grants::SessionGrants>>,
     permission: Option<Key<crate::permission::Permission>>,
     environments: Option<Key<SessionEnvironments>>,
     session: Key<ShellSession>,
@@ -2173,8 +2173,8 @@ impl ShellSessionPlugin {
             background: names.key()?,
             facts: names.key()?,
             grants: names
-                .registered::<crate::session_grants::SessionGrantsHost>()
-                .then(|| names.key::<crate::session_grants::SessionGrantsHost>())
+                .registered::<crate::session_grants::SessionGrants>()
+                .then(|| names.key::<crate::session_grants::SessionGrants>())
                 .transpose()?,
             permission: names
                 .registered::<crate::permission::Permission>()

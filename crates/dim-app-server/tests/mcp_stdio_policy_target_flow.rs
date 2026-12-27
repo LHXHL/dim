@@ -15,7 +15,7 @@ use axum::{
 };
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::environment::{
-    EnvService, EnvironmentManifest, MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
+    EnvService, EnvironmentManifest, MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM,
 };
 use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_capabilities::host::{
@@ -448,7 +448,7 @@ async fn mount_remote_endpoint(
     let target = MountTarget::remote(name).unwrap();
     envs.wait_target(
         &target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -1713,7 +1713,7 @@ async fn stalled_remote_info_and_spawn_cancel_promptly_on_session_close() {
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: None,
     });
@@ -1724,8 +1724,11 @@ async fn stalled_remote_info_and_spawn_cancel_promptly_on_session_close() {
         platform,
     )
     .expect("provide stalled remote hostPlatform");
-    root.provide_at(host_key(&target.service_name(SERVICE_FS_HOST)), fs_host)
-        .expect("provide stalled remote fsHost");
+    root.provide_at(
+        host_key(&target.service_name(SERVICE_FILE_STORAGE)),
+        fs_host,
+    )
+    .expect("provide stalled remote fileStorage");
     root.provide_at(host_key(&target.manifest_name()), manifest)
         .expect("provide stalled remote manifest");
     server
@@ -1733,7 +1736,7 @@ async fn stalled_remote_info_and_spawn_cancel_promptly_on_session_close() {
         .expect("ExecutionEnvironments")
         .wait_target(
             &target,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -1848,12 +1851,12 @@ async fn unready_remote_target_waits_for_readiness_and_retires_on_loss() {
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: Some(ready_rx),
     });
     let fs_view = server.root().plugin(Box::new(ProvideDispatchPlugin {
-        key: host_key(&pending_target.service_name(SERVICE_FS_HOST)),
+        key: host_key(&pending_target.service_name(SERVICE_FILE_STORAGE)),
         service: Arc::new(StubFsHost),
     }) as Box<dyn DynPlugin>);
     wait_fiber_active(&fs_view).await;
@@ -1964,7 +1967,7 @@ async fn unready_remote_target_waits_for_readiness_and_retires_on_loss() {
         .expect("ExecutionEnvironments")
         .wait_target(
             &pending_target,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -2023,8 +2026,8 @@ async fn unready_remote_target_waits_for_readiness_and_retires_on_loss() {
         .service::<ExecutionEnvironments>()
         .expect("ExecutionEnvironments");
     assert!(
-        envs.has_service_ready(&pending_target, EnvService::FsHost),
-        "fsHost stays ready when only hostPlatform is lost"
+        envs.has_service_ready(&pending_target, EnvService::FileStorage),
+        "fileStorage stays ready when only hostPlatform is lost"
     );
     assert!(
         !envs.has_service_ready(&pending_target, EnvService::HostPlatform),
@@ -2171,13 +2174,13 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: None,
     });
 
     let fs_view = server.root().plugin(Box::new(ProvideDispatchPlugin {
-        key: host_key(&race_target.service_name(SERVICE_FS_HOST)),
+        key: host_key(&race_target.service_name(SERVICE_FILE_STORAGE)),
         service: Arc::new(StubFsHost),
     }) as Box<dyn DynPlugin>);
     wait_fiber_active(&fs_view).await;
@@ -2197,7 +2200,7 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
         .expect("ExecutionEnvironments");
     envs.wait_target(
         &race_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2284,7 +2287,7 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
     wait_fiber_active(&platform_old).await;
     envs.wait_target(
         &race_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2330,7 +2333,7 @@ async fn remote_readiness_loss_during_info_blocks_spawn_and_fails_offline() {
     wait_fiber_active(&platform_new).await;
     envs.wait_target(
         &race_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2414,12 +2417,12 @@ async fn stalled_remote_close_stdin_still_kills_child_and_reports_unconfirmed_cl
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: None,
     });
     let fs_a = server.root().plugin(Box::new(ProvideDispatchPlugin {
-        key: host_key(&stalled_close_target.service_name(SERVICE_FS_HOST)),
+        key: host_key(&stalled_close_target.service_name(SERVICE_FILE_STORAGE)),
         service: Arc::new(StubFsHost),
     }) as Box<dyn DynPlugin>);
     wait_fiber_active(&fs_a).await;
@@ -2451,12 +2454,12 @@ async fn stalled_remote_close_stdin_still_kills_child_and_reports_unconfirmed_cl
             arch: std::env::consts::ARCH.into(),
             home: ws.worker_a().to_string_lossy().into_owned(),
             roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
         gate: None,
     });
     let fs_b = server.root().plugin(Box::new(ProvideDispatchPlugin {
-        key: host_key(&unconfirmed_target.service_name(SERVICE_FS_HOST)),
+        key: host_key(&unconfirmed_target.service_name(SERVICE_FILE_STORAGE)),
         service: Arc::new(StubFsHost),
     }) as Box<dyn DynPlugin>);
     wait_fiber_active(&fs_b).await;
@@ -2476,14 +2479,14 @@ async fn stalled_remote_close_stdin_still_kills_child_and_reports_unconfirmed_cl
         .expect("ExecutionEnvironments");
     envs.wait_target(
         &stalled_close_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
     .expect("stalled-close target ready");
     envs.wait_target(
         &unconfirmed_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2712,12 +2715,12 @@ async fn terminate_failed_on_remote_wait_skips_settle_and_reports_cleanup_error(
                 arch: std::env::consts::ARCH.into(),
                 home: ws.worker_a().to_string_lossy().into_owned(),
                 roots: vec![ws.worker_a().to_string_lossy().into_owned()],
-                services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
             },
             gate: None,
         });
         let fs_view = server.root().plugin(Box::new(ProvideDispatchPlugin {
-            key: host_key(&target.service_name(SERVICE_FS_HOST)),
+            key: host_key(&target.service_name(SERVICE_FILE_STORAGE)),
             service: Arc::new(StubFsHost),
         }) as Box<dyn DynPlugin>);
         wait_fiber_active(&fs_view).await;
@@ -2733,7 +2736,7 @@ async fn terminate_failed_on_remote_wait_skips_settle_and_reports_cleanup_error(
         wait_fiber_active(&man_view).await;
         envs.wait_target(
             &target,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await

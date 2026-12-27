@@ -1136,7 +1136,7 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
         host::cancelled_on,
         prompt_suggestion::PromptSuggestionSettings,
         provider_service::{ProviderService, ResolveRequest, SelectableRequest},
-        toolchain::ToolchainSourceHost,
+        toolchain::Toolchains,
     };
     let home = home();
     let mut parts = session_typescript::fixture();
@@ -1175,7 +1175,7 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
         reply,
         json!({
             "execution": server.service::<ExecutionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
-            "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
+            "toolchains": server.service::<Toolchains>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
             "suggestions": server.service::<PromptSuggestionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
             "models": models.selectable(SelectableRequest {}).await.unwrap().models,
             "modalities": models.selectable(SelectableRequest {}).await.unwrap().modality

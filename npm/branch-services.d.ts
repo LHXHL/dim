@@ -529,11 +529,26 @@ export interface FileStorage {
   stageSessionFile(request: StageSessionFileRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<StageSessionFileReply>
 }
 
+export type ReadHookSourcesRequest = {
+  cwd?: string | null
+}
+
+export type HookSourcesSnapshot = {
+  sources: import('./plugin.js').HookSourceSnapshot[]
+}
+
+export type HookSourcesError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+export interface HookSources {
+  /** @throws {HookSourcesErrorThrown} */
+  read(request: ReadHookSourcesRequest, cancelled: () => void | Promise<void>): Promise<HookSourcesSnapshot>
+}
+
 export type CredentialVariablesReply = {
   variables: string[]
 }
 
-export interface CredentialVariablesHost {
+export interface CredentialVariables {
   variables(): Promise<CredentialVariablesReply>
 }
 
@@ -970,7 +985,7 @@ export type UpdateExecShellSettings = {
   executablePath?: string | null
 }
 
-export interface ExecShellSettingsHost {
+export interface ExecShellSettingsService {
   /** @throws {ExecShellSettingsErrorThrown} */
   read(request: Empty, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
   /** @throws {ExecShellSettingsErrorThrown} */
@@ -2011,6 +2026,24 @@ export interface ProviderService {
   credential(request: CredentialRequest): Promise<CredentialReply>
 }
 
+export type SessionGrant = {
+  path: string
+  kind: GrantKind
+  mode: GrantMode
+}
+
+export type SessionGrantsSnapshot = {
+  grants: SessionGrant[]
+  revision: number | bigint
+}
+
+export type SessionGrantsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+export interface SessionGrants {
+  /** @throws {SessionGrantsErrorThrown} */
+  read(request: Empty, cancelled: () => void | Promise<void>): Promise<SessionGrantsSnapshot>
+}
+
 export type SourceDeclaration = {
   source: string
   userFile: string
@@ -2532,7 +2565,7 @@ export type WithdrawToolchainRequest = {
   plugin: string
 }
 
-export interface ToolchainSourceHost {
+export interface Toolchains {
   /** @throws {ToolchainSourceErrorThrown} */
   list(request: Empty): Promise<ToolchainSourceReply>
   /** @throws {ToolchainSourceErrorThrown} */
@@ -3628,7 +3661,7 @@ export interface CallChannel {
   closed(request: ClosedRequest): Promise<void>
 }
 
-export type EnvService = "fsHost" | "hostPlatform"
+export type EnvService = "fileStorage" | "hostPlatform"
 
 export type EnvironmentWakeRequest = {
   target: string
@@ -3760,10 +3793,6 @@ export type HookRefusal = {
 
 export type HookSourcesRequest = {
   cwd: string
-}
-
-export type HookSourcesSnapshot = {
-  sources: import('./plugin.js').HookSourceSnapshot[]
 }
 
 export interface HooksService {
@@ -4693,6 +4722,9 @@ export type GuideEntryErrorThrown = RustError<"GuideEntryError", "invalid_entry"
 /** What a method returning `Err(GuideObserveError)` throws. */
 export type GuideObserveErrorThrown = RustError<"GuideObserveError", "callback", GuideObserveError>
 
+/** What a method returning `Err(HookSourcesError)` throws. */
+export type HookSourcesErrorThrown = RustError<"HookSourcesError", "failed" | "cancelled", HookSourcesError>
+
 /** What a method returning `Err(HooksFaceError)` throws. */
 export type HooksFaceErrorThrown = RustError<"HooksFaceError", "unknown_source" | "invalid" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "unsynced" | "closed" | "cancelled" | "storage", HooksFaceError>
 
@@ -4783,6 +4815,9 @@ export type SessionFaultThrown = RustError<"SessionFault", "invalidInput" | "inp
 /** What a method returning `Err(SessionFileFailure)` throws. */
 export type SessionFileFailureThrown = RustError<"SessionFileFailure", "not_found" | "invalid" | "too_large" | "node_unavailable" | "cancelled" | "storage", SessionFileFailure>
 
+/** What a method returning `Err(SessionGrantsError)` throws. */
+export type SessionGrantsErrorThrown = RustError<"SessionGrantsError", "failed" | "cancelled", SessionGrantsError>
+
 /** What a method returning `Err(SessionInstanceError)` throws. */
 export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Create" | "NotReady" | "Cleanup", undefined>
 
@@ -4854,11 +4889,12 @@ export interface Services {
   executionSettings: ExecutionSettings
   worktreeAssociations: WorktreeAssociations
   pluginFiles: PluginFiles
-  fsHost: FileStorage
-  credentialVariablesHost: CredentialVariablesHost
+  fileStorage: FileStorage
+  hookSources: HookSources
+  credentialVariables: CredentialVariables
   toolHost: ToolHost
   hostPlatform: HostPlatform
-  execShellSettingsHost: ExecShellSettingsHost
+  execShellSettings: ExecShellSettingsService
   inputQueue: InputQueue
   submitChecks: SubmitChecks
   reservedMethods: ReservedMethods
@@ -4877,6 +4913,7 @@ export interface Services {
   promptSources: PromptSources
   promptSuggestionSettings: PromptSuggestionSettings
   providerService: ProviderService
+  sessionGrants: SessionGrants
   settings: Settings
   shellSession: ShellSession
   skillsCatalog: SkillsCatalog
@@ -4885,7 +4922,7 @@ export interface Services {
   branchLine: BranchLine
   toolSourcesView: ToolSourcesView
   toolRegistry: ToolRegistry
-  toolchainSourceHost: ToolchainSourceHost
+  toolchains: Toolchains
   wait: Wait
   backgroundExec: BackgroundExec
   sessionFiles: SessionFiles
@@ -4949,11 +4986,13 @@ export type LineFaces = {
 export type SessionFaces = {
   collaborationSession: CollaborationSession
   guideEntries: Omit<GuideEntries, 'observe' | 'register'>
+  hookSources: Omit<HookSources, 'read'>
   mcpSession: McpSession
   permissionRules: Omit<PermissionRules, 'rules'>
   promptSources: Omit<PromptSources, 'load' | 'register'>
   questions: Omit<Questions, 'askInteractive'>
   sessionEnvironments: SessionEnvironments
+  sessionGrants: Omit<SessionGrants, 'read'>
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
   timelineStore: Omit<TimelineStoreFace, 'commits'>

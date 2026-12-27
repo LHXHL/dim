@@ -362,7 +362,7 @@ pub(super) struct Held {
 }
 impl Held {}
 
-#[rutis::service(name = "fsHost")]
+#[rutis::service(name = "fileStorage")]
 impl FileStorage {
     async fn open_parent(
         &self,

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
-    EnvironmentManifest, MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
+    EnvironmentManifest, MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM,
 };
 use dim_agent_capabilities::file_storage::FileStorage;
 use dim_agent_capabilities::host_platform::HostPlatform;
@@ -897,7 +897,7 @@ async fn serve_one_way_host_connection<S>(
     };
     let Ok(fs_record) = service_callback_record(&bundle.fs_host, &bundle.fs_shape, None) else {
         connection.close(SessionError::Transport(
-            "failed encoding fsHost service".into(),
+            "failed encoding fileStorage service".into(),
         ));
         return;
     };
@@ -929,7 +929,7 @@ async fn serve_one_way_host_connection<S>(
             bundle.env_shape.clone(),
         ),
         (
-            mount_target.service_name(SERVICE_FS_HOST),
+            mount_target.service_name(SERVICE_FILE_STORAGE),
             fs_record,
             bundle.fs_shape.clone(),
         ),
@@ -1132,13 +1132,13 @@ impl SharedEnvService {
         };
         let fs_dispatch = match self
             .root
-            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)))
+            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FILE_STORAGE)))
         {
             Some(dispatch) => dispatch,
             None => {
                 let _ = peer_member_fiber.dispose().await;
                 let _ = exposed_fiber.dispose().await;
-                return Err("exposed fsHost service unavailable".to_owned());
+                return Err("exposed fileStorage service unavailable".to_owned());
             }
         };
         let platform_dispatch = match self
@@ -1657,7 +1657,11 @@ impl SharedEnvService {
                 ));
             }
         };
-        if !ready.manifest.services.iter().any(|s| s == SERVICE_FS_HOST)
+        if !ready
+            .manifest
+            .services
+            .iter()
+            .any(|s| s == SERVICE_FILE_STORAGE)
             || !ready
                 .manifest
                 .services
@@ -1669,7 +1673,7 @@ impl SharedEnvService {
             return Err(RpcError::service(
                 "shared_env_incompatible",
                 format!(
-                    "remote environment manifest missing required services ({SERVICE_FS_HOST}, {SERVICE_HOST_PLATFORM})"
+                    "remote environment manifest missing required services ({SERVICE_FILE_STORAGE}, {SERVICE_HOST_PLATFORM})"
                 ),
             ));
         }
@@ -1722,7 +1726,7 @@ impl SharedEnvService {
             .environments
             .wait_target(
                 &local_target,
-                &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+                &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
                 BRIDGE_MOUNT_TIMEOUT,
             )
             .await

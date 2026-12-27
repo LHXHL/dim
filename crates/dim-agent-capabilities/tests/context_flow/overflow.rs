@@ -384,7 +384,7 @@ async fn session_with(
     let snapshot: ModelCapabilitySnapshot = serde_json::from_value(snapshot).unwrap();
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(ModelSelection {
@@ -449,7 +449,7 @@ async fn session_without_a_policy(
     let snapshot: ModelCapabilitySnapshot = serde_json::from_value(snapshot).unwrap();
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(ModelSelection {

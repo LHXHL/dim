@@ -3,7 +3,7 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     hooks::{
-        HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost, HookSourcesSnapshot,
+        HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesSnapshot,
         HooksBranchPlugin, HooksDocument, HooksSessionPlugin, ReadHookSources,
         testing::watch_settled,
     },
@@ -857,7 +857,7 @@ impl Env {
             .session_value(Arc::new(ContextModelHost(context_model)))
             .session_value(Arc::new(PermissionRules::new(rules.clone())))
             .session_value(Arc::new(CompactionStrategyHost(compaction)))
-            .session_value(Arc::new(HookSourcesHost(sources.clone())))
+            .session_value(Arc::new(HookSources::new(sources.clone())))
             .require_feature(Feature::new("PrepareModelHost").session(
                 "PrepareModelHost",
                 |names| {

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::environment::MountTarget;
-use dim_agent_capabilities::host::CredentialVariablesHost;
+use dim_agent_capabilities::host::CredentialVariables;
 use dim_agent_runtime::{
     Modules, Names, SessionInstance, SessionInstanceDefinition, SessionInstanceError,
     SessionLoader, SessionPhase, SessionScope, StateCell, names::ServiceCatalog, register_part,
@@ -323,7 +323,7 @@ impl Publication {
 
 pub struct McpPublication {
     settings: Key<Settings>,
-    credentials: Key<CredentialVariablesHost>,
+    credentials: Key<CredentialVariables>,
     policy: McpStdioPolicy,
 }
 struct Worker {
@@ -331,7 +331,7 @@ struct Worker {
     commands: mpsc::Receiver<Command>,
     released: watch::Receiver<()>,
     settings_changed: watch::Receiver<()>,
-    credentials: Arc<CredentialVariablesHost>,
+    credentials: Arc<CredentialVariables>,
 }
 impl McpPublication {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -512,7 +512,7 @@ struct Generation {
 }
 struct Projection {
     port: Arc<Publication>,
-    credentials: Arc<CredentialVariablesHost>,
+    credentials: Arc<CredentialVariables>,
     sources: BTreeMap<McpSource, Source>,
     generations: BTreeMap<String, Generation>,
     disconnected: BTreeMap<(McpSource, String), String>,
@@ -1103,10 +1103,8 @@ mod tests {
             )
             .unwrap();
             let root = Ctx::root().unwrap();
-            root.provide(CredentialVariablesHost::new(Arc::new(
-                BTreeSet::<String>::new,
-            )))
-            .unwrap();
+            root.provide(CredentialVariables::new(Arc::new(BTreeSet::<String>::new)))
+                .unwrap();
             let faults = Arc::new(Faults::default());
             let catalog = crate::catalog();
             let mut builtins = Modules::new();

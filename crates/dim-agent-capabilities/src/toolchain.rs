@@ -49,13 +49,13 @@ pub enum ToolchainSourceError {
 pub type InstalledToolchains = Arc<dyn Fn() -> Vec<InstalledToolchain> + Send + Sync>;
 
 #[derive(Clone)]
-pub struct ToolchainSourceHost {
+pub struct Toolchains {
     base: InstalledToolchains,
     runtime: Arc<Mutex<BTreeMap<(String, String), InstalledToolchain>>>,
     disposers: Arc<Mutex<HashSet<InstanceId>>>,
 }
 
-impl ToolchainSourceHost {
+impl Toolchains {
     pub fn new(toolchains: InstalledToolchains) -> Self {
         Self {
             base: toolchains,
@@ -94,7 +94,7 @@ impl ToolchainSourceHost {
 }
 
 #[rutis::service]
-impl ToolchainSourceHost {
+impl Toolchains {
     pub fn list(
         &self,
         _request: crate::port_faces::Empty,
@@ -142,9 +142,9 @@ impl ToolchainSourceHost {
     }
 }
 
-pub fn provide(ctx: &Ctx, host: &ToolchainSourceHost) -> rutis::Result<()> {
+pub fn provide(ctx: &Ctx, host: &Toolchains) -> rutis::Result<()> {
     let host = Arc::new(host.clone());
-    ctx.provide_at(Key::<ToolchainSourceHost>::of(), host)?;
+    ctx.provide_at(Key::<Toolchains>::of(), host)?;
     Ok(())
 }
 

@@ -3,7 +3,7 @@ use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
 use dim_agent_capabilities::host::{
     HostError, HostErrorKind, HostFuture, ModelPortError, cancelled_on,
 };
-use dim_agent_capabilities::host_platform::ExecShellSettingsHost;
+use dim_agent_capabilities::host_platform::ExecShellSettingsService;
 use dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsError;
 use dim_agent_capabilities::provider_service::{
     AdoptStartupAdopted, AdoptStartupFn, AdoptStartupReply, AdoptStartupRequest,
@@ -11,7 +11,7 @@ use dim_agent_capabilities::provider_service::{
     SelectableRequest, StartupInput, StartupTarget,
 };
 use dim_agent_capabilities::toolchain::{
-    InstalledToolchain, ToolchainSourceHost, ToolchainSourceReply, ToolchainView,
+    InstalledToolchain, ToolchainSourceReply, ToolchainView, Toolchains,
 };
 use dim_agent_types::{ModalityModelSnapshot, ModelId, ModelProtocol, ModelSelection};
 use futures_util::FutureExt;
@@ -89,11 +89,9 @@ async fn the_installed_runtimes_answer_the_same_through_the_binding_and_the_face
             root: "/home/runtimes/python".into(),
         },
     ];
-    dim_agent_capabilities::toolchain::provide(&root, &ToolchainSourceHost::fixed(installed))
-        .unwrap();
-    let binding = root.get::<ToolchainSourceHost>().unwrap();
-    let listed =
-        wire_without_request::<ToolchainSourceReply>(&root, "toolchainSourceHost", "list").await;
+    dim_agent_capabilities::toolchain::provide(&root, &Toolchains::fixed(installed)).unwrap();
+    let binding = root.get::<Toolchains>().unwrap();
+    let listed = wire_without_request::<ToolchainSourceReply>(&root, "toolchains", "list").await;
     assert_eq!(
         binding.list(dim_agent_capabilities::Empty {}).unwrap(),
         listed
@@ -131,10 +129,9 @@ async fn a_runtime_whose_path_cannot_cross_is_left_out_and_the_others_still_list
             root: "/home/runtimes/odd".into(),
         },
     ];
-    dim_agent_capabilities::toolchain::provide(&root, &ToolchainSourceHost::fixed(installed))
-        .unwrap();
+    dim_agent_capabilities::toolchain::provide(&root, &Toolchains::fixed(installed)).unwrap();
     let listed = root
-        .get::<ToolchainSourceHost>()
+        .get::<Toolchains>()
         .unwrap()
         .list(dim_agent_capabilities::Empty {})
         .unwrap();
@@ -154,7 +151,7 @@ async fn toolchain_runtime_registration_withdraws_when_caller_ctx_disposes() {
     use rutis::Plugin;
 
     struct RegisterOnce {
-        host: Arc<ToolchainSourceHost>,
+        host: Arc<Toolchains>,
     }
     impl Plugin for RegisterOnce {
         type Deps = ();
@@ -191,8 +188,8 @@ async fn toolchain_runtime_registration_withdraws_when_caller_ctx_disposes() {
         bin: "/home/runtimes/node/bin".into(),
         root: "/home/runtimes/node".into(),
     }];
-    dim_agent_capabilities::toolchain::provide(&root, &ToolchainSourceHost::fixed(base)).unwrap();
-    let host = root.get::<ToolchainSourceHost>().unwrap();
+    dim_agent_capabilities::toolchain::provide(&root, &Toolchains::fixed(base)).unwrap();
+    let host = root.get::<Toolchains>().unwrap();
 
     let view = root.plugin(RegisterOnce { host: host.clone() });
     (&view).await.unwrap();
@@ -829,15 +826,15 @@ async fn the_exec_shell_preference_answers_through_the_face() {
         status.changed().await.unwrap();
     }
     let storage = root.get::<FileStorage>().unwrap();
-    let host = ExecShellSettingsHost::new(
+    let host = ExecShellSettingsService::new(
         Some((storage, 0, "exec-shell.json".into())),
         std::env::vars_os().collect(),
     );
     let binding = host.clone();
-    root.provide_at(Key::<ExecShellSettingsHost>::of(), Arc::new(host))
+    root.provide_at(Key::<ExecShellSettingsService>::of(), Arc::new(host))
         .unwrap();
 
-    let methods = face(&root, "execShellSettingsHost")
+    let methods = face(&root, "execShellSettings")
         .methods()
         .expect("a data face");
     assert_eq!(methods["read"], "async");
@@ -858,7 +855,7 @@ async fn the_exec_shell_preference_answers_through_the_face() {
         .await
         .unwrap();
     let wire_read = call_args(
-        &face(&root, "execShellSettingsHost"),
+        &face(&root, "execShellSettings"),
         "read",
         vec![serde_json::json!({}).into(), never_callback()],
     )
@@ -893,7 +890,7 @@ async fn the_exec_shell_preference_answers_through_the_face() {
 
     let request = json!({"expectedRevision": "absent", "executablePath": shell});
     let wire_conflict = call_args(
-        &face(&root, "execShellSettingsHost"),
+        &face(&root, "execShellSettings"),
         "update",
         vec![RpcValue::Data(request.clone()), never_callback()],
     )
@@ -920,7 +917,7 @@ async fn the_exec_shell_preference_answers_through_the_face() {
         use std::os::unix::ffi::OsStringExt;
         let invalid_root = Ctx::root().unwrap();
         let invalid_storage = root.get::<FileStorage>().unwrap();
-        let invalid_host = ExecShellSettingsHost::new(
+        let invalid_host = ExecShellSettingsService::new(
             Some((
                 invalid_storage,
                 0,
@@ -930,7 +927,10 @@ async fn the_exec_shell_preference_answers_through_the_face() {
         );
         let invalid_binding = invalid_host.clone();
         invalid_root
-            .provide_at(Key::<ExecShellSettingsHost>::of(), Arc::new(invalid_host))
+            .provide_at(
+                Key::<ExecShellSettingsService>::of(),
+                Arc::new(invalid_host),
+            )
             .unwrap();
         assert!(matches!(
             invalid_binding
@@ -951,7 +951,7 @@ async fn the_exec_shell_preference_answers_through_the_face() {
             Err(dim_agent_capabilities::host_platform::ExecShellSettingsError::Invalid { .. })
         ));
         let wire_invalid = call_args(
-            &face(&invalid_root, "execShellSettingsHost"),
+            &face(&invalid_root, "execShellSettings"),
             "read",
             vec![serde_json::json!({}).into(), never_callback()],
         )

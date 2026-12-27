@@ -981,7 +981,7 @@ impl From<HostError> for AdmissionFailure {
 
 fn required_env_service(name: &str) -> Option<EnvService> {
     match name {
-        "read" | "write" | "edit" | "glob" | "grep" => Some(EnvService::FsHost),
+        "read" | "write" | "edit" | "glob" | "grep" => Some(EnvService::FileStorage),
         "exec" | "execute" => Some(EnvService::HostPlatform),
         _ => None,
     }

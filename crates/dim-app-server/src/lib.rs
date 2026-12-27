@@ -1206,7 +1206,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .as_ref()
         .map(|models| models.api_key_envs())
         .unwrap_or_default();
-    root.provide(dim_agent_capabilities::host::CredentialVariablesHost::new(
+    root.provide(dim_agent_capabilities::host::CredentialVariables::new(
         Arc::new(move || credential_variables.clone()),
     ))
     .map_err(|error| ServerError::Runtime(error.into()))?;
@@ -2316,6 +2316,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
         ("sandboxSettings", "secret"),
+        ("sessionGrantStore", "owner-api"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),

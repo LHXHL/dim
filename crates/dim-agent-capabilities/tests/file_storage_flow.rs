@@ -978,7 +978,7 @@ async fn host_platform(ctx: &Ctx) {
         dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(Default::default()),
     )
     .unwrap();
-    ctx.provide(dim_agent_capabilities::toolchain::ToolchainSourceHost::fixed(vec![]))
+    ctx.provide(dim_agent_capabilities::toolchain::Toolchains::fixed(vec![]))
         .unwrap();
     let plugin = ctx.plugin(
         dim_agent_capabilities::host_platform::HostPlatformPlugin::new(

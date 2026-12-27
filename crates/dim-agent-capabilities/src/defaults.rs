@@ -23,13 +23,13 @@ use rutis::Error;
 use std::sync::Arc;
 
 pub fn install(builder: &mut AgentBuilder) {
-    install_with_prompt(builder, Arc::new(EmptyPromptHost), None);
+    install_with_prompt(builder, Arc::new(EmptyPrompt), None);
 }
 
 pub fn install_with_branch_config(builder: &mut AgentBuilder, branch_text: BranchToolConfig) {
     install_profile(
         builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         None,
         ModelProviderPlugin::new,
         branch_text,
@@ -53,7 +53,7 @@ pub fn install_with_prompt(
 pub fn install_with_process_model(builder: &mut AgentBuilder) {
     install_profile(
         builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         None,
         ModelProviderPlugin::process,
         BranchToolConfig::default(),

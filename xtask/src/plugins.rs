@@ -3,7 +3,7 @@ use dim_agent_capabilities::{
     execution_settings::ExecutionSettings,
     file_storage::FileStorage,
     file_storage::FileStoragePlugin,
-    hooks::{HookSourcesHost, NoHookSources},
+    hooks::HookSources,
     host::{
         SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService,
         StoredSessionFile,
@@ -12,7 +12,7 @@ use dim_agent_capabilities::{
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
-    toolchain::ToolchainSourceHost,
+    toolchain::Toolchains,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -35,7 +35,7 @@ struct GraphPlatform {
     home: PathBuf,
     storage: Key<FileStorage>,
     execution: Key<ExecutionSettings>,
-    toolchain: Key<ToolchainSourceHost>,
+    toolchain: Key<Toolchains>,
 }
 impl DynPlugin for GraphPlatform {
     fn name(&self) -> &str {
@@ -161,7 +161,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
     });
     defaults::mock_model_hosts(&mut builder);
     builder.session_value(Arc::new(PermissionRules::empty()));
-    builder.session_value(Arc::new(HookSourcesHost(Arc::new(NoHookSources))));
+    builder.session_value(Arc::new(HookSources::empty()));
     defaults::install_local_execution(
         &mut builder,
         ModelProviderPlugin::new,
@@ -186,7 +186,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
         root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
             Default::default(),
         )))?;
-        root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
+        root.provide_as::<Toolchains>(Arc::new(Toolchains::fixed(vec![])))?;
         Ok(())
     })
     .await?;

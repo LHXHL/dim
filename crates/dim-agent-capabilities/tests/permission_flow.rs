@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
         Permission, PermissionRules, PermissionState, PermissionUpdateError, ReadCommandRules,
     },
     prompt_sources,
-    session_grants::{ReadSessionGrants, SessionGrantsHost},
+    session_grants::{ReadSessionGrants, SessionGrants},
     tool_registry::definition,
     workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL,
 };
@@ -342,7 +342,7 @@ async fn ruled_agent(tools: Arc<RiskTools>, rules: Arc<dyn ReadCommandRules>) ->
             MemoryTimelineStore::default(),
         )))
         .session_value(Arc::new(PermissionRules::new(rules.clone())));
-    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -388,7 +388,7 @@ async fn granted_agent_with_advisors(
             MemoryTimelineStore::default(),
         )))
         .session_value(Arc::new(PermissionRules::empty()))
-        .session_value(Arc::new(SessionGrantsHost(grants)))
+        .session_value(Arc::new(SessionGrants::new(grants)))
         .process_value(Arc::new(SessionFiles::new(files)))
         .process_value(Arc::new(platform));
     let storage_root = std::env::temp_dir().canonicalize().unwrap();
@@ -399,7 +399,7 @@ async fn granted_agent_with_advisors(
             ]),
         ) as Box<dyn DynPlugin>)
     });
-    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
     if let Some(associations) = associations {
         builder.process_value(Arc::new(associations));
     }
@@ -2170,7 +2170,7 @@ async fn advised_agent_parts(
             MemoryTimelineStore::default(),
         )))
         .session_value(rules);
-    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -4601,7 +4601,7 @@ async fn a_withdrawn_advisor_after_no_wait_is_judged_again() {
 async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_grants() {
     use dim_agent_capabilities::{
         approval::DecideError,
-        session_grants::BoundGrantTarget,
+        session_grants::{BoundGrantTarget, PersistSessionGrant, SessionGrantStore},
         workspace_tools::{self, WorkspaceToolsConfig},
     };
     use dim_agent_types::grant::GrantScope;
@@ -4617,6 +4617,8 @@ async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_
             let grants = self.active.lock().unwrap().clone();
             Box::pin(async move { Ok(grants) })
         }
+    }
+    impl PersistSessionGrant for RecordingGrants {
         fn persist_grant(&self, scope: GrantScope, target: BoundGrantTarget) -> HostFuture<'_, ()> {
             self.persisted.lock().unwrap().push((scope, target.clone()));
             self.active.lock().unwrap().push(SessionGrant {
@@ -4668,7 +4670,8 @@ async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_
                 MemoryTimelineStore::default(),
             )))
             .session_value(Arc::new(PermissionRules::empty()))
-            .session_value(Arc::new(SessionGrantsHost(grants.clone())))
+            .session_value(Arc::new(SessionGrants::new(grants.clone())))
+            .session_value(Arc::new(SessionGrantStore::new(grants.clone())))
             .process_value(Arc::new(SessionFiles::new(files)))
             .process_value(Arc::new(platform));
         let storage_root = root.clone();
@@ -4679,7 +4682,7 @@ async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_
                 ]),
             ) as Box<dyn DynPlugin>)
         });
-        prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+        prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
         defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
         file_access::install(&mut builder);
         workspace_tools::install(

@@ -1,6 +1,6 @@
 use crate::{methods::ManagementMethods, protocol::Empty};
 use dim_agent_capabilities::{
-    host_platform::{ExecShellSettingsError, ExecShellSettingsHost, UpdateExecShellSettings},
+    host_platform::{ExecShellSettingsError, ExecShellSettingsService, UpdateExecShellSettings},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
 };
 use dim_agent_runtime::Names;
@@ -31,7 +31,7 @@ fn shell_failed(error: ExecShellSettingsError) -> RpcError {
 }
 
 pub(crate) struct ExecShellSettingsPlugin {
-    settings: Key<ExecShellSettingsHost>,
+    settings: Key<ExecShellSettingsService>,
     methods: Key<ManagementMethods>,
 }
 

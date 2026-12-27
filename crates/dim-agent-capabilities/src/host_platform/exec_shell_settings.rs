@@ -92,12 +92,12 @@ fn settings_path(base: &str, relative: &Path) -> Result<String, ExecShellSetting
 }
 
 #[derive(Clone)]
-pub struct ExecShellSettingsHost {
+pub struct ExecShellSettingsService {
     storage: Option<(Arc<FileStorage>, usize, PathBuf)>,
     env: Vec<(OsString, OsString)>,
 }
 
-impl ExecShellSettingsHost {
+impl ExecShellSettingsService {
     pub fn new(
         storage: Option<(Arc<FileStorage>, usize, PathBuf)>,
         env: Vec<(OsString, OsString)>,
@@ -154,8 +154,8 @@ impl Drop for CancelWaiter {
     }
 }
 
-#[rutis::service]
-impl ExecShellSettingsHost {
+#[rutis::service(name = "execShellSettings")]
+impl ExecShellSettingsService {
     pub async fn read(
         &self,
         _request: crate::port_faces::Empty,

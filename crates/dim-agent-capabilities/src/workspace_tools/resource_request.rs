@@ -132,7 +132,7 @@ pub(super) async fn execute(
             "Session grants storage is unavailable; path access was not persisted.",
         ));
     };
-    let active = grants_host.0.grants(cancel).await?;
+    let active = crate::session_grants::read_grants(&grants_host, cancel).await?;
     let covered = active
         .iter()
         .any(|grant| grant.covers(&resolved, request.kind, request.mode));
