@@ -2432,3 +2432,31 @@ async fn old_release_after_cancellation_never_stops_a_later_turn() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn close_failure_refreshes_background_work_even_when_still_idle() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("a", 9, None));
+    h.state("running").await;
+    c.event("main",json!({"id":"task","sequence":10,"create_at":1,"type":"exec","name":"started","data":{"turn_id":"a","request_id":"r","call_id":"c","task_id":"job","description":"command","output_path":"/tmp/out"}}));
+    h.state("running").await;
+    c.event("main", turn("a", 11, Some("done")));
+    assert_eq!(
+        h.state("idle").await["background"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    let closing = c.call("session.close").await;
+    c.event("main",json!({"id":"end","sequence":12,"create_at":1,"type":"exec","name":"ended","data":{"task_id":"job","status":"completed","result":{"content":"done"}}}));
+    assert_eq!(h.frame().await["params"]["update"]["status"], "completed");
+    c.reject(&closing, "busy");
+    assert_eq!(h.state("idle").await["background"], json!([]));
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["error"]["data"]["nativeAppError"], "busy");
+    h.finish().await;
+}

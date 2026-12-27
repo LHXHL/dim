@@ -374,9 +374,7 @@ impl Session {
     }
 
     pub(super) fn reopen_v2(&mut self) -> Option<v2::SessionUpdate> {
-        if self.v2.running_at_close.take()? == self.active_v2() {
-            return None;
-        }
+        self.v2.running_at_close = None;
         self.snapshot(None)
     }
 
