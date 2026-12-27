@@ -2,7 +2,7 @@ use crate::support;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoop,
-    context_preparation::ContextPreparation,
+    context::preparation::ContextPreparation,
     defaults,
     history::HistoryRenderer,
     host::*,

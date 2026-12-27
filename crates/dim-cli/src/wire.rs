@@ -1,3 +1,4 @@
+pub(crate) mod usage;
 pub use dim_client::wire::*;
 
 use dim_agent_types::ToolResult;
@@ -300,7 +301,7 @@ pub enum WorkflowEventKind {
 
 fn timestamp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let text = String::deserialize(deserializer)?;
-    crate::usage::parse_rfc3339_ms(&text)
+    usage::parse_rfc3339_ms(&text)
         .ok_or_else(|| serde::de::Error::custom("Invalid Workflow timestamp"))
 }
 
@@ -308,7 +309,7 @@ fn optional_timestamp<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
     match Option::<String>::deserialize(deserializer)? {
-        Some(text) => crate::usage::parse_rfc3339_ms(&text)
+        Some(text) => usage::parse_rfc3339_ms(&text)
             .map(Some)
             .ok_or_else(|| serde::de::Error::custom("Invalid Workflow timestamp")),
         None => Ok(None),

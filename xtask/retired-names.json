@@ -165,6 +165,8 @@
     { "old": "BusinessDocument", "new": "NativeDocument" },
     { "old": "SkillSettingsHost", "new": "SkillsCatalogPlugin::with_settings" },
     { "old": "CompactionSettingsHost", "new": "CompactionSettingsBinding" },
-    { "old": "CompactionSettingsCell", "new": "CompactionSettingsBinding" }
+    { "old": "CompactionSettingsCell", "new": "CompactionSettingsBinding" },
+    { "old": "dim_agent_capabilities::shell_session", "new": "dim_agent_capabilities::shell::session" },
+    { "old": "dim_agent_capabilities::context_preparation", "new": "dim_agent_capabilities::context::preparation" }
   ]
 }

@@ -331,7 +331,7 @@ struct Setup {
     database: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
     target_home: Option<std::path::PathBuf>,
-    typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
+    typescript: Option<dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig>,
     store: Option<Arc<dyn dim_agent_runtime::TimelineStore>>,
     controls: Option<tokio::sync::mpsc::UnboundedSender<super::session_typescript::Control>>,
     rules: Option<HeldRules>,
@@ -2588,7 +2588,8 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
 mod deferred_inputs;
 use deferred_inputs::DeferredInputs;
 
-fn settlement_parts() -> dim_app_server::session_typescript::SessionTypeScriptConfig {
+fn settlement_parts() -> dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig
+{
     let mut parts = super::session_typescript::fixture();
     parts.rows = vec![json!({
         "id":"settlement-owner", "name":parts.anchor.parent().unwrap().join("fixtures/input-settlement.ts"),
@@ -2727,7 +2728,16 @@ async fn node_input_settlement_outlives_reloads_and_a_resubmission_gets_its_rece
     assert_eq!(sessions.lookup(json!({"sessionId":target.id(),"branchId":"main","submissionId":"test:late-row-call"})).await, Value::Null);
     let history = branch_events(&target, "main", ..).await.unwrap();
     for id in ["settlement:index:publication", "settlement:row:append"] {
-        assert_eq!(history.iter().filter(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id))).count(), 1);
+        let count = history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id)
+                )
+            })
+            .count();
+        assert_eq!(count, 1);
     }
     server.shutdown();
     server.join().await.unwrap();
@@ -2786,7 +2796,16 @@ async fn rust_named_input_keeps_its_outcome_across_reload_and_a_dropped_result()
     );
     let history = branch_events(&target, "main", ..).await.unwrap();
     for id in ["settlement:rust:publication", "settlement:rust:dropped"] {
-        assert_eq!(history.iter().filter(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id))).count(), 1);
+        let count = history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id)
+                )
+            })
+            .count();
+        assert_eq!(count, 1);
     }
     server.shutdown();
     server.join().await.unwrap();
@@ -2889,8 +2908,17 @@ async fn submission_ids_survive_restart_and_legacy_duplicates_stay_ambiguous() {
     let history = branch_events(&agent.get_session(target.id()).unwrap(), "main", ..)
         .await
         .unwrap();
-    for (id, count) in [("test:durable", 1), ("test:legacy", 2)] {
-        assert_eq!(history.iter().filter(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id))).count(), count);
+    for (id, expected) in [("test:durable", 1), ("test:legacy", 2)] {
+        let count = history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id)
+                )
+            })
+            .count();
+        assert_eq!(count, expected);
     }
     server.shutdown();
     server.join().await.unwrap();

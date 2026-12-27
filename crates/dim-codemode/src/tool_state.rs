@@ -1,6 +1,6 @@
 use crate::discovery::{core_tools_body, delegated_fingerprint};
 use dim_agent_capabilities::{
-    context_block,
+    context::block as context_block,
     tool_registry::{
         ToolModeChanged, ToolRegistry, ToolSourcesView, is_contributed, project_delegated,
         tool_mode_changes,

@@ -865,7 +865,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     partial
         .append(
             EventKind::InputMessage(InputMessageData {
-                blocks: vec![dim_agent_capabilities::context_block::raw(
+                blocks: vec![dim_agent_capabilities::context::block::raw(
                     "<dim-state source=\"dim/environment/date\">2026-10-02</dim-state>".into(),
                     Some("date".into()),
                 )],
@@ -904,7 +904,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     loaded
         .append(
             EventKind::InputMessage(InputMessageData {
-                blocks: vec![dim_agent_capabilities::context_block::raw(
+                blocks: vec![dim_agent_capabilities::context::block::raw(
                     "<dim-state source=\"test/status\">loaded</dim-state>".into(),
                     Some("status".into()),
                 )],
@@ -8196,7 +8196,7 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
             .into(),
         )
         .unwrap();
-    let text = dim_agent_capabilities::context_block::element(
+    let text = dim_agent_capabilities::context::block::element(
         "dim-branch-parent",
         &[
             ("branch", "main"),
@@ -8208,7 +8208,7 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
     child
         .append(
             EventKind::InputMessage(InputMessageData {
-                blocks: vec![dim_agent_capabilities::context_block::raw(
+                blocks: vec![dim_agent_capabilities::context::block::raw(
                     text,
                     Some("branch:parent".into()),
                 )],
@@ -16880,7 +16880,7 @@ async fn branch_end_tool_rejects_or_cancels_compaction_while_final_delivery_is_h
         .require_feature(
             Feature::new("ContextMethods").session("ContextMethods", |names| {
                 Ok(Box::new(
-                    dim_agent_capabilities::context_methods::ContextMethodsPlugin::new(names)?,
+                    dim_agent_capabilities::context::methods::ContextMethodsPlugin::new(names)?,
                 ))
             }),
         );

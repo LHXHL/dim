@@ -12,7 +12,7 @@ fn builder() -> AgentBuilder {
 
 fn context_input(content: &str) -> InputMessageData {
     InputMessageData {
-        blocks: vec![dim_agent_capabilities::context_block::raw(
+        blocks: vec![dim_agent_capabilities::context::block::raw(
             format!("<dim-state source=\"host/selection\">{content}</dim-state>"),
             Some("selection".into()),
         )],

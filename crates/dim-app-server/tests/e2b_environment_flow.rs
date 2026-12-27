@@ -17,8 +17,8 @@ use bytes::Bytes;
 use dim_agent_capabilities::environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM};
 use dim_agent_capabilities::file_storage::ReadReply;
 use dim_agent_capabilities::host::cancelled_on;
-use dim_app_server::e2b_environment::{E2bConnectRequest, E2bEnvironmentError, E2bEnvironments};
 use dim_app_server::environment::ExecutionEnvironments;
+use dim_app_server::environment::e2b::{E2bConnectRequest, E2bEnvironmentError, E2bEnvironments};
 use dim_app_server::sandbox_settings::{
     SOURCE as SANDBOX_SOURCE, SandboxSettings, SandboxSettingsError,
 };

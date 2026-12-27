@@ -61,7 +61,7 @@ use crate::{
     },
     storage::SqliteStorage,
 };
-use dim_agent_capabilities::context_model::output_allowance;
+use dim_agent_capabilities::context::model::output_allowance;
 use dim_agent_capabilities::host::*;
 use dim_agent_runtime::{AgentError, Names};
 use dim_agent_types::{
@@ -2825,7 +2825,7 @@ impl ProviderService {
             }
         };
         let config = match selection.config.as_ref() {
-            Some(config) => dim_agent_capabilities::context_model::adopted_config(
+            Some(config) => dim_agent_capabilities::context::model::adopted_config(
                 adopted.capability_snapshot.as_ref(),
                 Some(config),
             ),
@@ -3829,7 +3829,7 @@ impl ResolveContextModel for RouteContextModel {
                     ),
                     live,
                 )?;
-                return dim_agent_capabilities::context_model::window_facts_for_request(
+                return dim_agent_capabilities::context::model::window_facts_for_request(
                     &request, route,
                 );
             }

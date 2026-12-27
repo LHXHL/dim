@@ -2,11 +2,11 @@ use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
+    context::summary_strategy::ProductSummaryStrategyConfig,
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
     model_provider::ModelProviderPlugin,
     prompt_state::PromptSnapshot,
-    summary_strategy::ProductSummaryStrategyConfig,
     timeline_tree::BranchToolConfig,
     workspace_tools::WorkspaceToolsConfig,
 };

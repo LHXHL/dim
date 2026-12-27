@@ -1,6 +1,6 @@
 use super::*;
 use dim_agent_runtime::{TimelineStore, testing::chain_events};
-use dim_app_server::session_typescript::SessionTypeScriptConfig;
+use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
 use std::path::PathBuf;
 
 fn parts() -> SessionTypeScriptConfig {

@@ -2,7 +2,7 @@ use crate::agents::{AgentIndex, ThreadTargetGuard, ThreadTargetLifecycle};
 use crate::protocol::{PROTOCOL_VERSION, SessionOrigin};
 use crate::storage::{SessionStore, ThreadReferenceTarget};
 use dim_agent_capabilities::{
-    context_block,
+    context::block as context_block,
     host::{HostError, HostFuture, ToolExecutionContext},
     input_queue::{
         CheckCancelled, ResolvedReferences, SubmitCheckRequest, SubmitChecks, SubmitEntry,

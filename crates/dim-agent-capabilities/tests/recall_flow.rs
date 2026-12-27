@@ -1,10 +1,11 @@
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::EchoModel,
-    context_block, defaults,
+    context::block as context_block,
+    defaults,
     history::{HistoryRenderer, project_history},
     host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
-    recall::{self, RECALL_TOOL, testing::Narrative},
+    narrative::recall::{self, RECALL_TOOL, testing::Narrative},
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
@@ -891,14 +892,17 @@ async fn the_read_only_preset_runs_recall_without_an_approval_request() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
         let session = agent
-            .create_session(SessionConfig {
-                permission_policy: PermissionPolicy {
-                    preset: PermissionPreset::ReadOnly,
-                    ..PermissionPolicy::default()
+            .create_session(
+                SessionConfig {
+                    permission_policy: PermissionPolicy {
+                        preset: PermissionPreset::ReadOnly,
+                        ..PermissionPolicy::default()
+                    },
+                    tools: None,
+                    ..SessionConfig::default()
                 },
-                tools: None,
-                ..SessionConfig::default()
-            }, Default::default())
+                Default::default(),
+            )
             .await
             .unwrap();
         session
@@ -910,12 +914,10 @@ async fn the_read_only_preset_runs_recall_without_an_approval_request() {
         assert!(!error, "{page}");
         assert!(page.contains("look back"), "{page}");
         let events = chain_events(&session, "main", ..).await.unwrap();
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(&event.kind, EventKind::ApprovalRequest(data) if data.call.name == RECALL_TOOL)),
-            "recall asked for an approval"
-        );
+        let asked = events.iter().any(|event| {
+            matches!(&event.kind, EventKind::ApprovalRequest(data) if data.call.name == RECALL_TOOL)
+        });
+        assert!(!asked, "recall asked for an approval");
         agent.close().await.unwrap();
     })
     .await

@@ -18,6 +18,8 @@ mod mcp_http_flow;
 #[cfg(unix)]
 mod mcp_oauth_flow;
 mod mcp_session_flow;
+#[cfg(unix)]
+mod mcp_stdio_policy_target_flow;
 mod model_catalog_flow;
 #[cfg(windows)]
 mod named_pipe_flow;

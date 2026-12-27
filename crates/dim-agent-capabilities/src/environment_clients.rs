@@ -1,6 +1,6 @@
 use crate::{
     branch_input::{append_own, append_own_dispatched},
-    context_block,
+    context::block as context_block,
 };
 use dim_agent_runtime::{
     BRANCH_GROUP, BranchLifecycle, BranchOpening, BranchPhase, Dispatcher, Names, OpeningKind,

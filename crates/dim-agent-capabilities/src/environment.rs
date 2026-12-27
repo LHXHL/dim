@@ -22,8 +22,8 @@ use crate::file_storage::{
 use crate::host_platform::command::OutputTail;
 use crate::host_platform::{
     ExecShellRuntime, HostPlatformError, Os, OutputFileRequest, OutputPageReply, OutputPathReply,
-    OutputRequest, ShellRequest, ShellWrite, SpawnReply, SpawnRequest, TaskRequest, WaitReply,
-    WaitRequest,
+    OutputRequest, ReadOutputReply, ReadOutputRequest, ShellRequest, ShellWrite, SpawnReply,
+    SpawnRequest, StderrTailReply, StderrTailRequest, TaskRequest, WaitReply, WaitRequest,
 };
 use crate::workspace_tools::files::{WorkspaceReadReply, WorkspaceWriteReply};
 
@@ -737,7 +737,7 @@ pub enum RemoteEnvError {
 }
 
 impl RemoteEnvError {
-    pub(crate) fn is_disconnected(&self) -> bool {
+    pub fn is_disconnected(&self) -> bool {
         matches!(self, Self::Offline { .. })
             || matches!(self, Self::CallFailed { code: Some(c), .. } if c == code::PEER_GONE)
     }
@@ -1207,8 +1207,7 @@ pub struct RemotePlatformClient {
 }
 
 impl RemotePlatformClient {
-    #[cfg(feature = "testing")]
-    pub(crate) fn from_dispatch(target: MountTarget, dispatch: Arc<dyn HostDispatch>) -> Self {
+    pub fn from_dispatch(target: MountTarget, dispatch: Arc<dyn HostDispatch>) -> Self {
         Self { target, dispatch }
     }
 
@@ -1298,11 +1297,67 @@ impl RemotePlatformClient {
     }
 
     pub async fn spawn(&self, request: &SpawnRequest) -> Result<SpawnReply, RemoteEnvError> {
+        self.spawn_cancellable(request, None).await
+    }
+
+    pub async fn spawn_cancellable(
+        &self,
+        request: &SpawnRequest,
+        cancel: Option<CancellationToken>,
+    ) -> Result<SpawnReply, RemoteEnvError> {
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(RemoteEnvError::Cancelled);
+        }
         let arg = self.serialize_arg("spawn", request)?;
-        let value = self
-            .call_raw("spawn", vec![arg, never_cancel_callback()])
-            .await?;
+        let cb = match cancel.clone() {
+            Some(token) => cancel_callback(token),
+            None => never_cancel_callback(),
+        };
+        let value = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(RemoteEnvError::Cancelled),
+                result = self.call_raw("spawn", vec![arg, cb]) => result?,
+            },
+            None => self.call_raw("spawn", vec![arg, cb]).await?,
+        };
         self.deserialize_reply("spawn", value)
+    }
+
+    pub async fn close_stdin(&self, task_id: String) -> Result<(), RemoteEnvError> {
+        let arg = self.serialize_arg("closeStdin", &TaskRequest { task_id })?;
+        let _ = self.call_raw("closeStdin", vec![arg]).await?;
+        Ok(())
+    }
+
+    pub async fn read_output(
+        &self,
+        request: &ReadOutputRequest,
+        cancel: Option<CancellationToken>,
+    ) -> Result<ReadOutputReply, RemoteEnvError> {
+        let arg = self.serialize_arg("readOutput", request)?;
+        let cb = match cancel.clone() {
+            Some(token) => cancel_callback(token),
+            None => never_cancel_callback(),
+        };
+        let value = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(RemoteEnvError::Cancelled),
+                result = self.call_raw("readOutput", vec![arg, cb]) => result?,
+            },
+            None => self.call_raw("readOutput", vec![arg, cb]).await?,
+        };
+        self.deserialize_reply("readOutput", value)
+    }
+
+    pub async fn stderr_tail(
+        &self,
+        request: &StderrTailRequest,
+    ) -> Result<StderrTailReply, RemoteEnvError> {
+        let arg = self.serialize_arg("stderrTail", request)?;
+        let value = self.call_raw("stderrTail", vec![arg]).await?;
+        self.deserialize_reply("stderrTail", value)
     }
 
     pub async fn wait(

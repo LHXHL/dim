@@ -108,7 +108,7 @@ pub(super) async fn stop(
             "exec_invalid_request",
         ));
     }
-    crate::context_policy::check_cancel(cancel)?;
+    crate::context::policy::check_cancel(cancel)?;
     let owner = background.clone();
     match owner.stop(input.task_id).await {
         Ok(ended) => Ok(ToolResult {
