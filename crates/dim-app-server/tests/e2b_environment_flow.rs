@@ -14,12 +14,14 @@ use axum::routing::{delete, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
-use dim_agent_capabilities::environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM};
+use dim_agent_capabilities::environment::{
+    MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM,
+};
 use dim_agent_capabilities::file_storage::ReadReply;
 use dim_agent_capabilities::host::cancelled_on;
 use dim_app_server::environment::ExecutionEnvironments;
 use dim_app_server::environment::e2b::{E2bConnectRequest, E2bEnvironmentError, E2bEnvironments};
-use dim_app_server::sandbox_settings::{
+use dim_app_server::environment::sandbox_settings::{
     SOURCE as SANDBOX_SOURCE, SandboxSettings, SandboxSettingsError,
 };
 use dim_app_server::settings::{ReadUser, ReplaceUser, Settings, SettingsScope};
@@ -591,12 +593,12 @@ async fn sandbox_settings_redacts_api_key_and_mounts_e2b_remote_environment() {
     let read_reply: ReadReply = envs
         .call(
             &target,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": remote_dir.join("hello.txt").to_string_lossy() }),),
         )
         .await
-        .expect("read remote file via fsHost@e2b-box");
+        .expect("read remote file via fileStorage@e2b-box");
     assert_eq!(
         String::from_utf8(read_reply.data.unwrap().decode().unwrap()).unwrap(),
         "hello-from-mock-e2b"
@@ -1840,6 +1842,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
     let cache_path = home
         .join("cache")
         .join("endpoints")
+        .join(dim_app_server::environment::sandbox_settings::ENDPOINT_CONTRACT)
         .join(version)
         .join("linux-x64")
         .join(source_a_hash)
@@ -1847,6 +1850,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
     let cache_path_b = home
         .join("cache")
         .join("endpoints")
+        .join(dim_app_server::environment::sandbox_settings::ENDPOINT_CONTRACT)
         .join(version)
         .join("linux-x64")
         .join(source_b_hash)
@@ -2374,7 +2378,7 @@ async fn live_e2b_sandbox_full_dim_remote_execution_environment() {
         let _: Value = envs
             .call(
                 &target,
-                SERVICE_FS_HOST,
+                SERVICE_FILE_STORAGE,
                 "createDirectory",
                 (json!({ "path": work_dir }),),
             )
@@ -2547,9 +2551,9 @@ async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
         Default::default(),
     );
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     let server = serve(
         builder,
         ServerConfig {
@@ -3566,4 +3570,135 @@ pub(super) async fn prepare_mock_e2b(server: &dim_app_server::RunningServer, rem
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn default_endpoint_release_and_elf_contract_are_enforced() {
+    use dim_app_server::environment::sandbox_settings::{
+        ENDPOINT_CONTRACT, default_endpoint_release_version,
+    };
+    assert_eq!(
+        default_endpoint_release_version("0.1.0-alpha.42"),
+        "0.1.0-alpha.43"
+    );
+    assert_eq!(
+        default_endpoint_release_version("0.1.0-alpha.43"),
+        "0.1.0-alpha.43"
+    );
+    assert_eq!(
+        default_endpoint_release_version("0.6.0-beta.0"),
+        "0.6.0-beta.1"
+    );
+    assert_eq!(
+        default_endpoint_release_version("0.6.0-beta.1"),
+        "0.6.0-beta.1"
+    );
+
+    for bad_tag in ["v0.1.0-alpha.42", "v0.6.0-beta.0"] {
+        let bad_url = format!("https://github.com/arcships/dim/releases/download/{bad_tag}");
+        let doc: dim_app_server::environment::sandbox_settings::SandboxDocument =
+            serde_json::from_value(json!({
+                "e2b": {
+                    "apiUrl": "https://api.example.test",
+                    "sandboxUrl": "https://sandbox.example.test",
+                    "apiKey": TEST_API_KEY,
+                    "endpointBinary": "preinstalled",
+                    "endpointReleaseUrl": bad_url,
+                }
+            }))
+            .unwrap();
+        assert!(
+            dim_app_server::environment::sandbox_settings::SandboxSettings::new(doc)
+                .resolve_e2b()
+                .is_ok(),
+            "unused endpointReleaseUrl for {bad_tag} must not reject preinstalled endpointBinary"
+        );
+    }
+
+    let home = std::env::temp_dir().join(format!("dim-e2b-contract-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let legacy_elf = home.join("legacy-dim-endpoint");
+    let mut legacy = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+    legacy.resize(20, 0);
+    legacy[18..20].copy_from_slice(&62u16.to_le_bytes());
+    legacy.extend_from_slice(b"fsHost");
+    std::fs::write(&legacy_elf, legacy).unwrap();
+
+    let remote_dir = home.join("remote");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+    let settings = server.service::<Settings>().expect("Settings");
+    let sandbox_settings = server
+        .service::<SandboxSettings>()
+        .expect("SandboxSettings");
+    let e2b = server
+        .service::<E2bEnvironments>()
+        .expect("E2bEnvironments");
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointBinary": "auto",
+                "endpointReleaseUrl": "https://github.com/arcships/dim/releases/download/v0.1.0-alpha.42",
+                "remoteRoot": remote_dir.to_string_lossy(),
+            }
+        }),
+        true,
+    )
+    .await;
+    let auto_error = e2b
+        .connect(E2bConnectRequest {
+            name: "old-auto-tag".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+            owner_session: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        auto_error.to_string().contains(ENDPOINT_CONTRACT),
+        "expected incompatible auto release rejection, got {auto_error}"
+    );
+    let error = e2b
+        .connect(E2bConnectRequest {
+            name: "legacy-elf".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: Some(legacy_elf.to_string_lossy().into_owned()),
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+            owner_session: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(ENDPOINT_CONTRACT)
+            && !error.to_string().contains("v0.1.0-alpha.43+"),
+        "expected legacy ELF rejection rather than release tag error, got {error}"
+    );
+    assert_eq!(mock.created.load(Ordering::SeqCst), 0);
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
 }

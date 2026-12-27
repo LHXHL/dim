@@ -216,11 +216,10 @@ impl PublicService for CodeModeSlots {}
 
 impl CodeModeSlots {
     fn new(config: &CodeModeConfig) -> Self {
-        let process_limit = config.max_programs.max(1);
-        let per_session_limit = config.max_programs_per_session.max(1).min(process_limit);
+        debug_assert!(config.validate().is_ok());
         Self {
-            per_session_limit,
-            programs: Arc::new(Semaphore::new(process_limit)),
+            per_session_limit: config.max_programs_per_session,
+            programs: Arc::new(Semaphore::new(config.max_programs)),
             sessions: Mutex::new(HashMap::new()),
             memory: Arc::new(SharedMemoryBudget::new(config.max_total_memory_bytes)),
             closing: CancellationToken::new(),
@@ -420,6 +419,9 @@ pub struct CodeModeProcessPlugin {
 
 impl CodeModeProcessPlugin {
     pub fn with_config(names: &Names<'_>, config: Arc<CodeModeConfig>) -> Result<Self, Error> {
+        config
+            .validate()
+            .map_err(|error| Error::from(rutis::host::ErrorKind::PluginFailed(error.into())))?;
         Ok(Self {
             registry: names.key()?,
             slots: names.key()?,

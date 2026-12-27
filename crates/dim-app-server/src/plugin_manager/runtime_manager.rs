@@ -1,9 +1,9 @@
 use crate::methods::ManagementMethods;
 use crate::plugin_manager::session_typescript::{ForeignRuntime, RuntimeState, RuntimeStatus};
+use dim_agent_capabilities::host_platform::toolchain::{InstalledToolchain, Toolchains};
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
 };
-use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::Disposer;
@@ -1609,12 +1609,12 @@ impl DynPlugin for ToolchainSourcePlugin {
         Box::pin(async move {
             let port = ctx.clone();
             let service = self.service.clone();
-            let host = ToolchainSourceHost::new(Arc::new(move || {
+            let host = Toolchains::new(Arc::new(move || {
                 port.get_at(&service)
                     .map(|service| service.toolchains())
                     .unwrap_or_default()
             }));
-            dim_agent_capabilities::toolchain::provide(ctx, &host)?;
+            dim_agent_capabilities::host_platform::toolchain::provide(ctx, &host)?;
             Ok(Effect::Done)
         })
     }
@@ -2168,7 +2168,7 @@ mod tests {
 
     #[test]
     fn only_a_downloaded_runtime_is_a_toolchain() {
-        use dim_agent_capabilities::toolchain::InstalledToolchain;
+        use dim_agent_capabilities::host_platform::toolchain::InstalledToolchain;
         let root = scratch("toolchain");
         let archive = root.join("python-3.12.15-test");
         std::fs::create_dir_all(archive.join("bin")).unwrap();

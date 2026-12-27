@@ -1,8 +1,8 @@
 use crate::task_store;
 use dim_agent_capabilities::{
-    prompt_guide::GuideEntries,
+    agent_loop::wait::{Wait, WaitBranchPlugin, WaitCallRequest, WaitResult},
+    prompt::guide::GuideEntries,
     timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
-    wait::{Wait, WaitBranchPlugin, WaitCallRequest, WaitResult},
     workspace_tools::background::WAKE_TASK_TAG,
 };
 use dim_agent_runtime::{testing::MinimalHost, *};

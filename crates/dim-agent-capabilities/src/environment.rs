@@ -32,7 +32,7 @@ pub const LOCAL_TARGET: &str = "local";
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub const SERVICE_FS_HOST: &str = "fsHost";
+pub const SERVICE_FILE_STORAGE: &str = "fileStorage";
 pub const SERVICE_HOST_PLATFORM: &str = "hostPlatform";
 pub const SERVICE_ENVIRONMENT_WAKE: &str = "environmentWake";
 pub const ENV_MANIFEST_PREFIX: &str = "env@";
@@ -44,8 +44,8 @@ const STAGE_CHUNK_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EnvService {
-    #[serde(rename = "fsHost")]
-    FsHost,
+    #[serde(rename = "fileStorage")]
+    FileStorage,
     #[serde(rename = "hostPlatform")]
     HostPlatform,
 }
@@ -53,14 +53,14 @@ pub enum EnvService {
 impl EnvService {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::FsHost => SERVICE_FS_HOST,
+            Self::FileStorage => SERVICE_FILE_STORAGE,
             Self::HostPlatform => SERVICE_HOST_PLATFORM,
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
-            SERVICE_FS_HOST => Some(Self::FsHost),
+            SERVICE_FILE_STORAGE => Some(Self::FileStorage),
             SERVICE_HOST_PLATFORM => Some(Self::HostPlatform),
             _ => None,
         }
@@ -900,7 +900,7 @@ pub fn env_service_online(root: &Ctx, target: &MountTarget, service: EnvService)
 }
 
 pub fn env_online(root: &Ctx, target: &MountTarget) -> bool {
-    env_service_online(root, target, EnvService::FsHost)
+    env_service_online(root, target, EnvService::FileStorage)
         || env_service_online(root, target, EnvService::HostPlatform)
 }
 
@@ -1135,7 +1135,7 @@ impl RemoteFsClient {
     pub fn resolve(ctx: &Ctx, target: &MountTarget) -> Result<Self, RemoteEnvError> {
         let root = ctx.root_ctx();
         let dispatch = root
-            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)))
+            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FILE_STORAGE)))
             .ok_or_else(|| RemoteEnvError::Offline {
                 target: target.clone(),
             })?;
@@ -1164,7 +1164,7 @@ impl RemoteFsClient {
         }
         let value = serde_json::to_value(request).map_err(|error| RemoteEnvError::CallFailed {
             target: self.target.clone(),
-            service: SERVICE_FS_HOST,
+            service: SERVICE_FILE_STORAGE,
             method,
             message: error.to_string(),
             code: None,
@@ -1172,7 +1172,9 @@ impl RemoteFsClient {
         let reply = self
             .dispatch
             .invoke(method, SessionValue::List(vec![value.into()]))
-            .map_err(|error| map_session_error(&self.target, SERVICE_FS_HOST, method, error))?;
+            .map_err(|error| {
+                map_session_error(&self.target, SERVICE_FILE_STORAGE, method, error)
+            })?;
         let settled = match cancel {
             Some(token) => tokio::select! {
                 settled = settle(reply) => settled,
@@ -1180,13 +1182,13 @@ impl RemoteFsClient {
             },
             None => settle(reply).await,
         }
-        .map_err(|error| map_session_error(&self.target, SERVICE_FS_HOST, method, error))?;
-        let json = settled
-            .json()
-            .map_err(|error| map_session_error(&self.target, SERVICE_FS_HOST, method, error))?;
+        .map_err(|error| map_session_error(&self.target, SERVICE_FILE_STORAGE, method, error))?;
+        let json = settled.json().map_err(|error| {
+            map_session_error(&self.target, SERVICE_FILE_STORAGE, method, error)
+        })?;
         serde_json::from_value(json).map_err(|error| RemoteEnvError::CallFailed {
             target: self.target.clone(),
-            service: SERVICE_FS_HOST,
+            service: SERVICE_FILE_STORAGE,
             method,
             message: error.to_string(),
             code: None,
@@ -1277,7 +1279,7 @@ impl RemoteFsClient {
         }
         let value = serde_json::to_value(request).map_err(|error| RemoteEnvError::CallFailed {
             target: self.target.clone(),
-            service: SERVICE_FS_HOST,
+            service: SERVICE_FILE_STORAGE,
             method: "stageSessionFile",
             message: error.to_string(),
             code: None,
@@ -1316,21 +1318,36 @@ impl RemoteFsClient {
                 SessionValue::List(vec![value.into(), source]),
             )
             .map_err(|error| {
-                map_session_error(&self.target, SERVICE_FS_HOST, "stageSessionFile", error)
+                map_session_error(
+                    &self.target,
+                    SERVICE_FILE_STORAGE,
+                    "stageSessionFile",
+                    error,
+                )
             })?;
         let settled = tokio::select! {
             settled = settle(reply) => settled,
             _ = cancel.cancelled() => return Err(RemoteEnvError::Cancelled),
         }
         .map_err(|error| {
-            map_session_error(&self.target, SERVICE_FS_HOST, "stageSessionFile", error)
+            map_session_error(
+                &self.target,
+                SERVICE_FILE_STORAGE,
+                "stageSessionFile",
+                error,
+            )
         })?;
         let json = settled.json().map_err(|error| {
-            map_session_error(&self.target, SERVICE_FS_HOST, "stageSessionFile", error)
+            map_session_error(
+                &self.target,
+                SERVICE_FILE_STORAGE,
+                "stageSessionFile",
+                error,
+            )
         })?;
         serde_json::from_value(json).map_err(|error| RemoteEnvError::CallFailed {
             target: self.target.clone(),
-            service: SERVICE_FS_HOST,
+            service: SERVICE_FILE_STORAGE,
             method: "stageSessionFile",
             message: error.to_string(),
             code: None,

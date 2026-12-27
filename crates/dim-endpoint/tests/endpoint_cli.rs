@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dim_agent_capabilities::environment::{EnvironmentManifest, MountTarget, SERVICE_FS_HOST};
+use dim_agent_capabilities::environment::{EnvironmentManifest, MountTarget, SERVICE_FILE_STORAGE};
 use dim_agent_capabilities::file_storage::{
     MentionsReply, MentionsRequest, ReadReply, WorkspaceEditRequest, WorkspaceResolveReply,
     WorkspaceResolveRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
@@ -121,7 +121,7 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
         let session = root.plugin(Session::new(channel));
 
         let manifest_key = host_key(&target.manifest_name());
-        let fs_key = host_key(&target.service_name(SERVICE_FS_HOST));
+        let fs_key = host_key(&target.service_name(SERVICE_FILE_STORAGE));
         let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
         loop {
             if root.get_at::<dyn HostDispatch>(&manifest_key).is_some()
@@ -145,7 +145,7 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
 
         let read: ReadReply = call_service(
             &root,
-            &target.service_name(SERVICE_FS_HOST),
+            &target.service_name(SERVICE_FILE_STORAGE),
             "read",
             (json!({ "path": sample_path.to_string_lossy() }),),
         )
@@ -156,7 +156,7 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
             expected_body
         );
 
-        let fs_service = target.service_name(SERVICE_FS_HOST);
+        let fs_service = target.service_name(SERVICE_FILE_STORAGE);
         let cwd = workspace.to_string_lossy().into_owned();
 
         let resolved: WorkspaceResolveReply = call_service(

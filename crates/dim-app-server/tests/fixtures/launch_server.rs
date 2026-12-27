@@ -1,5 +1,5 @@
-use dim_agent_capabilities::adapters::MockTools;
 use dim_agent_capabilities::defaults;
+use dim_agent_capabilities::defaults::adapters::MockTools;
 use dim_agent_capabilities::host::ToolDriver;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{RunningServer, ServerConfig, serve};

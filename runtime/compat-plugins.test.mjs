@@ -158,7 +158,7 @@ test('interrupted removal keeps a previously enabled shared copy inactive on res
             return value
           },
         },
-        toolchainSourceHost: {
+        toolchains: {
           async registerRuntime() { active = true },
           async withdrawRuntime() { active = false },
         },

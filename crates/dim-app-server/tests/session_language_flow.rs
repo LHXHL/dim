@@ -1,7 +1,7 @@
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    adapters::MockTools, defaults, model_provider::ModelProviderPlugin,
-    permission::PermissionRules, prompt_sources,
+    defaults, defaults::adapters::MockTools, model_provider::ModelProviderPlugin,
+    permission::PermissionRules, prompt::sources as prompt_sources,
 };
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Session};

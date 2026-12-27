@@ -164,7 +164,8 @@ impl Importer<'_> {
                     .data
                     .as_deref()
                     .ok_or_else(|| error("Historical image data is missing"))?;
-                if data.len() as u64 > dim_agent_capabilities::images::base64_len(16 * 1024 * 1024)
+                if data.len() as u64
+                    > dim_agent_capabilities::file_storage::images::base64_len(16 * 1024 * 1024)
                 {
                     return Err(error("Historical image exceeds the 16 MiB import limit"));
                 }

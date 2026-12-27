@@ -1,15 +1,6 @@
 use dim_agent_capabilities::host::{ModelProtocol, adopted_preferences, reasoning_config};
 use dim_agent_types::*;
 
-pub(crate) fn expresses_service_tier(protocol: ModelProtocol) -> bool {
-    matches!(
-        protocol,
-        ModelProtocol::OpenaiChat
-            | ModelProtocol::OpenaiResponses
-            | ModelProtocol::OpenaiCompatible
-    )
-}
-
 pub(super) fn catalog_defaults(
     base: &ModelConfig,
     snapshot: &ModelCapabilitySnapshot,

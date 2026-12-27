@@ -3,7 +3,7 @@ use crate::text;
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };

@@ -12,13 +12,13 @@ use dim_agent_capabilities::{
         ModalityConnectionHost, ModalityTarget, ModelChunk, ModelConnection, ModelHost,
         ModelPortError, ModelProtocol, ModelStopReason, ProviderConnectionResolver,
     },
-    provider_service::{ProviderService as ProviderFace, SelectableRequest},
+    model_provider::service::{ProviderService as ProviderFace, SelectableRequest},
 };
 use dim_agent_runtime::{Names, names::ServiceCatalog};
 use dim_agent_types::{Message, ModelId, ModelRequest, Role};
 use dim_app_server::{
-    managed_provider::ManagedProvidersPlugin,
-    model_catalog::{BundledCatalog, ModelEntry, ModelStatus, ProviderRole},
+    provider::managed_provider::ManagedProvidersPlugin,
+    provider::model_catalog::{BundledCatalog, ModelEntry, ModelStatus, ProviderRole},
     provider::{
         ConnectionInput, CreateProvider, CredentialUpdate, LegacyRow, ModelPreferences, ModelQuery,
         ProviderCatalog, ProviderError, ProviderModel, ProviderPlugin, ProviderService, StaticAuth,
@@ -336,8 +336,10 @@ async fn a_provider_records_own_identity_headers_win_over_dims() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -497,8 +499,13 @@ async fn provider_network_is_request_local_and_covers_catalogs_and_stream_bodies
         root.plugin(FileStoragePlugin::new(vec![home.clone()]));
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
         root.plugin(ManagedProvidersPlugin::new(None));
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        );
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        );
         active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
         active(&root.plugin(provider_part(ProviderPlugin::new))).await;
         let provider = root.get::<ProviderService>().unwrap();
@@ -870,8 +877,10 @@ async fn external_secrets_are_request_local_and_follow_plugin_lifetime() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
     let plain = root.plugin(provider_part(ProviderPlugin::new));
     active(&plain).await;
@@ -1165,8 +1174,10 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -1342,7 +1353,7 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
 }
 
 fn declared_efforts(
-    metadata: Option<&dim_app_server::model_catalog::ModelMetadata>,
+    metadata: Option<&dim_app_server::provider::model_catalog::ModelMetadata>,
 ) -> Option<Vec<String>> {
     metadata
         .and_then(|metadata| metadata.reasoning.as_ref())
@@ -1350,7 +1361,7 @@ fn declared_efforts(
 }
 
 fn published_tier(
-    metadata: Option<&dim_app_server::model_catalog::ModelMetadata>,
+    metadata: Option<&dim_app_server::provider::model_catalog::ModelMetadata>,
 ) -> Option<Value> {
     Some(serde_json::to_value(metadata?.service_tier.as_ref()?).unwrap())
 }
@@ -1418,8 +1429,13 @@ impl ServedListing {
         root.plugin(FileStoragePlugin::new(vec![home.clone()]));
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
         root.plugin(ManagedProvidersPlugin::new(None));
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        );
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        );
         root.plugin(dim_agent_aimux::AimuxPlugin::default());
         let view = root.plugin(provider_part(ProviderPlugin::new));
         tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -2136,8 +2152,10 @@ async fn a_declared_output_limit_at_or_above_the_window_adopts_a_derived_allowan
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -2233,8 +2251,10 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -2556,8 +2576,10 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -2944,8 +2966,10 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -3239,8 +3263,10 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -3506,8 +3532,10 @@ async fn modality_connection_resolution_reaches_the_stub_and_refuses_unselectabl
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -3783,8 +3811,10 @@ async fn remote_catalog_refresh_preserves_edits_and_rejects_stale_or_partial_res
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -4537,8 +4567,10 @@ async fn remote_catalog_refresh_preserves_edits_and_rejects_stale_or_partial_res
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -4645,8 +4677,10 @@ async fn connection_updates_list_the_new_endpoint_and_keep_bundled_models() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -5271,8 +5305,10 @@ async fn a_listing_that_collides_with_a_user_model_names_it_and_writes_nothing()
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -5531,8 +5567,10 @@ async fn a_disabled_provider_can_refresh_its_catalog_after_a_connection_change()
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -5802,8 +5840,10 @@ async fn object_kind_listings_classify_their_models_as_chat() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -5959,8 +5999,10 @@ async fn vendor_routes_agree_across_selection_and_actual_http_execution() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
     active(&root.plugin(provider_part(ProviderPlugin::new))).await;
     let provider = root.get::<ProviderService>().unwrap();
@@ -6452,7 +6494,7 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let host = root.get::<ModelHost>().unwrap();
     let auxiliary = root
-        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
         .unwrap();
     let cancel = CancellationToken::new();
     let base = format!("http://{address}");
@@ -6610,8 +6652,13 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()]));
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
         root.plugin(ManagedProvidersPlugin::new(None));
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        );
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        );
         active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
         active(&root.plugin(provider_part(ProviderPlugin::new))).await;
         let provider = root.get::<ProviderService>().unwrap();
@@ -7114,8 +7161,10 @@ async fn public_static_provider_selection_resolution_execution_and_lifecycle_flo
     );
     let files = root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     let oauth = root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     let sqlite = root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     let provider_plugin = root.plugin(provider_part(ProviderPlugin::new));
     let aimux = root.plugin(dim_agent_aimux::AimuxPlugin::default());
@@ -8109,9 +8158,13 @@ async fn public_static_provider_selection_resolution_execution_and_lifecycle_flo
         restarted.plugin(FileStoragePlugin::new(vec![home.clone()])),
         restarted.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         restarted.plugin(ManagedProvidersPlugin::new(None)),
-        restarted
-            .plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        restarted.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        restarted.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        restarted.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         restarted.plugin(provider_part(ProviderPlugin::new)),
         restarted.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -8240,9 +8293,13 @@ async fn public_static_provider_selection_resolution_execution_and_lifecycle_flo
         isolated.plugin(FileStoragePlugin::new(vec![home.clone()])),
         isolated.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         isolated.plugin(ManagedProvidersPlugin::new(None)),
-        isolated
-            .plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        isolated.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        isolated.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        isolated.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         isolated.plugin(provider_part(ProviderPlugin::new)),
         isolated.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -8485,8 +8542,13 @@ async fn legacy_import_preserves_sources_model_origins_and_scoped_choices() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -8708,8 +8770,13 @@ async fn legacy_import_declares_only_the_limits_the_source_does() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -9042,8 +9109,13 @@ async fn legacy_import_applies_one_frozen_rule_to_omitted_fields_builtins_and_sc
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -9241,9 +9313,13 @@ async fn legacy_import_applies_one_frozen_rule_to_omitted_fields_builtins_and_sc
         restarted.plugin(FileStoragePlugin::new(vec![home.clone()])),
         restarted.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         restarted.plugin(ManagedProvidersPlugin::new(None)),
-        restarted
-            .plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        restarted.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        restarted.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        restarted.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         restarted.plugin(provider_part(ProviderPlugin::new)),
         restarted.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -9512,14 +9588,16 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
     let view = root.plugin(provider_part(ProviderPlugin::new));
     active(&view).await;
     let provider = root.get::<ProviderService>().unwrap();
     let auxiliary = root
-        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
         .unwrap();
     let cancel = CancellationToken::new();
     let mut spec = input(
@@ -10063,8 +10141,13 @@ async fn legacy_import_keeps_the_builtin_seed_through_a_restart() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -10136,9 +10219,13 @@ async fn legacy_import_keeps_the_builtin_seed_through_a_restart() {
         restarted.plugin(FileStoragePlugin::new(vec![home.clone()])),
         restarted.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         restarted.plugin(ManagedProvidersPlugin::new(None)),
-        restarted
-            .plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        restarted.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        restarted.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        restarted.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         restarted.plugin(provider_part(ProviderPlugin::new)),
         restarted.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -10171,8 +10258,13 @@ async fn a_bundled_entry_without_limits_takes_the_identified_numbers_or_reports_
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -10330,8 +10422,13 @@ async fn a_refused_ambiguity_names_the_rows_that_disagree() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -10425,8 +10522,13 @@ async fn a_provider_states_the_prefix_its_ids_carry_and_that_statement_resolves_
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -10559,8 +10661,13 @@ async fn a_created_provider_states_the_prefix_its_ids_carry() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -10701,8 +10808,13 @@ async fn a_model_edit_sets_an_alias_on_the_record_and_creates_no_override() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -10843,9 +10955,12 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
             root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
             root.plugin(ManagedProvidersPlugin::new(None)),
             root.plugin(
-                dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+                dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                    .unwrap(),
             ),
-            root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+            root.plugin(
+                dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+            ),
             root.plugin(provider_part(ProviderPlugin::new)),
             root.plugin(dim_agent_aimux::AimuxPlugin::default()),
         ];
@@ -11002,9 +11117,12 @@ async fn a_reseed_does_not_pin_the_bundles_own_capability_changes() {
             root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
             root.plugin(ManagedProvidersPlugin::new(None)),
             root.plugin(
-                dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+                dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                    .unwrap(),
             ),
-            root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+            root.plugin(
+                dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+            ),
             root.plugin(provider_part(ProviderPlugin::new)),
             root.plugin(dim_agent_aimux::AimuxPlugin::default()),
         ];
@@ -11135,8 +11253,13 @@ async fn a_static_edit_marks_every_pin_before_declaring_the_set_complete() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -11263,8 +11386,10 @@ async fn an_unreadable_recorded_protocol_rejects_a_preference_update() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
     active(&root.plugin(provider_part(ProviderPlugin::new))).await;
     let provider = root.get::<ProviderService>().unwrap();
@@ -11345,8 +11470,13 @@ async fn an_edited_merged_limit_stays_edited() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
         root.plugin(ManagedProvidersPlugin::new(None)),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                .unwrap(),
+        ),
+        root.plugin(
+            dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+        ),
         root.plugin(provider_part(ProviderPlugin::new)),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
@@ -11515,8 +11645,10 @@ async fn provider_root(home: &Path) -> (Ctx, Arc<ProviderService>) {
     root.plugin(FileStoragePlugin::new(vec![home.to_path_buf()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -12642,7 +12774,7 @@ async fn measure_on_demand_provider_reads() {
     let (root, provider) = provider_root(&home).await;
     let cancel = CancellationToken::new();
     let mut db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
-    let bundled = dim_app_server::model_catalog::BundledCatalog::load().unwrap();
+    let bundled = dim_app_server::provider::model_catalog::BundledCatalog::load().unwrap();
     let mut records: Vec<_> = bundled
         .provider_ids()
         .filter_map(|id| {
@@ -12711,7 +12843,7 @@ mod route_context;
 mod identity;
 
 async fn invoke_auxiliary(
-    provider: &dim_agent_capabilities::provider_service::ProviderService,
+    provider: &dim_agent_capabilities::model_provider::service::ProviderService,
     model: ModelId,
     request: AuxiliaryRequest,
     cancel: CancellationToken,
@@ -12731,11 +12863,11 @@ async fn invoke_auxiliary(
     }
     let reply = provider
         .invoke(
-            dim_agent_capabilities::provider_service::InvokeRequest {
+            dim_agent_capabilities::model_provider::service::InvokeRequest {
                 request: model_request,
-                mode: dim_agent_capabilities::provider_service::InvokeMode::Once,
+                mode: dim_agent_capabilities::model_provider::service::InvokeMode::Once,
             },
-            dim_agent_capabilities::provider_service::cancelled_on(&cancel),
+            dim_agent_capabilities::model_provider::service::cancelled_on(&cancel),
         )
         .await
         .map_err(|error| dim_agent_capabilities::host::AuxiliaryError {
@@ -12769,15 +12901,17 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
     root.plugin(FileStoragePlugin::new(vec![home.clone()]));
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
     let selectable = root
-        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
         .unwrap();
     let cancel = CancellationToken::new();
 
@@ -12813,7 +12947,7 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
     }
 
     let modality = selectable
-        .selectable(dim_agent_capabilities::provider_service::SelectableRequest {})
+        .selectable(dim_agent_capabilities::model_provider::service::SelectableRequest {})
         .await
         .unwrap()
         .modality;

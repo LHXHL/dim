@@ -4,6 +4,7 @@ mod discovery;
 mod install;
 mod management;
 mod session;
+pub mod settings;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -19,7 +20,7 @@ pub(crate) use session::{
 };
 pub use session::{SkillsBranch, SkillsBranchPlugin, SkillsPlugin};
 
-use crate::skill_settings::SkillInstallation;
+use crate::skills::settings::SkillInstallation;
 use dim_agent_runtime::{AgentBuilder, PartRegistry, PartScope};
 use rutis::{Ctx, Error};
 use std::{
@@ -80,7 +81,7 @@ pub struct SkillDefinition {
     pub allowed_tools: Vec<String>,
     pub model_invocable: bool,
     pub user_invocable: bool,
-    #[serde(with = "crate::os_string")]
+    #[serde(with = "crate::host_platform::os_string")]
     pub file_path: PathBuf,
     pub body: String,
 }
@@ -366,7 +367,7 @@ impl SkillView {
             "disabled": disabled,
         });
         Self {
-            version: crate::prompt_sources::sha256_version(&identity.to_string()),
+            version: crate::prompt::sources::sha256_version(&identity.to_string()),
             skills,
             disabled,
             list,

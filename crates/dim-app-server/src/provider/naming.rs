@@ -1,8 +1,8 @@
-use crate::model_catalog::ModelEntry;
+use crate::provider::model_catalog::ModelEntry;
 use std::collections::{HashMap, HashSet};
 
-pub(crate) use crate::model_catalog::name_inputs::{Name, keys};
-use crate::model_catalog::name_inputs::{id_fallback, label_candidate};
+pub(crate) use crate::provider::model_catalog::name_inputs::{Name, keys};
+use crate::provider::model_catalog::name_inputs::{id_fallback, label_candidate};
 
 impl From<&ModelEntry> for Name {
     fn from(entry: &ModelEntry) -> Self {
@@ -286,7 +286,7 @@ mod tests {
     fn a_row_nothing_can_choose_still_counts_as_a_duplicate() {
         let mut entries = gateway();
         let stated = unique(&entries);
-        entries[2].status = crate::model_catalog::ModelStatus::Unavailable;
+        entries[2].status = crate::provider::model_catalog::ModelStatus::Unavailable;
         assert_eq!(
             unique(&entries),
             stated,

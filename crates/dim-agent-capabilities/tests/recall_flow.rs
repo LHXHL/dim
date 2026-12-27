@@ -1,11 +1,11 @@
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    adapters::EchoModel,
+    agent_loop::narrative::recall::{self, RECALL_TOOL, testing::Narrative},
     context::block as context_block,
     defaults,
+    defaults::adapters::EchoModel,
     history::{HistoryRenderer, project_history},
     host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
-    narrative::recall::{self, RECALL_TOOL, testing::Narrative},
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;

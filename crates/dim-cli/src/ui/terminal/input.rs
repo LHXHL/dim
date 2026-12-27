@@ -55,7 +55,7 @@ pub enum InputEvent {
     Key(KeyEvent),
     Paste(String),
     Mouse(MouseEvent),
-    Clipboard(crate::clipboard::terminal::Reply),
+    Clipboard(crate::media::clipboard::terminal::Reply),
     Submit,
 }
 
@@ -265,7 +265,7 @@ enum Parse {
 enum Outcome {
     Key(KeyEvent),
     Mouse(MouseEvent),
-    Clipboard(crate::clipboard::terminal::Reply),
+    Clipboard(crate::media::clipboard::terminal::Reply),
     Ignored,
     PasteStart,
 }
@@ -349,7 +349,9 @@ fn parse_escape(buf: &[u8]) -> Parse {
             Some(len) => {
                 let terminator = if buf[1 + len] == 0x07 { 1 } else { 2 };
                 let reply = (second == b']')
-                    .then(|| crate::clipboard::terminal::parse(&buf[2..2 + len - terminator]))
+                    .then(|| {
+                        crate::media::clipboard::terminal::parse(&buf[2..2 + len - terminator])
+                    })
                     .flatten();
                 Parse::Consumed(2 + len, reply.map_or(Outcome::Ignored, Outcome::Clipboard))
             }

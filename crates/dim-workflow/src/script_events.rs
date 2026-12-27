@@ -1,6 +1,6 @@
 use crate::run_archive::{ActivityRecord, ReportState, RunRecord, RunState, StartedBy, now};
 use crate::script_engine::{ProgressEvent, RunObserver};
-use dim_agent_capabilities::session_broadcast::{self, SessionNotice};
+use dim_agent_capabilities::host::session_broadcast::{self, SessionNotice};
 use rutis::Ctx;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

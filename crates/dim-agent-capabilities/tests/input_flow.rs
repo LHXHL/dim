@@ -87,7 +87,7 @@ fn memory() -> Arc<dyn TimelineStore> {
 
 async fn quiet() -> Fixture {
     use dim_agent_capabilities::{
-        prompt_guide::PromptGuidePlugin,
+        prompt::guide::PromptGuidePlugin,
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     };
     use rutis::host::{DynPlugin, Effect, TypeKey};
@@ -851,8 +851,10 @@ async fn concurrent_non_input_writes_do_not_retry_submission_checks_while_input_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
     use dim_agent_capabilities::{
-        input_queue::{InputQueue, InputQueuePlugin, PendingRequest, SubmitChecks, Withdrawal},
-        prompt_guide::PromptGuidePlugin,
+        agent_loop::input_queue::{
+            InputQueue, InputQueuePlugin, PendingRequest, SubmitChecks, Withdrawal,
+        },
+        prompt::guide::PromptGuidePlugin,
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     };
     use dim_agent_types::InputWithdrawData;
@@ -1042,12 +1044,12 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_input_update_preserves_order_recovers_after_restart_and_honors_submit_checks() {
     use dim_agent_capabilities::{
-        input_queue::{
+        agent_loop::input_queue::{
             CheckCancelled, InputMethodsPlugin, InputQueue, InputQueuePlugin, InputUpdate,
             InputUpdateRequest, PendingRequest, SubmitCheckReply, SubmitCheckRequest, SubmitChecks,
         },
         methods::SessionMethodsPlugin,
-        prompt_guide::PromptGuidePlugin,
+        prompt::guide::PromptGuidePlugin,
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     };
     use dim_agent_types::{InputBlock, TurnEndData, TurnOutcome, TurnStartData, UserInput};

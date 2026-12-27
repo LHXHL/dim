@@ -1,8 +1,9 @@
 use crate::support;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoopTestExt,
+    agent_loop::wait::Wait,
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     history::HistoryRenderer,
     host::{
         CompactionInput, CompactionStrategy, CompactionStrategyHost, ContextModel,
@@ -14,7 +15,6 @@ use dim_agent_capabilities::{
     methods::SessionMethods,
     timeline_tree::{BranchToolConfig, CreateLine, SessionTreeExt, TimelineTree, TreeTestExt},
     tool_registry::ToolRegistry,
-    wait::Wait,
     workspace_tools::{file_reads::FileReads, files::FileTools},
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -690,7 +690,7 @@ fn builder_with_wait(probe: &Arc<Probe>, model: Arc<dyn ModelDriver>) -> AgentBu
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     defaults::tool_host(&mut builder, Arc::new(EchoOnly));
     defaults::install(&mut builder);
-    dim_agent_capabilities::wait::install(&mut builder);
+    dim_agent_capabilities::agent_loop::wait::install(&mut builder);
     probe_features(&mut builder, probe);
     builder
 }
@@ -9840,7 +9840,7 @@ async fn an_idle_line_wakes_the_wait_of_the_main_that_opened_it() {
         .await
         .unwrap();
     patient(gates.line_entered.notified()).await;
-    let mut subscribed = dim_agent_capabilities::wait::subscribe(
+    let mut subscribed = dim_agent_capabilities::agent_loop::wait::subscribe(
         &session
             .line("main")
             .and_then(|owner| owner.service::<Wait>())
@@ -9871,7 +9871,7 @@ async fn an_ended_line_wakes_the_wait_of_the_main_that_opened_it() {
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = dim_agent_capabilities::wait::subscribe(
+    let mut subscribed = dim_agent_capabilities::agent_loop::wait::subscribe(
         &session
             .line("main")
             .and_then(|owner| owner.service::<Wait>())
@@ -9907,7 +9907,7 @@ async fn a_steer_message_from_a_line_wakes_the_wait_of_the_main_that_opened_it()
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = dim_agent_capabilities::wait::subscribe(
+    let mut subscribed = dim_agent_capabilities::agent_loop::wait::subscribe(
         &session
             .line("main")
             .and_then(|owner| owner.service::<Wait>())
@@ -16305,7 +16305,7 @@ async fn a_restart_settles_an_interrupted_create_when_the_source_lookup_fails() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn branch_read_excludes_deleted_pre_edit_inputs_across_pages_and_fresh_reads() {
-    use dim_agent_capabilities::input_queue::{
+    use dim_agent_capabilities::agent_loop::input_queue::{
         InputQueue, InputUpdate, InputUpdateRequest, PendingRequest,
     };
 

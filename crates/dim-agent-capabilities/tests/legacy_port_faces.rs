@@ -1,7 +1,7 @@
-use dim_agent_capabilities::environment_clients::{
+use dim_agent_capabilities::agent_loop::environment_clients::{
     ClientChannel, ClientPresence, Connection, SessionPresenceRequest, SessionPresencesReply,
 };
-use dim_agent_capabilities::host::{CredentialVariablesHost, CredentialVariablesReply};
+use dim_agent_capabilities::host::{CredentialVariables, CredentialVariablesReply};
 use dim_agent_capabilities::methods::{ReservedMethod, ReservedMethods, ReservedMethodsRequest};
 use rutis::Ctx;
 use rutis::host::CtxHost;
@@ -27,13 +27,10 @@ async fn credential_variable_names_answer_the_same_through_the_binding_and_the_f
         .map(str::to_owned)
         .collect();
     let owned = names.clone();
-    root.provide(CredentialVariablesHost::new(Arc::new(move || {
-        owned.clone()
-    })))
-    .unwrap();
-    let binding = root.get::<CredentialVariablesHost>().unwrap();
-    let face: CredentialVariablesReply =
-        wire(&root, "credentialVariablesHost", "variables", ()).await;
+    root.provide(CredentialVariables::new(Arc::new(move || owned.clone())))
+        .unwrap();
+    let binding = root.get::<CredentialVariables>().unwrap();
+    let face: CredentialVariablesReply = wire(&root, "credentialVariables", "variables", ()).await;
     assert_eq!(binding.variables(), face);
     assert_eq!(
         face,

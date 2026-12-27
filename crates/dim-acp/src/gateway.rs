@@ -102,7 +102,7 @@ pub(crate) enum Work {
     },
     Cancelled {
         cancel: Option<Cancel>,
-        goal: Option<GoalRead>,
+        paused: Option<u64>,
         id: String,
         submission: Option<String>,
         result: Result<Value, Error>,
@@ -134,12 +134,7 @@ pub(crate) enum Work {
         id: String,
         result: Result<Value, Error>,
     },
-    Goal {
-        owner: u64,
-        id: String,
-        reply: Option<Responder>,
-        result: Result<GoalRead, Error>,
-    },
+    Goal(String, u64, Option<Responder>, Result<GoalRead, Error>),
     RateLimits {
         reply: Option<Responder>,
         result: Result<crate::lody::Snapshot, Error>,
@@ -1946,10 +1941,10 @@ impl Gateway {
                     .collect();
                 let uploading = CancellationToken::new();
                 session.prompt = Some(Prompt {
-                    goal: controls.goal.as_ref().map(|control| goal::Run {
-                        driving: control.action.driving(),
-                        ..Default::default()
-                    }),
+                    goal: controls
+                        .goal
+                        .as_ref()
+                        .map(|c| goal::Run::new(c.action.driving())),
                     reply,
                     submission: submission.clone(),
                     input: None,
@@ -1981,6 +1976,9 @@ impl Gateway {
                                 && read_goal(&rpc, &id, &conversation, 0).await?.goal.is_none()
                             {
                                 return Err(Error::invalid_params());
+                            }
+                            if action == ActionName::Resume && uploading.is_cancelled() {
+                                return Err(Error::request_cancelled());
                             }
                             sent = true;
                             let change = change_goal(&rpc, &id, &conversation, action,
@@ -2316,12 +2314,7 @@ impl Gateway {
                         read_goal(&rpc, &id, &branch, at).await
                     }
                     .await;
-                    Work::Goal {
-                        owner,
-                        id,
-                        reply: Some(reply),
-                        result,
-                    }
+                    Work::Goal(id, owner, Some(reply), result)
                 });
                 Ok(())
             }
@@ -2561,46 +2554,43 @@ impl Gateway {
                 if prompt.cancelling {
                     return;
                 }
-                let input = if let Some(run) = &prompt.goal {
+                if let Some(run) = &mut prompt.goal {
                     let state = &session.projection;
                     let Some(step) = run.cancel(state.through, state.turn.as_deref()) else {
                         return;
                     };
                     cancel = Some(step);
-                    run.pending
-                        .last()
-                        .filter(|_| step == Cancel::Pause)
-                        .cloned()
-                } else {
-                    prompt.input.clone()
-                };
+                }
                 prompt.cancelling = true;
-                (Some(prompt.submission.clone()), input)
+                (Some(prompt.submission.clone()), prompt.input.clone())
             }
             None => (None, None),
         };
         session.stopping = true;
-        let paused = cancel == Some(Cancel::Pause);
         let rpc = self.rpc.clone();
         self.spawn(async move {
-            let mut at = 0;
+            let mut paused = None;
             let result = async {
-                if paused {
-                    at = change_goal(&rpc, &id, &conversation, ActionName::Pause, None).await?;
-                }
-                if input.is_some() {
+                let input = match &cancel {
+                    Some(Cancel::Pause) => {
+                        let pause = change_goal(&rpc, &id, &conversation, ActionName::Pause, None);
+                        paused = Some(pause.await?);
+                        return Ok(Value::Null);
+                    }
+                    Some(Cancel::Finish(_)) => return Ok(Value::Null),
+                    Some(Cancel::Withdraw(id)) => Some(id),
+                    _ => input.as_ref(),
+                };
+                if let Some(input) = input {
                     let value = rpc
                         .call(
                             "session.input.withdraw",
                             json!({"sessionId":id,"branchId":conversation,"inputId":input}),
                         )
                         .await?;
-                    if value["status"] == "deleted" {
+                    if cancel.is_some() || value["status"] == "deleted" {
                         return Ok(value);
                     }
-                }
-                if paused || cancel == Some(Cancel::Finish) {
-                    return Ok(Value::Null);
                 }
                 rpc.call(
                     "session.stop",
@@ -2609,14 +2599,9 @@ impl Gateway {
                 .await
             }
             .await;
-            let goal = if matches!(cancel, Some(Cancel::Pause | Cancel::Stop)) {
-                read_goal(&rpc, &id, &conversation, at).await.ok()
-            } else {
-                None
-            };
             Work::Cancelled {
                 cancel,
-                goal,
+                paused,
                 id,
                 submission,
                 result,
@@ -2646,9 +2631,7 @@ impl Gateway {
                     return reply.respond_with_error(rpc::unavailable());
                 }
                 Work::Authenticated { reply, .. }
-                | Work::Goal {
-                    reply: Some(reply), ..
-                }
+                | Work::Goal(_, _, Some(reply), _)
                 | Work::Providers { reply, .. }
                 | Work::Response { reply, .. }
                 | Work::Listed { reply, .. }
@@ -2665,12 +2648,7 @@ impl Gateway {
         }
         match work {
             Work::PromptV2(id, action) => return self.action_v2(id, action),
-            Work::Goal {
-                id,
-                owner,
-                reply,
-                result,
-            } => {
+            Work::Goal(id, owner, reply, result) => {
                 let slot = self.sessions.get_mut(&id);
                 if let Some(reply) = reply {
                     let response = result.as_ref().map(crate::lody::goal).map_err(Clone::clone);
@@ -2686,13 +2664,18 @@ impl Gateway {
                     _ => return Ok(()),
                 };
                 let state = &mut session.goal;
-                let at = state.reading.take().unwrap();
+                let Some(at) = state.reading.take() else {
+                    return Ok(());
+                };
                 if let Err(error) = &result
                     && (state.stale() || state.retry)
                 {
+                    state.floor = state.floor.max(state.dirty);
                     state.read = None;
                     let retried = std::mem::take(&mut state.retry);
-                    if matches!(&session.prompt, Some(p) if p.goal.is_some() && !p.cancelled) {
+                    if session.prompt.as_ref().is_some_and(|p| {
+                        !p.cancelled && p.goal.as_ref().is_some_and(|run| run.sequence.is_some())
+                    }) {
                         if retried {
                             let prompt = session.prompt.take().unwrap();
                             return prompt.reply.respond_with_error(error.clone());
@@ -2888,10 +2871,7 @@ impl Gateway {
                                 loading.waiters[0].kind,
                                 Preparation::New
                             )),
-                            goal: goal::State {
-                                owner: preparation,
-                                ..Default::default()
-                            },
+                            goal: goal::State::new(preparation),
                             cwd: loading.cwd.clone(),
                             grantable: prepared.grantable,
                             projection: Projection::new(
@@ -3159,7 +3139,7 @@ impl Gateway {
                     match result {
                         Ok(Submission::Goal(sequence)) => {
                             let prompt = session.prompt.as_mut().unwrap();
-                            prompt.goal.as_mut().unwrap().sequence = Some(sequence);
+                            prompt.goal.as_mut().unwrap().accept(sequence);
                             session.goal.dirty = session.goal.dirty.max(sequence);
                             self.goal_read(&id, None)?;
                         }
@@ -3206,12 +3186,18 @@ impl Gateway {
                             let rejected = !sent
                                 || submission_rejected(&error)
                                 || prompt.goal.is_some()
-                                    && error
-                                        .data
-                                        .as_ref()
-                                        .is_some_and(|data| data["nativeAppError"].is_string());
+                                    && error.data.as_ref().is_some_and(|data| {
+                                        data["nativeAppError"].as_str().is_some_and(|code| {
+                                            !matches!(
+                                                code,
+                                                "operation_interrupted" | "publication_unknown"
+                                            )
+                                        })
+                                    });
                             if prompt.cancelled {
-                                prompt.reply.respond(cancelled_prompt(false))?;
+                                prompt.reply.respond(cancelled_prompt(
+                                    prompt.goal.is_some() && !rejected,
+                                ))?;
                             } else if !rejected {
                                 prompt.reply.respond_with_error(submission_unknown(
                                     &id,
@@ -3242,7 +3228,7 @@ impl Gateway {
             }
             Work::Cancelled {
                 cancel,
-                goal,
+                paused,
                 id,
                 submission,
                 result,
@@ -3256,21 +3242,22 @@ impl Gateway {
                 {
                     prompt.cancelling = false;
                     let deleted = result.as_ref().is_ok_and(|v| v["status"] == "deleted");
-                    let paused = cancel == Some(Cancel::Pause);
-                    let failed = result.is_err() || paused && !deleted && goal.is_none();
-                    if failed
-                        || cancel == Some(Cancel::Finish)
-                        || deleted
-                        || prompt.goal.is_none()
-                            && (prompt.turn.is_none() || prompt.terminal.is_some())
-                    {
+                    let finish = if let Some(run) = &mut prompt.goal {
+                        run.paused = paused.or(run.paused);
+                        if let (Some(Cancel::Withdraw(id)), true) = (&cancel, deleted) {
+                            run.deleted(id);
+                        }
+                        matches!(cancel, Some(Cancel::Finish(_)))
+                    } else {
+                        deleted || prompt.turn.is_none() || prompt.terminal.is_some()
+                    };
+                    if result.is_err() || finish {
+                        let unknown =
+                            result.is_err() || matches!(cancel, Some(Cancel::Finish(true)));
                         let prompt = session.prompt.take().unwrap();
-                        prompt.reply.respond(cancelled_prompt(failed))?;
-                    } else if let Some(run) = &mut prompt.goal {
-                        run.stopped = !paused;
-                        run.check = goal.as_ref().filter(|_| paused).map(|read| read.through);
+                        prompt.reply.respond(cancelled_prompt(unknown))?;
                     }
-                    self.goal_read(&id, goal)?;
+                    self.goal_read(&id, None)?;
                 }
                 self.remove(&id);
             }
@@ -3532,14 +3519,12 @@ impl Gateway {
                     return self.fail_connection();
                 }
                 self.recovering_sessions -= 1;
-                if self.recovering_sessions == 0 {
-                    self.recovering = false;
-                }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
+                    self.finish_recovery();
                     return Ok(());
                 };
                 let buffered = std::mem::take(session.recovery.as_mut().unwrap());
-                match *result {
+                let goal = match *result {
                     Ok(RecoveredSession {
                         retired_compactions,
                         prepared,
@@ -3556,11 +3541,8 @@ impl Gateway {
                             let result = prompt.cancelled.then(|| cancelled_prompt(true));
                             prompt.reply.respond_with_result(result.ok_or(unknown))?;
                         }
-                        session.goal = goal::State::default();
-                        if let Some(run) = session.prompt.as_ref().and_then(|p| p.goal.as_ref()) {
-                            session.goal.dirty = run.sequence.unwrap_or_default();
-                            session.goal.retry = prepared.goal.is_none();
-                        }
+                        self.next_preparation += 1;
+                        session.goal = goal::State::new(self.next_preparation);
                         session.grantable = prepared.grantable;
                         let previous_through = session.projection.through;
                         let before = delivered(Some(&**session), &prepared, false);
@@ -3694,6 +3676,15 @@ impl Gateway {
                         if !v2 {
                             session.projection.enter_branch(branch.clone());
                         }
+                        if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut()) {
+                            run.recovered = true;
+                            if run.turn != prepared.turn {
+                                run.turn = None;
+                            }
+                            session.projection.turn = prepared.turn.clone();
+                            session.goal.dirty = run.sequence.unwrap_or_default();
+                            session.goal.retry = prepared.goal.is_none();
+                        }
                         for (input, user) in &child.inputs {
                             session
                                 .projection
@@ -3797,7 +3788,6 @@ impl Gateway {
                                 prompt.reply.respond(cancelled_prompt(true))?;
                             }
                         }
-                        self.goal_read(&id, prepared.goal)?;
                         self.title(&id, title, title_revision, title_source).await?;
                         self.commands(&id)?;
                         if self.protocol == ProtocolVersion::V2 {
@@ -3815,6 +3805,7 @@ impl Gateway {
                         if provider_moved {
                             self.rate_limits_refresh(&id);
                         }
+                        prepared.goal
                     }
                     Err(error) => {
                         session.v2.abandon()?;
@@ -3827,35 +3818,18 @@ impl Gateway {
                         }
                         self.sessions.remove(&id);
                         self.release_interactions(&id);
+                        None
                     }
-                }
+                };
                 for (method, params) in buffered {
                     self.notice(method, params).await?;
                 }
+                self.goal_read(&id, goal)?;
                 self.questions(&id);
                 if self.protocol == ProtocolVersion::V2 {
                     self.drive_v2(id.clone())?;
                 }
-                if self.recovering_sessions == 0 {
-                    self.recovering = false;
-                    let cancelled: Vec<_> = self
-                        .sessions
-                        .iter()
-                        .filter_map(|(id, slot)| match slot {
-                            Slot::Ready(session)
-                                if session.prompt.as_ref().is_some_and(|prompt| {
-                                    prompt.cancelled && !prompt.cancel_uncertain
-                                }) =>
-                            {
-                                Some(id.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    for id in cancelled {
-                        self.cancel_input(id);
-                    }
-                }
+                self.finish_recovery();
             }
             Work::Response { reply, result } => reply.respond_with_result(result)?,
             Work::Listed { reply, result } => match result {
@@ -3916,6 +3890,25 @@ impl Gateway {
             }
         }
         Ok(())
+    }
+
+    fn finish_recovery(&mut self) {
+        if self.recovering_sessions == 0 {
+            self.recovering = false;
+            let mut cancelled = Vec::new();
+            for (id, slot) in &self.sessions {
+                if let Slot::Ready(session) = slot
+                    && let Some(p) = &session.prompt
+                    && p.cancelled
+                    && !p.cancel_uncertain
+                {
+                    cancelled.push(id.clone());
+                }
+            }
+            for id in cancelled {
+                self.cancel_input(id);
+            }
+        }
     }
 
     async fn notice(&mut self, method: String, params: Value) -> Result<(), Error> {
@@ -4727,12 +4720,8 @@ impl Gateway {
             let branch = session.projection.branch.clone();
             let id = id.to_owned();
             self.spawn(async move {
-                Work::Goal {
-                    owner,
-                    reply: None,
-                    result: read_goal(&rpc, &id, &branch, at).await,
-                    id,
-                }
+                let result = read_goal(&rpc, &id, &branch, at).await;
+                Work::Goal(id, owner, None, result)
             });
         }
         Ok(())

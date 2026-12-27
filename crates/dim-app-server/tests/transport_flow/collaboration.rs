@@ -3,7 +3,7 @@ use super::*;
 use dim_agent_capabilities::host::{
     ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream,
 };
-use dim_agent_capabilities::prompt_state::PromptSnapshot;
+use dim_agent_capabilities::prompt::state::PromptSnapshot;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events, timeline_events};
@@ -937,7 +937,8 @@ impl dim_agent_capabilities::host::ModelDriver for LargeReportModel {
     ) -> HostFuture<'_, dim_agent_capabilities::host::ModelStream> {
         use dim_agent_capabilities::host::{ModelChunk, ModelStopReason, ModelStream};
         use dim_agent_types::{MessageContent, Role};
-        let last = dim_agent_capabilities::adapters::EchoModel::last_message(&request).unwrap();
+        let last =
+            dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request).unwrap();
         let delegated = matches!(&last.content, MessageContent::Text(text) if text.starts_with("<dim-agent-message "));
         if delegated || last.role == Role::ToolResult {
             Box::pin(async move {
@@ -958,7 +959,8 @@ impl dim_agent_capabilities::host::ModelDriver for LargeReportModel {
                 ])) as ModelStream)
             })
         } else {
-            dim_agent_capabilities::adapters::EchoModel.invoke(request, connection, cancel)
+            dim_agent_capabilities::defaults::adapters::EchoModel
+                .invoke(request, connection, cancel)
         }
     }
 }
@@ -966,7 +968,7 @@ impl dim_agent_capabilities::host::ModelDriver for LargeReportModel {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_report_readback_survives_member_close_and_is_branch_local() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin, history::HistoryRenderer, host::*,
+        defaults::adapters::DefaultPrepareModelPlugin, history::HistoryRenderer, host::*,
     };
     use dim_agent_runtime::BranchOptions;
     use dim_agent_types::{BranchSource, InputMode, MessageContent};
@@ -2631,7 +2633,7 @@ async fn leader_delegates_and_team_members_communicate() {
              participants[].agentId for a team member. A name such as \"default\" is not an id."
         )
     );
-    for (field, declared) in dim_agent_capabilities::narrative::query_properties() {
+    for (field, declared) in dim_agent_capabilities::agent_loop::narrative::query_properties() {
         assert_eq!(
             schema["properties"][&field], declared,
             "read declares Recall's query: {field}"
@@ -4589,7 +4591,7 @@ async fn a_member_stop_reports_cancellation_and_a_later_steer_does_not_reopen_th
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
     defaults::mock_model_hosts(&mut builder);
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(
         builder,
@@ -6735,7 +6737,7 @@ impl dim_agent_capabilities::host::ModelDriver for PartialCallModel {
     ) -> dim_agent_capabilities::host::HostFuture<'_, dim_agent_capabilities::host::ModelStream>
     {
         use dim_agent_capabilities::host::{HostError, ModelChunk, ModelStream};
-        let calls = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
+        let calls = dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request)
             .filter(|message| message.role == dim_agent_types::Role::User)
             .map(|message| serde_json::to_string(message).unwrap())
             .filter(|text| text.contains("<dim-agent-message "))
@@ -6750,7 +6752,7 @@ impl dim_agent_capabilities::host::ModelDriver for PartialCallModel {
             });
         let Some(calls) = calls else {
             return dim_agent_capabilities::host::ModelDriver::invoke(
-                &dim_agent_capabilities::adapters::EchoModel,
+                &dim_agent_capabilities::defaults::adapters::EchoModel,
                 request,
                 connection,
                 cancel,
@@ -6794,7 +6796,7 @@ const MANY_CALLS: usize = 520;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn undispatched_results_name_calls_from_their_starts() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         history::HistoryRenderer,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
@@ -6829,7 +6831,7 @@ async fn undispatched_results_name_calls_from_their_starts() {
         );
     dim_agent_capabilities::defaults::tool_host(
         &mut builder,
-        Arc::new(dim_agent_capabilities::adapters::MockTools),
+        Arc::new(dim_agent_capabilities::defaults::adapters::MockTools),
     );
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
@@ -8939,7 +8941,7 @@ impl dim_agent_capabilities::host::ModelDriver for MemberApprovalModel {
             *changed.messages.last_mut().unwrap() = Arc::new(Message::text(Role::User, command));
         }
         dim_agent_capabilities::host::ModelDriver::invoke(
-            &dim_agent_capabilities::adapters::EchoModel,
+            &dim_agent_capabilities::defaults::adapters::EchoModel,
             Arc::new(changed),
             connection,
             cancel,
@@ -9791,7 +9793,7 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                     }
                     let branch = member.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"child must not execute\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "member-child-approval".into() }, title: None }).await.unwrap();
                     poll("member child awaits approval", async || {
-                        use dim_agent_capabilities::approval::Approval;
+                        use dim_agent_capabilities::permission::approval::Approval;
                         let approval = member
                             .line(&branch)
                             .and_then(|owner| owner.service::<Approval>())
@@ -11854,21 +11856,24 @@ impl ModelDriver for DelegationToolsModel {
     ) -> HostFuture<'_, ModelStream> {
         let holder = self.holder.lock().unwrap().clone();
         Box::pin(async move {
-            let last = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
-                .map(|message| match &message.content {
-                    MessageContent::Text(text) => text.clone(),
-                    MessageContent::Parts(parts) => parts
-                        .iter()
-                        .filter_map(|part| match part {
-                            dim_agent_types::MessagePart::Text { text, .. } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                })
-                .unwrap_or_default();
+            let last =
+                dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request)
+                    .map(|message| match &message.content {
+                        MessageContent::Text(text) => text.clone(),
+                        MessageContent::Parts(parts) => parts
+                            .iter()
+                            .filter_map(|part| match part {
+                                dim_agent_types::MessagePart::Text { text, .. } => {
+                                    Some(text.as_str())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    })
+                    .unwrap_or_default();
             if delegated_body(&last) != "start the delegation" {
-                return dim_agent_capabilities::adapters::EchoModel
+                return dim_agent_capabilities::defaults::adapters::EchoModel
                     .invoke(request, connection, cancel)
                     .await;
             }

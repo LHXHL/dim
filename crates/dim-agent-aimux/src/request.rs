@@ -17,8 +17,10 @@ use aimux_provider::{
     shared::{FileBytes, FileData, SharedProviderOptions, provider_namespace},
     tool::{FunctionTool, Tool},
 };
+use dim_agent_capabilities::file_storage::images::{
+    image_reference_or_placeholder, takes_image_format,
+};
 use dim_agent_capabilities::host::{HostError, HostErrorKind};
-use dim_agent_capabilities::images::{image_reference_or_placeholder, takes_image_format};
 use dim_agent_types::{
     ContentMetadata, ImageSource, ImageSourceType, Message, MessageContent, MessagePart,
     ModelRequest, Role, SystemPrompt, SystemPromptPart, ToolContent, ToolContentBlock,

@@ -203,9 +203,10 @@ fn paginate(
     cursor: Option<&str>,
     config: &CodeModeConfig,
 ) -> Result<DiscoveryPage, String> {
+    debug_assert!(config.validate().is_ok());
     let offset = parse_cursor(cursor)?;
-    let max_tools = config.max_discovery_page_tools.max(1);
-    let byte_budget = config.max_discovery_page_bytes.max(1);
+    let max_tools = config.max_discovery_page_tools;
+    let byte_budget = config.max_discovery_page_bytes;
     let total = items.len();
     if offset >= total {
         return Ok(DiscoveryPage {

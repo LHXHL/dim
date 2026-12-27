@@ -19,10 +19,12 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 fn legacy_millis(text: &str) -> Result<u64> {
-    let instant = dim_agent_capabilities::timestamp::parse(text)
+    let instant = dim_agent_capabilities::host_platform::timestamp::parse(text)
         .map_err(|_| Error::Object("Legacy message timestamp is invalid".into()))?;
-    u64::try_from(dim_agent_capabilities::timestamp::millis(instant))
-        .map_err(|_| Error::Object("Legacy message timestamp is before the Unix epoch".into()))
+    u64::try_from(dim_agent_capabilities::host_platform::timestamp::millis(
+        instant,
+    ))
+    .map_err(|_| Error::Object("Legacy message timestamp is before the Unix epoch".into()))
 }
 
 pub(crate) fn rejected(message: impl Into<String>) -> FileError {

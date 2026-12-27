@@ -28,76 +28,193 @@ export interface AgentLoop {
   observe(listener: (arg0: LoopSnapshot) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
 }
 
-export type BranchSource =
-  | { kind: "tool"; turn_id: string; request_id: string; call_id: string }
-  | { kind: "host"; operation_id: string }
-  | { kind: "user"; operation_id: string }
-
-export type ApprovalCallData = {
-  name: string
-  input: import('./plugin.js').BridgeJsonObject
+export type SessionPresenceRequest = {
+  sessionId: string
 }
 
-export type ApprovalRequestData = {
-  approval_id: string
-  source: BranchSource
-  call: ApprovalCallData
-  reason: string
-  env?: string | null
+export type ClientChannel = "tui" | "cli" | "web" | "acp" | "remote" | "desktop" | "unknown"
+
+export type ClientPresence = {
+  channel: ClientChannel
+  label?: string | null
 }
 
-export type PendingRequestSummary = {
-  count: number | bigint
-  oldestAt?: number | bigint | null
+export type SessionPresencesReply = {
+  presences: ClientPresence[]
 }
 
-export type ApprovalDecision = "allow" | "deny"
+export interface Connection {
+  presences(request: SessionPresenceRequest): Promise<SessionPresencesReply>
+}
 
-export type GrantScope = "session" | "workspace"
+export type ImageSourceType = "base64" | "url" | "file"
 
-export type DecideRequest = {
-  approvalId: string
-  decision: ApprovalDecision
-  delegated?: boolean
-  grantScope?: GrantScope | null
+export type ImageSource = {
+  fileId?: string | null
+  type: ImageSourceType
+  mediaType: string
+  data?: string | null
+  url?: string | null
+}
+
+export type ContentBlock =
+  | { type: "text"; text: string }
+  | { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string | null; bytes: number | bigint }
+  | { type: "image"; source: ImageSource }
+
+export type UserInput = {
+  content: ContentBlock[]
+}
+
+export type InputBlock = { type: "raw"; text: string; key?: string | null; retire?: boolean }
+
+export type InputMode = "queue" | "steer" | "append"
+
+export type InputHandover = {
+  turn_id: string
+  request_id: string
+}
+
+export type InputReference = { kind: "session"; sessionId: string }
+
+export type InputMessageData = {
+  submission_id?: string | null
+  user?: UserInput | null
+  blocks?: InputBlock[]
+  mode?: InputMode | null
+  web_search?: boolean
+  handover?: InputHandover | null
+  references?: InputReference[]
+}
+
+export type InputWithdrawData = {
+  input_id: string
   reason?: string | null
+  steer?: InputMessageData | null
 }
 
-export type DecideError =
-  | "unknown"
-  | "cancelled"
-  | "humanRequired"
-  | { invalidGrant: { reason: string } }
-  | { grantFailed: { reason: string } }
+export type Withdrawal = { status: "deleted"; sequence: number | bigint } | { status: "notHeld" }
+
+export type ThreadRefWarningCode =
   | "closed"
-  | { invalid: { reason: string } }
+  | "deleted"
+  | "self"
+  | "internal"
+  | "automation"
+  | "acp"
+  | "cross_workspace"
+  | "running"
+  | "truncated"
+  | "over_limit"
 
-export type AdmitRequest = {
-  call: ApprovalCallData
-  source: BranchSource
-  risk?: string | null
-  env?: string | null
+export type SubmitWarning = {
+  check: string
+  message: string
+  code?: ThreadRefWarningCode | null
 }
 
-export type AdmitError = { denied: { reason: string } } | { cancelled: { reason: string } } | "closed"
+export type WithdrawalOutcome = {
+  replacement?: import('./plugin.js').BranchEvent | null
+  warnings?: SubmitWarning[]
+} & Withdrawal
 
-export type PromptRequest = {
-  call: ApprovalCallData
-  source: BranchSource
-  reason: string
-  risk?: string | null
-  env?: string | null
+export type InputUpdateRequest = {
+  inputId: string
+  user: UserInput
+  references?: InputReference[]
 }
 
-export interface Approval {
-  pending(): Promise<ApprovalRequestData[]>
-  pendingSummary(): Promise<PendingRequestSummary>
-  /** @throws {DecideErrorThrown} */
-  decide(request: DecideRequest): Promise<void>
-  /** @throws {AdmitErrorThrown} */
-  admit(request: AdmitRequest, cancelled: () => void | Promise<void>): Promise<void>
-  /** @throws {AdmitErrorThrown} */
-  prompt(request: PromptRequest, cancelled: () => void | Promise<void>): Promise<void>
+export type InputUpdate =
+  | { status: "updated"; inputId: string; sequence: number | bigint }
+  | { status: "notHeld" }
+
+export type InputUpdateOutcome = {
+  warnings?: SubmitWarning[]
+} & InputUpdate
+
+export type PendingRequest = {
+  inputId: string
+  publishedCutoff?: number | bigint | null
+}
+
+export type PendingReply = {
+  pending: boolean
+}
+
+export interface InputQueue {
+  /** @throws {AgentErrorThrown} */
+  withdraw(command: InputWithdrawData): Promise<WithdrawalOutcome>
+  /** @throws {AgentErrorThrown} */
+  update(request: InputUpdateRequest): Promise<InputUpdateOutcome>
+  /** @throws {AgentErrorThrown} */
+  pending(request: PendingRequest): Promise<PendingReply>
+}
+
+export type SubmitEntry = "submit" | "branch" | "steer"
+
+export type SubmitCheckRequest = {
+  entry: SubmitEntry
+  branchId: string
+  user?: UserInput | null
+  mode: InputMode
+  references?: InputReference[]
+}
+
+export type SubmitCheckReply =
+  | { kind: "proceed"; blocks: string[]; warnings: string[] }
+  | { kind: "block"; message: string }
+
+export type SubmitCheckRegistrationError =
+  | { code: "duplicate"; name: string }
+  | { code: "invalid"; message: string }
+  | { code: "closed"; message: string }
+
+export type SubmitCheckAnswer = {
+  user?: UserInput | null
+  warnings: SubmitWarning[]
+  references?: InputReference[]
+}
+
+export type SubmitCheckError =
+  | { code: "blocked"; message: string }
+  | { code: "interrupted"; message: string }
+  | { code: "closed"; message: string }
+
+export interface SubmitChecks {
+  /** @throws {SubmitCheckRegistrationErrorThrown} */
+  register(name: string, check: (arg0: SubmitCheckRequest, arg1: () => Promise<void>) => SubmitCheckReply | Promise<SubmitCheckReply>): Promise<void>
+  /** @throws {SubmitCheckErrorThrown} */
+  check(request: SubmitCheckRequest, cancelled: () => void | Promise<void>): Promise<SubmitCheckAnswer>
+}
+
+export type PromptSuggestionConfig = {
+  enabled: boolean
+  maxChars: number
+  maxUnused?: number
+}
+
+export type PromptSuggestionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+export interface PromptSuggestionSettings {
+  /** @throws {PromptSuggestionSettingsErrorThrown} */
+  read(cancelled: () => void | Promise<void>): Promise<PromptSuggestionConfig>
+}
+
+export type WaitCallRequest = {
+  taskId?: string | null
+  timeoutMs: number | bigint
+}
+
+export type WaitResult =
+  | { reason: "notification"; taskIds: string[]; waitedMs: number | bigint }
+  | { reason: "user_steer"; waitedMs: number | bigint }
+  | { reason: "already_notified"; taskIds: string[]; waitedMs: number | bigint }
+  | { reason: "timeout"; waitedMs: number | bigint }
+  | { reason: "interrupted"; waitedMs: number | bigint }
+
+export interface Wait {
+  /** @throws {WaitCallErrorThrown} */
+  wait(request: WaitCallRequest): Promise<WaitResult>
 }
 
 export type BaselineSource = "provider_baseline" | "full_estimate"
@@ -168,51 +285,82 @@ export interface SessionEnvironments {
   set(config: SessionEnvironmentsConfig): Promise<SessionEnvironmentsState>
 }
 
-export type SessionPresenceRequest = {
+export type PutSessionFile = {
+  sessionId: string
+  name: string
+  content: string
+}
+
+export type StoredSessionFile = {
+  fileId: string
+  path: string
+  bytes: number | bigint
+}
+
+export type SessionFileFailure =
+  | { code: "not_found"; message: string }
+  | { code: "invalid"; message: string }
+  | { code: "too_large"; message: string }
+  | { code: "node_unavailable"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "storage"; message: string }
+
+export type ImportSessionFile = {
+  sessionId: string
+  name: string
+  source: string
+}
+
+export type SessionFileRef = {
+  sessionId: string
+  fileId: string
+}
+
+export type ReadSessionFile = {
+  sessionId: string
+  fileId: string
+  offset: number | bigint
+}
+
+export type SessionFilePage = {
+  data: string
+  eof: boolean
+}
+
+export type SessionFilePath = {
+  sessionId: string
+  path: string
+}
+
+export type SessionFileRegistered = Record<string, never>
+
+export type SessionFileOwns = {
+  owned: boolean
+}
+
+export type SessionFileSession = {
   sessionId: string
 }
 
-export type ClientChannel = "tui" | "cli" | "web" | "acp" | "remote" | "desktop" | "unknown"
-
-export type ClientPresence = {
-  channel: ClientChannel
-  label?: string | null
+export type SessionFilePaths = {
+  paths: string[]
 }
 
-export type SessionPresencesReply = {
-  presences: ClientPresence[]
-}
-
-export interface Connection {
-  presences(request: SessionPresenceRequest): Promise<SessionPresencesReply>
-}
-
-export type Switches = {
-  sandbox?: boolean
-  network?: boolean
-  strict?: boolean
-  env?: string[]
-}
-
-export type ExecutionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
-
-export interface ExecutionSettings {
-  /** @throws {ExecutionSettingsErrorThrown} */
-  read(cancelled: () => void | Promise<void>): Promise<Switches>
-}
-
-export type WorktreeAssociation = {
-  sessionId: string
-  repository: string
-  root: string
-  subtree: string
-}
-
-export type WorktreeAssociationError = { code: "failed"; message: string }
-
-export interface WorktreeAssociations {
-  /** @throws {WorktreeAssociationErrorThrown} */
-  associate(request: WorktreeAssociation): Promise<void>
+export interface SessionFiles {
+  /** @throws {SessionFileFailureThrown} */
+  put(request: PutSessionFile): Promise<StoredSessionFile>
+  /** @throws {SessionFileFailureThrown} */
+  import(request: ImportSessionFile): Promise<StoredSessionFile>
+  /** @throws {SessionFileFailureThrown} */
+  size(request: SessionFileRef): Promise<number | bigint>
+  /** @throws {SessionFileFailureThrown} */
+  read(request: ReadSessionFile): Promise<SessionFilePage>
+  /** @throws {SessionFileFailureThrown} */
+  register(request: SessionFilePath): Promise<SessionFileRegistered>
+  /** @throws {SessionFileFailureThrown} */
+  owns(request: SessionFilePath): Promise<SessionFileOwns>
+  /** @throws {SessionFileFailureThrown} */
+  ownedPaths(request: SessionFileSession): Promise<SessionFilePaths>
 }
 
 export type WithLock = {
@@ -529,11 +677,26 @@ export interface FileStorage {
   stageSessionFile(request: StageSessionFileRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<StageSessionFileReply>
 }
 
+export type ReadHookSourcesRequest = {
+  cwd?: string | null
+}
+
+export type HookSourcesSnapshot = {
+  sources: import('./plugin.js').HookSourceSnapshot[]
+}
+
+export type HookSourcesError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+export interface HookSources {
+  /** @throws {HookSourcesErrorThrown} */
+  read(request: ReadHookSourcesRequest, cancelled: () => void | Promise<void>): Promise<HookSourcesSnapshot>
+}
+
 export type CredentialVariablesReply = {
   variables: string[]
 }
 
-export interface CredentialVariablesHost {
+export interface CredentialVariables {
   variables(): Promise<CredentialVariablesReply>
 }
 
@@ -596,6 +759,177 @@ export interface ToolHost {
   /** @throws {HostErrorThrown} */
   resolveWrite(call: { id: string; name: string; input: { [key: string]: unknown } }, cancelled: () => void | Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>
   ordering(call: { id: string; name: string; input: { [key: string]: unknown } }): Promise<ToolConcurrency>
+}
+
+export type ProcessActivityError =
+  | { code: "paused"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "work_failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export type ShutdownRequest = {
+  force?: boolean
+}
+
+export type ShutdownReply = {
+  success: boolean
+}
+
+export type ShutdownError = { code: "conflict"; message: string }
+
+export type ProcessFault = {
+  code: string
+  message: string
+}
+
+export interface ProcessActivity {
+  activated(): Promise<boolean>
+  closing(): Promise<void>
+  /** @throws {ProcessActivityErrorThrown} */
+  keep(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>): Promise<import('./plugin.js').BridgeJsonValue>
+  holds(): Promise<number | bigint>
+  /** @throws {ShutdownErrorThrown} */
+  shutdown(request: ShutdownRequest): Promise<ShutdownReply>
+  fault(fault: ProcessFault): Promise<void>
+}
+
+export type SessionRef = {
+  sessionId: string
+  branchId: string
+}
+
+export type PermissionState = {
+  version: number | bigint
+  policy: import('./plugin.js').PermissionPolicy
+}
+
+export type SessionsError =
+  | { code: "rejected"; message: string }
+  | { code: "no_session"; message: string }
+  | { code: "session_closing"; message: string }
+  | { code: "session_reloading"; message: string }
+  | { code: "session_unavailable"; message: string; reason: string }
+  | { code: "no_line"; message: string; line: string }
+  | { code: "no_service"; message: string; service: string }
+  | { code: "not_data_face"; message: string; service: string }
+  | { code: "method_not_routable"; message: string; service: string; method: string }
+  | { code: "wrong_scope"; message: string; service: string; group: string }
+  | { code: "routed"; name: string; owner_code?: string | null; message: string; data?: import('./plugin.js').BridgeJsonValue | null; retryable: boolean }
+  | { code: "agent_unknown"; message: string }
+  | { code: "session_closed"; message: string }
+  | { code: "branch_missing"; message: string }
+  | { code: "branch_ended"; message: string }
+  | { code: "reloading"; message: string }
+  | { code: "future_sequence"; message: string }
+  | { code: "ambiguous"; message: string }
+  | { code: "publication_unknown"; message: string }
+  | { code: "failed"; message: string }
+
+export interface SessionPermissions {
+  /** @throws {SessionsErrorThrown} */
+  permission(request: SessionRef): Promise<PermissionState>
+}
+
+export type ModelId = {
+  providerId: string
+  modelId: string
+}
+
+export type LaunchOrigin = "automation"
+
+export type CreateWorktree = {
+  base?: string | null
+  branch?: string | null
+}
+
+export type LaunchRequest = {
+  launchId?: string | null
+  agent?: string | null
+  cwd: string
+  model?: ModelId | null
+  reasoningEffort?: string
+  policy?: Partial<import('./plugin.js').PermissionPolicy> | null
+  starter?: SessionRef | null
+  origin?: LaunchOrigin | null
+  title?: string | null
+  tools?: string[] | null
+  skills?: string[] | null
+  worktree?: CreateWorktree | null
+}
+
+export type CreatedWorktreeReply = {
+  taskId: string
+  root: string
+  cwd: string
+  repository: string
+  sourceCwd?: string | null
+  base: string
+  branch: string
+}
+
+export type LaunchReply = {
+  sessionId: string
+  policy: import('./plugin.js').PermissionPolicy
+  worktree?: CreatedWorktreeReply | null
+}
+
+export type LaunchModelRequest = {
+  cwd: string
+  agent?: string | null
+  model?: ModelId | null
+  reasoningEffort?: string
+}
+
+export type SessionRequest = {
+  sessionId: string
+}
+
+export type ExistsReply = {
+  exists: boolean
+}
+
+export type Empty = Record<string, never>
+
+export type DefaultBranchReply = {
+  defaultBranchId: string
+}
+
+export type HistoryRequest = {
+  sessionId: string
+  branchId: string
+  after?: number | bigint | null
+  through?: number | bigint | null
+  atLeast?: number | bigint | null
+  limit?: number | bigint | null
+}
+
+export type HistoryPage = {
+  through: number | bigint
+  events: import('./plugin.js').BranchEvent[]
+}
+
+export type CallRequest = {
+  sessionId: string
+  lineId?: string | null
+  service: string
+  method: string
+  args?: import('./plugin.js').BridgeJsonValue[]
+}
+
+export interface Sessions {
+  /** @throws {SessionsErrorThrown} */
+  launch(request: LaunchRequest): Promise<LaunchReply>
+  /** @throws {SessionsErrorThrown} */
+  validateLaunchModel(request: LaunchModelRequest): Promise<void>
+  /** @throws {SessionsErrorThrown} */
+  exists(request: SessionRequest): Promise<ExistsReply>
+  /** @throws {SessionsErrorThrown} */
+  delete(request: SessionRequest): Promise<Empty>
+  /** @throws {SessionsErrorThrown} */
+  permissionDefaults(request: Empty): Promise<import('./plugin.js').PermissionPolicy>
+  /** @throws {SessionsErrorThrown} */
+  defaultBranchId(request: SessionRequest): Promise<DefaultBranchReply>
+  /** @throws {SessionsErrorThrown} */
+  history(request: HistoryRequest): Promise<HistoryPage>
 }
 
 export type OutputLimits = {
@@ -944,7 +1278,48 @@ export interface HostPlatform {
   persistentShell(): Promise<ShellStatus>
 }
 
-export type Empty = {
+export type Switches = {
+  sandbox?: boolean
+  network?: boolean
+  strict?: boolean
+  env?: string[]
+}
+
+export type ExecutionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+export interface ExecutionSettings {
+  /** @throws {ExecutionSettingsErrorThrown} */
+  read(cancelled: () => void | Promise<void>): Promise<Switches>
+}
+
+export type ToolchainView = {
+  bin: string
+  root: string
+}
+
+export type ToolchainSourceReply = {
+  toolchains: ToolchainView[]
+}
+
+export type ToolchainSourceError = { code: "invalid"; message: string } | { code: "failed"; message: string }
+
+export type RegisterToolchainRequest = {
+  plugin: string
+  bin: string
+  root: string
+}
+
+export type WithdrawToolchainRequest = {
+  plugin: string
+}
+
+export interface Toolchains {
+  /** @throws {ToolchainSourceErrorThrown} */
+  list(request: Empty): Promise<ToolchainSourceReply>
+  /** @throws {ToolchainSourceErrorThrown} */
+  registerRuntime(request: RegisterToolchainRequest): Promise<void>
+  /** @throws {ToolchainSourceErrorThrown} */
+  withdrawRuntime(request: WithdrawToolchainRequest): Promise<void>
 }
 
 export type ShellChoice = {
@@ -970,151 +1345,11 @@ export type UpdateExecShellSettings = {
   executablePath?: string | null
 }
 
-export interface ExecShellSettingsHost {
+export interface ExecShellSettingsService {
   /** @throws {ExecShellSettingsErrorThrown} */
   read(request: Empty, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
   /** @throws {ExecShellSettingsErrorThrown} */
   update(request: UpdateExecShellSettings, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
-}
-
-export type ImageSourceType = "base64" | "url" | "file"
-
-export type ImageSource = {
-  fileId?: string | null
-  type: ImageSourceType
-  mediaType: string
-  data?: string | null
-  url?: string | null
-}
-
-export type ContentBlock =
-  | { type: "text"; text: string }
-  | { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string | null; bytes: number | bigint }
-  | { type: "image"; source: ImageSource }
-
-export type UserInput = {
-  content: ContentBlock[]
-}
-
-export type InputBlock = { type: "raw"; text: string; key?: string | null; retire?: boolean }
-
-export type InputMode = "queue" | "steer" | "append"
-
-export type InputHandover = {
-  turn_id: string
-  request_id: string
-}
-
-export type InputReference = { kind: "session"; sessionId: string }
-
-export type InputMessageData = {
-  submission_id?: string | null
-  user?: UserInput | null
-  blocks?: InputBlock[]
-  mode?: InputMode | null
-  web_search?: boolean
-  handover?: InputHandover | null
-  references?: InputReference[]
-}
-
-export type InputWithdrawData = {
-  input_id: string
-  reason?: string | null
-  steer?: InputMessageData | null
-}
-
-export type Withdrawal = { status: "deleted"; sequence: number | bigint } | { status: "notHeld" }
-
-export type ThreadRefWarningCode =
-  | "closed"
-  | "deleted"
-  | "self"
-  | "internal"
-  | "automation"
-  | "acp"
-  | "cross_workspace"
-  | "running"
-  | "truncated"
-  | "over_limit"
-
-export type SubmitWarning = {
-  check: string
-  message: string
-  code?: ThreadRefWarningCode | null
-}
-
-export type WithdrawalOutcome = {
-  replacement?: import('./plugin.js').BranchEvent | null
-  warnings?: SubmitWarning[]
-} & Withdrawal
-
-export type InputUpdateRequest = {
-  inputId: string
-  user: UserInput
-  references?: InputReference[]
-}
-
-export type InputUpdate =
-  | { status: "updated"; inputId: string; sequence: number | bigint }
-  | { status: "notHeld" }
-
-export type InputUpdateOutcome = {
-  warnings?: SubmitWarning[]
-} & InputUpdate
-
-export type PendingRequest = {
-  inputId: string
-  publishedCutoff?: number | bigint | null
-}
-
-export type PendingReply = {
-  pending: boolean
-}
-
-export interface InputQueue {
-  /** @throws {AgentErrorThrown} */
-  withdraw(command: InputWithdrawData): Promise<WithdrawalOutcome>
-  /** @throws {AgentErrorThrown} */
-  update(request: InputUpdateRequest): Promise<InputUpdateOutcome>
-  /** @throws {AgentErrorThrown} */
-  pending(request: PendingRequest): Promise<PendingReply>
-}
-
-export type SubmitEntry = "submit" | "branch" | "steer"
-
-export type SubmitCheckRequest = {
-  entry: SubmitEntry
-  branchId: string
-  user?: UserInput | null
-  mode: InputMode
-  references?: InputReference[]
-}
-
-export type SubmitCheckReply =
-  | { kind: "proceed"; blocks: string[]; warnings: string[] }
-  | { kind: "block"; message: string }
-
-export type SubmitCheckRegistrationError =
-  | { code: "duplicate"; name: string }
-  | { code: "invalid"; message: string }
-  | { code: "closed"; message: string }
-
-export type SubmitCheckAnswer = {
-  user?: UserInput | null
-  warnings: SubmitWarning[]
-  references?: InputReference[]
-}
-
-export type SubmitCheckError =
-  | { code: "blocked"; message: string }
-  | { code: "interrupted"; message: string }
-  | { code: "closed"; message: string }
-
-export interface SubmitChecks {
-  /** @throws {SubmitCheckRegistrationErrorThrown} */
-  register(name: string, check: (arg0: SubmitCheckRequest, arg1: () => Promise<void>) => SubmitCheckReply | Promise<SubmitCheckReply>): Promise<void>
-  /** @throws {SubmitCheckErrorThrown} */
-  check(request: SubmitCheckRequest, cancelled: () => void | Promise<void>): Promise<SubmitCheckAnswer>
 }
 
 export type ReservedMethod = {
@@ -1238,254 +1473,10 @@ export interface ModelProvider {
   observe(listener: (arg0: ModelProgress) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
 }
 
-export type CommandMatch = "exact" | "prefix"
-
-export type CommandRuleDecision = "allow" | "deny"
-
-export type CommandRule = {
-  command: string
-  match: CommandMatch
-  decision: CommandRuleDecision
-}
-
-export type PermissionRulesReply = {
-  rules: CommandRule[]
-}
-
-export type PermissionRulesError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
-
-export interface PermissionRules {
-  /** @throws {PermissionRulesErrorThrown} */
-  rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
-}
-
-export type PermissionState = {
-  version: number | bigint
-  policy: import('./plugin.js').PermissionPolicy
-}
-
-export type DecisionRequest = {
-  call: ApprovalCallData
-  risk?: string | null
-}
-
-export type Decision =
-  | { decision: "allow" }
-  | { decision: "ask"; reason: string }
-  | { decision: "deny"; reason: string }
-
-export type DecisionError = { cancelled: { reason: string } } | "closed"
-
-export type AdmitDecisionRequest = {
-  call: ApprovalCallData
-  risk?: string | null
-  source: BranchSource
-}
-
-export type DecisionReply = {
-  decision: Decision
-  advisorApproval: boolean
-}
-
-export type AdviceRequest = {
-  source: BranchSource
-  call: ApprovalCallData
-  risk?: string | null
-  decision: Decision
-}
-
-export type AdviceReply =
-  | { advice: "none" }
-  | { advice: "allow" }
-  | { advice: "ask"; reason: string }
-  | { advice: "deny"; reason: string }
-
-export type PermissionUpdateError = { conflict: { current: number | bigint } } | "closed" | { failed: string }
-
-export interface Permission {
-  state(): Promise<PermissionState>
-  /** @throws {DecisionErrorThrown} */
-  decide(request: DecisionRequest, cancelled: () => void | Promise<void>): Promise<Decision>
-  /** @throws {DecisionErrorThrown} */
-  admitDecision(request: AdmitDecisionRequest, cancelled: () => void | Promise<void>): Promise<DecisionReply>
-  /** @throws {ErrorThrown} */
-  advise(name: string, advise: (arg0: AdviceRequest) => AdviceReply | Promise<AdviceReply>): Promise<void>
-  /** @throws {PermissionUpdateErrorThrown} */
-  update(expected: number | bigint, policy: import('./plugin.js').PermissionPolicy): Promise<number | bigint>
-}
-
-export type ProcessActivityError =
-  | { code: "paused"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "work_failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
-
-export type ShutdownRequest = {
-  force?: boolean
-}
-
-export type ShutdownReply = {
-  success: boolean
-}
-
-export type ShutdownError = { code: "conflict"; message: string }
-
-export type ProcessFault = {
-  code: string
-  message: string
-}
-
-export interface ProcessActivity {
-  activated(): Promise<boolean>
-  closing(): Promise<void>
-  /** @throws {ProcessActivityErrorThrown} */
-  keep(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>): Promise<import('./plugin.js').BridgeJsonValue>
-  holds(): Promise<number | bigint>
-  /** @throws {ShutdownErrorThrown} */
-  shutdown(request: ShutdownRequest): Promise<ShutdownReply>
-  fault(fault: ProcessFault): Promise<void>
-}
-
-export type SessionRef = {
-  sessionId: string
-  branchId: string
-}
-
-export type SessionsError =
-  | { code: "rejected"; message: string }
-  | { code: "no_session"; message: string }
-  | { code: "session_closing"; message: string }
-  | { code: "session_reloading"; message: string }
-  | { code: "session_unavailable"; message: string; reason: string }
-  | { code: "no_line"; message: string; line: string }
-  | { code: "no_service"; message: string; service: string }
-  | { code: "not_data_face"; message: string; service: string }
-  | { code: "method_not_routable"; message: string; service: string; method: string }
-  | { code: "wrong_scope"; message: string; service: string; group: string }
-  | { code: "routed"; name: string; owner_code?: string | null; message: string; data?: import('./plugin.js').BridgeJsonValue | null; retryable: boolean }
-  | { code: "agent_unknown"; message: string }
-  | { code: "session_closed"; message: string }
-  | { code: "branch_missing"; message: string }
-  | { code: "branch_ended"; message: string }
-  | { code: "reloading"; message: string }
-  | { code: "future_sequence"; message: string }
-  | { code: "ambiguous"; message: string }
-  | { code: "publication_unknown"; message: string }
-  | { code: "failed"; message: string }
-
-export interface SessionPermissions {
-  /** @throws {SessionsErrorThrown} */
-  permission(request: SessionRef): Promise<PermissionState>
-}
-
-export type ModelId = {
-  providerId: string
-  modelId: string
-}
-
-export type LaunchOrigin = "automation"
-
-export type CreateWorktree = {
-  base?: string | null
-  branch?: string | null
-}
-
-export type LaunchRequest = {
-  launchId?: string | null
-  agent?: string | null
-  cwd: string
-  model?: ModelId | null
-  reasoningEffort?: string
-  policy?: Partial<import('./plugin.js').PermissionPolicy> | null
-  starter?: SessionRef | null
-  origin?: LaunchOrigin | null
-  title?: string | null
-  tools?: string[] | null
-  skills?: string[] | null
-  worktree?: CreateWorktree | null
-}
-
-export type CreatedWorktreeReply = {
-  taskId: string
-  root: string
-  cwd: string
-  repository: string
-  sourceCwd?: string | null
-  base: string
-  branch: string
-}
-
-export type LaunchReply = {
-  sessionId: string
-  policy: import('./plugin.js').PermissionPolicy
-  worktree?: CreatedWorktreeReply | null
-}
-
-export type LaunchModelRequest = {
-  cwd: string
-  agent?: string | null
-  model?: ModelId | null
-  reasoningEffort?: string
-}
-
-export type SessionRequest = {
-  sessionId: string
-}
-
-export type ExistsReply = {
-  exists: boolean
-}
-
-export type DefaultBranchReply = {
-  defaultBranchId: string
-}
-
-export type HistoryRequest = {
-  sessionId: string
-  branchId: string
-  after?: number | bigint | null
-  through?: number | bigint | null
-  atLeast?: number | bigint | null
-  limit?: number | bigint | null
-}
-
-export type HistoryPage = {
-  through: number | bigint
-  events: import('./plugin.js').BranchEvent[]
-}
-
-export type CallRequest = {
-  sessionId: string
-  lineId?: string | null
-  service: string
-  method: string
-  args?: import('./plugin.js').BridgeJsonValue[]
-}
-
-export interface Sessions {
-  /** @throws {SessionsErrorThrown} */
-  launch(request: LaunchRequest): Promise<LaunchReply>
-  /** @throws {SessionsErrorThrown} */
-  validateLaunchModel(request: LaunchModelRequest): Promise<void>
-  /** @throws {SessionsErrorThrown} */
-  exists(request: SessionRequest): Promise<ExistsReply>
-  /** @throws {SessionsErrorThrown} */
-  delete(request: SessionRequest): Promise<Empty>
-  /** @throws {SessionsErrorThrown} */
-  permissionDefaults(request: Empty): Promise<import('./plugin.js').PermissionPolicy>
-  /** @throws {SessionsErrorThrown} */
-  defaultBranchId(request: SessionRequest): Promise<DefaultBranchReply>
-  /** @throws {SessionsErrorThrown} */
-  history(request: HistoryRequest): Promise<HistoryPage>
-}
-
-export type PromptScope =
-  | { kind: "branch"; timeline: string }
-  | { kind: "turn"; timeline: string; id: string }
-  | { kind: "task"; timeline: string; id: string }
-
-export type PromptSourceTarget = {
-  source: string
-  scope: PromptScope
+export type ResolveRequest = {
+  explicit?: ModelId | null
+  cwd?: string | null
+  reasoningEffort?: string | null
 }
 
 export type ModelInputLimits = {
@@ -1602,157 +1593,6 @@ export type ModelSelection = {
   metadata?: RequestMetadata | null
 }
 
-export type PromptDelivery = "system" | "context" | "state"
-
-export type PromptEntry = {
-  source: string
-  version: string
-  body: string
-  scope: PromptScope
-  delivery: PromptDelivery
-  order: number
-}
-
-export type PromptSourceAdoption = {
-  target: PromptSourceTarget
-  entry?: PromptEntry | null
-  version?: number | bigint | null
-}
-
-export type PromptConfigure = {
-  model?: ModelSelection | null
-  sources?: PromptSourceAdoption[]
-  reload?: PromptSourceTarget[]
-}
-
-export type ConfigureOutcome = "unchanged" | "adopted" | "superseded"
-
-export type PromptConfigureError =
-  | { code: "invalid_input"; message: string }
-  | { code: "source_failed"; message: string }
-  | { code: "closed"; message: string }
-  | { code: "reloading"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "commit"; message: string }
-
-export interface Prompt {
-  adoptedVersion(target: PromptSourceTarget): Promise<number | bigint | null>
-  /** @throws {PromptConfigureErrorThrown} */
-  configure(request: PromptConfigure): Promise<ConfigureOutcome>
-}
-
-export type GuideScope = "session" | { branch: string }
-
-export type GuideEntry = {
-  markers: string[]
-  order: number
-  text: string
-}
-
-export type GuideEntryError =
-  | { code: "invalid_entry"; message: string }
-  | { code: "duplicate_marker"; message: string }
-  | { code: "too_large"; message: string }
-  | { code: "closed"; message: string }
-
-export type CacheControl = { type: "ephemeral" }
-
-export type SystemPromptPart = { type: "text"; text: string; cache_control?: CacheControl | null }
-
-export type SystemPrompt = string | SystemPromptPart[]
-
-export type GuideComposeRequest = {
-  branch: string
-  base?: SystemPrompt | null
-}
-
-export type GuideObserveError =
-  | { code: "callback"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
-
-export interface GuideEntries {
-  /** @throws {GuideEntryErrorThrown} */
-  register(scope: GuideScope, entry: GuideEntry): Promise<void>
-  compose(request: GuideComposeRequest): Promise<SystemPrompt>
-  /** @throws {GuideObserveErrorThrown} */
-  observe(request: GuideComposeRequest, callback: (arg0: SystemPrompt) => void | Promise<void>): Promise<void>
-}
-
-export type PromptText = {
-  text?: string | null
-}
-
-export type PromptSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
-
-export interface PromptSettings {
-  /** @throws {PromptSettingsErrorThrown} */
-  base(cancelled: () => void | Promise<void>): Promise<PromptText>
-  /** @throws {PromptSettingsErrorThrown} */
-  summary(cancelled: () => void | Promise<void>): Promise<PromptText>
-  /** @throws {PromptSettingsErrorThrown} */
-  skills(cancelled: () => void | Promise<void>): Promise<PromptText>
-}
-
-export type ReplyLanguage = "en" | "zh-CN" | "zh-Hant" | "ja" | "ko" | "id" | "de" | "fr" | "es" | "pt-BR" | "pt-PT"
-
-export type SessionLanguageReply = {
-  language?: ReplyLanguage | null
-  version: number | bigint
-}
-
-export type SessionLanguageChange = {
-  previous?: ReplyLanguage | null
-  version: number | bigint
-}
-
-export interface SessionLanguage {
-  get(): Promise<SessionLanguageReply>
-  set(language?: ReplyLanguage | null): Promise<SessionLanguageChange>
-}
-
-export type PromptRegistrationError =
-  | { code: "duplicate"; name: string }
-  | { code: "closed"; message: string }
-  | { code: "fixed"; message: string }
-
-export type PromptLoadError =
-  | { code: "unknown"; name: string }
-  | { code: "cancelled"; message: string }
-  | { code: "closed"; message: string }
-  | { code: "failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
-
-export type ConfigureUpdate = {
-  sources: PromptSourceTarget[]
-  model?: ModelSelection | null
-}
-
-export interface PromptSources {
-  /** @throws {PromptRegistrationErrorThrown} */
-  register(name: string, load: (arg0: PromptSourceTarget, arg1: string) => PromptEntry | null | Promise<PromptEntry | null>): Promise<void>
-  /** @throws {PromptLoadErrorThrown} */
-  load(target: PromptSourceTarget, cancelled: () => void | Promise<void>): Promise<PromptEntry | null>
-  cancelled(loadId: string): Promise<boolean>
-  initial(): Promise<ConfigureUpdate | null>
-}
-
-export type PromptSuggestionConfig = {
-  enabled: boolean
-  maxChars: number
-  maxUnused?: number
-}
-
-export type PromptSuggestionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
-
-export interface PromptSuggestionSettings {
-  /** @throws {PromptSuggestionSettingsErrorThrown} */
-  read(cancelled: () => void | Promise<void>): Promise<PromptSuggestionConfig>
-}
-
-export type ResolveRequest = {
-  explicit?: ModelId | null
-  cwd?: string | null
-  reasoningEffort?: string | null
-}
-
 export type ModelPortError =
   | { code: "invalid_request"; message: string }
   | { code: "model_unavailable"; message: string }
@@ -1793,8 +1633,7 @@ export type PreferencesRequest = {
   update: ModelPreferenceUpdate
 }
 
-export type SelectableRequest = {
-}
+export type SelectableRequest = Record<string, never>
 
 export type ModalityModelSnapshot = {
   target: ModelId
@@ -1843,6 +1682,12 @@ export type Message = {
   content: MessageContent
   response_output?: ProviderResponseOutput | null
 }
+
+export type CacheControl = { type: "ephemeral" }
+
+export type SystemPromptPart = { type: "text"; text: string; cache_control?: CacheControl | null }
+
+export type SystemPrompt = string | SystemPromptPart[]
 
 export type ModelRequest = {
   providerId: string
@@ -2011,6 +1856,317 @@ export interface ProviderService {
   credential(request: CredentialRequest): Promise<CredentialReply>
 }
 
+export type CommandMatch = "exact" | "prefix"
+
+export type CommandRuleDecision = "allow" | "deny"
+
+export type CommandRule = {
+  command: string
+  match: CommandMatch
+  decision: CommandRuleDecision
+}
+
+export type PermissionRulesReply = {
+  rules: CommandRule[]
+}
+
+export type PermissionRulesError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+export interface PermissionRules {
+  /** @throws {PermissionRulesErrorThrown} */
+  rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
+}
+
+export type ApprovalCallData = {
+  name: string
+  input: import('./plugin.js').BridgeJsonObject
+}
+
+export type DecisionRequest = {
+  call: ApprovalCallData
+  risk?: string | null
+}
+
+export type Decision =
+  | { decision: "allow" }
+  | { decision: "ask"; reason: string }
+  | { decision: "deny"; reason: string }
+
+export type DecisionError = { cancelled: { reason: string } } | "closed"
+
+export type BranchSource =
+  | { kind: "tool"; turn_id: string; request_id: string; call_id: string }
+  | { kind: "host"; operation_id: string }
+  | { kind: "user"; operation_id: string }
+
+export type AdmitDecisionRequest = {
+  call: ApprovalCallData
+  risk?: string | null
+  source: BranchSource
+}
+
+export type DecisionReply = {
+  decision: Decision
+  advisorApproval: boolean
+}
+
+export type AdviceRequest = {
+  source: BranchSource
+  call: ApprovalCallData
+  risk?: string | null
+  decision: Decision
+}
+
+export type AdviceReply =
+  | { advice: "none" }
+  | { advice: "allow" }
+  | { advice: "ask"; reason: string }
+  | { advice: "deny"; reason: string }
+
+export type PermissionUpdateError = { conflict: { current: number | bigint } } | "closed" | { failed: string }
+
+export interface Permission {
+  state(): Promise<PermissionState>
+  /** @throws {DecisionErrorThrown} */
+  decide(request: DecisionRequest, cancelled: () => void | Promise<void>): Promise<Decision>
+  /** @throws {DecisionErrorThrown} */
+  admitDecision(request: AdmitDecisionRequest, cancelled: () => void | Promise<void>): Promise<DecisionReply>
+  /** @throws {ErrorThrown} */
+  advise(name: string, advise: (arg0: AdviceRequest) => AdviceReply | Promise<AdviceReply>): Promise<void>
+  /** @throws {PermissionUpdateErrorThrown} */
+  update(expected: number | bigint, policy: import('./plugin.js').PermissionPolicy): Promise<number | bigint>
+}
+
+export type ApprovalRequestData = {
+  approval_id: string
+  source: BranchSource
+  call: ApprovalCallData
+  reason: string
+  env?: string | null
+}
+
+export type PendingRequestSummary = {
+  count: number | bigint
+  oldestAt?: number | bigint | null
+}
+
+export type ApprovalDecision = "allow" | "deny"
+
+export type GrantScope = "session" | "workspace"
+
+export type DecideRequest = {
+  approvalId: string
+  decision: ApprovalDecision
+  delegated?: boolean
+  grantScope?: GrantScope | null
+  reason?: string | null
+}
+
+export type DecideError =
+  | "unknown"
+  | "cancelled"
+  | "humanRequired"
+  | { invalidGrant: { reason: string } }
+  | { grantFailed: { reason: string } }
+  | "closed"
+  | { invalid: { reason: string } }
+
+export type AdmitRequest = {
+  call: ApprovalCallData
+  source: BranchSource
+  risk?: string | null
+  env?: string | null
+}
+
+export type AdmitError = { denied: { reason: string } } | { cancelled: { reason: string } } | "closed"
+
+export type PromptRequest = {
+  call: ApprovalCallData
+  source: BranchSource
+  reason: string
+  risk?: string | null
+  env?: string | null
+}
+
+export interface Approval {
+  pending(): Promise<ApprovalRequestData[]>
+  pendingSummary(): Promise<PendingRequestSummary>
+  /** @throws {DecideErrorThrown} */
+  decide(request: DecideRequest): Promise<void>
+  /** @throws {AdmitErrorThrown} */
+  admit(request: AdmitRequest, cancelled: () => void | Promise<void>): Promise<void>
+  /** @throws {AdmitErrorThrown} */
+  prompt(request: PromptRequest, cancelled: () => void | Promise<void>): Promise<void>
+}
+
+export type WorktreeAssociation = {
+  sessionId: string
+  repository: string
+  root: string
+  subtree: string
+}
+
+export type WorktreeAssociationError = { code: "failed"; message: string }
+
+export interface WorktreeAssociations {
+  /** @throws {WorktreeAssociationErrorThrown} */
+  associate(request: WorktreeAssociation): Promise<void>
+}
+
+export type SessionGrant = {
+  path: string
+  kind: GrantKind
+  mode: GrantMode
+}
+
+export type SessionGrantsSnapshot = {
+  grants: SessionGrant[]
+  revision: number | bigint
+}
+
+export type SessionGrantsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+export interface SessionGrants {
+  /** @throws {SessionGrantsErrorThrown} */
+  read(request: Empty, cancelled: () => void | Promise<void>): Promise<SessionGrantsSnapshot>
+}
+
+export type PromptScope =
+  | { kind: "branch"; timeline: string }
+  | { kind: "turn"; timeline: string; id: string }
+  | { kind: "task"; timeline: string; id: string }
+
+export type PromptSourceTarget = {
+  source: string
+  scope: PromptScope
+}
+
+export type PromptDelivery = "system" | "context" | "state"
+
+export type PromptEntry = {
+  source: string
+  version: string
+  body: string
+  scope: PromptScope
+  delivery: PromptDelivery
+  order: number
+}
+
+export type PromptSourceAdoption = {
+  target: PromptSourceTarget
+  entry?: PromptEntry | null
+  version?: number | bigint | null
+}
+
+export type PromptConfigure = {
+  model?: ModelSelection | null
+  sources?: PromptSourceAdoption[]
+  reload?: PromptSourceTarget[]
+}
+
+export type ConfigureOutcome = "unchanged" | "adopted" | "superseded"
+
+export type PromptConfigureError =
+  | { code: "invalid_input"; message: string }
+  | { code: "source_failed"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "reloading"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "commit"; message: string }
+
+export interface Prompt {
+  adoptedVersion(target: PromptSourceTarget): Promise<number | bigint | null>
+  /** @throws {PromptConfigureErrorThrown} */
+  configure(request: PromptConfigure): Promise<ConfigureOutcome>
+}
+
+export type GuideScope = "session" | { branch: string }
+
+export type GuideEntry = {
+  markers: string[]
+  order: number
+  text: string
+}
+
+export type GuideEntryError =
+  | { code: "invalid_entry"; message: string }
+  | { code: "duplicate_marker"; message: string }
+  | { code: "too_large"; message: string }
+  | { code: "closed"; message: string }
+
+export type GuideComposeRequest = {
+  branch: string
+  base?: SystemPrompt | null
+}
+
+export type GuideObserveError =
+  | { code: "callback"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export interface GuideEntries {
+  /** @throws {GuideEntryErrorThrown} */
+  register(scope: GuideScope, entry: GuideEntry): Promise<void>
+  compose(request: GuideComposeRequest): Promise<SystemPrompt>
+  /** @throws {GuideObserveErrorThrown} */
+  observe(request: GuideComposeRequest, callback: (arg0: SystemPrompt) => void | Promise<void>): Promise<void>
+}
+
+export type PromptText = {
+  text?: string | null
+}
+
+export type PromptSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+export interface PromptSettings {
+  /** @throws {PromptSettingsErrorThrown} */
+  base(cancelled: () => void | Promise<void>): Promise<PromptText>
+  /** @throws {PromptSettingsErrorThrown} */
+  summary(cancelled: () => void | Promise<void>): Promise<PromptText>
+  /** @throws {PromptSettingsErrorThrown} */
+  skills(cancelled: () => void | Promise<void>): Promise<PromptText>
+}
+
+export type ReplyLanguage = "en" | "zh-CN" | "zh-Hant" | "ja" | "ko" | "id" | "de" | "fr" | "es" | "pt-BR" | "pt-PT"
+
+export type SessionLanguageReply = {
+  language?: ReplyLanguage | null
+  version: number | bigint
+}
+
+export type SessionLanguageChange = {
+  previous?: ReplyLanguage | null
+  version: number | bigint
+}
+
+export interface SessionLanguage {
+  get(): Promise<SessionLanguageReply>
+  set(language?: ReplyLanguage | null): Promise<SessionLanguageChange>
+}
+
+export type PromptRegistrationError =
+  | { code: "duplicate"; name: string }
+  | { code: "closed"; message: string }
+  | { code: "fixed"; message: string }
+
+export type PromptLoadError =
+  | { code: "unknown"; name: string }
+  | { code: "cancelled"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export type ConfigureUpdate = {
+  sources: PromptSourceTarget[]
+  model?: ModelSelection | null
+}
+
+export interface PromptSources {
+  /** @throws {PromptRegistrationErrorThrown} */
+  register(name: string, load: (arg0: PromptSourceTarget, arg1: string) => PromptEntry | null | Promise<PromptEntry | null>): Promise<void>
+  /** @throws {PromptLoadErrorThrown} */
+  load(target: PromptSourceTarget, cancelled: () => void | Promise<void>): Promise<PromptEntry | null>
+  cancelled(loadId: string): Promise<boolean>
+  initial(): Promise<ConfigureUpdate | null>
+}
+
 export type SourceDeclaration = {
   source: string
   userFile: string
@@ -2136,9 +2292,11 @@ export type ShellCommandRequest = {
   expectedCwd?: string | null
 }
 
-export type ShellCommandError = {
-  reason: string
-}
+export type ShellCommandError =
+  | { code: "invalid_title"; message: string }
+  | { code: "environment"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "failed"; message: string }
 
 export interface ShellSession {
   /** @throws {ShellCommandErrorThrown} */
@@ -2509,53 +2667,6 @@ export interface ToolRegistry {
   releaseClaims(request: ReleaseClaims): Promise<void>
 }
 
-export type ToolchainView = {
-  bin: string
-  root: string
-}
-
-export type ToolchainSourceReply = {
-  toolchains: ToolchainView[]
-}
-
-export type ToolchainSourceError = { code: "invalid"; message: string } | { code: "failed"; message: string }
-
-export type RegisterToolchainRequest = {
-  plugin: string
-  bin: string
-  root: string
-}
-
-export type WithdrawToolchainRequest = {
-  plugin: string
-}
-
-export interface ToolchainSourceHost {
-  /** @throws {ToolchainSourceErrorThrown} */
-  list(request: Empty): Promise<ToolchainSourceReply>
-  /** @throws {ToolchainSourceErrorThrown} */
-  registerRuntime(request: RegisterToolchainRequest): Promise<void>
-  /** @throws {ToolchainSourceErrorThrown} */
-  withdrawRuntime(request: WithdrawToolchainRequest): Promise<void>
-}
-
-export type WaitCallRequest = {
-  taskId?: string | null
-  timeoutMs: number | bigint
-}
-
-export type WaitResult =
-  | { reason: "notification"; taskIds: string[]; waitedMs: number | bigint }
-  | { reason: "user_steer"; waitedMs: number | bigint }
-  | { reason: "already_notified"; taskIds: string[]; waitedMs: number | bigint }
-  | { reason: "timeout"; waitedMs: number | bigint }
-  | { reason: "interrupted"; waitedMs: number | bigint }
-
-export interface Wait {
-  /** @throws {WaitCallErrorThrown} */
-  wait(request: WaitCallRequest): Promise<WaitResult>
-}
-
 export type AdoptRequest = {
   turnId: string
   requestId: string
@@ -2609,85 +2720,6 @@ export interface BackgroundExec {
   wait(taskId: string, timeoutMs: number | bigint): Promise<ExecEndedData>
   /** @throws {TaskErrorThrown} */
   stop(taskId: string): Promise<ExecEndedData>
-}
-
-export type PutSessionFile = {
-  sessionId: string
-  name: string
-  content: string
-}
-
-export type StoredSessionFile = {
-  fileId: string
-  path: string
-  bytes: number | bigint
-}
-
-export type SessionFileFailure =
-  | { code: "not_found"; message: string }
-  | { code: "invalid"; message: string }
-  | { code: "too_large"; message: string }
-  | { code: "node_unavailable"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "storage"; message: string }
-
-export type ImportSessionFile = {
-  sessionId: string
-  name: string
-  source: string
-}
-
-export type SessionFileRef = {
-  sessionId: string
-  fileId: string
-}
-
-export type ReadSessionFile = {
-  sessionId: string
-  fileId: string
-  offset: number | bigint
-}
-
-export type SessionFilePage = {
-  data: string
-  eof: boolean
-}
-
-export type SessionFilePath = {
-  sessionId: string
-  path: string
-}
-
-export type SessionFileRegistered = {
-}
-
-export type SessionFileOwns = {
-  owned: boolean
-}
-
-export type SessionFileSession = {
-  sessionId: string
-}
-
-export type SessionFilePaths = {
-  paths: string[]
-}
-
-export interface SessionFiles {
-  /** @throws {SessionFileFailureThrown} */
-  put(request: PutSessionFile): Promise<StoredSessionFile>
-  /** @throws {SessionFileFailureThrown} */
-  import(request: ImportSessionFile): Promise<StoredSessionFile>
-  /** @throws {SessionFileFailureThrown} */
-  size(request: SessionFileRef): Promise<number | bigint>
-  /** @throws {SessionFileFailureThrown} */
-  read(request: ReadSessionFile): Promise<SessionFilePage>
-  /** @throws {SessionFileFailureThrown} */
-  register(request: SessionFilePath): Promise<SessionFileRegistered>
-  /** @throws {SessionFileFailureThrown} */
-  owns(request: SessionFilePath): Promise<SessionFileOwns>
-  /** @throws {SessionFileFailureThrown} */
-  ownedPaths(request: SessionFileSession): Promise<SessionFilePaths>
 }
 
 export type QuestionOption = {
@@ -2774,8 +2806,7 @@ export type SessionFault =
   | { framework: string }
   | { multiple: SessionFault[] }
 
-export type FaultQuery = {
-}
+export type FaultQuery = Record<string, never>
 
 export interface SessionLifecycle {
   unloading(): Promise<boolean>
@@ -3133,8 +3164,7 @@ export interface TimelineStoreFace {
   setBranchTitle(request: SetBranchTitle): Promise<void>
 }
 
-export type JobListRequest = {
-}
+export type JobListRequest = Record<string, never>
 
 export type CronSchedule = {
   cron: string
@@ -3306,6 +3336,440 @@ export interface ScheduleJobs {
   runNow(request: JobRequest): Promise<Delivery>
   /** @throws {SchedulerErrorThrown} */
   history(request: JobHistoryRequest, cancelled: () => void | Promise<void>): Promise<JobHistoryReply>
+}
+
+export type ProgressKind = "text" | "thinking" | "tool_output"
+
+export type EmitProgressRequest = {
+  turnId: string
+  kind: ProgressKind
+  partId: string
+  callId?: string | null
+  delta: string
+}
+
+export type EmitProgressReply = Record<string, never>
+
+export type ExternalAgentError =
+  | { code: "not_installed"; message: string }
+  | { code: "auth_required"; message: string }
+  | { code: "invalid_input"; message: string }
+  | { code: "unsupported"; message: string }
+  | { code: "already_running"; message: string }
+  | { code: "turn_inactive"; message: string }
+  | { code: "revision_conflict"; message: string }
+  | { code: "process_failed"; message: string }
+  | { code: "cleanup_timeout"; message: string }
+  | { code: "unavailable"; message: string }
+
+export type ExternalToolCallResult = {
+  callId: string
+  result: import('./plugin.js').ToolResult
+}
+
+export type ExternalStepFact =
+  | { kind: "thinking"; delta: string }
+  | { kind: "text"; delta: string }
+  | { kind: "tool_use_start"; callId: string; name: string }
+  | { kind: "tool_call"; calls: { id: string; name: string; input: { [key: string]: unknown } }[] }
+  | { kind: "tool_completed"; callId: string; result: import('./plugin.js').ToolResult }
+  | { kind: "tool_result"; results: ExternalToolCallResult[] }
+  | { kind: "model_usage"; usage: import('./plugin.js').ProviderUsage }
+
+export type CommitBatchRequest = {
+  turnId: string
+  events: ExternalStepFact[]
+}
+
+export type CommitBatchReply = Record<string, never>
+
+export type RequestApprovalRequest = {
+  turnId: string
+  call: ApprovalCallData
+  reason: string
+  env?: string | null
+}
+
+export type ExternalApprovalDecision = "allow" | "deny"
+
+export type RequestApprovalReply = {
+  decision: ExternalApprovalDecision
+  reason?: string | null
+}
+
+export type RequestQuestionRequest = {
+  turnId: string
+  questions: QuestionItem[]
+}
+
+export type RequestQuestionReply = {
+  answers?: QuestionAnswer[] | null
+  declined?: boolean
+}
+
+export interface ExternalTurnSink {
+  /** @throws {ExternalAgentErrorThrown} */
+  emitProgress(request: EmitProgressRequest): Promise<EmitProgressReply>
+  /** @throws {ExternalAgentErrorThrown} */
+  commitBatch(request: CommitBatchRequest): Promise<CommitBatchReply>
+  /** @throws {ExternalAgentErrorThrown} */
+  requestApproval(request: RequestApprovalRequest): Promise<RequestApprovalReply>
+  /** @throws {ExternalAgentErrorThrown} */
+  requestQuestion(request: RequestQuestionRequest): Promise<RequestQuestionReply>
+}
+
+export type AgentDescriptionsReply = {
+  leader?: string | null
+  member?: string | null
+}
+
+export type DestinationRequest = {
+  memberSessionId: string
+}
+
+export type ApprovalDestination = {
+  branchId: string
+  delegationId: string
+  agentId: string
+  interactive: boolean
+  approvalTools: boolean
+}
+
+export interface CollaborationSession {
+  agentDescriptions(): Promise<AgentDescriptionsReply>
+  approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
+}
+
+export type CollaborationMessageMode = "append" | "steer"
+
+export type MemberReadQuery = {
+  about?: string | null
+  tool?: string | null
+  before?: string | null
+  open?: string | null
+  offset?: number | bigint | null
+}
+
+export type MemberCall =
+  | { op: "catalog"; leaderSessionId: string }
+  | { op: "members"; leaderSessionId: string }
+  | { op: "start"; leaderSessionId: string; requestId: string; agentId: string; sessionId?: string | null; cwd: string; senderAgentId: string; senderName: string; prompt: string }
+  | { op: "wait"; leaderSessionId: string; agentId: string; sessionId: string; inputId: string }
+  | { op: "cancel"; leaderSessionId: string; agentId: string; sessionId: string; inputId?: string | null; reason: string }
+  | { op: "message"; leaderSessionId: string; senderAgentId: string; senderName: string; relation: string; agentId: string; sessionId: string; content: string; mode: CollaborationMessageMode }
+  | { op: "read"; leaderSessionId: string; agentId: string; sessionId: string; query: MemberReadQuery }
+  | { op: "close"; leaderSessionId: string; agentId: string; sessionId: string }
+
+export type MemberProfile = {
+  name: string
+  description: string
+  systemPrompt?: string
+  tools?: string[] | null
+  model?: ModelId | null
+}
+
+export type MemberCatalogEntry = {
+  agentId: string
+  name: string
+  description: string
+  profile: MemberProfile
+}
+
+export type MemberStatus = "working" | "idle" | "closed"
+
+export type MemberParticipant = {
+  agentId: string
+  sessionId: string
+  name: string
+  status: MemberStatus
+}
+
+export type CollaborationOutcome =
+  | { status: "completed" }
+  | { status: "failed"; reason: string }
+  | { status: "cancelled"; reason: string }
+
+export type MemberReply =
+  | { kind: "catalog"; agents: MemberCatalogEntry[] }
+  | { kind: "members"; members: MemberParticipant[] }
+  | { kind: "started"; agentId: string; sessionId: string; inputId: string }
+  | { kind: "settled"; lastTurnId?: string | null; text: string; outcome: CollaborationOutcome }
+  | { kind: "delivered"; inputId: string }
+  | { kind: "read"; text: string }
+  | { kind: "ack" }
+
+export type MemberRegistrationError =
+  | { code: "invalid"; message: string }
+  | { code: "duplicate"; message: string }
+  | { code: "closed"; message: string }
+
+export interface CollaborationMembers {
+  /** @throws {MemberRegistrationErrorThrown} */
+  register(namespace: string, dispatch: (arg0: MemberCall) => MemberReply | Promise<MemberReply>): Promise<void>
+  registered(): Promise<string[]>
+}
+
+export type MemberError =
+  | { code: "agent_not_found"; message: string }
+  | { code: "member_not_found"; message: string }
+  | { code: "busy"; message: string }
+  | { code: "member_closed"; message: string }
+  | { code: "unavailable"; message: string }
+  | { code: "invalid_input"; message: string }
+  | { code: "failed"; message: string }
+
+export interface PeerMemberService {
+  /** @throws {MemberErrorThrown} */
+  call(request: MemberCall): Promise<MemberReply>
+}
+
+export type NotifyRequest = {
+  connectionId: string
+  callId: string
+  method: string
+  params?: import('./plugin.js').BridgeJsonObject
+}
+
+export type CallChannelError =
+  | { code: "undeclared"; message: string }
+  | { code: "gone"; message: string }
+  | { code: "too_large"; message: string }
+
+export type ClosedRequest = {
+  connectionId: string
+}
+
+/** Process service `callChannel` for connection-bound notifications and close waiting. */
+export interface CallChannel {
+  /**
+   * Sends one notification to the calling row's connection after `request.callId`'s reply.
+   * @throws {CallChannelErrorThrown}
+   */
+  notify(request: NotifyRequest): Promise<void>
+  /** @throws {CallChannelErrorThrown} */
+  closed(request: ClosedRequest): Promise<void>
+}
+
+export type EnvService = "fileStorage" | "hostPlatform"
+
+export type EnvironmentWakeRequest = {
+  target: string
+  service: EnvService
+  timeoutMs?: number | bigint | null
+}
+
+export type EnvironmentWakeReply = { status: "ready" } | { status: "not_registered" }
+
+export type EnvironmentWakeError =
+  | { code: "invalid"; message: string }
+  | { code: "timeout"; target: string; service: EnvService }
+  | { code: "cancelled"; target: string; service: EnvService }
+  | { code: "failed"; target: string; service: EnvService; message: string }
+
+export interface EnvironmentWake {
+  /** @throws {EnvironmentWakeErrorThrown} */
+  wake(request: EnvironmentWakeRequest, cancelled: () => void | Promise<void>): Promise<EnvironmentWakeReply>
+}
+
+export type CreateWorktreeRequest = {
+  source: string
+  base?: string | null
+  branch?: string | null
+}
+
+export type WorktreeServiceError =
+  | { code: "worktree_unavailable"; message: string }
+  | { code: "worktree_invalid"; message: string }
+  | { code: "worktree_branch_exists"; message: string }
+  | { code: "worktree_not_found"; message: string }
+  | { code: "worktree_in_use"; message: string }
+  | { code: "worktree_git_failed"; message: string }
+  | { code: "worktree_store_failed"; message: string }
+  | { code: "worktree_interrupted"; message: string }
+  | { code: "start_failed"; message: string }
+
+export type Empty2 = Record<string, never>
+
+export type WorktreeView = {
+  taskId: string
+  repository?: string | null
+  sourceCwd?: string | null
+  root: string
+  branch?: string | null
+  head?: string | null
+  dirty: number | bigint
+  untracked: number | bigint
+  lastUsedAtMs?: number | bigint | null
+  sessions: string[]
+  missing: boolean
+  gitMissing: boolean
+  unknown: boolean
+  unregistered: boolean
+}
+
+export type WorktreeListReply = {
+  worktrees: WorktreeView[]
+}
+
+export type PruneSelectionRequest = {
+  olderThanMs?: number | bigint | null
+  keep?: number | bigint | null
+  force: boolean
+}
+
+export type KeptWorktree = {
+  worktree: WorktreeView
+  reason: string
+}
+
+export type PruneSelection = {
+  candidates: WorktreeView[]
+  kept: KeptWorktree[]
+}
+
+export type RemoveWorktreeRequest = {
+  taskId: string
+  force: boolean
+}
+
+export type RemoveWorktreeReply = {
+  removed: boolean
+}
+
+export interface ManagedWorktreesService {
+  /** @throws {WorktreeServiceErrorThrown} */
+  create(request: CreateWorktreeRequest, start: (arg0: CreatedWorktreeReply) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, discard: () => void | Promise<void>): Promise<{ worktree: CreatedWorktreeReply; result: import('./plugin.js').BridgeJsonValue }>
+  /** @throws {WorktreeServiceErrorThrown} */
+  list(request: Empty2): Promise<WorktreeListReply>
+  /** @throws {WorktreeServiceErrorThrown} */
+  pruneSelection(request: PruneSelectionRequest): Promise<PruneSelection>
+  /** @throws {WorktreeServiceErrorThrown} */
+  remove(request: RemoveWorktreeRequest): Promise<RemoveWorktreeReply>
+}
+
+export type RegisterMcpPlugin = {
+  plugin: string
+  dir: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+export type McpFaceError =
+  | { code: "mcp_invalid_config"; message: string; reason?: string | null }
+  | { code: "mcp_settings_conflict"; message: string }
+  | { code: "mcp_settings_read"; message: string }
+  | { code: "service_reloading" }
+  | { code: "operation_interrupted"; message: string }
+  | { code: "mcp_local_stdio_disabled"; message: string }
+  | { code: "mcp_target_not_allowed"; message: string }
+  | { code: "mcp_target_offline"; message: string }
+  | { code: "mcp_unavailable"; message: string }
+
+export type McpPluginRequest = {
+  plugin: string
+}
+
+export interface McpService {
+  /** @throws {McpFaceErrorThrown} */
+  register(request: RegisterMcpPlugin): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  withdraw(request: McpPluginRequest): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  registerRuntime(request: RegisterMcpPlugin): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  withdrawRuntime(request: McpPluginRequest): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  refusal(request: McpPluginRequest): Promise<[string, string | null] | null>
+}
+
+export type McpSourceState =
+  | { state: "disabled" }
+  | { state: "connecting" }
+  | { state: "ready"; version: string }
+  | { state: "failed"; message: string }
+  | { state: "disconnected"; message: string }
+  | { state: "authRequired"; expired: boolean }
+
+export type McpSessionState = {
+  servers: Record<string, McpSourceState>
+  catalogError?: string | null
+  closed: boolean
+}
+
+export type McpWidgetResult = {
+  server: string
+  name: string
+  description?: string | null
+  inputSchema: JsonSchema
+  uri: string
+  mimeType: string
+  text?: string | null
+  blob?: string | null
+  app?: import('./plugin.js').BridgeJsonObject | null
+}
+
+export type McpAppCallResult = {
+  content: ToolContent
+  structuredContent?: import('./plugin.js').BridgeJsonObject | null
+  isError?: boolean | null
+  meta?: import('./plugin.js').BridgeJsonObject | null
+}
+
+export interface McpSession {
+  state(): Promise<McpSessionState>
+  /** @throws {McpErrorThrown} */
+  refresh(): Promise<void>
+  /** @throws {McpAppErrorThrown} */
+  widget(published: string): Promise<McpWidgetResult>
+  /** @throws {McpAppErrorThrown} */
+  call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
+}
+
+export type RegisterHooksPlugin = {
+  plugin: string
+  dir: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+export type HooksFaceError =
+  | { code: "unknown_source"; message: string }
+  | { code: "invalid"; message: string }
+  | { code: "invalid_scope"; message: string }
+  | { code: "invalid_document"; message: string; reason?: string | null }
+  | { code: "user_only"; message: string }
+  | { code: "conflict"; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "storage"; message: string }
+
+export type HooksPluginRequest = {
+  plugin: string
+}
+
+export type HookRefusal = {
+  detail: string
+  reason?: string | null
+}
+
+export type HookSourcesRequest = {
+  cwd: string
+}
+
+export interface HooksService {
+  /** @throws {HooksFaceErrorThrown} */
+  register(request: RegisterHooksPlugin): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  withdraw(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  registerRuntime(request: RegisterHooksPlugin): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  withdrawRuntime(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  refusal(request: HooksPluginRequest): Promise<HookRefusal | null>
+  /** @throws {HooksFaceErrorThrown} */
+  sources(request: HookSourcesRequest): Promise<HookSourcesSnapshot>
 }
 
 export type AvailabilityReply = {
@@ -3494,370 +3958,6 @@ export interface DimAccount {
   title(request: TitleRequest, cancelled: () => void | Promise<void>): Promise<TitleReply>
 }
 
-export type AgentDescriptionsReply = {
-  leader?: string | null
-  member?: string | null
-}
-
-export type DestinationRequest = {
-  memberSessionId: string
-}
-
-export type ApprovalDestination = {
-  branchId: string
-  delegationId: string
-  agentId: string
-  interactive: boolean
-  approvalTools: boolean
-}
-
-export interface CollaborationSession {
-  agentDescriptions(): Promise<AgentDescriptionsReply>
-  approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
-}
-
-export type CollaborationMessageMode = "append" | "steer"
-
-export type MemberReadQuery = {
-  about?: string | null
-  tool?: string | null
-  before?: string | null
-  open?: string | null
-  offset?: number | bigint | null
-}
-
-export type MemberCall =
-  | { op: "catalog"; leaderSessionId: string }
-  | { op: "members"; leaderSessionId: string }
-  | { op: "start"; leaderSessionId: string; requestId: string; agentId: string; sessionId?: string | null; cwd: string; senderAgentId: string; senderName: string; prompt: string }
-  | { op: "wait"; leaderSessionId: string; agentId: string; sessionId: string; inputId: string }
-  | { op: "cancel"; leaderSessionId: string; agentId: string; sessionId: string; inputId?: string | null; reason: string }
-  | { op: "message"; leaderSessionId: string; senderAgentId: string; senderName: string; relation: string; agentId: string; sessionId: string; content: string; mode: CollaborationMessageMode }
-  | { op: "read"; leaderSessionId: string; agentId: string; sessionId: string; query: MemberReadQuery }
-  | { op: "close"; leaderSessionId: string; agentId: string; sessionId: string }
-
-export type MemberProfile = {
-  name: string
-  description: string
-  systemPrompt?: string
-  tools?: string[] | null
-  model?: ModelId | null
-}
-
-export type MemberCatalogEntry = {
-  agentId: string
-  name: string
-  description: string
-  profile: MemberProfile
-}
-
-export type MemberStatus = "working" | "idle" | "closed"
-
-export type MemberParticipant = {
-  agentId: string
-  sessionId: string
-  name: string
-  status: MemberStatus
-}
-
-export type CollaborationOutcome =
-  | { status: "completed" }
-  | { status: "failed"; reason: string }
-  | { status: "cancelled"; reason: string }
-
-export type MemberReply =
-  | { kind: "catalog"; agents: MemberCatalogEntry[] }
-  | { kind: "members"; members: MemberParticipant[] }
-  | { kind: "started"; agentId: string; sessionId: string; inputId: string }
-  | { kind: "settled"; lastTurnId?: string | null; text: string; outcome: CollaborationOutcome }
-  | { kind: "delivered"; inputId: string }
-  | { kind: "read"; text: string }
-  | { kind: "ack" }
-
-export type MemberRegistrationError =
-  | { code: "invalid"; message: string }
-  | { code: "duplicate"; message: string }
-  | { code: "closed"; message: string }
-
-export interface CollaborationMembers {
-  /** @throws {MemberRegistrationErrorThrown} */
-  register(namespace: string, dispatch: (arg0: MemberCall) => MemberReply | Promise<MemberReply>): Promise<void>
-  registered(): Promise<string[]>
-}
-
-export type MemberError =
-  | { code: "agent_not_found"; message: string }
-  | { code: "member_not_found"; message: string }
-  | { code: "busy"; message: string }
-  | { code: "member_closed"; message: string }
-  | { code: "unavailable"; message: string }
-  | { code: "invalid_input"; message: string }
-  | { code: "failed"; message: string }
-
-export interface PeerMemberService {
-  /** @throws {MemberErrorThrown} */
-  call(request: MemberCall): Promise<MemberReply>
-}
-
-export type NotifyRequest = {
-  connectionId: string
-  callId: string
-  method: string
-  params?: import('./plugin.js').BridgeJsonObject
-}
-
-export type CallChannelError =
-  | { code: "undeclared"; message: string }
-  | { code: "gone"; message: string }
-  | { code: "too_large"; message: string }
-
-export type ClosedRequest = {
-  connectionId: string
-}
-
-/** Process service `callChannel` for connection-bound notifications and close waiting. */
-export interface CallChannel {
-  /**
-   * Sends one notification to the calling row's connection after `request.callId`'s reply.
-   * @throws {CallChannelErrorThrown}
-   */
-  notify(request: NotifyRequest): Promise<void>
-  /** @throws {CallChannelErrorThrown} */
-  closed(request: ClosedRequest): Promise<void>
-}
-
-export type EnvService = "fsHost" | "hostPlatform"
-
-export type EnvironmentWakeRequest = {
-  target: string
-  service: EnvService
-  timeoutMs?: number | bigint | null
-}
-
-export type EnvironmentWakeReply = { status: "ready" } | { status: "not_registered" }
-
-export type EnvironmentWakeError =
-  | { code: "invalid"; message: string }
-  | { code: "timeout"; target: string; service: EnvService }
-  | { code: "cancelled"; target: string; service: EnvService }
-  | { code: "failed"; target: string; service: EnvService; message: string }
-
-export interface EnvironmentWake {
-  /** @throws {EnvironmentWakeErrorThrown} */
-  wake(request: EnvironmentWakeRequest, cancelled: () => void | Promise<void>): Promise<EnvironmentWakeReply>
-}
-
-export type ProgressKind = "text" | "thinking" | "tool_output"
-
-export type EmitProgressRequest = {
-  turnId: string
-  kind: ProgressKind
-  partId: string
-  callId?: string | null
-  delta: string
-}
-
-export type EmitProgressReply = {
-}
-
-export type ExternalAgentError =
-  | { code: "not_installed"; message: string }
-  | { code: "auth_required"; message: string }
-  | { code: "invalid_input"; message: string }
-  | { code: "unsupported"; message: string }
-  | { code: "already_running"; message: string }
-  | { code: "turn_inactive"; message: string }
-  | { code: "revision_conflict"; message: string }
-  | { code: "process_failed"; message: string }
-  | { code: "cleanup_timeout"; message: string }
-  | { code: "unavailable"; message: string }
-
-export type ExternalToolCallResult = {
-  callId: string
-  result: import('./plugin.js').ToolResult
-}
-
-export type ExternalStepFact =
-  | { kind: "thinking"; delta: string }
-  | { kind: "text"; delta: string }
-  | { kind: "tool_use_start"; callId: string; name: string }
-  | { kind: "tool_call"; calls: { id: string; name: string; input: { [key: string]: unknown } }[] }
-  | { kind: "tool_completed"; callId: string; result: import('./plugin.js').ToolResult }
-  | { kind: "tool_result"; results: ExternalToolCallResult[] }
-  | { kind: "model_usage"; usage: import('./plugin.js').ProviderUsage }
-
-export type CommitBatchRequest = {
-  turnId: string
-  events: ExternalStepFact[]
-}
-
-export type CommitBatchReply = {
-}
-
-export type RequestApprovalRequest = {
-  turnId: string
-  call: ApprovalCallData
-  reason: string
-  env?: string | null
-}
-
-export type ExternalApprovalDecision = "allow" | "deny"
-
-export type RequestApprovalReply = {
-  decision: ExternalApprovalDecision
-  reason?: string | null
-}
-
-export type RequestQuestionRequest = {
-  turnId: string
-  questions: QuestionItem[]
-}
-
-export type RequestQuestionReply = {
-  answers?: QuestionAnswer[] | null
-  declined?: boolean
-}
-
-export interface ExternalTurnSink {
-  /** @throws {ExternalAgentErrorThrown} */
-  emitProgress(request: EmitProgressRequest): Promise<EmitProgressReply>
-  /** @throws {ExternalAgentErrorThrown} */
-  commitBatch(request: CommitBatchRequest): Promise<CommitBatchReply>
-  /** @throws {ExternalAgentErrorThrown} */
-  requestApproval(request: RequestApprovalRequest): Promise<RequestApprovalReply>
-  /** @throws {ExternalAgentErrorThrown} */
-  requestQuestion(request: RequestQuestionRequest): Promise<RequestQuestionReply>
-}
-
-export type RegisterHooksPlugin = {
-  plugin: string
-  dir: string
-  document: import('./plugin.js').BridgeJsonValue
-}
-
-export type HooksFaceError =
-  | { code: "unknown_source"; message: string }
-  | { code: "invalid"; message: string }
-  | { code: "invalid_scope"; message: string }
-  | { code: "invalid_document"; message: string; reason?: string | null }
-  | { code: "user_only"; message: string }
-  | { code: "conflict"; message: string }
-  | { code: "unsynced"; message: string }
-  | { code: "closed"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "storage"; message: string }
-
-export type HooksPluginRequest = {
-  plugin: string
-}
-
-export type HookRefusal = {
-  detail: string
-  reason?: string | null
-}
-
-export type HookSourcesRequest = {
-  cwd: string
-}
-
-export type HookSourcesSnapshot = {
-  sources: import('./plugin.js').HookSourceSnapshot[]
-}
-
-export interface HooksService {
-  /** @throws {HooksFaceErrorThrown} */
-  register(request: RegisterHooksPlugin): Promise<void>
-  /** @throws {HooksFaceErrorThrown} */
-  withdraw(request: HooksPluginRequest): Promise<void>
-  /** @throws {HooksFaceErrorThrown} */
-  registerRuntime(request: RegisterHooksPlugin): Promise<void>
-  /** @throws {HooksFaceErrorThrown} */
-  withdrawRuntime(request: HooksPluginRequest): Promise<void>
-  /** @throws {HooksFaceErrorThrown} */
-  plugins(): Promise<string[]>
-  refusal(request: HooksPluginRequest): Promise<HookRefusal | null>
-  /** @throws {HooksFaceErrorThrown} */
-  sources(request: HookSourcesRequest): Promise<HookSourcesSnapshot>
-}
-
-export type RegisterMcpPlugin = {
-  plugin: string
-  dir: string
-  document: import('./plugin.js').BridgeJsonValue
-}
-
-export type McpFaceError =
-  | { code: "mcp_invalid_config"; message: string; reason?: string | null }
-  | { code: "mcp_settings_conflict"; message: string }
-  | { code: "mcp_settings_read"; message: string }
-  | { code: "service_reloading" }
-  | { code: "operation_interrupted"; message: string }
-  | { code: "mcp_local_stdio_disabled"; message: string }
-  | { code: "mcp_target_not_allowed"; message: string }
-  | { code: "mcp_target_offline"; message: string }
-  | { code: "mcp_unavailable"; message: string }
-
-export type McpPluginRequest = {
-  plugin: string
-}
-
-export interface McpService {
-  /** @throws {McpFaceErrorThrown} */
-  register(request: RegisterMcpPlugin): Promise<void>
-  /** @throws {McpFaceErrorThrown} */
-  withdraw(request: McpPluginRequest): Promise<void>
-  /** @throws {McpFaceErrorThrown} */
-  registerRuntime(request: RegisterMcpPlugin): Promise<void>
-  /** @throws {McpFaceErrorThrown} */
-  withdrawRuntime(request: McpPluginRequest): Promise<void>
-  /** @throws {McpFaceErrorThrown} */
-  plugins(): Promise<string[]>
-  refusal(request: McpPluginRequest): Promise<[string, string | null] | null>
-}
-
-export type McpSourceState =
-  | { state: "disabled" }
-  | { state: "connecting" }
-  | { state: "ready"; version: string }
-  | { state: "failed"; message: string }
-  | { state: "disconnected"; message: string }
-  | { state: "authRequired"; expired: boolean }
-
-export type McpSessionState = {
-  servers: Record<string, McpSourceState>
-  catalogError?: string | null
-  closed: boolean
-}
-
-export type McpWidgetResult = {
-  server: string
-  name: string
-  description?: string | null
-  inputSchema: JsonSchema
-  uri: string
-  mimeType: string
-  text?: string | null
-  blob?: string | null
-  app?: import('./plugin.js').BridgeJsonObject | null
-}
-
-export type McpAppCallResult = {
-  content: ToolContent
-  structuredContent?: import('./plugin.js').BridgeJsonObject | null
-  isError?: boolean | null
-  meta?: import('./plugin.js').BridgeJsonObject | null
-}
-
-export interface McpSession {
-  state(): Promise<McpSessionState>
-  /** @throws {McpErrorThrown} */
-  refresh(): Promise<void>
-  /** @throws {McpAppErrorThrown} */
-  widget(published: string): Promise<McpWidgetResult>
-  /** @throws {McpAppErrorThrown} */
-  call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
-}
-
 export type CatalogRequest = {
   request: import('./plugin.js').StoreCatalogRequest
   agent?: string | null
@@ -3909,8 +4009,7 @@ export type SetTitleRequest = {
   title?: Title | null
 }
 
-export type EmptyRequest = {
-}
+export type EmptyRequest = Record<string, never>
 
 export type StorageReport = {
   databaseBytes: number | bigint
@@ -4614,6 +4713,9 @@ export type GuideEntryErrorThrown = RustError<"GuideEntryError", "invalid_entry"
 /** What a method returning `Err(GuideObserveError)` throws. */
 export type GuideObserveErrorThrown = RustError<"GuideObserveError", "callback", GuideObserveError>
 
+/** What a method returning `Err(HookSourcesError)` throws. */
+export type HookSourcesErrorThrown = RustError<"HookSourcesError", "failed" | "cancelled", HookSourcesError>
+
 /** What a method returning `Err(HooksFaceError)` throws. */
 export type HooksFaceErrorThrown = RustError<"HooksFaceError", "unknown_source" | "invalid" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "unsynced" | "closed" | "cancelled" | "storage", HooksFaceError>
 
@@ -4704,6 +4806,9 @@ export type SessionFaultThrown = RustError<"SessionFault", "invalidInput" | "inp
 /** What a method returning `Err(SessionFileFailure)` throws. */
 export type SessionFileFailureThrown = RustError<"SessionFileFailure", "not_found" | "invalid" | "too_large" | "node_unavailable" | "cancelled" | "storage", SessionFileFailure>
 
+/** What a method returning `Err(SessionGrantsError)` throws. */
+export type SessionGrantsErrorThrown = RustError<"SessionGrantsError", "failed" | "cancelled", SessionGrantsError>
+
 /** What a method returning `Err(SessionInstanceError)` throws. */
 export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Create" | "NotReady" | "Cleanup", undefined>
 
@@ -4714,7 +4819,7 @@ export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_se
 export type SettingsFaceErrorThrown = RustError<"SettingsFaceError", "invalid" | "unknown_source" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "rejected" | "unsynced" | "storage" | "closed" | "cancelled", SettingsFaceError>
 
 /** What a method returning `Err(ShellCommandError)` throws. */
-export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
+export type ShellCommandErrorThrown = RustError<"ShellCommandError", "invalid_title" | "environment" | "closed" | "failed", ShellCommandError>
 
 /** What a method returning `Err(ShutdownError)` throws. */
 export type ShutdownErrorThrown = RustError<"ShutdownError", "conflict", ShutdownError>
@@ -4761,40 +4866,48 @@ export type WaitErrorThrown = RustError<"WaitError", "read" | "unknown" | "close
 /** What a method returning `Err(WorktreeAssociationError)` throws. */
 export type WorktreeAssociationErrorThrown = RustError<"WorktreeAssociationError", "failed", WorktreeAssociationError>
 
+/** What a method returning `Err(WorktreeServiceError)` throws. */
+export type WorktreeServiceErrorThrown = RustError<"WorktreeServiceError", "worktree_unavailable" | "worktree_invalid" | "worktree_branch_exists" | "worktree_not_found" | "worktree_in_use" | "worktree_git_failed" | "worktree_store_failed" | "worktree_interrupted" | "start_failed", WorktreeServiceError>
+
 /** The exported services by name: `ctx.use<Services['name']>('name')`. */
 export interface Services {
   agentLoop: AgentLoop
-  approval: Approval
+  connection: Connection
+  inputQueue: InputQueue
+  submitChecks: SubmitChecks
+  promptSuggestionSettings: PromptSuggestionSettings
+  wait: Wait
   contextPreparation: ContextPreparation
   envManifest: EnvManifestService
   sessionEnvironments: SessionEnvironments
-  connection: Connection
-  executionSettings: ExecutionSettings
-  worktreeAssociations: WorktreeAssociations
+  sessionFiles: SessionFiles
   pluginFiles: PluginFiles
-  fsHost: FileStorage
-  credentialVariablesHost: CredentialVariablesHost
+  fileStorage: FileStorage
+  hookSources: HookSources
+  credentialVariables: CredentialVariables
   toolHost: ToolHost
+  processActivity: ProcessActivity
+  sessionPermissions: SessionPermissions
+  sessions: Sessions
   hostPlatform: HostPlatform
-  execShellSettingsHost: ExecShellSettingsHost
-  inputQueue: InputQueue
-  submitChecks: SubmitChecks
+  executionSettings: ExecutionSettings
+  toolchains: Toolchains
+  execShellSettings: ExecShellSettingsService
   reservedMethods: ReservedMethods
   sessionMethods: SessionMethods
   managementMethods: ManagementMethods
   modelProvider: ModelProvider
+  providerService: ProviderService
   permissionRules: PermissionRules
   permission: Permission
-  processActivity: ProcessActivity
-  sessionPermissions: SessionPermissions
-  sessions: Sessions
+  approval: Approval
+  worktreeAssociations: WorktreeAssociations
+  sessionGrants: SessionGrants
   prompt: Prompt
   guideEntries: GuideEntries
   promptSettings: PromptSettings
   sessionLanguage: SessionLanguage
   promptSources: PromptSources
-  promptSuggestionSettings: PromptSuggestionSettings
-  providerService: ProviderService
   settings: Settings
   shellSession: ShellSession
   skillsCatalog: SkillsCatalog
@@ -4803,10 +4916,7 @@ export interface Services {
   branchLine: BranchLine
   toolSourcesView: ToolSourcesView
   toolRegistry: ToolRegistry
-  toolchainSourceHost: ToolchainSourceHost
-  wait: Wait
   backgroundExec: BackgroundExec
-  sessionFiles: SessionFiles
   questions: Questions
   branchLifecycle: BranchLifecycle
   sessionLifecycle: SessionLifecycle
@@ -4818,16 +4928,17 @@ export interface Services {
   timelineContext: TimelineContext
   timelineStore: TimelineStoreFace
   scheduleJobs: ScheduleJobs
-  dimAccount: DimAccount
+  externalTurnSink: ExternalTurnSink
   collaborationSession: CollaborationSession
   collaborationMembers: CollaborationMembers
   collaborationMember: PeerMemberService
   callChannel: CallChannel
   environmentWake: EnvironmentWake
-  externalTurnSink: ExternalTurnSink
-  hooksService: HooksService
+  managedWorktrees: ManagedWorktreesService
   mcpService: McpService
   mcpSession: McpSession
+  hooksService: HooksService
+  dimAccount: DimAccount
   store: StoreService
   listenAddresses: ListenAddresses
   uiExtensions: UiExtensions
@@ -4839,6 +4950,97 @@ export interface Services {
   modalityTasks: ModalityTasks
   modalityTargets: ModalityTargets
   workflowRuns: WorkflowRuns
+}
+
+/** Services available in process scope. */
+export type ProcessServices = {
+  callChannel: CallChannel
+  codeModeSlots: CodeModeSlots
+  collaborationMember: PeerMemberService
+  collaborationMembers: CollaborationMembers
+  connection: Connection
+  credentialVariables: CredentialVariables
+  dimAccount: DimAccount
+  envManifest: EnvManifestService
+  environmentWake: EnvironmentWake
+  eventHub: EventHub
+  execShellSettings: ExecShellSettingsService
+  executionSettings: ExecutionSettings
+  externalTurnSink: ExternalTurnSink
+  fileStorage: FileStorage
+  hooksService: HooksService
+  hostPlatform: HostPlatform
+  listenAddresses: ListenAddresses
+  managedWorktrees: ManagedWorktreesService
+  managementMethods: ManagementMethods
+  mcpService: McpService
+  modalityTargets: ModalityTargets
+  modalityTasks: ModalityTasks
+  partRegistry: PartRegistry
+  pluginFiles: PluginFiles
+  processActivity: ProcessActivity
+  promptSettings: PromptSettings
+  promptSuggestionSettings: PromptSuggestionSettings
+  providerService: ProviderService
+  reservedMethods: ReservedMethods
+  scheduleJobs: ScheduleJobs
+  sessionFiles: SessionFiles
+  sessionPermissions: SessionPermissions
+  sessions: Sessions
+  settings: Settings
+  skillsCatalog: SkillsCatalog
+  store: StoreService
+  toolchains: Toolchains
+  uiExtensions: UiExtensions
+  workflowRuns: WorkflowRuns
+  worktreeAssociations: WorktreeAssociations
+}
+
+/** Services available in Session scope. */
+export type SessionServices = {
+  collaborationSession: CollaborationSession
+  guideEntries: GuideEntries
+  hookSources: HookSources
+  mcpSession: McpSession
+  permissionRules: PermissionRules
+  promptSources: PromptSources
+  questions: Questions
+  sessionEnvironments: SessionEnvironments
+  sessionGrants: SessionGrants
+  sessionLanguage: SessionLanguage
+  sessionLifecycle: SessionLifecycle
+  sessionLoader: SessionLoader
+  sessionMethods: SessionMethods
+  sessionScope: SessionScope
+  submitChecks: SubmitChecks
+  timelineStore: TimelineStoreFace
+  timelineTree: TimelineTree
+  toolHost: ToolHost
+  toolRegistry: ToolRegistry
+  toolSourcesView: ToolSourcesView
+  uiResources: UiResources
+}
+
+/** Services available in branch scope. */
+export type BranchServices = {
+  agentLoop: AgentLoop
+  approval: Approval
+  backgroundExec: BackgroundExec
+  branchLifecycle: BranchLifecycle
+  branchLine: BranchLine
+  codeModeLine: CodeModeLine
+  contextPreparation: ContextPreparation
+  dispatcher: Dispatcher
+  goalLine: GoalLine
+  inputQueue: InputQueue
+  modelProvider: ModelProvider
+  permission: Permission
+  prompt: Prompt
+  shellSession: ShellSession
+  skillsBranch: SkillsBranch
+  timeline: Timeline
+  timelineContext: TimelineContext
+  wait: Wait
 }
 
 /** The data faces a line reaches. */
@@ -4866,11 +5068,13 @@ export type LineFaces = {
 export type SessionFaces = {
   collaborationSession: CollaborationSession
   guideEntries: Omit<GuideEntries, 'observe' | 'register'>
+  hookSources: Omit<HookSources, 'read'>
   mcpSession: McpSession
   permissionRules: Omit<PermissionRules, 'rules'>
   promptSources: Omit<PromptSources, 'load' | 'register'>
   questions: Omit<Questions, 'askInteractive'>
   sessionEnvironments: SessionEnvironments
+  sessionGrants: Omit<SessionGrants, 'read'>
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
   timelineStore: Omit<TimelineStoreFace, 'commits'>

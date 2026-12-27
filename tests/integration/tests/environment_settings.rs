@@ -1,8 +1,8 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    execution_settings::{ExecutionSettings, Switches},
     host::HostError,
+    host_platform::execution_settings::{ExecutionSettings, Switches},
     settings::{SettingsChanged, SettingsScope, settings_changes},
 };
 use dim_agent_runtime::BranchOptions;

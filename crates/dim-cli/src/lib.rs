@@ -1,37 +1,14 @@
 mod args;
-mod attachments;
-mod browser;
 mod client;
-mod clipboard;
 mod commands;
-mod composer;
-mod configure;
-mod devices;
-mod display;
-mod export;
-mod goal;
-mod images;
-mod input;
-mod leaf;
+mod line_client;
 mod locale;
-mod login;
-mod loop_view;
-mod management;
-mod mcp;
-mod member_approval;
-mod modality;
+mod media;
 mod model;
-mod permission;
-mod plugins;
 mod projection;
-mod question;
-mod report;
 mod sanitize;
-mod session;
 mod session_host;
-mod sharing;
 mod ui;
-mod update;
 mod wire;
 
 use args::{Action, Options};
@@ -88,11 +65,11 @@ pub enum CliEntry {
 }
 
 pub fn hold_installation() -> std::result::Result<(), String> {
-    update::hold_installation()
+    commands::update::hold_installation()
 }
 
 pub fn hold_client_installation() -> std::result::Result<(), String> {
-    update::hold_client_installation().map_err(|error| error.to_string())
+    commands::update::hold_client_installation().map_err(|error| error.to_string())
 }
 
 pub fn themes() -> Vec<String> {
@@ -169,8 +146,8 @@ async fn daemon_link(
     start: bool,
     locale: locale::Locale,
     features: &[&'static str],
-) -> Result<(rutis::host::FiberView, Arc<plugins::Connection>)> {
-    let link = root.plugin(plugins::DaemonLink {
+) -> Result<(rutis::host::FiberView, Arc<commands::plugins::Connection>)> {
+    let link = root.plugin(commands::plugins::DaemonLink {
         options: options.clone(),
         start,
         locale,
@@ -178,7 +155,7 @@ async fn daemon_link(
     });
     (&link).await.map_err(plugin_error)?;
     let connection = root
-        .get::<plugins::Connection>()
+        .get::<commands::plugins::Connection>()
         .ok_or("DaemonLink provided no connection")?;
     Ok((link, connection))
 }
@@ -201,8 +178,12 @@ async fn open_tui(
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Err(error) => match error.downcast_ref::<client::NewerStore>() {
             Some(store) => {
-                return update::recover_startup(&options.home, &client::invocation(options), store)
-                    .await;
+                return commands::update::recover_startup(
+                    &options.home,
+                    &client::invocation(options),
+                    store,
+                )
+                .await;
             }
             None => return Err(error),
         },
@@ -216,13 +197,13 @@ async fn open_tui(
             .unwrap_or_else(|| ui::config::saved_fullscreen(&options.home)),
         initial,
         resume: options.resume.clone(),
-        program: client::invocation_word(&crate::update::entry_command()),
+        program: client::invocation_word(&crate::commands::update::entry_command()),
         invocation: client::invocation(options),
         draft: take_update_draft(&options.home),
     };
     let (leave, mut left) = tokio::sync::oneshot::channel();
     let (update, mut updated) = tokio::sync::oneshot::channel();
-    let tui = root.plugin(plugins::Tui {
+    let tui = root.plugin(commands::plugins::Tui {
         env,
         options: options.clone(),
         leave: std::sync::Mutex::new(Some(leave)),
@@ -284,17 +265,17 @@ async fn update_after_tui(
         }
         Ok(code)
     };
-    let mut signals = plugins::Signals::listen()?;
-    let run = update::run_orchestrated(
+    let mut signals = client::Signals::listen()?;
+    let run = commands::update::run_orchestrated(
         options,
         locale,
-        update::DEFAULT_DRAIN_TIMEOUT,
+        commands::update::DEFAULT_DRAIN_TIMEOUT,
         &command,
         &mut signals,
     )
     .await;
     match run.outcome {
-        update::OrchestratedOutcome::Updated => {
+        commands::update::OrchestratedOutcome::Updated => {
             if let Some(launcher) = run.restart_launcher {
                 match restart(
                     &launcher,
@@ -327,7 +308,7 @@ async fn update_after_tui(
                 resume(0)
             }
         }
-        update::OrchestratedOutcome::Cancelled(_) => {
+        commands::update::OrchestratedOutcome::Cancelled(_) => {
             ensure_replacement_daemon(
                 options,
                 &command,
@@ -338,7 +319,7 @@ async fn update_after_tui(
             eprintln!("Update cancelled. To update later, run: {command} update");
             resume(130)
         }
-        update::OrchestratedOutcome::FailedStop(error) => {
+        commands::update::OrchestratedOutcome::FailedStop(error) => {
             ensure_replacement_daemon(
                 options,
                 &command,
@@ -349,7 +330,7 @@ async fn update_after_tui(
             eprintln!("Could not update: {error}");
             resume(1)
         }
-        update::OrchestratedOutcome::FailedInstall(error) => {
+        commands::update::OrchestratedOutcome::FailedInstall(error) => {
             ensure_replacement_daemon(
                 options,
                 &command,
@@ -528,7 +509,7 @@ async fn hold_web(
         eprintln!("{}", daemon_notice(locale, &notice));
     }
     let (done, held) = tokio::sync::oneshot::channel();
-    let hold = root.plugin(plugins::WebHold {
+    let hold = root.plugin(commands::plugins::WebHold {
         port,
         open_browser,
         home: options.home.clone(),
@@ -746,7 +727,7 @@ pub(crate) fn daemon_too_old(
 
 pub(crate) fn session_create_params(options: &Options) -> serde_json::Value {
     let mut params = serde_json::json!({"cwd": options.workspace().as_str()});
-    if let Some(policy) = permission::creation_policy(options) {
+    if let Some(policy) = args::permission::creation_policy(options) {
         params["permissionPolicy"] = policy;
     }
     params
@@ -831,7 +812,7 @@ pub(crate) fn add_creation_tool_mode(
     params: &mut serde_json::Value,
 ) {
     if client.offers("session.create.toolMode")
-        && let Some(mode) = crate::configure::saved_tool_mode(&options.home)
+        && let Some(mode) = crate::client::configure::saved_tool_mode(&options.home)
         && matches!(mode.as_str(), "normal" | "codemode" | "shell")
     {
         params["toolMode"] = serde_json::json!(mode);
@@ -929,7 +910,7 @@ pub fn prepare() -> Result<CliEntry> {
         args.extend(native);
         options.action = Action::Share(args);
     }
-    if sharing::proxy().is_some() {
+    if commands::sharing::proxy().is_some() {
         let local_command = match &options.action {
             Action::DaemonVacuum { .. } => Some("daemon vacuum"),
             Action::DaemonMigrate { .. } => Some("daemon migrate"),
@@ -944,7 +925,7 @@ pub fn prepare() -> Result<CliEntry> {
             _ => None,
         };
         if let Some(command) = local_command {
-            return Err(sharing::unavailable(command).into());
+            return Err(commands::sharing::unavailable(command).into());
         }
     }
     if matches!(options.action, Action::McpLogin(_)) && !std::io::stdin().is_terminal() {
@@ -998,7 +979,7 @@ pub fn prepare() -> Result<CliEntry> {
             home: options.home.clone(),
             home_explicit: options.home_explicit,
             json: options.json,
-            channel: update::channel(env!("CARGO_PKG_VERSION")),
+            channel: commands::update::channel(env!("CARGO_PKG_VERSION")),
             themes: themes(),
             operation: command.operation,
             source: command.source,
@@ -1021,7 +1002,7 @@ async fn run_acp(
     agent_id: Option<String>,
     locale: locale::Locale,
 ) -> Result<i32> {
-    let mut signals = plugins::Signals::listen()?;
+    let mut signals = client::Signals::listen()?;
     let linked = client::connect_inner(options, true, locale)
         .await?
         .ok_or("App Server did not start")?;
@@ -1041,7 +1022,7 @@ async fn run_acp(
     let directory = options
         .directory
         .clone()
-        .unwrap_or_else(|| login::account_directory().into());
+        .unwrap_or_else(|| commands::login::account_directory().into());
     let mut terminal_args = vec![
         "acp".into(),
         "--redirect-uri".into(),
@@ -1069,7 +1050,7 @@ async fn run_acp(
         open_browser: if std::env::var("DIMCODE_OAUTH_MANUAL").is_ok_and(|value| value == "1") {
             None
         } else {
-            Some(browser::open)
+            Some(commands::browser::open)
         },
         terminal_args: Some(terminal_args),
     });
@@ -1091,14 +1072,16 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     } = options.action
     {
         let locale = crate::ui::i18n::interface_locale(&options.home);
-        let mut signals = plugins::Signals::listen()?;
+        let mut signals = client::Signals::listen()?;
         let command = client::invocation(&options);
         let timeout = if no_wait {
             std::time::Duration::ZERO
         } else {
-            drain_timeout.unwrap_or(update::DEFAULT_DRAIN_TIMEOUT)
+            drain_timeout.unwrap_or(commands::update::DEFAULT_DRAIN_TIMEOUT)
         };
-        let run = update::run_orchestrated(&options, locale, timeout, &command, &mut signals).await;
+        let run =
+            commands::update::run_orchestrated(&options, locale, timeout, &command, &mut signals)
+                .await;
         ensure_replacement_daemon(
             &options,
             &command,
@@ -1107,18 +1090,18 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         )
         .await;
         return match run.outcome {
-            update::OrchestratedOutcome::Updated => Ok(0),
-            update::OrchestratedOutcome::Cancelled(error)
-            | update::OrchestratedOutcome::FailedStop(error)
-            | update::OrchestratedOutcome::FailedInstall(error) => Err(error),
+            commands::update::OrchestratedOutcome::Updated => Ok(0),
+            commands::update::OrchestratedOutcome::Cancelled(error)
+            | commands::update::OrchestratedOutcome::FailedStop(error)
+            | commands::update::OrchestratedOutcome::FailedInstall(error) => Err(error),
         };
     }
-    update::hold_client_installation()?;
+    commands::update::hold_client_installation()?;
     let locale = crate::ui::i18n::interface_locale(&options.home);
     crate::ui::i18n::set(locale);
     if let Action::Share(arguments) = &options.action {
         if arguments.first().is_some_and(|arg| arg == "account") {
-            return sharing::account::run(&options, locale, &arguments[1..]).await;
+            return commands::sharing::account::run(&options, locale, &arguments[1..]).await;
         }
         if matches!(
             arguments.first().map(String::as_str),
@@ -1133,7 +1116,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
                 client::connect_local(&local, true, locale).await?;
             }
         }
-        return sharing::run(&options.home, arguments);
+        return commands::sharing::run(&options.home, arguments);
     }
     if let Action::Acp {
         auth_setup: Some(method),
@@ -1149,7 +1132,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         let mut client = linked.client;
         let (provider, device) = dim_acp::auth::terminal_method(&mut client, method).await?;
         options.device = device;
-        return login::login(&mut client, &options, Some(&provider)).await;
+        return commands::login::login(&mut client, &options, Some(&provider)).await;
     }
     if let Action::Acp { agent_id, .. } = &options.action {
         return run_acp(root, &options, agent_id.clone(), locale).await;
@@ -1162,12 +1145,12 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     if starts_tui && !options.no_tui && ui::tui::is_interactive() {
         if options.permission.is_none() {
             options.permission = ui::config::saved_permission(&options.home)
-                .and_then(|preset| permission::parse_preset(&preset).ok());
+                .and_then(|preset| args::permission::parse_preset(&preset).ok());
         }
         let initial = match (&options.action, &options.prompt) {
             (Action::Tui, Some(text)) => Some(ui::Initial {
                 text: text.clone(),
-                images: images::load(&options.images)?.images,
+                images: media::images::load(&options.images)?.images,
             }),
             _ => None,
         };
@@ -1177,12 +1160,12 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         if !dim_agent_capabilities::build::release() {
             return Err("A build from source has no published Web workspace; set DIMCODE_WEB_ASSETS to a frontend built from this source, or build the App Server with the embedded-web feature".into());
         }
-        let executable = crate::update::launch_exe().unwrap_or_default();
+        let executable = crate::commands::update::launch_exe().unwrap_or_default();
         let assets = client::web_assets(&executable, &options.home);
         return commands::web_install::install(
             &options.home,
             dim_agent_capabilities::build::VERSION,
-            &update::registry(),
+            &commands::update::registry(),
             assets,
             &mut std::io::stdout(),
         )
@@ -1206,7 +1189,8 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         database,
     } = &options.action
     {
-        export::timeline(&options, session_id, output.as_deref(), database.as_deref()).await?;
+        commands::export::timeline(&options, session_id, output.as_deref(), database.as_deref())
+            .await?;
         return Ok(0);
     }
     if let Action::DaemonVacuum { database } = &options.action {
@@ -1217,7 +1201,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         commands::maintenance::migrate(&options, database.as_deref(), locale).await?;
         return Ok(0);
     }
-    let images = images::load(&options.images)?;
+    let images = media::images::load(&options.images)?;
     let stop = matches!(options.action, Action::DaemonStop);
     let start = matches!(options.action, Action::DaemonStart);
     let (_, connection) = daemon_link(root, &options, !stop, locale, &[]).await?;
@@ -1238,7 +1222,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             format,
             output,
         } => {
-            export::write(&mut client, session_id, *format, output.as_deref()).await?;
+            commands::export::write(&mut client, session_id, *format, output.as_deref()).await?;
             if let Some(path) = output {
                 eprintln!(
                     "Exported {}: {}",
@@ -1266,9 +1250,11 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             keep,
             yes,
         } => commands::session::cleanup(&mut client, *older_than, *keep, *yes).await,
-        Action::Login(provider) => login::login(&mut client, &options, provider.as_deref()).await,
-        Action::Account(provider) => login::account(&mut client, provider).await,
-        Action::Logout(provider) => login::logout(&mut client, provider).await,
+        Action::Login(provider) => {
+            commands::login::login(&mut client, &options, provider.as_deref()).await
+        }
+        Action::Account(provider) => commands::login::account(&mut client, provider).await,
+        Action::Logout(provider) => commands::login::logout(&mut client, provider).await,
         Action::Models(provider) => {
             if let Some(model) = &options.clear_preferences {
                 session_host::clear_saved_model_preferences(&mut client, provider, model).await?;
@@ -1377,13 +1363,13 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let progress = stderr.is_terminal();
-            let mut output = modality::task::Output {
+            let mut output = commands::modality::task::Output {
                 out: &mut stdout,
                 err: &mut stderr,
                 json: options.json,
                 progress,
             };
-            modality::run(&mut client, &options, command, &mut output).await
+            commands::modality::run(&mut client, &options, command, &mut output).await
         }
         Action::RuntimeList => {
             runtime_list(&mut client).await?;
@@ -1413,7 +1399,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             Ok(0)
         }
         Action::McpLogin(id) => {
-            let mut input = input::Input::new()?;
+            let mut input = line_client::input::Input::new()?;
             commands::mcp::sign_in(
                 &mut client,
                 options.workspace().as_str(),
@@ -1444,7 +1430,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             .await
         }
         Action::McpEnable { id, enabled } => {
-            let state = management::mcp::set_enabled(
+            let state = commands::management::mcp::set_enabled(
                 &mut client,
                 options.workspace().as_str(),
                 id,
@@ -1456,10 +1442,10 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             Ok(0)
         }
         Action::McpImport(import) => {
-            commands::management::import(&mut client, &options, import).await
+            commands::management::command::import(&mut client, &options, import).await
         }
         Action::Management(request) => {
-            commands::management::run(&mut client, &options, request).await
+            commands::management::command::run(&mut client, &options, request).await
         }
         Action::Prompt(command) => {
             commands::prompt::run(&mut client, &options, command.clone()).await
@@ -1469,16 +1455,24 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         }
         Action::Env(command) => commands::env::run(&mut client, &options, command.clone()).await,
         Action::ManagementEdit { area, id } => {
-            commands::management::edit(&mut client, &options, area.clone(), id.clone()).await
+            commands::management::command::edit(&mut client, &options, area.clone(), id.clone())
+                .await
         }
         Action::ManagementSet { area, id, path } => {
-            commands::management::set(&mut client, &options, area.clone(), id.clone(), path).await
+            commands::management::command::set(
+                &mut client,
+                &options,
+                area.clone(),
+                id.clone(),
+                path,
+            )
+            .await
         }
         Action::ManagementAdd { area, path } => {
-            commands::management::add(&mut client, &options, area.clone(), path).await
+            commands::management::command::add(&mut client, &options, area.clone(), path).await
         }
         Action::ManagementStart { area, id, path } => {
-            commands::management::start(
+            commands::management::command::start(
                 &mut client,
                 &options,
                 area.clone(),
@@ -1488,7 +1482,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             .await
         }
         Action::WorkflowControl { run_id, action } => {
-            commands::management::control(&mut client, run_id, action).await
+            commands::management::command::control(&mut client, run_id, action).await
         }
         Action::Recording { enabled } => {
             commands::recording::run(&mut client, &options, *enabled).await
@@ -1503,7 +1497,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         }
         Action::Chat | Action::Tui | Action::Exec => {
             let blocks = images.images.iter().map(|image| image.block()).collect();
-            session::chat(&mut client, &options, blocks, images.notes).await
+            line_client::session::chat(&mut client, &options, blocks, images.notes).await
         }
         Action::Worktree(command) => {
             commands::worktree::run(&mut client, command, options.json).await

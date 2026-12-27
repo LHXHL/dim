@@ -346,7 +346,7 @@ impl SettingsPanel {
         ]);
         items.push(Item::heading(t("Tools")));
         items.push(row(Setting::ToolMode, "Tool mode", link(&values.tool_mode)));
-        if crate::sharing::installed() {
+        if crate::commands::sharing::installed() {
             items.push(Item::heading(t("This computer")));
             items.push(row(Setting::RemoteAccess, "Remote access", link("")));
         }
