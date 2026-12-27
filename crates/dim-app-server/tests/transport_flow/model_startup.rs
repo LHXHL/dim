@@ -2844,3 +2844,37 @@ async fn model_preview_reports_the_permission_preset_that_creation_adopts() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_preview_with_startup_keeps_the_catalog_provider_across_routes() {
+    let home = temp_dir("dim-route-startup-");
+    let server = start(home.path()).await;
+    let mut owner = Client::new_version(&server, false, 3).await;
+    let id = reasoning_provider(&mut owner, "http://127.0.0.1:1/v1").await;
+    assert_ok(
+        &owner
+            .rpc(
+                "provider.routes.set",
+                json!({"providerId":id,"connection":{
+                    "apiFormat":"openai-compatible","baseUrl":"http://127.0.0.1:2/routed/v1"
+                }}),
+            )
+            .await,
+    );
+    let mut provider = json!(id);
+    for _ in 0..2 {
+        let preview = owner
+            .rpc(
+                "session.model.preview",
+                json!({
+                    "cwd":home.path(),"model":{"provider":provider,"modelId":"alpha"},"startup":{}
+                }),
+            )
+            .await;
+        assert_ok(&preview);
+        provider = preview["result"]["model"]["providerId"].clone();
+        assert_eq!(provider, id, "{preview}");
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}

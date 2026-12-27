@@ -5799,7 +5799,7 @@ impl RpcService {
         let provider = self.ctx.get::<crate::provider::ProviderService>();
         let scope = provider
             .as_ref()
-            .filter(|provider| provider.has_scoped_routes(scope))
+            .filter(|provider| params.startup.is_none() && provider.has_scoped_routes(scope))
             .map(|_| scope);
         let admission = self
             .session_model(
