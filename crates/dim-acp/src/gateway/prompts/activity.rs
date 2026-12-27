@@ -229,7 +229,11 @@ impl Session {
                     .v2
                     .pending
                     .iter()
-                    .find(|p| p.holds(&d.input_id))
+                    .find(|p| {
+                        p.input.as_ref().is_some_and(|input| {
+                            input.id == d.input_id && input.origin != Origin::Replacement
+                        })
+                    })
                     .map(|p| p.blocks.clone())
                     .or_else(|| user.map(external));
                 if let Some(content) = blocks.filter(|b| !b.is_empty()) {
@@ -319,4 +323,70 @@ impl Session {
         }
         updates
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Page<'a> {
+    #[serde(flatten)]
+    target: Target<'a>,
+    after: u64,
+    through: u64,
+}
+pub(in crate::gateway) async fn recover_gap(
+    rpc: &Rpc,
+    session_id: &str,
+    prepared: &mut Prepared,
+    (mut after, mut outstanding): (u64, HashSet<u64>),
+    same_instance: bool,
+) -> Result<HashSet<u64>, Error> {
+    let child = prepared.history.last_mut().expect("a history window");
+    let start = |event: &Event| match &event.content {
+        EventContent::Compaction(end) => end.start,
+        EventContent::CompactionSummary(end) => end.start,
+        _ => None,
+    };
+    for sequence in child.events.iter().filter_map(start) {
+        outstanding.remove(&sequence);
+    }
+    let original = child.events.len();
+    let through = child
+        .events
+        .first()
+        .map_or(prepared.through, |e| e.sequence.saturating_sub(1));
+    while after < through {
+        let query = Page {
+            target: Target {
+                session_id,
+                branch_id: &prepared.branch,
+            },
+            after,
+            through,
+        };
+        let page: dim_client::wire::History =
+            rpc.typed("session.history", encode_native(query)?).await?;
+        let next = page.next(after, Some(through)).map_err(cursor_error)?;
+        for raw in page.events {
+            let event = decode_native::<Event>(raw)?;
+            if start(&event).is_some_and(|sequence| outstanding.remove(&sequence))
+                || matches!(&event.content, EventContent::TurnEnd(_))
+                || matches!(
+                    &event.content,
+                    EventContent::ModelEnd(m)
+                        if matches!(&m.outcome, ModelOutputOutcome::Failed { .. })
+                )
+            {
+                child.events.push(event);
+            }
+        }
+        let Some(next) = next else { break };
+        after = next;
+    }
+    if original != child.events.len() {
+        child.events.sort_by_key(|event| event.sequence);
+    }
+    if same_instance {
+        outstanding.clear();
+    }
+    Ok(outstanding)
 }

@@ -615,10 +615,16 @@ enum Slot {
     Ready(Box<Session>),
 }
 
+#[derive(PartialEq)]
+enum CloseStage {
+    Waiting,
+    Sent,
+    Acknowledged,
+}
 struct Closing {
     method: &'static str,
     replies: Vec<Responder>,
-    acknowledged: bool,
+    stage: CloseStage,
 }
 
 pub(crate) struct Gateway {
@@ -1211,7 +1217,7 @@ impl Gateway {
                     "session.create",
                     "session.history",
                     "session.history.latestTurn",
-                    "session.input_lookup.ended",
+                    "session.input.acrossBranches",
                     "session.submit.requireDefault",
                     "session.branches",
                 ]
@@ -2051,14 +2057,14 @@ impl Gateway {
                             return reply.respond_with_error(busy());
                         }
                         session.removing = true;
-                        session.v2.cancel();
+                        session.v2.close();
                         self.release_interactions(&id);
                         self.closing.insert(
                             id.clone(),
                             Closing {
                                 method,
                                 replies: vec![reply],
-                                acknowledged: false,
+                                stage: CloseStage::Waiting,
                             },
                         );
                         return self.drive_v2(id);
@@ -3307,7 +3313,7 @@ impl Gateway {
             }
             Work::Closed { id, result } => {
                 if let Some(close) = self.closing.get_mut(&id) {
-                    close.acknowledged = true;
+                    close.stage = CloseStage::Acknowledged;
                     if result.is_err() || !self.sessions.contains_key(&id) {
                         self.finish_close(&id, result.map(|_| ()))?;
                     }
@@ -3918,7 +3924,6 @@ impl Gateway {
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removing = false;
-            session.v2.closed();
         }
         if let Some(close) = self.closing.remove(id) {
             for reply in close.replies {
@@ -3990,7 +3995,7 @@ impl Gateway {
             if self
                 .closing
                 .get(&closed.session_id)
-                .is_some_and(|close| close.acknowledged)
+                .is_some_and(|close| close.stage == CloseStage::Acknowledged)
             {
                 self.finish_close(&closed.session_id, Ok(()))?;
             }
@@ -4296,13 +4301,6 @@ impl Gateway {
             rpc::report_new_instance();
         }
         let v2 = self.protocol == ProtocolVersion::V2;
-        if v2 {
-            for slot in self.sessions.values_mut() {
-                if let Slot::Ready(session) = slot {
-                    session.v2.restore(same_instance, deadline);
-                }
-            }
-        }
         let sessions: Vec<_> = self
             .sessions
             .iter()
@@ -4462,7 +4460,9 @@ impl Gateway {
             && (notice.branch_id != session.projection.branch
                 || notice.event.sequence <= session.projection.through)
         {
-            session.v2.event(&notice.branch_id, &notice.event)?;
+            session
+                .v2
+                .event(&notice.session_id, &notice.branch_id, &notice.event)?;
             return self.drive_v2(notice.session_id);
         }
         if notice.branch_id != session.projection.branch {
@@ -4580,7 +4580,9 @@ impl Gateway {
                     ))?,
                 )?;
             }
-            session.v2.event(&notice.branch_id, &notice.event)?;
+            session
+                .v2
+                .event(&notice.session_id, &notice.branch_id, &notice.event)?;
             return self.drive_v2(notice.session_id);
         }
         let updates = session.projection.event(&notice.event);
