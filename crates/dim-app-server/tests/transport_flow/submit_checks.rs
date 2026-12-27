@@ -1257,6 +1257,114 @@ fn across_branches(session: &str, branch: &str, text: &str) -> Value {
     })
 }
 
+#[test]
+fn across_branches_preserves_positional_submit_text() {
+    let params: dim_app_server::protocol::Submit = serde_json::from_value(json!([
+        {"providerId":"test","claims":{}}, "session", uuid::Uuid::new_v4().to_string(),
+        "main", true, "original"
+    ]))
+    .unwrap();
+    assert_eq!(params.text.as_deref(), Some("original"));
+    assert!(params.require_default);
+    assert!(!params.across_branches);
+}
+
+#[tokio::test]
+async fn across_branches_retry_releases_publication_wait_on_reload() {
+    interrupt_pending_submission("session.submit", Some("submission_unknown")).await;
+}
+
+#[tokio::test]
+async fn across_branches_lookup_releases_publication_wait_on_reload() {
+    interrupt_pending_submission("session.input_lookup", Some("service_reloading")).await;
+}
+
+#[tokio::test]
+async fn across_branches_disconnect_releases_publication_wait_before_reload() {
+    interrupt_pending_submission("session.submit", None).await;
+    interrupt_pending_submission("session.input_lookup", None).await;
+}
+
+async fn interrupt_pending_submission(method: &str, expected_error: Option<&str>) {
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut writer = Client::new_version(&server, false, 3).await;
+    let mut reader = Client::new_version(&server, false, 3).await;
+    let (id, session) = create_session(&mut writer, &agent).await;
+    session.idle("main").await.unwrap();
+    let publication = session.publication("main").unwrap();
+    let before = publication.sequence();
+    let lock = store.connection();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let request = across_branches(&id, "main", "once");
+    let key = request["submissionId"].as_str().unwrap();
+    let first = writer.send("session.submit", request.clone()).await;
+    let deadline = Duration::from_secs(2);
+    tokio::time::timeout(deadline, async {
+        while !publication.has_pending() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let uses = server.uses(&id);
+    let lookup = |key: &str| json!({"sessionId":id,"submissionId":key,"acrossBranches":true});
+    let params = if method == "session.submit" {
+        request.clone()
+    } else {
+        lookup(key)
+    };
+    let waiting = reader.send(method, params).await;
+    let miss = reader
+        .rpc(
+            "session.input_lookup",
+            lookup(&uuid::Uuid::new_v4().to_string()),
+        )
+        .await;
+    assert_eq!(miss["result"]["status"], "unknown", "{miss}");
+    assert_eq!(server.uses(&id), uses + 1);
+    if let Some(error) = expected_error {
+        tokio::time::timeout(deadline, server.restart("Rpc"))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = reader.response(waiting).await;
+        assert_eq!(reply["error"]["data"]["appError"], error, "{reply}");
+    } else {
+        drop(reader);
+        tokio::time::timeout(deadline, async {
+            while server.uses(&id) != uses {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disconnect must release the pending request before reload");
+        tokio::time::timeout(deadline, server.restart("Rpc"))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let interrupted = writer.response(first).await;
+    assert_eq!(
+        interrupted["error"]["data"]["appError"],
+        "submission_unknown"
+    );
+    lock.execute_batch("COMMIT").unwrap();
+    let mut published = publication.watch();
+    tokio::time::timeout(
+        deadline,
+        published.wait_for(|&(sequence, _)| sequence > before),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let receipt = writer.rpc("session.input_lookup", lookup(key)).await;
+    assert_eq!(receipt["result"]["status"], "accepted", "{receipt}");
+    assert_eq!(submission_inputs(&session, "main", key).await, 1);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn across_branches_skips_unchanged_lines_under_the_default_lock() {
     let store = Arc::new(super::collaboration::CountingTimelineStore::default());
@@ -1468,6 +1576,14 @@ async fn across_branches_is_explicit_and_branch_local_results_are_unchanged() {
     assert_eq!(
         client.rpc("session.input_lookup", lookup("main")).await["result"],
         json!({"status":"accepted","event":event})
+    );
+    let positional = client
+        .rpc("session.input_lookup", json!([id, "main", key]))
+        .await;
+    assert_eq!(
+        positional["result"],
+        json!({"status":"accepted","event":event}),
+        "{positional}"
     );
     let mut disabled = lookup("main");
     disabled["acrossBranches"] = json!(false);

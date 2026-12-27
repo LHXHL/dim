@@ -1245,8 +1245,6 @@ pub struct Submit {
     pub branch_id: Option<String>,
     #[serde(default)]
     pub require_default: bool,
-    #[serde(default)]
-    pub across_branches: bool,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub text: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -1257,17 +1255,19 @@ pub struct Submit {
     pub web_search: Option<bool>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub references: Option<Vec<dim_agent_types::InputReference>>,
+    #[serde(default)]
+    pub across_branches: bool,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputLookup {
-    #[serde(default)]
-    pub across_branches: bool,
     pub session_id: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch_id: Option<String>,
     #[serde(deserialize_with = "uuid_string")]
     pub submission_id: String,
+    #[serde(default)]
+    pub across_branches: bool,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
