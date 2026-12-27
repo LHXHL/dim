@@ -114,7 +114,7 @@ async fn launch_configured_with(
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_agent_capabilities::defaults::install_compaction(
         &mut builder,
         models.clone(),

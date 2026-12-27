@@ -199,9 +199,9 @@ pub async fn serve_home(
             ..Default::default()
         },
     );
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::hooks_settings::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::plugin_manager::hooks_settings::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))));

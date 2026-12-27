@@ -24,13 +24,13 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::ToolMode;
 #[cfg(unix)]
 use dim_agent_types::{ModelRequest, ToolCall};
-use dim_app_server::environment::{EnvironmentAvailabilityChanged, ExecutionEnvironments};
-use dim_app_server::links::bridge::{
+use dim_app_server::connection::links::bridge::{
     BRIDGE_FILTER_DENIED_CODE, BridgeConfig, BridgeConfigError, BridgeListenerConfig,
     BridgeListenerError, BridgeMux, BridgePolicy, BridgePolicyError, BridgeTlsConfig, EnrolledPeer,
     FilterDenialReason, FilterDirection, InboundPolicy, OutboundPolicy, PeerCredential,
     PeerRolePolicy, ValidatedBridgePolicy, read_bridge_config, write_bridge_config,
 };
+use dim_app_server::environment::{EnvironmentAvailabilityChanged, ExecutionEnvironments};
 use dim_app_server::{RunningServer, ServerConfig, ServerError, serve};
 use dim_endpoint::{EndpointConfig, MountedEndpoint, mount_endpoint_plugins};
 use futures_util::{SinkExt, StreamExt};
@@ -245,8 +245,8 @@ async fn try_start_bridge_server(
         Default::default(),
     );
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     builder.catalog_mut().register_shared("bridgeProbe");
     builder.catalog_mut().register_shared("bridgeDeniedProbe");
@@ -2135,13 +2135,14 @@ async fn transport_auth_and_bridge_policy_validation_fail_closed() {
     };
     let compiled_cert =
         ValidatedBridgePolicy::compile(cert_policy, Some(&local_id)).expect("valid cert policy");
-    let cert_digest = dim_app_server::links::bridge::sha256_bytes(cert_der);
+    let cert_digest = dim_app_server::connection::links::bridge::sha256_bytes(cert_der);
+    use dim_app_server::connection::links::bridge::{CredentialAuthResult, PresentedCredentials};
     assert!(matches!(
-        compiled_cert.authenticate(dim_app_server::links::bridge::PresentedCredentials {
+        compiled_cert.authenticate(PresentedCredentials {
             bearer_token: None,
             client_cert_sha256: Some(cert_digest),
         }),
-        dim_app_server::links::bridge::CredentialAuthResult::Authenticated { ref peer_id, .. }
+        CredentialAuthResult::Authenticated { ref peer_id, .. }
             if peer_id.as_str() == "cert-peer"
     ));
 

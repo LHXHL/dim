@@ -5753,7 +5753,9 @@ impl DynPlugin for ColliderPlugin {
 async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
     use dim_agent_capabilities::permission::Permission;
     use dim_agent_capabilities::tool_registry::mcp_names;
-    use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
+    use dim_app_server::plugin_manager::hooks_settings::{
+        HooksSettingsPlugin, install as install_hook_sources,
+    };
 
     let facts = HostFacts::from_process(ShellStatus::Available(
         dim_agent_capabilities::host_platform::ExecShellRuntime {
@@ -6481,7 +6483,9 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
 async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
     use dim_agent_capabilities::permission::Permission;
     use dim_agent_capabilities::tool_registry::mcp_names;
-    use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
+    use dim_app_server::plugin_manager::hooks_settings::{
+        HooksSettingsPlugin, install as install_hook_sources,
+    };
 
     let facts = HostFacts::from_process(ShellStatus::Available(
         dim_agent_capabilities::host_platform::ExecShellRuntime {
@@ -6759,7 +6763,9 @@ async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
     use dim_agent_capabilities::tool_registry::mcp_names;
-    use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
+    use dim_app_server::plugin_manager::hooks_settings::{
+        HooksSettingsPlugin, install as install_hook_sources,
+    };
 
     let facts = HostFacts::from_process(ShellStatus::Available(
         dim_agent_capabilities::host_platform::ExecShellRuntime {
@@ -7003,7 +7009,9 @@ async fn quiet_env_with(
     platform: HostPlatform,
     configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>),
 ) -> Env {
-    use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
+    use dim_app_server::plugin_manager::hooks_settings::{
+        HooksSettingsPlugin, install as install_hook_sources,
+    };
     Env::with_config_protected_store(
         move |builder, remote| {
             builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));

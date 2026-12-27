@@ -682,8 +682,8 @@ async fn launch_server_with_options(
         );
     }
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     if collaboration {
         dim_app_server::collaboration::install(&mut builder);

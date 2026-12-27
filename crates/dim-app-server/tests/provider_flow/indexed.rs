@@ -686,9 +686,9 @@ async fn management_pages_keep_hidden_models_and_single_enablement_is_scoped() {
     root.shutdown().await.unwrap();
 }
 
-fn codex_fixture() -> dim_app_server::codex_oauth::OpenAICodexOAuthConfig {
+fn codex_fixture() -> dim_app_server::provider::codex_oauth::OpenAICodexOAuthConfig {
     let base = "http://127.0.0.1:9";
-    dim_app_server::codex_oauth::OpenAICodexOAuthConfig {
+    dim_app_server::provider::codex_oauth::OpenAICodexOAuthConfig {
         issuer: url::Url::parse(base).unwrap(),
         client_id: "fixture".into(),
         scope: "openid offline_access".into(),
@@ -735,14 +735,14 @@ async fn signed_in_provider_root(home: &Path) -> (Ctx, Arc<ProviderService>) {
     root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
     root.plugin(ManagedProvidersPlugin::new(None));
     root.plugin(
-        dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::with_config(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::with_config(
             &names(),
             0,
             codex_fixture(),
         )
         .unwrap(),
     );
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     let view = root.plugin(provider_part(ProviderPlugin::new));
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
@@ -968,7 +968,7 @@ async fn fresh_builtin_enablement_writes_the_row_before_admitting_a_base() {
             .iter()
             .any(|row| row.model.id == model && row.disabled)
     );
-    root.get::<dim_app_server::codex_oauth::OpenAICodexOAuthService>()
+    root.get::<dim_app_server::provider::codex_oauth::OpenAICodexOAuthService>()
         .unwrap()
         .logout(&cancel)
         .await
@@ -2446,14 +2446,14 @@ async fn drift_turn_host(
         .plugin(|_| Ok(Box::new(ManagedProvidersPlugin::new(None)) as Box<dyn DynPlugin>))
         .plugin(|_| {
             Ok(Box::new(
-                dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+                dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0)
+                    .unwrap(),
             ) as Box<dyn DynPlugin>)
         })
         .plugin(|_| {
-            Ok(
-                Box::new(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap())
-                    as Box<dyn DynPlugin>,
-            )
+            Ok(Box::new(
+                dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap(),
+            ) as Box<dyn DynPlugin>)
         })
         .plugin(|_| Ok(Box::new(ProviderPlugin::new(&names()).unwrap()) as Box<dyn DynPlugin>));
     let host = MinimalHost::start_with(&builder, move |root, _| {

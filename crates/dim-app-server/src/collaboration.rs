@@ -1,5 +1,6 @@
 mod approvals;
 mod members;
+pub(crate) mod model_policy;
 mod pending;
 pub mod remote;
 
@@ -14,7 +15,7 @@ use crate::agents::{
     AgentHost, AgentIndex, AgentProfile, CallRequest, SessionRestored, Sessions, SessionsError,
     UnloadedSessionDeleted,
 };
-use crate::collaboration_model_policy::ModelPolicy;
+use crate::collaboration::model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
 use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
@@ -909,7 +910,7 @@ impl Collaboration {
         for (role, session_id, agent_id) in members {
             let (name, status) = match self.index.session(&session_id) {
                 Some((host, session)) if !session.is_closing() => {
-                    let working = match crate::session_tree::default_line(&session) {
+                    let working = match crate::agents::session_tree::default_line(&session) {
                         Ok(line) => line_status(self.sessions.as_ref(), &session, &line)
                             .await
                             .is_some_and(|state| state.running),
@@ -1973,7 +1974,7 @@ impl CollaborationSession {
         let session = &peer.session;
         let (tree, line) = match (
             session.session_service::<TimelineTree>(),
-            crate::session_tree::default_line(session),
+            crate::agents::session_tree::default_line(session),
         ) {
             (Ok(tree), Ok(line)) => (tree, line),
             (Err(error), _) | (_, Err(error)) => return Ok(ToolResult::error(error.to_string())),
@@ -2422,7 +2423,7 @@ impl CollaborationSession {
                     CollaborationMessageMode::Append => InputMode::Append,
                     CollaborationMessageMode::Steer => InputMode::Steer,
                 };
-                let line = crate::session_tree::default_line(&peer.session)
+                let line = crate::agents::session_tree::default_line(&peer.session)
                     .map_err(|_| Refusal::MemberClosed)?;
                 let input = line_input(
                     self.collaboration.sessions.as_ref(),
@@ -2475,7 +2476,7 @@ impl CollaborationSession {
                     .await?;
                 if let Some(line) = self
                     .delivered_branch(&data.session_id)
-                    .or_else(|| crate::session_tree::default_line(&peer.session).ok())
+                    .or_else(|| crate::agents::session_tree::default_line(&peer.session).ok())
                     && let Err(AgentError::Reloading(_)) = line_call(
                         self.collaboration.sessions.as_ref(),
                         &peer.session,
@@ -2553,7 +2554,7 @@ impl CollaborationSession {
                 let working = self.in_flight(&data.session_id);
                 if let Some(line) = self
                     .delivered_branch(&data.session_id)
-                    .or_else(|| crate::session_tree::default_line(&peer.session).ok())
+                    .or_else(|| crate::agents::session_tree::default_line(&peer.session).ok())
                     && let Err(AgentError::Reloading(_)) = line_call(
                         self.collaboration.sessions.as_ref(),
                         &peer.session,
@@ -2707,8 +2708,8 @@ impl CollaborationSession {
             ),
         };
         let member = peer.session.id().to_owned();
-        let line =
-            crate::session_tree::default_line(&peer.session).map_err(|_| Refusal::MemberClosed)?;
+        let line = crate::agents::session_tree::default_line(&peer.session)
+            .map_err(|_| Refusal::MemberClosed)?;
         let covered = {
             let state = self.state.lock().unwrap();
             state.branches.get(branch_id).and_then(|branch| {
@@ -4893,7 +4894,7 @@ async fn delivered_input_line(
     input: Option<&str>,
 ) -> Option<String> {
     let input = input?;
-    for branch in crate::session_tree::lines(member).unwrap_or_default() {
+    for branch in crate::agents::session_tree::lines(member).unwrap_or_default() {
         let query = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: None,

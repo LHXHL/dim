@@ -1128,7 +1128,7 @@ impl Shell {
             },
             dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
         );
-        dim_app_server::permission_rules::install(&mut builder);
+        dim_app_server::permissions::rules::install(&mut builder);
         defaults::mock_model_hosts(&mut builder);
         let probe = Probe::default();
         let slot = probe.clone();
@@ -1246,7 +1246,7 @@ impl Shell {
             },
             dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
         );
-        dim_app_server::permission_rules::install(&mut builder);
+        dim_app_server::permissions::rules::install(&mut builder);
         defaults::mock_model_hosts_with_model(
             &mut builder,
             dim_agent_capabilities::history::HistoryRenderer::default(),

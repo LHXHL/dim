@@ -3,8 +3,8 @@ pub(crate) mod entry;
 mod network;
 
 use crate::{
-    account::DimAccount,
-    managed_provider::WebSearchRequest,
+    provider::account::DimAccount,
+    provider::managed_provider::WebSearchRequest,
     settings::{
         ReadUser, Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
     },
@@ -961,13 +961,16 @@ impl SessionState {
                 .await
                 .map_err(|err| {
                     if cancel.is_cancelled()
-                        || matches!(err, crate::account::AccountError::Cancelled { .. })
+                        || matches!(
+                            err,
+                            crate::provider::account::AccountError::Cancelled { .. }
+                        )
                     {
                         WebError::new("cancelled", "Call cancelled.")
                     } else if matches!(
                         err,
-                        crate::account::AccountError::Unavailable { .. }
-                            | crate::account::AccountError::Reloading { .. }
+                        crate::provider::account::AccountError::Unavailable { .. }
+                            | crate::provider::account::AccountError::Reloading { .. }
                     ) {
                         WebError::new(
                             "search_unavailable",

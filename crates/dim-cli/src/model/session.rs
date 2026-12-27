@@ -202,7 +202,7 @@ pub enum Command {
         call_id: String,
         inherited: bool,
     },
-    Report(crate::report::Request),
+    Report(crate::projection::report::Request),
     CompactionDetails {
         projection_id: u64,
         targets: std::collections::BTreeSet<crate::model::view::CompactionTarget>,
@@ -260,12 +260,12 @@ pub enum Command {
     },
     AskAnswers {
         session_id: String,
-        call: crate::question::Call,
-        answers: Vec<crate::question::Answer>,
+        call: crate::model::question::Call,
+        answers: Vec<crate::model::question::Answer>,
     },
     AskCancel {
         session_id: String,
-        call: crate::question::Call,
+        call: crate::model::question::Call,
     },
     StopQuestion {
         session_id: String,
@@ -423,7 +423,7 @@ pub enum Command {
         session: Origin,
         report_start: bool,
     },
-    Export(crate::export::Format),
+    Export(crate::commands::export::Format),
     Copy {
         line: String,
         session: Origin,
@@ -434,19 +434,19 @@ pub enum Command {
     },
     Rename(Option<String>),
     Goal {
-        request: crate::goal::Request,
+        request: crate::model::goal::Request,
         line: String,
         session: Origin,
         draft: String,
     },
     Loop {
-        request: crate::loop_view::Request,
+        request: crate::model::loop_view::Request,
         line: String,
         session: Origin,
         draft: String,
     },
     SetPermission {
-        change: crate::permission::PresetSelection,
+        change: crate::args::permission::PresetSelection,
         session: Origin,
         line: String,
     },
@@ -1240,12 +1240,12 @@ pub enum Update {
         error: Option<String>,
     },
     Reportable {
-        error: crate::report::Captured,
+        error: crate::projection::report::Captured,
         show_error: bool,
     },
     ReportReply {
         panel: u64,
-        reply: crate::report::Reply,
+        reply: crate::projection::report::Reply,
     },
     Withdrawn(dim_agent_types::UserInput),
     Stopped {
@@ -1269,7 +1269,7 @@ pub enum Update {
     },
     CopyToTerminal(String),
     Exported {
-        format: crate::export::Format,
+        format: crate::commands::export::Format,
         path: std::path::PathBuf,
     },
     DaemonCapabilities {
@@ -1294,8 +1294,8 @@ pub enum Update {
     },
     QuestionReply {
         session_id: String,
-        call: crate::question::Call,
-        reply: crate::question::Reply,
+        call: crate::model::question::Call,
+        reply: crate::model::question::Reply,
     },
     TaskOutput {
         projection_id: u64,
@@ -1347,14 +1347,14 @@ pub enum Update {
         parts: Vec<DraftPart>,
         message: String,
     },
-    Upgrade(crate::update::Offer),
-    UpgradeChecked(Result<Option<crate::update::Offer>, String>),
+    Upgrade(crate::commands::update::Offer),
+    UpgradeChecked(Result<Option<crate::commands::update::Offer>, String>),
     Models {
         query: String,
         after: Option<dim_agent_types::ModelId>,
         result: Result<Vec<ModelList>, String>,
     },
-    EffortChoices(Result<crate::configure::EffortChoices, String>),
+    EffortChoices(Result<crate::client::configure::EffortChoices, String>),
     ModelPolicy(ModelPolicyUpdate),
     Isolation(Result<ExecutionSnapshot, String>),
     IsolationBackend(Result<SandboxBackend, String>),

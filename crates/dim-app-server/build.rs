@@ -13,9 +13,9 @@ const STORED: &[&str] = &[
 
 #[path = "build/catalog.rs"]
 mod catalog;
-#[path = "src/model_catalog/tokens.rs"]
+#[path = "src/provider/model_catalog/tokens.rs"]
 mod catalog_tokens;
-#[path = "src/model_catalog/name_inputs.rs"]
+#[path = "src/provider/model_catalog/name_inputs.rs"]
 mod name_inputs;
 
 fn main() {

@@ -1819,7 +1819,7 @@ async fn product_with_poll_and_clock(
         Default::default(),
     );
     dim_agent_capabilities::prompt::sources::install_with_clock(&mut builder, today, every);
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
@@ -1913,7 +1913,7 @@ async fn product_with_compaction(home: &Path) -> (RunningServer, Client, Arc<Rec
         },
         Default::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
@@ -4466,7 +4466,7 @@ async fn product_with_write_gate(
         },
         Default::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);

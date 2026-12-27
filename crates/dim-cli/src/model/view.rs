@@ -243,7 +243,10 @@ pub enum LineState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovalView {
     pub member: Option<
-        Result<dim_agent_types::MemberApprovalDescriptorView, crate::member_approval::DetailError>,
+        Result<
+            dim_agent_types::MemberApprovalDescriptorView,
+            crate::model::member_approval::DetailError,
+        >,
     >,
     pub request_id: String,
     pub branch_id: String,
@@ -431,7 +434,7 @@ pub struct ViewSnapshot {
     pub main_topic: Option<String>,
     pub session_title: Option<String>,
     pub approvals: Vec<ApprovalView>,
-    pub questions: Vec<crate::question::Call>,
+    pub questions: Vec<crate::model::question::Call>,
     pub queued: Vec<QueuedInput>,
     pub tasks: Vec<TaskView>,
     pub active_loops: LoopCount,
@@ -448,7 +451,7 @@ pub struct ViewSnapshot {
     pub focus: String,
     pub focus_reset_revision: u64,
     pub side: Option<SideLine>,
-    pub goal: Option<crate::goal::Goal>,
+    pub goal: Option<crate::model::goal::Goal>,
     pub retry: Option<RetryView>,
 }
 

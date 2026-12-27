@@ -4591,7 +4591,7 @@ async fn a_member_stop_reports_cancellation_and_a_later_steer_does_not_reopen_th
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
     defaults::mock_model_hosts(&mut builder);
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(
         builder,

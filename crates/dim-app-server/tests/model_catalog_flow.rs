@@ -1,4 +1,4 @@
-use dim_app_server::model_catalog::{
+use dim_app_server::provider::model_catalog::{
     BundledCatalog, CatalogCapabilities, ModelEdit, ModelEntry, ModelIdentification,
     ModelServiceTier, ModelSource, ProviderProjection, infer_capability_edits, rebase_override,
 };
@@ -699,7 +699,7 @@ fn every_shipped_realtime_capability_declares_its_transport() {
 
 #[test]
 fn every_bundled_provider_states_whether_it_serves_or_resells() {
-    use dim_app_server::model_catalog::ProviderRole;
+    use dim_app_server::provider::model_catalog::ProviderRole;
     let catalog = BundledCatalog::load().unwrap();
     let mut sellers = Vec::new();
     let mut resellers = Vec::new();
@@ -801,7 +801,7 @@ fn the_resold_models_identify_where_the_catalog_says_they_belong() {
 
 #[test]
 fn a_vendor_provider_answers_only_for_the_namespace_it_states() {
-    use dim_app_server::model_catalog::ProviderRole;
+    use dim_app_server::provider::model_catalog::ProviderRole;
     let catalog = BundledCatalog::load().unwrap();
     let mut declaring = 0;
     let mut resold = 0;
@@ -863,7 +863,7 @@ fn a_vendor_provider_answers_only_for_the_namespace_it_states() {
 
 #[test]
 fn a_plan_row_without_a_canonical_id_names_no_other_vendor() {
-    use dim_app_server::model_catalog::ProviderRole;
+    use dim_app_server::provider::model_catalog::ProviderRole;
     let catalog = BundledCatalog::load().unwrap();
     let mut checked = 0;
     for provider in catalog.providers() {
@@ -3033,7 +3033,7 @@ fn an_override_is_rebased_on_the_refreshed_row_and_keeps_only_its_pins() {
 struct DowngradedEntry {
     model_id: String,
     display_name: String,
-    status: dim_app_server::model_catalog::ModelStatus,
+    status: dim_app_server::provider::model_catalog::ModelStatus,
     capabilities: CatalogCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_guide_prompt: Option<String>,

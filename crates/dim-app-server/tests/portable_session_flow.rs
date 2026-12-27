@@ -280,7 +280,7 @@ async fn start_server_with_local_exec(
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     serve(builder, config).await.expect("start app server")
 }

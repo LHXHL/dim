@@ -1,7 +1,7 @@
 use super::*;
+use crate::agents::session_tree::ended_head;
+use crate::connection::tree_protocol as wire;
 use crate::mcp::identity::ToolIdentities;
-use crate::session_tree::ended_head;
-use crate::tree_protocol as wire;
 use dim_agent_capabilities::agent_loop::input_queue::{
     SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
 };
@@ -260,7 +260,7 @@ impl Connection {
             None => self.unnamed_branch(&session).map_err(RpcError::from)?,
         };
         let line = self.line_ended_aware(&session, &branch)?;
-        let tree = crate::session_tree::tree(&session)?;
+        let tree = crate::agents::session_tree::tree(&session)?;
         let require_default = params.require_default;
         let submission = params.submission_id.clone();
         if require_default && tree.directory().default != branch {
@@ -944,7 +944,7 @@ impl Connection {
             hold.entered.notify_one();
             hold.release.notified().await;
         }
-        let directory = crate::session_tree::directory(&session).map_err(RpcError::from)?;
+        let directory = crate::agents::session_tree::directory(&session).map_err(RpcError::from)?;
         Ok(Reply::Branches(wire::BranchesResult {
             branches: directory.lines.into_iter().map(Into::into).collect(),
             default_branch_id: directory.default,
@@ -982,7 +982,7 @@ impl Connection {
             )));
         }
         let session = self.session(rpc, &params.session_id)?;
-        let entry = crate::session_tree::tree(&session)?
+        let entry = crate::agents::session_tree::tree(&session)?
             .rename(params.branch_id, params.title)
             .await
             .map_err(RpcError::from)?;
@@ -1067,7 +1067,7 @@ impl Connection {
         params: BranchEnd,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        crate::session_tree::tree(&session)?
+        crate::agents::session_tree::tree(&session)?
             .end(
                 params.branch_id,
                 BranchSource::Host {
@@ -1086,7 +1086,7 @@ impl Connection {
         params: BranchSetDefault,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        let default_branch_id = crate::session_tree::tree(&session)?
+        let default_branch_id = crate::agents::session_tree::tree(&session)?
             .set_default(
                 params.branch_id,
                 BranchSource::User {
@@ -1106,7 +1106,7 @@ impl Connection {
         mut params: BranchCreate,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        let tree = crate::session_tree::tree(&session)?;
+        let tree = crate::agents::session_tree::tree(&session)?;
         let keyed = params.creation_key.is_some();
         let parent_line = if keyed {
             None

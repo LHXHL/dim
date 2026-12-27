@@ -1,4 +1,4 @@
-use crate::{Result, args::Options, client::Client, management::editor};
+use crate::{Result, args::Options, client::Client, commands::management::editor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::IsTerminal;

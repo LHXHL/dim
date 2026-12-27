@@ -15,81 +15,84 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 type Generation = (
-    dim_app_server::account::TitleRequest,
+    dim_app_server::provider::account::TitleRequest,
     oneshot::Sender<Value>,
 );
 
 struct Generator(mpsc::UnboundedSender<Generation>);
-impl dim_app_server::account::AccountOperations for Generator {
+impl dim_app_server::provider::account::AccountOperations for Generator {
     fn availability(
         &self,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::AvailabilityReply>
-    {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::AvailabilityReply,
+    > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no account",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no account"))
         })
     }
     fn subscribe(
         &self,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::AvailabilityReply>
-    {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::AvailabilityReply,
+    > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no account",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no account"))
         })
     }
     fn catalog(
         &self,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::CatalogReply> {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::CatalogReply,
+    > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no catalog",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no catalog"))
         })
     }
     fn credential(
         &self,
-        _request: dim_app_server::account::CredentialRequest,
+        _request: dim_app_server::provider::account::CredentialRequest,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::CredentialReply> {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::CredentialReply,
+    > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no credential",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no credential"))
         })
     }
     fn rejected(
         &self,
-        _request: dim_app_server::account::RejectedRequest,
+        _request: dim_app_server::provider::account::RejectedRequest,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, ()> {
+    ) -> dim_app_server::provider::account::AccountFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
     fn search(
         &self,
-        _request: dim_app_server::managed_provider::WebSearchRequest,
+        _request: dim_app_server::provider::managed_provider::WebSearchRequest,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<
+    ) -> dim_app_server::provider::account::AccountFuture<
         '_,
-        dim_app_server::managed_provider::WebSearchResponse,
+        dim_app_server::provider::managed_provider::WebSearchResponse,
     > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no search",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no search"))
         })
     }
     fn title(
         &self,
-        request: dim_app_server::account::TitleRequest,
+        request: dim_app_server::provider::account::TitleRequest,
         cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::TitleReply> {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::TitleReply,
+    > {
         let (release, reply) = oneshot::channel();
         self.0.send((request, release)).unwrap();
         Box::pin(async move {
@@ -99,7 +102,7 @@ impl dim_app_server::account::AccountOperations for Generator {
                     Ok(serde_json::from_value(value).unwrap())
                 }
                 _ = cancel.cancelled() => {
-                    Ok(dim_app_server::account::TitleReply::Cancelled)
+                    Ok(dim_app_server::provider::account::TitleReply::Cancelled)
                 }
             }
         })
@@ -112,7 +115,9 @@ impl rutis::Plugin for GeneratorPlugin {
         "TitleGeneratorFixture"
     }
     async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
-        ctx.provide(dim_app_server::account::DimAccount::new(self.0.clone()))?;
+        ctx.provide(dim_app_server::provider::account::DimAccount::new(
+            self.0.clone(),
+        ))?;
         Ok(())
     }
 }

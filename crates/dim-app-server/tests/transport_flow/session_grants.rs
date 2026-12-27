@@ -35,8 +35,8 @@ async fn a_session_grant_admits_the_next_write_until_it_is_removed() {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
@@ -264,8 +264,8 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
@@ -1047,8 +1047,8 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
@@ -1811,8 +1811,8 @@ async fn revoking_write_grants_invokes_sandbox_cleanup_only_when_last_reference_
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(

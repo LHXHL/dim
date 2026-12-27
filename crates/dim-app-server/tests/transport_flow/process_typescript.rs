@@ -2021,7 +2021,9 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_hooks_registration_uses_the_native_content_owner() {
-    use dim_app_server::hooks_settings::{HooksPluginRequest as HooksPlugin, HooksService};
+    use dim_app_server::plugin_manager::hooks_settings::{
+        HooksPluginRequest as HooksPlugin, HooksService,
+    };
 
     fn hooks_plugin(name: &str) -> HooksPlugin {
         HooksPlugin {
@@ -2082,11 +2084,13 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
     );
     assert!(hooks.refusal(hooks_plugin("foreign-kit")).is_some());
     hooks
-        .register(dim_app_server::hooks_settings::RegisterHooksPlugin {
-            plugin: "foreign-kit".into(),
-            dir: home.to_string_lossy().into_owned(),
-            document,
-        })
+        .register(
+            dim_app_server::plugin_manager::hooks_settings::RegisterHooksPlugin {
+                plugin: "foreign-kit".into(),
+                dir: home.to_string_lossy().into_owned(),
+                document,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -2098,9 +2102,11 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
         with_sources["sources"],
         serde_json::to_value(
             hooks
-                .sources(dim_app_server::hooks_settings::HookSourcesRequest {
-                    cwd: home.to_string_lossy().into_owned(),
-                })
+                .sources(
+                    dim_app_server::plugin_manager::hooks_settings::HookSourcesRequest {
+                        cwd: home.to_string_lossy().into_owned(),
+                    }
+                )
                 .await
                 .unwrap()
         )

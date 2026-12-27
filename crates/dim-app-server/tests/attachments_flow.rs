@@ -1458,7 +1458,7 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
             },
             Default::default(),
         );
-        dim_app_server::permission_rules::install(&mut builder);
+        dim_app_server::permissions::rules::install(&mut builder);
         defaults::mock_model_hosts(&mut builder);
         dim_modality::install(&mut builder);
         serve(

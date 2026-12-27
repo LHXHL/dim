@@ -259,7 +259,7 @@ mod tests {
         }
 
         fn question(&mut self, request_id: &str) -> Status {
-            self.snapshot.questions.push(crate::question::Call {
+            self.snapshot.questions.push(crate::model::question::Call {
                 branch_id: "main".into(),
                 request_id: request_id.into(),
                 call_id: "call".into(),

@@ -5,14 +5,14 @@ use dim_agent_runtime::wait_active;
 use dim_agent_types::compaction_settings::{
     CompactionWindowSpec, ShapedWindow, shape_compaction_window,
 };
-use dim_app_server::codex_oauth::OpenAICodexOAuthPlugin;
-use dim_app_server::compaction_settings::{COMPACTION_SOURCE, CompactionSettingsPlugin};
-use dim_app_server::grok_oauth::GrokOAuthPlugin;
-use dim_app_server::managed_provider::ManagedProvidersPlugin;
+use dim_app_server::agents::compaction_settings::{COMPACTION_SOURCE, CompactionSettingsPlugin};
+use dim_app_server::methods::settings::SettingsMethodsPlugin;
 use dim_app_server::methods::{ManagementMethods, ManagementMethodsPlugin};
+use dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin;
+use dim_app_server::provider::grok_oauth::GrokOAuthPlugin;
+use dim_app_server::provider::managed_provider::ManagedProvidersPlugin;
 use dim_app_server::provider::{ModelPreferences, ProviderPlugin, ProviderService};
 use dim_app_server::settings::{Settings, SettingsPlugin, SettingsScope};
-use dim_app_server::settings_methods::SettingsMethodsPlugin;
 use dim_app_server::storage::SqliteStoragePlugin;
 use rutis::Ctx;
 use rutis::host::CtxHost;

@@ -38,7 +38,7 @@ pub struct UpdateProvider {
 pub struct CreateModel {
     pub provider_id: String,
     pub expected_version: u32,
-    pub model: crate::model_catalog::ModelEntry,
+    pub model: crate::provider::model_catalog::ModelEntry,
     #[serde(default)]
     pub reply: super::UpdateReplyKind,
 }
@@ -79,7 +79,7 @@ pub struct EditModel {
     pub provider_id: String,
     pub expected_version: u32,
     pub model_id: String,
-    pub edit: crate::model_catalog::ModelEdit,
+    pub edit: crate::provider::model_catalog::ModelEdit,
     #[serde(default)]
     pub reply: super::UpdateReplyKind,
 }

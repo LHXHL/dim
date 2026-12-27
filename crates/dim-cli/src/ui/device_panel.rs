@@ -7,7 +7,7 @@ use super::{
     terminal::{KeyCode, KeyEvent, Modifiers},
     theme::Palette,
 };
-use crate::devices::{
+use crate::commands::devices::{
     Device, Devices, Directories, MethodState, Overview, OverviewSession, Picker, Prepared,
     ProjectOverview, Session, Target, WorkspaceProject, display_ip, format_tailscale_connect_error,
     link_label, tailscale_method_reason,
@@ -741,12 +741,12 @@ impl DevicePanel {
                 let raw = err.to_string();
                 let address = self.pairing.take();
                 let msg = if let Some(address) = address {
-                    if err.is::<crate::devices::Pairing>() {
+                    if err.is::<crate::commands::devices::Pairing>() {
                         self.field = Some((Field::Code(address), LineInput::new("")));
                         crate::sanitize::safe_line(t(&raw))
                     } else if address.starts_with("tailscale://") {
                         let reason = err
-                            .downcast_ref::<crate::devices::TunnelError>()
+                            .downcast_ref::<crate::commands::devices::TunnelError>()
                             .and_then(|err| err.reason.as_deref());
                         format_tailscale_connect_error(reason, &raw)
                     } else {
@@ -1092,7 +1092,7 @@ fn empty_computer_notes(method_states: &[MethodState]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::args::Options;
-    use crate::devices::{Directory, WorkspaceProject};
+    use crate::commands::devices::{Directory, WorkspaceProject};
     use crate::ui::render::panel::strip_escapes;
     use crate::ui::theme::{Appearance, ColorMode, palette::terminal_palette};
     use std::path::PathBuf;
@@ -1482,7 +1482,7 @@ mod tests {
             task: rt.handle().spawn(async {}),
             fallback_to_computers: false,
         });
-        tx.send(Err(Box::new(crate::devices::TunnelError {
+        tx.send(Err(Box::new(crate::commands::devices::TunnelError {
             message: "Tailscale link: ECONNREFUSED".into(),
             reason: Some("tailscale-unreachable".into()),
         })))

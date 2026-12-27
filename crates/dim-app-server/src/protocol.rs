@@ -670,7 +670,7 @@ pub struct SessionSkillsResult {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Hello {
     #[serde(default, deserialize_with = "optional_non_null")]
-    pub submission_authorization: Option<crate::managed_provider::ExecutionAuthorization>,
+    pub submission_authorization: Option<crate::provider::managed_provider::ExecutionAuthorization>,
     #[serde(deserialize_with = "protocol_version")]
     pub protocol_version: u32,
     pub client_kind: ClientKind,
@@ -1236,7 +1236,7 @@ pub struct Attach {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Submit {
     #[serde(default, deserialize_with = "optional_non_null")]
-    pub authorization: Option<crate::managed_provider::ExecutionAuthorization>,
+    pub authorization: Option<crate::provider::managed_provider::ExecutionAuthorization>,
     pub session_id: String,
     #[serde(default, deserialize_with = "optional_uuid_string")]
     pub submission_id: Option<String>,
@@ -1841,7 +1841,7 @@ pub struct ModelPreviewResult {
 #[serde(rename_all = "camelCase")]
 pub struct AccountExpiration {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expiration: Option<crate::managed_provider::SubscriptionExpiration>,
+    pub expiration: Option<crate::provider::managed_provider::SubscriptionExpiration>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1858,7 +1858,7 @@ pub struct CreateResult {
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
     pub sequence: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<crate::worktrees::CreatedWorktreeReply>,
+    pub worktree: Option<crate::environment::worktrees::CreatedWorktreeReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compact_window_elevation: Option<crate::provider::AutoCompactWindowElevation>,
 }
@@ -2157,7 +2157,7 @@ pub struct AgentDetail {
 }
 #[derive(Debug, Serialize)]
 pub struct SubmitResult {
-    pub event: crate::tree_protocol::ProductEvent,
+    pub event: crate::connection::tree_protocol::ProductEvent,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<dim_agent_types::SubmitWarning>,
 }
@@ -2170,7 +2170,7 @@ pub enum InputLookupResult {
             skip_serializing_if = "std::ops::Not::not"
         )]
         execution_authorized: bool,
-        event: crate::tree_protocol::ProductEvent,
+        event: crate::connection::tree_protocol::ProductEvent,
     },
     Unknown,
 }
@@ -2198,17 +2198,17 @@ pub enum Reply {
     Attention(AttentionPage),
     Submit(SubmitResult),
     InputLookup(InputLookupResult),
-    History(crate::tree_protocol::HistoryResult),
-    HistoryDisplay(crate::tree_protocol::DisplayResult),
+    History(crate::connection::tree_protocol::HistoryResult),
+    HistoryDisplay(crate::connection::tree_protocol::DisplayResult),
     HistoryDetail(Box<serde_json::value::RawValue>),
-    Branches(crate::tree_protocol::BranchesResult),
-    BranchGet(crate::tree_protocol::BranchDirectoryView),
-    BranchRename(crate::tree_protocol::BranchInfo),
-    Keys(crate::tree_protocol::KeysResult),
-    BranchCreate(crate::tree_protocol::CreateResult),
-    BranchReplace(crate::tree_protocol::ReplaceResult),
-    BranchSetDefault(crate::tree_protocol::SetDefaultResult),
-    Barrier(crate::tree_protocol::BarrierResult),
+    Branches(crate::connection::tree_protocol::BranchesResult),
+    BranchGet(crate::connection::tree_protocol::BranchDirectoryView),
+    BranchRename(crate::connection::tree_protocol::BranchInfo),
+    Keys(crate::connection::tree_protocol::KeysResult),
+    BranchCreate(crate::connection::tree_protocol::CreateResult),
+    BranchReplace(crate::connection::tree_protocol::ReplaceResult),
+    BranchSetDefault(crate::connection::tree_protocol::SetDefaultResult),
+    Barrier(crate::connection::tree_protocol::BarrierResult),
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
     AgentDetail(AgentDetail),
@@ -2322,14 +2322,14 @@ notifications! {
     ApprovalCancelled(ApprovalCancelled) = "approval.cancelled",
     Closed(ClosedNotice) = "session.closed",
     Lagged(LaggedNotice) = "session.lagged",
-    TreeEvent(crate::tree_protocol::EventNotice) = "session.event",
-    Display(crate::tree_protocol::DisplayNotice) = "session.display",
-    BranchState(crate::tree_protocol::StateNotice) = "session.state",
-    TreeApprovalRequest(crate::tree_protocol::ApprovalRequest) = "approval.request",
-    TreeApprovalCancelled(crate::tree_protocol::ApprovalCancelled) = "approval.cancelled",
-    TreeApprovalResolved(crate::tree_protocol::ApprovalResolved) = "approval.resolved",
-    ModelProgress(crate::tree_protocol::ModelProgressNotice) = "session.model.progress",
-    Notice(crate::tree_protocol::ForwardedNotice) = "session.notice",
+    TreeEvent(crate::connection::tree_protocol::EventNotice) = "session.event",
+    Display(crate::connection::tree_protocol::DisplayNotice) = "session.display",
+    BranchState(crate::connection::tree_protocol::StateNotice) = "session.state",
+    TreeApprovalRequest(crate::connection::tree_protocol::ApprovalRequest) = "approval.request",
+    TreeApprovalCancelled(crate::connection::tree_protocol::ApprovalCancelled) = "approval.cancelled",
+    TreeApprovalResolved(crate::connection::tree_protocol::ApprovalResolved) = "approval.resolved",
+    ModelProgress(crate::connection::tree_protocol::ModelProgressNotice) = "session.model.progress",
+    Notice(crate::connection::tree_protocol::ForwardedNotice) = "session.notice",
     Progress(ProgressNotice) = "management.progress",
 }
 
