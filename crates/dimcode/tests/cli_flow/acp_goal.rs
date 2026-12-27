@@ -17,7 +17,7 @@ fn latest(peer: &Peer) -> &Value {
         .expect("a goal update")
 }
 
-fn open(peer: &mut Peer, home: &Home) -> String {
+pub(super) fn open(peer: &mut Peer, home: &Home) -> String {
     peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
     let result = peer.response(2);
     result["result"]["sessionId"]
@@ -87,13 +87,13 @@ fn close(peer: Peer) {
     assert!(wait(peer.child).status.success());
 }
 
-struct Model {
-    requests: Receiver<(Value, oneshot::Sender<String>)>,
+pub(super) struct Model {
+    pub(super) requests: Receiver<(Value, oneshot::Sender<String>)>,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Model {
-    fn new(home: &Home) -> Self {
+    pub(super) fn new(home: &Home) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -112,7 +112,9 @@ impl Model {
                     let Some((_, _, body)) = http_request(&mut stream).await else {
                         return;
                     };
-                    let data = if title_request_input(&body).is_some() {
+                    let data = if body["messages"].as_array().is_some_and(|m| m.len() == 2)
+                        && title_request_input(&body).is_some()
+                    {
                         model_frame(json!({"content":"Fixture title"}), json!("stop"))
                     } else {
                         let (reply, rx) = oneshot::channel();
@@ -142,7 +144,7 @@ impl Model {
         }
     }
 
-    fn next(&self, marker: &str) -> oneshot::Sender<String> {
+    pub(super) fn next(&self, marker: &str) -> oneshot::Sender<String> {
         let (body, reply) = self.requests.recv_timeout(PATIENCE).expect("model request");
         let content = body["messages"].to_string();
         assert!(!content.contains("FALLBACK_ONLY"));
@@ -162,7 +164,7 @@ fn real(home: &Home, declared: bool) -> Peer {
     peer
 }
 
-fn answer(reply: oneshot::Sender<String>, text: &str) {
+pub(super) fn answer(reply: oneshot::Sender<String>, text: &str) {
     reply
         .send(
             model_frame(json!({"role":"assistant","content":text}), Value::Null)
@@ -330,15 +332,11 @@ fn cancelling_a_held_goal_leaves_the_other_client_running() {
     close(other);
 }
 
-#[test]
-fn new_load_and_resume_refresh_the_goal_after_daemon_restart() {
-    let home = Home::new();
-    let model = Model::new(&home);
-    let endpoint = home.0.join("rust/daemon.sock");
+pub(super) fn model_server(home: &Home, endpoint: &std::path::Path) -> OwnedChild {
     let mut server = OwnedChild::spawn(
         Command::new(env!("CARGO_BIN_EXE_dimcode"))
             .args(["app-server", "--unix"])
-            .arg(&endpoint)
+            .arg(endpoint)
             .args(["--no-ws", "--home"])
             .arg(home.0.join("rust"))
             .arg("--model-config")
@@ -352,6 +350,15 @@ fn new_load_and_resume_refresh_the_goal_after_daemon_restart() {
         serde_json::from_str::<Value>(&line).unwrap()["unixPath"],
         json!(endpoint)
     );
+    server
+}
+
+#[test]
+fn new_load_and_resume_refresh_the_goal_after_daemon_restart() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let server = model_server(&home, &endpoint);
     let mut peer = real(&home, true);
     let id = open(&mut peer, &home);
     assert!(latest(&peer).is_null());
@@ -389,7 +396,7 @@ const GOALS: &[&str] = &[
     "session.goal.pause",
 ];
 
-fn view(status: &str) -> Value {
+pub(super) fn view(status: &str) -> Value {
     if status == "clear" {
         return Value::Null;
     }
@@ -400,7 +407,7 @@ fn view(status: &str) -> Value {
     json!({"objective":"Reach Venus","status":state,"evaluator":false})
 }
 
-fn read(wire: &mut Wire, through: u64, goal: Value) {
+pub(super) fn read(wire: &mut Wire, through: u64, goal: Value) {
     let get = wire.read("session.goal.get");
     wire.reply(
         &get,
