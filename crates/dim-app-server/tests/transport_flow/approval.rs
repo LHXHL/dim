@@ -2610,6 +2610,11 @@ impl dim_agent_capabilities::host::ToolDriver for PathApprovalTool {
                 "Approval exec test",
                 json!({"type":"object"}),
             ),
+            dim_agent_capabilities::tool_registry::definition(
+                "request_resource_access",
+                "Approval resource test",
+                json!({"type":"object"}),
+            ),
         ]
     }
     fn execute(
@@ -2763,15 +2768,20 @@ async fn a_negotiated_approval_carries_the_tool_identity_and_replays_it() {
 async fn an_unrepresentable_bound_grant_keeps_the_approval_without_a_grant() {
     use std::os::unix::ffi::OsStrExt;
     let outside = tempfile::tempdir().unwrap();
-    let target = outside
+    let mut target = outside
         .path()
         .join(std::ffi::OsStr::from_bytes(b"grant-\xff"));
-    if let Err(error) = std::fs::create_dir(&target) {
+    let fallback = if let Err(error) = std::fs::create_dir(&target) {
         if cfg!(target_os = "macos") {
-            return;
+            target = outside.path().join("grant");
+            std::fs::create_dir(&target).unwrap();
+            true
+        } else {
+            panic!("could not create a non-UTF-8 directory: {error}");
         }
-        panic!("could not create a non-UTF-8 directory: {error}");
-    }
+    } else {
+        false
+    };
     let link = outside.path().join("current");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let (server, session, mut client) = setup_store_path_tools(
@@ -2791,7 +2801,13 @@ async fn an_unrepresentable_bound_grant_keeps_the_approval_without_a_grant() {
         .await
         .unwrap();
     let live = client.notice("approval.request").await;
-    assert!(live["params"].get("grant").is_none(), "{live}");
+    let grant =
+        fallback.then(|| json!({"path":target.canonicalize().unwrap(),"kind":"dir","mode":"read"}));
+    if let Some(grant) = &grant {
+        assert_eq!(live["params"]["grant"], grant.clone(), "{live}");
+    } else {
+        assert!(live["params"].get("grant").is_none(), "{live}");
+    }
     let mut replay = Client::new_version_offering(
         &server,
         false,
@@ -2805,7 +2821,11 @@ async fn an_unrepresentable_bound_grant_keeps_the_approval_without_a_grant() {
             .await,
     );
     let replayed = replay.notice("approval.request").await;
-    assert!(replayed["params"].get("grant").is_none(), "{replayed}");
+    if let Some(grant) = &grant {
+        assert_eq!(replayed["params"]["grant"], grant.clone(), "{replayed}");
+    } else {
+        assert!(replayed["params"].get("grant").is_none(), "{replayed}");
+    }
     assert_eq!(replayed["params"]["requestId"], live["params"]["requestId"]);
     assert_ok(
         &client
@@ -2816,7 +2836,11 @@ async fn an_unrepresentable_bound_grant_keeps_the_approval_without_a_grant() {
             .await,
     );
     session.idle("main").await.unwrap();
-    assert_ok(&client.rpc("session.list", json!({})).await);
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
     session.close().await.unwrap();
     server.shutdown();
     server.join().await.unwrap();
