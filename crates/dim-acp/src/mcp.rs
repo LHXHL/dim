@@ -1,5 +1,5 @@
 use crate::rpc::{self, Rpc};
-use agent_client_protocol::{Error, v1::schema as acp};
+use agent_client_protocol::{Error, v1::schema as acp, v2::schema as v2};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -24,6 +24,26 @@ pub(crate) fn servers(input: Vec<acp::McpServer>) -> Result<Servers, Error> {
             acp::McpServer::Sse(server) => (
                 server.name,
                 json!({"type":"sse","url":server.url,"headers":pairs(server.headers.into_iter().map(|v|(v.name.to_ascii_lowercase(),v.value)))?}),
+            ),
+            _ => return Err(Error::invalid_params()),
+        };
+        if name.trim().is_empty() || result.insert(name, configuration).is_some() {
+            return Err(Error::invalid_params());
+        }
+    }
+    Ok(result)
+}
+pub(crate) fn v2_servers(input: Vec<v2::McpServer>, stdio: bool) -> Result<Servers, Error> {
+    let mut result = BTreeMap::new();
+    for server in input {
+        let (name, configuration) = match server {
+            v2::McpServer::Stdio(server) if stdio && server.command.0.is_absolute() => (
+                server.name,
+                json!({"command":server.command,"args":server.args,"env":pairs(server.env.into_iter().map(|v|(v.name,v.value)))?}),
+            ),
+            v2::McpServer::Http(server) => (
+                server.name,
+                json!({"type":"http","url":server.url,"headers":pairs(server.headers.into_iter().map(|v|(v.name.to_ascii_lowercase(),v.value)))?}),
             ),
             _ => return Err(Error::invalid_params()),
         };

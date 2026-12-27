@@ -13,7 +13,10 @@ mod protocol;
 mod providers;
 mod rpc;
 
-use agent_client_protocol::{Agent, ConnectTo, Error, UntypedMessage};
+use agent_client_protocol::{
+    Agent, Builder, ConnectTo, Error, NullClose, NullHandler, NullRun, Protocol, UntypedMessage,
+    schema::ProtocolVersion,
+};
 use dim_client::Client;
 use futures_util::{SinkExt, StreamExt};
 use rutis::host::ErrorKind;
@@ -138,23 +141,27 @@ enum Protocols {
 }
 
 impl Protocols {
-    fn router(self, v1: V1) -> agent_client_protocol::AgentProtocolRouter {
-        let router = Agent.protocol_router().with_v1(v1);
+    fn router(self, v1: Side) -> agent_client_protocol::AgentProtocolRouter {
+        let router = Agent.protocol_router();
         #[cfg(feature = "testing")]
         {
             if matches!(self, Self::V1WithV2) {
-                return router.with_v2(v2_side());
+                let v2 = Side {
+                    protocol: ProtocolVersion::V2,
+                    ..v1.clone()
+                };
+                return router.with_v1(v1).with_v2(v2);
             }
         }
-        router
+        router.with_v1(v1)
     }
 }
 
-struct V1 {
+#[derive(Clone)]
+struct Side {
+    protocol: ProtocolVersion,
     rpc: rpc::Rpc,
     mcp: mcp::Bindings,
-    messages: mpsc::Receiver<gateway::Incoming>,
-    incoming: mpsc::Sender<gateway::Incoming>,
     tasks: TaskTracker,
     stop: CancellationToken,
     work_stop: CancellationToken,
@@ -164,13 +171,28 @@ struct V1 {
     outbox: outbox::Outbox,
 }
 
-impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
+impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for Side {
     async fn connect_to(
         self,
         client: impl agent_client_protocol::ConnectTo<agent_client_protocol::Agent>,
     ) -> Result<(), Error> {
-        let notifications = self.incoming.clone();
-        let foreground = self.incoming.clone();
+        #[cfg(feature = "testing")]
+        if self.protocol == ProtocolVersion::V2 {
+            return self.connect(Agent.v2(), client).await;
+        }
+        self.connect(Agent.v1(), client).await
+    }
+}
+
+impl Side {
+    async fn connect<P: Protocol>(
+        self,
+        builder: Builder<Agent, NullHandler, NullRun, NullClose, P>,
+        client: impl ConnectTo<Agent>,
+    ) -> Result<(), Error> {
+        let (incoming, messages) = mpsc::channel(128);
+        let notifications = incoming.clone();
+        let foreground = incoming.clone();
         let foreground_stop = self.stop.clone();
         let replies = self.outbox.clone();
         let foreground_outbox = self.outbox.clone();
@@ -178,8 +200,7 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
         let reply_tasks = self.tasks.clone();
         let reply_stop = self.work_stop.clone();
         let requests = Arc::new(Semaphore::new(128));
-        Agent
-            .v1()
+        builder
             .name("Dim ACP Gateway")
             .on_receive_request(
                 async move |request: UntypedMessage, responder, _cx| {
@@ -198,9 +219,8 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
                             "ACP has 128 requests in flight",
                         ));
                     }
-                    if let Err(error) = self
-                        .incoming
-                        .try_send(gateway::Incoming::Request(request, Box::new(responder)))
+                    if let Err(error) =
+                        incoming.try_send(gateway::Incoming::Request(request, Box::new(responder)))
                         && let gateway::Incoming::Request(_, responder) = error.into_inner()
                     {
                         (*responder)
@@ -226,7 +246,8 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
                     .inspect_err(|error| self.outbox.fail(error))?;
                 gateway::Gateway::new(
                     self.rpc,
-                    cx,
+                    cx.into(),
+                    self.protocol,
                     foreground,
                     foreground_tasks,
                     foreground_stop,
@@ -237,7 +258,7 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
                     foreground_outbox,
                     self.mcp,
                 )
-                .run(self.messages, native)
+                .run(messages, native)
                 .await
                 .inspect_err(|error| self.outbox.fail(error))
             })
@@ -286,13 +307,11 @@ async fn serve(
     );
     let (rpc, failed) = rpc::Rpc::start(client, &native_tasks, native_stop.clone());
     let mcp = mcp::Bindings::start(rpc.clone(), &tasks, work_stop.clone());
-    let (incoming, messages) = mpsc::channel(128);
     let connection = protocols
-        .router(V1 {
+        .router(Side {
+            protocol: ProtocolVersion::V1,
             rpc: rpc.clone(),
             mcp: mcp.clone(),
-            messages,
-            incoming,
             tasks: tasks.clone(),
             stop: stop.clone(),
             work_stop: work_stop.clone(),
@@ -338,18 +357,4 @@ async fn drain_connection(
 ) -> dim_client::Result<()> {
     let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection).await;
     Ok(())
-}
-
-#[cfg(feature = "testing")]
-fn v2_side() -> impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> {
-    use agent_client_protocol::v2;
-    Agent.v2().name("Dim ACP Gateway").on_receive_request(
-        async |request: v2::schema::InitializeRequest, responder, _cx| {
-            responder.respond(v2::schema::InitializeResponse::new(
-                request.protocol_version,
-                v2::schema::Implementation::new("dimcode", env!("CARGO_PKG_VERSION")),
-            ))
-        },
-        agent_client_protocol::on_receive_request!(),
-    )
 }

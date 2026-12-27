@@ -578,7 +578,7 @@ pub(crate) fn goal_update(read: &dim_agent_types::GoalRead) -> acp::SessionUpdat
 impl crate::outbox::Outbox {
     pub(crate) fn suggestion(
         &self,
-        cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>,
+        cx: &agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
         session_id: &str,
         source_turn_id: &str,
         text: Option<String>,

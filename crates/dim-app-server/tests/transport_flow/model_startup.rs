@@ -80,7 +80,18 @@ async fn endpoint(
 }
 
 async fn start(home: &Path) -> RunningServer {
+    start_configured(home, false, ServerConfig::default()).await
+}
+
+pub(super) async fn start_configured(
+    home: &Path,
+    titles: bool,
+    config: ServerConfig,
+) -> RunningServer {
     let mut builder = AgentBuilder::new(AgentConfig::default());
+    if titles {
+        dim_session_title::install(&mut builder);
+    }
     defaults::install_with_prompt_capability(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::process,
@@ -112,7 +123,7 @@ async fn start(home: &Path) -> RunningServer {
             product_home: Some(home.to_owned()),
             target_home: Some(home.join("native")),
             idle_unload_after: Duration::from_secs(3600),
-            ..Default::default()
+            ..config
         },
     )
     .await
@@ -2688,4 +2699,189 @@ async fn rpc_startup_create_and_model_update_roll_back_on_retain_failure_and_cal
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+pub(super) async fn reasoning_provider(client: &mut Client, base: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let capabilities = dim_agent_types::CatalogCapabilities {
+        reasoning: true,
+        ..dim_agent_types::CatalogCapabilities::with_limits(64000, 2048)
+    };
+    let models = ["alpha", "beta"].map(|model| {
+        json!({
+            "modelId":model, "displayName":model, "status":"active", "capabilities":capabilities,
+            "metadata":{"reasoning":{"supported":true,"effortOptions":["low","high"],
+                "off":{"kind":"thinking_type","value":"disabled"}}}
+        })
+    });
+    assert_ok(&client.rpc("provider.create", json!({
+        "providerId":id, "displayName":"Reasoning", "enabled":true, "models":models,
+        "connection":{"driverKind":"openai-compatible","baseUrl":base,"auth":{"type":"anonymous"}}
+    })).await);
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hello_advertises_rename_only_when_the_session_title_part_is_installed() {
+    for enabled in [false, true] {
+        let home = temp_dir("dim-rename-");
+        let server = start_configured(home.path(), enabled, ServerConfig::default()).await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        assert_eq!(
+            client
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!("session.rename")),
+            enabled
+        );
+        if enabled {
+            reasoning_provider(&mut client, "http://127.0.0.1:1/v1").await;
+            let created = client
+                .rpc("session.create", json!({"cwd":home.path()}))
+                .await;
+            assert_ok(&created);
+            let id = &created["result"]["sessionId"];
+            let renamed = settled("session title registration", async {
+                loop {
+                    let reply = client
+                        .rpc(
+                            "session.rename",
+                            json!({"sessionId":id,"title":" Native title "}),
+                        )
+                        .await;
+                    if !matches!(
+                        reply["error"]["data"]["appError"].as_str(),
+                        Some("unknown_method" | "service_reloading")
+                    ) {
+                        break reply;
+                    }
+                }
+            })
+            .await;
+            assert_eq!(renamed["result"]["title"], "Native title", "{renamed}");
+        }
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_preview_uses_only_the_callers_temporary_provider_route() {
+    let home = temp_dir("dim-route-preview-");
+    let server = start(home.path()).await;
+    let mut owner = Client::new_version(&server, false, 3).await;
+    let mut other = Client::new_version(&server, false, 3).await;
+    let id = reasoning_provider(&mut owner, "http://127.0.0.1:1/v1").await;
+    let params = json!({"cwd":home.path(),"model":{"provider":id,"modelId":"alpha"}});
+    let expected = other.rpc("session.model.preview", params.clone()).await;
+    assert_ok(&expected);
+    assert_ok(
+        &owner
+            .rpc("provider.routes.disable", json!({"providerId":id}))
+            .await,
+    );
+    let denied = owner.rpc("session.model.preview", params.clone()).await;
+    assert_eq!(
+        denied["error"]["data"]["appError"], "provider_route_disabled",
+        "{denied}"
+    );
+    assert_eq!(
+        other.rpc("session.model.preview", params.clone()).await["result"],
+        expected["result"]
+    );
+    assert_ok(
+        &owner
+            .rpc(
+                "provider.routes.set",
+                json!({"providerId":id,"connection":{
+                    "apiFormat":"openai-compatible","baseUrl":"http://127.0.0.1:2/routed/v1"
+                }}),
+            )
+            .await,
+    );
+    assert_eq!(
+        owner.rpc("session.model.preview", params).await["result"],
+        expected["result"]
+    );
+    assert_eq!(
+        owner
+            .rpc("session.summaries", json!({"includeClosed":true}))
+            .await["result"],
+        json!([])
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_preview_reports_the_permission_policy_that_creation_adopts() {
+    let home = temp_dir("dim-preset-preview-");
+    let mut config = ServerConfig::default();
+    config.session_defaults.permission_policy.preset =
+        dim_agent_types::PermissionPreset::WorkspaceWrite;
+    config.session_defaults.permission_policy.allowed_tools = vec!["read".into()];
+    config.session_defaults.permission_policy.disallowed_tools = vec!["write".into()];
+    let server = start_configured(home.path(), false, config).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    reasoning_provider(&mut native, "http://127.0.0.1:1/v1").await;
+    let params = json!({"cwd":home.path()});
+    let preview = native.rpc("session.model.preview", params.clone()).await;
+    assert_eq!(
+        preview["result"]["permissionPolicy"],
+        json!({"preset":"workspace-write","allowedTools":["read"],"disallowedTools":["write"]}),
+        "{preview}"
+    );
+    let created = native.rpc("session.create", params).await;
+    assert_ok(&created);
+    let session = json!({"sessionId":created["result"]["sessionId"],"branchId":"main"});
+    let adopted = native.rpc("session.model.get", session.clone()).await;
+    assert_ok(&adopted);
+    let snapshot = &preview["result"]["capabilitySnapshot"];
+    assert!(snapshot.is_object(), "{preview}");
+    assert_eq!(
+        *snapshot,
+        adopted["result"]["configuration"]["capabilitySnapshot"]
+    );
+    let policy = native.rpc("session.permission.get", session).await;
+    assert_eq!(
+        policy["result"]["policy"], preview["result"]["permissionPolicy"],
+        "{policy}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_preview_with_startup_keeps_the_catalog_provider_across_routes() {
+    let home = temp_dir("dim-route-startup-");
+    let server = start(home.path()).await;
+    let mut owner = Client::new_version(&server, false, 3).await;
+    let id = reasoning_provider(&mut owner, "http://127.0.0.1:1/v1").await;
+    assert_ok(
+        &owner
+            .rpc(
+                "provider.routes.set",
+                json!({"providerId":id,"connection":{
+                    "apiFormat":"openai-compatible","baseUrl":"http://127.0.0.1:2/routed/v1"
+                }}),
+            )
+            .await,
+    );
+    let mut provider = json!(id);
+    for _ in 0..2 {
+        let preview = owner
+            .rpc(
+                "session.model.preview",
+                json!({
+                    "cwd":home.path(),"model":{"provider":provider,"modelId":"alpha"},"startup":{}
+                }),
+            )
+            .await;
+        assert_ok(&preview);
+        provider = preview["result"]["model"]["providerId"].clone();
+        assert_eq!(provider, id, "{preview}");
+    }
+    server.shutdown();
+    server.join().await.unwrap();
 }

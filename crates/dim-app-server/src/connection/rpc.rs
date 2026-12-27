@@ -424,7 +424,7 @@ impl RpcService {
                 return None;
             }
             Call::Create(params) => connection.create(self, *params).await,
-            Call::ModelPreview(params) => self.preview_model(params).await,
+            Call::ModelPreview(params) => self.preview_model(params, &connection.id).await,
             Call::AccountExpiration(params) => {
                 use std::time::{Duration, SystemTime, UNIX_EPOCH};
                 let now = SystemTime::now()
@@ -1210,7 +1210,11 @@ impl RpcService {
         })
     }
 
-    pub(super) async fn preview_model(&self, params: ModelPreview) -> Result<Reply, RpcError> {
+    pub(super) async fn preview_model(
+        &self,
+        params: ModelPreview,
+        scope: &str,
+    ) -> Result<Reply, RpcError> {
         let cwd = session_cwd(&params.cwd).await?;
         let host = self
             .index
@@ -1220,6 +1224,11 @@ impl RpcService {
         let mut config =
             crate::agents::session_config(&host_profile, &self.config.session_defaults);
         config.cwd = cwd;
+        let provider = self.ctx.get::<crate::provider::ProviderService>();
+        let scope = provider
+            .as_ref()
+            .filter(|provider| params.startup.is_none() && provider.has_scoped_routes(scope))
+            .map(|_| scope);
         let admission = self
             .session_model(
                 &mut config,
@@ -1227,10 +1236,15 @@ impl RpcService {
                 params.model,
                 params.model_preferences.unwrap_or_default().into(),
                 params.startup,
-                None,
+                scope,
             )
             .await?;
+        if let (Some(provider), Some(scope)) = (provider, scope) {
+            provider.scoped_model(scope, &config.model)?;
+        }
         Ok(Reply::ModelPreview(ModelPreviewResult {
+            permission_policy: config.permission_policy,
+            capability_snapshot: config.model.capability_snapshot.map(Box::new),
             model_preferences: crate::provider::adopted_selection_preferences(
                 config.model.config.as_ref(),
                 config.model.metadata.as_ref(),

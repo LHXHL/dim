@@ -186,6 +186,10 @@ impl ProviderService {
         Ok(sets_route || before.is_none_or(|previous| previous.is_some()))
     }
 
+    pub(crate) fn has_scoped_routes(&self, scope: &str) -> bool {
+        self.startup.lock().unwrap().routes.contains_key(scope)
+    }
+
     pub(crate) fn scoped_route_destination(
         &self,
         scope: &str,

@@ -1,19 +1,18 @@
 use crate::outbox::{Outbox, Reply as Responder};
 use crate::{
-    config::Config,
+    config::{Config, Initial, InitialPolicy, SelectedModel},
     goal::{self, Cancel},
     lody::{ActionName, GoalControl},
     projection::Projection,
     rpc::{self, Native, Rpc},
 };
 use agent_client_protocol::{
-    Client, Error, UntypedMessage,
-    v1::{ConnectionTo, schema as acp},
+    Client, ConnectionTo, Error, UntypedMessage, schema::ProtocolVersion, v1::schema as acp,
+    v2::schema as v2,
 };
 use dim_agent_types::{
-    GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PermissionPreset,
-    PreferenceUpdate, ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome,
-    UserInput,
+    GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PreferenceUpdate,
+    ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome, UserInput,
 };
 use dim_client::window::{
     DisplayMode, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES_LIMIT, LOAD_ROW_IDENTITY_LIMIT, Window,
@@ -54,6 +53,14 @@ pub(crate) struct Refreshed {
 }
 
 pub(crate) enum Work {
+    Response {
+        reply: Responder,
+        result: Result<Value, Error>,
+    },
+    Closed {
+        id: String,
+        result: Result<Value, Error>,
+    },
     Suggestion(suggestion::Request, bool),
     Providers {
         reply: Responder,
@@ -67,8 +74,8 @@ pub(crate) enum Work {
     },
     Authenticated {
         reply: Responder,
-        provider: String,
-        result: Result<acp::AuthenticateResponse, Error>,
+        providers: Vec<String>,
+        result: Result<Value, Error>,
     },
     Created {
         reply: Responder,
@@ -540,19 +547,53 @@ struct Session {
     subagents: crate::lody::Subagents,
     stopping: bool,
     removing: bool,
+    approvals: TaskTracker,
     pending_remove: Option<(&'static str, Responder)>,
     recovery: Option<Vec<(String, Value)>>,
     chain: Option<Chain>,
     before: Option<u64>,
 }
+impl Session {
+    fn cancel_pending(&mut self, reason: Option<String>) -> Result<(), Error> {
+        if let Some(command) = self.command.take() {
+            command.cancelled.cancel();
+            command
+                .reply
+                .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
+        }
+        if let Some(prompt) = self.prompt.take() {
+            if !prompt.cancelled
+                && let Some(reason) = reason
+            {
+                prompt.reply.respond_with_error(
+                    Error::new(-32001, reason).data(json!({"code":"session_closed"})),
+                )?;
+            } else {
+                prompt
+                    .reply
+                    .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 enum Slot {
     Loading(Loading),
     Ready(Box<Session>),
 }
 
+struct Closing {
+    method: &'static str,
+    replies: Vec<Responder>,
+    acknowledged: bool,
+}
+
 pub(crate) struct Gateway {
+    closing: HashMap<String, Closing>,
     rpc: Rpc,
     cx: ConnectionTo<Client>,
+    protocol: ProtocolVersion,
     incoming: mpsc::Sender<Incoming>,
     tasks: TaskTracker,
     stop: CancellationToken,
@@ -586,7 +627,7 @@ pub(crate) struct Gateway {
 fn busy() -> Error {
     Error::new(-32001, "Session or gateway is busy").data(json!({"code":"session_busy"}))
 }
-fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
+pub(crate) fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|_| Error::invalid_params())
 }
 
@@ -612,6 +653,15 @@ fn stored_file_unreadable(error: &Error) -> bool {
     error.data.as_ref().is_some_and(|data| {
         data["code"] == "native_error" && data["nativeAppError"] == "storage_failed"
     })
+}
+
+async fn canonical(path: &Path) -> Result<String, Error> {
+    tokio::fs::canonicalize(path)
+        .await
+        .map_err(|_| Error::invalid_params())?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::invalid_params())
 }
 
 fn establishment(cwd: &Path, roots: usize) -> Result<(), Error> {
@@ -642,6 +692,68 @@ fn replace_config(session: &mut Session, config: Config) -> bool {
 }
 
 impl Gateway {
+    fn managed(&self) -> Vec<String> {
+        self.auth_methods
+            .iter()
+            .map(|m| m.provider.clone())
+            .collect()
+    }
+
+    fn options_supported(&self) -> bool {
+        [
+            "session.model.preview",
+            "provider.models.query",
+            "session.model.update",
+        ]
+        .iter()
+        .all(|method| self.rpc.supports(method))
+    }
+
+    fn initialize_v2(&self) -> v2::InitializeResponse {
+        let rpc = &self.rpc;
+        let mcp = self.mcp.supported().then(|| {
+            v2::McpCapabilities::new()
+                .stdio(
+                    rpc.supports("mcp.temporary.stdio")
+                        .then(v2::McpStdioCapabilities::new),
+                )
+                .http(v2::McpHttpCapabilities::new())
+        });
+        let mut session = v2::SessionCapabilities::new().mcp(mcp);
+        session.options = self
+            .options_supported()
+            .then(v2::SessionOptionsCapabilities::new);
+        session.title = rpc
+            .supports("session.rename")
+            .then(v2::SessionTitleCapabilities::new);
+        session.delete = rpc
+            .supports("session.delete")
+            .then(v2::SessionDeleteCapabilities::new);
+        v2::InitializeResponse::new(
+            self.protocol,
+            v2::Implementation::new("dimcode", &self.version),
+        )
+        .auth_methods(
+            self.auth_methods
+                .iter()
+                .map(crate::auth::Method::v2_value)
+                .collect(),
+        )
+        .capabilities(
+            v2::AgentCapabilities::new()
+                .session(session)
+                .providers(crate::providers::supported(rpc).then(v2::ProvidersCapabilities::new)),
+        )
+    }
+
+    fn missing(&self, id: String) -> Error {
+        if self.protocol == ProtocolVersion::V2 {
+            v2::Error::session_not_found(id).into()
+        } else {
+            crate::protocol::session_not_found(id)
+        }
+    }
+
     fn capabilities(&self, session_title: bool) -> acp::AgentCapabilities {
         let fork = self.rpc.supports("session.fork") && self.rpc.supports("session.turn.get");
         acp::AgentCapabilities::new()
@@ -685,6 +797,7 @@ impl Gateway {
     pub(crate) fn new(
         rpc: Rpc,
         cx: ConnectionTo<Client>,
+        protocol: ProtocolVersion,
         incoming: mpsc::Sender<Incoming>,
         tasks: TaskTracker,
         stop: CancellationToken,
@@ -698,12 +811,14 @@ impl Gateway {
         Self {
             rpc,
             cx,
+            protocol,
             incoming,
             tasks,
             stop,
             work_stop,
             agent_id,
             version,
+            closing: HashMap::new(),
             initialized: false,
             provider_routes_used: false,
             pending_provider_routes: 0,
@@ -755,6 +870,10 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(&approval.session_id) else {
             return;
         };
+        if self.closing.contains_key(&approval.session_id) {
+            return;
+        }
+        let active = session.approvals.token();
         let (cwd, grantable) = (session.cwd.clone(), session.grantable);
         let key = crate::interaction::approval_key(&approval);
         if self.interactions.contains_key(&key) {
@@ -789,6 +908,7 @@ impl Gateway {
         );
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
         self.spawn(async move {
+            let _active = active;
             Work::Answer {
                 key,
                 method: "approval.respond",
@@ -835,6 +955,14 @@ impl Gateway {
     async fn replay_notify(&self, method: &str, params: Value) -> Result<(), Error> {
         self.outbox.wait_for_room(method, &params).await?;
         self.outbox.notify(&self.cx, method, params)
+    }
+
+    fn update_v2(&self, id: &str, update: v2::SessionUpdate) -> Result<(), Error> {
+        self.outbox.notify(
+            &self.cx,
+            "session/update",
+            encode_native(v2::UpdateSessionNotification::new(id, update))?,
+        )
     }
 
     async fn update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
@@ -892,14 +1020,23 @@ impl Gateway {
         Ok(())
     }
 
-    async fn update_configured(
-        &self,
-        id: &str,
-        options: Vec<acp::SessionConfigOption>,
-    ) -> Result<(), Error> {
+    async fn update_configured(&self, id: &str) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return Ok(());
+        };
+        if self.protocol == ProtocolVersion::V2 {
+            return self.update_v2(
+                id,
+                v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(
+                    session.config.v2_options(),
+                )),
+            );
+        }
         self.update(
             id,
-            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
+            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(
+                session.config.options(),
+            )),
         )
         .await
     }
@@ -1022,43 +1159,67 @@ impl Gateway {
         if self.recovering || !self.rpc.ready() {
             return reply.respond_with_error(rpc::unavailable());
         }
-        if request.method == "initialize" {
-            if self.initialized || self.initializing {
-                return reply.respond_with_error(Error::invalid_request());
-            }
-            let initialize: acp::InitializeRequest = match params(request.params) {
-                Ok(value) => value,
-                Err(error) => return reply.respond_with_error(error),
+        let v2 = self.protocol == ProtocolVersion::V2;
+        macro_rules! read {
+            ($ty:ty) => {
+                match params::<$ty>(request.params) {
+                    Ok(value) => value,
+                    Err(error) => return reply.respond_with_error(error),
+                }
             };
-            self.declarations =
-                crate::lody::Declarations::read(initialize.client_capabilities.meta.as_ref());
-            self.form = initialize
-                .client_capabilities
-                .elicitation
-                .as_ref()
-                .is_some_and(|capabilities| capabilities.supports_form());
-            self.compaction_updates = initialize
-                .client_capabilities
-                .session
-                .as_ref()
-                .is_some_and(|capabilities| capabilities.compaction.is_some());
-            if ![
-                "session.create",
-                "session.attach",
-                "session.detach",
-                "session.submit",
-                "session.input_lookup",
-                "session.history",
-                "session.stop",
-            ]
-            .iter()
-            .all(|method| self.rpc.supports(method))
-            {
-                return reply.respond_with_error(Error::new(
-                    -32001,
-                    "App Server lacks required ACP session methods",
-                ));
-            }
+        }
+        if request.method == "initialize" {
+            let terminal = if v2 {
+                let init = read!(v2::InitializeRequest);
+                if ![
+                    "session.create",
+                    "session.history",
+                    "session.history.latestTurn",
+                ]
+                .iter()
+                .all(|method| self.rpc.supports(method))
+                {
+                    return reply.respond_with_error(rpc::unavailable());
+                }
+                init.capabilities
+                    .auth
+                    .is_some_and(|auth| auth.terminal.is_some())
+            } else {
+                if self.initialized || self.initializing {
+                    return reply.respond_with_error(Error::invalid_request());
+                }
+                let initialize = read!(acp::InitializeRequest);
+                self.declarations =
+                    crate::lody::Declarations::read(initialize.client_capabilities.meta.as_ref());
+                self.form = initialize
+                    .client_capabilities
+                    .elicitation
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.supports_form());
+                self.compaction_updates = initialize
+                    .client_capabilities
+                    .session
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.compaction.is_some());
+                if ![
+                    "session.create",
+                    "session.attach",
+                    "session.detach",
+                    "session.submit",
+                    "session.input_lookup",
+                    "session.history",
+                    "session.stop",
+                ]
+                .iter()
+                .all(|method| self.rpc.supports(method))
+                {
+                    return reply.respond_with_error(Error::new(
+                        -32001,
+                        "App Server lacks required ACP session methods",
+                    ));
+                }
+                crate::protocol::terminal_auth(&initialize.client_capabilities)
+            };
             self.initializing = true;
             let rpc = self.rpc.clone();
             let login = self.login.clone();
@@ -1066,11 +1227,7 @@ impl Gateway {
             self.spawn(async move {
                 let (session_title, result) = tokio::join!(
                     crate::lody::announces_session_title(&rpc, declared),
-                    crate::auth::discover(
-                        &rpc,
-                        login.as_ref(),
-                        crate::protocol::terminal_auth(&initialize.client_capabilities),
-                    )
+                    crate::auth::discover(&rpc, login.as_ref(), terminal, v2)
                 );
                 Work::Initialized {
                     reply,
@@ -1083,14 +1240,104 @@ impl Gateway {
         if !self.initialized {
             return reply.respond_with_error(Error::invalid_request());
         }
-        let controls = match crate::lody::controls(&request.method, &request.params, self.goals()) {
-            Ok(controls) => controls,
-            Err(error) => return reply.respond_with_error(error),
+        let rpc = self.rpc.clone();
+        let controls = if v2 {
+            match request.method.as_str() {
+                "session/set_title" if rpc.supports("session.rename") => {
+                    let args = read!(v2::SetSessionTitleRequest);
+                    self.spawn(async move {
+                        let id = args.session_id;
+                        let result = rpc
+                            .typed::<v2::SetSessionTitleResponse>(
+                                "session.rename",
+                                json!({"sessionId": id,"title":args.title}),
+                            )
+                            .await
+                            .map_err(|error| {
+                                if error
+                                    .data
+                                    .as_ref()
+                                    .is_some_and(|data| data["nativeAppError"] == "session_closed")
+                                {
+                                    v2::Error::session_not_found(id).into()
+                                } else {
+                                    error
+                                }
+                            })
+                            .and_then(encode_native);
+                        Work::Response { reply, result }
+                    });
+                    return Ok(());
+                }
+                "session/options" if self.options_supported() => {
+                    let args = read!(v2::SessionOptionsRequest);
+                    let path = args.cwd.into_inner();
+                    if !path.is_absolute() {
+                        return reply.respond_with_error(Error::invalid_params());
+                    }
+                    let active = if let Some(id) = args.session_id {
+                        let Some(Slot::Ready(session)) = self.sessions.get(id.0.as_ref()) else {
+                            return reply.respond_with_error(self.missing(id.to_string()));
+                        };
+                        Some((session.cwd.clone(), session.config.v2_options()))
+                    } else {
+                        None
+                    };
+                    let admission = self.provider_route_admission.clone();
+                    let agent = self.agent_id.clone();
+                    let managed = self.managed();
+                    self.spawn(async move {
+                        let result = async {
+                            let cwd = canonical(&path).await?;
+                            let options = if let Some((expected, options)) = active {
+                                if cwd != expected {
+                                    return Err(Error::invalid_params());
+                                }
+                                options
+                            } else {
+                                let _guard = admission.read().await;
+                                let (config, _) = Config::preview(
+                                    &rpc,
+                                    &cwd,
+                                    agent.as_deref(),
+                                    &managed,
+                                    Vec::new(),
+                                )
+                                .await?;
+                                config.v2_options()
+                            };
+                            encode_native(v2::SessionOptionsResponse::new().config_options(options))
+                        }
+                        .await;
+                        Work::Response { reply, result }
+                    });
+                    return Ok(());
+                }
+                "session/delete" if !rpc.supports("session.delete") => {
+                    return reply.respond_with_error(Error::method_not_found());
+                }
+                "auth/login" | "auth/logout" if !self.auth_methods.is_empty() => {
+                    crate::lody::Controls::default()
+                }
+                "providers/list"
+                | "providers/set"
+                | "providers/disable"
+                | "session/new"
+                | "session/list"
+                | "session/close"
+                | "session/delete"
+                | "session/set_config_option" => crate::lody::Controls::default(),
+                _ => return reply.respond_with_error(Error::method_not_found()),
+            }
+        } else {
+            match crate::lody::controls(&request.method, &request.params, self.goals()) {
+                Ok(controls) => controls,
+                Err(error) => return reply.respond_with_error(error),
+            }
         };
         if request.method.starts_with("_lody/") {
             return self.extension(&request.method, request.params, reply);
         }
-        let rpc = self.rpc.clone();
         match request.method.as_str() {
             "providers/list" | "providers/set" | "providers/disable"
                 if crate::providers::supported(&rpc) =>
@@ -1106,24 +1353,11 @@ impl Gateway {
                     } else {
                         None
                     };
-                    let result = async {
-                        match method.as_str() {
-                            "providers/list" => {
-                                let _: acp::ListProvidersRequest = params(value)?;
-                                Ok((encode_native(crate::providers::list(&rpc).await?)?, false))
-                            }
-                            "providers/set" => Ok((
-                                encode_native(crate::providers::set(&rpc, params(value)?).await?)?,
-                                true,
-                            )),
-                            _ => {
-                                let changed =
-                                    crate::providers::disable(&rpc, params(value)?).await?;
-                                Ok((encode_native(acp::DisableProviderResponse::new())?, changed))
-                            }
-                        }
-                    }
-                    .await;
+                    let result = if v2 {
+                        crate::providers::v2::request(&rpc, &method, value).await
+                    } else {
+                        crate::providers::v1::request(&rpc, &method, value).await
+                    };
                     Work::Providers {
                         reply,
                         mutating,
@@ -1131,61 +1365,115 @@ impl Gateway {
                     }
                 });
             }
-            "authenticate" => {
-                let args: acp::AuthenticateRequest = match params(request.params) {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
+            "authenticate" | "auth/login" | "auth/logout"
+                if v2 || request.method == "authenticate" =>
+            {
+                let (method, providers) = if request.method == "auth/logout" {
+                    let _ = read!(v2::LogoutAuthRequest);
+                    if !self.authenticating.is_empty() {
+                        return reply.respond_with_error(busy());
+                    }
+                    self.authenticating.extend(self.managed());
+                    (None, self.authenticating.iter().cloned().collect())
+                } else {
+                    let id = if v2 {
+                        read!(v2::LoginAuthRequest).method_id.to_string()
+                    } else {
+                        read!(acp::AuthenticateRequest).method_id.to_string()
+                    };
+                    let Some(method) = self
+                        .auth_methods
+                        .iter()
+                        .find(|m| m.id == id && m.terminal.is_none())
+                        .cloned()
+                    else {
+                        return reply.respond_with_error(Error::invalid_params());
+                    };
+                    if !self.authenticating.insert(method.provider.clone()) {
+                        return reply.respond_with_error(busy());
+                    }
+                    let providers = vec![method.provider.clone()];
+                    (Some(method), providers)
                 };
-                let Some(method) = self
-                    .auth_methods
-                    .iter()
-                    .find(|method| {
-                        method.id == args.method_id.to_string() && method.terminal.is_none()
-                    })
-                    .cloned()
-                else {
-                    return reply.respond_with_error(Error::invalid_params());
-                };
-                if !self.authenticating.insert(method.provider.clone()) {
-                    return reply.respond_with_error(busy());
-                }
-                let login = self
-                    .login
-                    .clone()
-                    .expect("advertised agent login has a host");
+                let login = self.login.clone().expect("advertised login has a host");
                 let cancel = reply.cancellation();
                 let stop = self.work_stop.clone();
                 let incoming = self.incoming.clone();
                 let generation = self.rpc.generation();
                 self.tasks.spawn(async move {
-                    let provider = method.provider.clone();
-                    let result = crate::auth::authenticate(rpc, login, method, cancel, stop).await;
+                    let result = async {
+                        if let Some(method) = method {
+                            let result =
+                                crate::auth::authenticate(rpc, login, method, cancel, stop).await;
+                            if !v2 {
+                                result?;
+                                return encode_native(acp::AuthenticateResponse::new());
+                            }
+                            result.map_err(|error| {
+                                if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED
+                                {
+                                    error
+                                } else {
+                                    v2::Error::auth_required().into()
+                                }
+                            })?;
+                            return encode_native(v2::LoginAuthResponse::new());
+                        }
+                        for provider in &providers {
+                            rpc.call("account.logout", json!({"providerId":provider}))
+                                .await?;
+                        }
+                        encode_native(v2::LogoutAuthResponse::new())
+                    }
+                    .await;
+                    let work = Work::Authenticated {
+                        reply,
+                        providers,
+                        result,
+                    };
                     let _ = incoming
-                        .send(Incoming::Work(
-                            generation,
-                            Box::new(Work::Authenticated {
-                                reply,
-                                provider,
-                                result,
-                            }),
-                        ))
+                        .send(Incoming::Work(generation, Box::new(work)))
                         .await;
                 });
             }
             "session/new" => {
-                let request: acp::NewSessionRequest = match params(request.params) {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
+                let (path, roots, servers, initial) = if v2 {
+                    let args = read!(v2::NewSessionRequest);
+                    let mut ids = HashSet::new();
+                    if args.system_prompt.is_some()
+                        || !args.config_options.is_empty() && !self.options_supported()
+                        || args.config_options.iter().any(|item| {
+                            !ids.insert(&item.config_id)
+                                || matches!(item.value, v2::SessionConfigOptionValue::Other(_))
+                        })
+                        || !args.mcp_servers.is_empty() && !self.mcp.supported()
+                    {
+                        return reply.respond_with_error(Error::invalid_params());
+                    }
+                    (
+                        args.cwd.into_inner(),
+                        0,
+                        crate::mcp::v2_servers(
+                            args.mcp_servers,
+                            rpc.supports("mcp.temporary.stdio"),
+                        ),
+                        args.config_options,
+                    )
+                } else {
+                    let args = read!(acp::NewSessionRequest);
+                    (
+                        args.cwd,
+                        args.additional_directories.len(),
+                        crate::mcp::servers(args.mcp_servers),
+                        Vec::new(),
+                    )
                 };
-                let servers = match crate::mcp::servers(request.mcp_servers) {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
-                };
-                if let Err(error) =
-                    establishment(&request.cwd, request.additional_directories.len())
+                let servers = match servers
+                    .and_then(|servers| establishment(&path, roots).map(|()| servers))
                 {
-                    return reply.respond_with_error(error);
-                }
+                    Ok(value) => value,
+                    Err(error) => return reply.respond_with_error(error),
+                };
                 let config = controls.configuration;
                 if matches!(config.reasoning_effort, Some(PreferenceUpdate::Clear(_)))
                     && !rpc.supports("session.create.clearModelPreferences")
@@ -1200,94 +1488,83 @@ impl Gateway {
                 self.creating += 1;
                 let agent = self.agent_id.clone();
                 let admission = self.provider_route_admission.clone();
-                let managed: Vec<_> = self
-                    .auth_methods
-                    .iter()
-                    .map(|method| method.provider.clone())
-                    .collect();
+                let managed = self.managed();
                 self.spawn(async move {
-                    let mut cwd = request.cwd.to_string_lossy().into_owned();
+                    let mut cwd = path.to_string_lossy().into_owned();
                     let result = async {
-                        cwd = tokio::fs::canonicalize(&request.cwd)
-                            .await
-                            .map_err(|_| Error::invalid_params())?
-                            .into_os_string()
-                            .into_string()
-                            .map_err(|_| Error::invalid_params())?;
-                        let model = if let Some(model) = config.model_id {
-                            if !rpc.supports("provider.models.query") {
-                                return Err(Error::invalid_params());
-                            }
-                            let choices = crate::config::models(&rpc).await?;
-                            let selected = choices
-                                .into_iter()
-                                .find(|choice| choice.id == model)
-                                .ok_or_else(Error::invalid_params)?;
-                            crate::auth::ensure(&rpc, &selected.provider, &managed).await?;
-                            Some(SelectedModel {
-                                provider: selected.provider,
-                                model_id: selected.id,
-                            })
+                        cwd = canonical(&path).await?;
+                        let (guard, initial) = if !initial.is_empty() {
+                            let guard = admission.clone().read_owned().await;
+                            let (_, selected) =
+                                Config::preview(&rpc, &cwd, agent.as_deref(), &managed, initial)
+                                    .await?;
+                            (Some(guard), selected)
                         } else {
-                            None
+                            let model = if let Some(model) = config.model_id {
+                                if !rpc.supports("provider.models.query") {
+                                    return Err(Error::invalid_params());
+                                }
+                                let choices = crate::config::models(&rpc).await?;
+                                Some(
+                                    SelectedModel::find(&choices, &model)
+                                        .ok_or_else(Error::invalid_params)?,
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(model) = &model {
+                                crate::auth::ensure(&rpc, &model.provider, &managed).await?;
+                            } else if !managed.is_empty() && rpc.supports("provider.selection") {
+                                #[derive(Deserialize)]
+                                struct Selection {
+                                    selection: Option<Selected>,
+                                }
+                                #[derive(Deserialize)]
+                                struct Selected {
+                                    provider_id: String,
+                                }
+                                let selected: Selection =
+                                    rpc.typed("provider.selection", json!({"cwd":cwd})).await?;
+                                if let Some(selected) = selected.selection {
+                                    crate::auth::ensure(&rpc, &selected.provider_id, &managed)
+                                        .await?;
+                                }
+                            }
+                            (
+                                None,
+                                Initial {
+                                    model,
+                                    permission_policy: config
+                                        .permission_preset
+                                        .map(|preset| InitialPolicy::Preset { preset }),
+                                    model_preferences: ModelPreferenceUpdate {
+                                        reasoning_effort: config.reasoning_effort,
+                                        service_tier: None,
+                                    },
+                                },
+                            )
                         };
-                        if model.is_none()
-                            && !managed.is_empty()
-                            && rpc.supports("provider.selection")
-                        {
-                            #[derive(Deserialize)]
-                            struct Selection {
-                                selection: Option<Selected>,
-                            }
-                            #[derive(Deserialize)]
-                            struct Selected {
-                                provider_id: String,
-                            }
-                            let selected: Selection =
-                                rpc.typed("provider.selection", json!({"cwd":cwd})).await?;
-                            if let Some(selected) = selected.selection {
-                                crate::auth::ensure(&rpc, &selected.provider_id, &managed).await?;
-                            }
-                        }
-                        #[derive(Serialize)]
-                        #[serde(rename_all = "camelCase")]
-                        struct SelectedModel {
-                            provider: String,
-                            model_id: String,
-                        }
-                        #[derive(Serialize)]
-                        struct Policy {
-                            preset: PermissionPreset,
-                        }
                         #[derive(Serialize)]
                         #[serde(rename_all = "camelCase")]
                         struct Create<'a> {
                             cwd: &'a str,
-                            #[serde(skip_serializing_if = "Option::is_none")]
-                            model: Option<SelectedModel>,
-                            #[serde(skip_serializing_if = "Option::is_none")]
-                            permission_policy: Option<Policy>,
-                            #[serde(skip_serializing_if = "ModelPreferenceUpdate::is_empty")]
-                            model_preferences: ModelPreferenceUpdate,
+                            #[serde(flatten)]
+                            initial: Initial,
                             #[serde(skip_serializing_if = "Option::is_none")]
                             origin: Option<&'static str>,
                             #[serde(skip_serializing_if = "Option::is_none")]
                             agent_id: Option<String>,
                         }
-                        let route_admission = admission.read_owned().await;
+                        let route_admission = match guard {
+                            Some(guard) => guard,
+                            None => admission.read_owned().await,
+                        };
                         let created = rpc
                             .typed(
                                 "session.create",
                                 encode_native(Create {
                                     cwd: &cwd,
-                                    model,
-                                    permission_policy: config
-                                        .permission_preset
-                                        .map(|preset| Policy { preset }),
-                                    model_preferences: ModelPreferenceUpdate {
-                                        reasoning_effort: config.reasoning_effort,
-                                        service_tier: None,
-                                    },
+                                    initial,
                                     origin: rpc.supports("session.create.origin").then_some("acp"),
                                     agent_id: agent,
                                 })?,
@@ -1447,10 +1724,7 @@ impl Gateway {
                         "App Server lacks session.turn.get required for ACP session/fork",
                     ));
                 }
-                let args: acp::ForkSessionRequest = match params(request.params) {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
-                };
+                let args = read!(acp::ForkSessionRequest);
                 let servers = match crate::mcp::servers(args.mcp_servers) {
                     Ok(value) => value,
                     Err(error) => return reply.respond_with_error(error),
@@ -1537,10 +1811,7 @@ impl Gateway {
                 });
             }
             "session/prompt" => {
-                let request: acp::PromptRequest = match params(request.params) {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
-                };
+                let request = read!(acp::PromptRequest);
                 let id = request.session_id.to_string();
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
                     return reply.respond_with_error(crate::protocol::session_not_found(id));
@@ -1684,14 +1955,15 @@ impl Gateway {
                 });
             }
             "session/close" | "session/delete" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Request {
-                    session_id: String,
-                }
-                let args: Request = match params(request.params) {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
+                let id = match (v2, request.method.as_str()) {
+                    (true, "session/close") => {
+                        read!(v2::CloseSessionRequest).session_id.to_string()
+                    }
+                    (true, _) => read!(v2::DeleteSessionRequest).session_id.to_string(),
+                    (false, "session/close") => {
+                        read!(acp::CloseSessionRequest).session_id.to_string()
+                    }
+                    (false, _) => read!(acp::DeleteSessionRequest).session_id.to_string(),
                 };
                 let method = if request.method == "session/close" {
                     "session.close"
@@ -1701,14 +1973,49 @@ impl Gateway {
                 if !self.rpc.supports(method) {
                     return reply.respond_with_error(Error::method_not_found());
                 }
-                if method == "session.delete" && !self.sessions.contains_key(&args.session_id) {
+                if v2 {
+                    if let Some(pending) = self.closing.get_mut(&id) {
+                        if pending.method != method {
+                            return reply.respond_with_error(busy());
+                        }
+                        pending.replies.push(reply);
+                        return Ok(());
+                    }
+                    if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
+                        if session.configuring {
+                            return reply.respond_with_error(busy());
+                        }
+                        session.removing = true;
+                        let approvals = session.approvals.clone();
+                        self.release_interactions(&id);
+                        let detach = self.mcp.release(&id);
+                        self.closing.insert(
+                            id.clone(),
+                            Closing {
+                                method,
+                                replies: vec![reply],
+                                acknowledged: false,
+                            },
+                        );
+                        self.spawn(async move {
+                            approvals.close();
+                            tokio::join!(approvals.wait(), detach);
+                            let result = rpc.call(method, json!({"sessionId":id})).await;
+                            Work::Closed { id, result }
+                        });
+                        return Ok(());
+                    }
+                    if method == "session.close" {
+                        return reply.respond(v2::CloseSessionResponse::new());
+                    }
+                }
+                if method == "session.delete" && !self.sessions.contains_key(&id) {
                     self.spawn(async move {
-                        let id = args.session_id;
                         let result = rpc
                             .call(method, json!({"sessionId":id,"requireInactive":true}))
                             .await
                             .and_then(|result| {
-                                if result["deleted"] == false {
+                                if !v2 && result["deleted"] == false {
                                     Err(crate::protocol::session_not_found(id.clone()))
                                 } else {
                                     Ok(result)
@@ -1723,44 +2030,48 @@ impl Gateway {
                     });
                     return Ok(());
                 }
-                let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply
-                        .respond_with_error(crate::protocol::session_not_found(args.session_id));
+                let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
                 };
                 if session.removing || session.configuring {
                     return reply.respond_with_error(busy());
                 }
                 session.removing = true;
                 session.pending_remove = Some((method, reply));
-                self.remove(&args.session_id);
+                self.remove(&id);
             }
             "session/set_mode" | "session/set_config_option" => {
                 let mode = request.method == "session/set_mode";
-                let parsed = if mode {
-                    params::<acp::SetSessionModeRequest>(request.params).map(|args| {
-                        (
-                            args.session_id.to_string(),
-                            "mode".to_owned(),
-                            args.mode_id.to_string(),
-                        )
-                    })
+                let (id, key, value) = if mode {
+                    let args = read!(acp::SetSessionModeRequest);
+                    (
+                        args.session_id.to_string(),
+                        "mode".to_owned(),
+                        args.mode_id.to_string(),
+                    )
+                } else if v2 {
+                    let args = read!(v2::SetSessionConfigOptionRequest);
+                    let Some(value) = args.value.as_id() else {
+                        return reply.respond_with_error(Error::invalid_params());
+                    };
+                    (
+                        args.session_id.to_string(),
+                        args.config_id.to_string(),
+                        value.to_string(),
+                    )
                 } else {
-                    params::<acp::SetSessionConfigOptionRequest>(request.params).and_then(|args| {
-                        let acp::SessionConfigOptionValue::ValueId { value } = args.value else {
-                            return Err(Error::invalid_params());
-                        };
-                        Ok((
-                            args.session_id.to_string(),
-                            args.config_id.to_string(),
-                            value.to_string(),
-                        ))
-                    })
+                    let args = read!(acp::SetSessionConfigOptionRequest);
+                    let acp::SessionConfigOptionValue::ValueId { value } = args.value else {
+                        return reply.respond_with_error(Error::invalid_params());
+                    };
+                    (
+                        args.session_id.to_string(),
+                        args.config_id.to_string(),
+                        value.to_string(),
+                    )
                 };
-                let (id, key, value) = match parsed {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
-                };
-                if key == "model"
+                if !v2
+                    && key == "model"
                     && !self.sessions.contains_key(&id)
                     && rpc.supports("session.model.update.requireExpiredRoute")
                     && rpc.supports("session.model.get")
@@ -1784,7 +2095,7 @@ impl Gateway {
                     return Ok(());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(crate::protocol::session_not_found(id));
+                    return reply.respond_with_error(self.missing(id));
                 };
                 if session.configuring
                     || session.removing
@@ -1803,7 +2114,7 @@ impl Gateway {
                 self.spawn(async move {
                     let result = config
                         .clone()
-                        .set(&rpc, &id, &conversation, &key, &value)
+                        .set(&rpc, &id, &conversation, &key, &value, v2)
                         .await;
                     let refreshed = if let Err(error) = &result {
                         match error
@@ -1812,21 +2123,18 @@ impl Gateway {
                             .and_then(|data| data["nativeAppError"].as_str())
                         {
                             Some("permission_conflict") => {
-                                let current = rpc
-                                    .typed(
-                                        "session.permission.get",
-                                        json!({"sessionId":id,"branchId":conversation}),
-                                    )
-                                    .await;
-                                current.ok().map(|policy| {
-                                    let mut config = config;
-                                    config.policy = Some(policy);
-                                    Refreshed {
-                                        branch: conversation.clone(),
-                                        model_through: None,
-                                        config,
-                                    }
-                                })
+                                crate::config::permission(&rpc, &id, &conversation)
+                                    .await
+                                    .ok()
+                                    .map(|policy| {
+                                        let mut config = config;
+                                        config.preset = Some(policy.policy.preset);
+                                        Refreshed {
+                                            branch: conversation.clone(),
+                                            model_through: None,
+                                            config,
+                                        }
+                                    })
                             }
                             Some("configuration_superseded") => async {
                                 let attached: Attached = rpc
@@ -1878,15 +2186,20 @@ impl Gateway {
                 });
             }
             "session/list" if self.rpc.supports("session.list") => {
-                let request: acp::ListSessionsRequest = match params(request.params) {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
+                let (cwd, invalid) = if v2 {
+                    let args = read!(v2::ListSessionsRequest);
+                    (
+                        args.cwd.map(v2::AbsolutePath::into_inner),
+                        args.cursor.is_some(),
+                    )
+                } else {
+                    let args = read!(acp::ListSessionsRequest);
+                    (
+                        args.cwd,
+                        args.cursor.is_some_and(|cursor| !cursor.is_empty()),
+                    )
                 };
-                if request
-                    .cursor
-                    .as_ref()
-                    .is_some_and(|cursor| !cursor.is_empty())
-                {
+                if invalid || v2 && cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
                     return reply.respond_with_error(Error::invalid_params());
                 }
                 let agent = self.agent_id.clone();
@@ -1897,13 +2210,27 @@ impl Gateway {
                             args["agentId"] = json!(agent);
                         }
                         let method = if rpc.supports("session.summaries") {
+                            if v2 {
+                                args["includeClosed"] = json!(true);
+                            }
                             "session.summaries"
                         } else {
                             "session.list"
                         };
                         let mut sessions: Vec<SessionInfo> = rpc.typed(method, args).await?;
-                        if let Some(cwd) = request.cwd {
-                            sessions.retain(|session| Path::new(&session.cwd) == cwd);
+                        if v2 {
+                            sessions.retain(|session| Path::new(&session.cwd).is_absolute());
+                        }
+                        if let Some(cwd) = cwd {
+                            let canonical = if v2 {
+                                tokio::fs::canonicalize(&cwd).await.ok()
+                            } else {
+                                None
+                            };
+                            sessions.retain(|session| {
+                                Path::new(&session.cwd) == cwd
+                                    || canonical.as_deref() == Some(Path::new(&session.cwd))
+                            });
                         }
                         Ok(sessions)
                     }
@@ -2133,7 +2460,7 @@ impl Gateway {
     }
 
     fn cancel(&mut self, notification: UntypedMessage) -> Result<(), Error> {
-        if notification.method != "session/cancel" {
+        if self.protocol == ProtocolVersion::V2 || notification.method != "session/cancel" {
             return Ok(());
         }
         let Ok(request) = params::<acp::CancelNotification>(notification.params) else {
@@ -2233,6 +2560,9 @@ impl Gateway {
     }
 
     async fn work(&mut self, generation: u64, work: Work) -> Result<(), Error> {
+        if let Work::Authenticated { providers, .. } = &work {
+            self.authenticating.retain(|id| !providers.contains(id));
+        }
         if generation != self.rpc.generation() {
             match work {
                 Work::Submitted { .. } => {}
@@ -2250,14 +2580,10 @@ impl Gateway {
                     self.initializing = false;
                     return reply.respond_with_error(rpc::unavailable());
                 }
-                Work::Authenticated {
-                    reply, provider, ..
-                } => {
-                    self.authenticating.remove(&provider);
-                    return reply.respond_with_error(rpc::unavailable());
-                }
-                Work::Goal(_, _, Some(reply), _)
+                Work::Authenticated { reply, .. }
+                | Work::Goal(_, _, Some(reply), _)
                 | Work::Providers { reply, .. }
+                | Work::Response { reply, .. }
                 | Work::Listed { reply, .. }
                 | Work::History { reply, .. }
                 | Work::Removed { reply, .. }
@@ -2339,31 +2665,25 @@ impl Gateway {
                     Ok(methods) => {
                         self.auth_methods = methods;
                         self.initialized = true;
+                        if self.protocol == ProtocolVersion::V2 {
+                            return reply.respond(self.initialize_v2());
+                        }
                         reply.respond(
-                            acp::InitializeResponse::new(
-                                agent_client_protocol::schema::ProtocolVersion::V1,
-                            )
-                            .agent_info(acp::Implementation::new("dimcode", &self.version))
-                            .auth_methods(
-                                self.auth_methods
-                                    .iter()
-                                    .map(|method| method.value())
-                                    .collect(),
-                            )
-                            .agent_capabilities(self.capabilities(session_title)),
+                            acp::InitializeResponse::new(self.protocol)
+                                .agent_info(acp::Implementation::new("dimcode", &self.version))
+                                .auth_methods(
+                                    self.auth_methods
+                                        .iter()
+                                        .map(|method| method.value())
+                                        .collect(),
+                                )
+                                .agent_capabilities(self.capabilities(session_title)),
                         )?;
                     }
                     Err(error) => reply.respond_with_error(error)?,
                 }
             }
-            Work::Authenticated {
-                reply,
-                provider,
-                result,
-            } => {
-                self.authenticating.remove(&provider);
-                reply.respond_with_result(result)?;
-            }
+            Work::Authenticated { reply, result, .. } => reply.respond_with_result(result)?,
             Work::Created {
                 reply,
                 cwd,
@@ -2528,6 +2848,7 @@ impl Gateway {
                             title_revision: None,
                             stopping: false,
                             removing: false,
+                            approvals: TaskTracker::new(),
                             pending_remove: None,
                             recovery: None,
                             chain,
@@ -2624,7 +2945,16 @@ impl Gateway {
                             }
                         }
                         session.projection.through = prepared.through;
-                        let state = session.config.response();
+                        let opened = (self.protocol == ProtocolVersion::V2).then(|| {
+                            v2::NewSessionResponse::new(id.clone())
+                                .config_options(session.config.v2_options())
+                                .available_commands(crate::commands::v2_commands(&session.config))
+                        });
+                        let state = if opened.is_some() {
+                            Default::default()
+                        } else {
+                            session.config.response()
+                        };
                         let lody = self
                             .declarations
                             .lody
@@ -2667,6 +2997,10 @@ impl Gateway {
                                 waiter
                                     .reply
                                     .respond_with_error(Error::request_cancelled())?;
+                                continue;
+                            }
+                            if let Some(opened) = &opened {
+                                waiter.reply.respond(opened)?;
                                 continue;
                             }
                             match waiter.kind {
@@ -2888,6 +3222,14 @@ impl Gateway {
                 }
                 self.remove(&id);
             }
+            Work::Closed { id, result } => {
+                if let Some(close) = self.closing.get_mut(&id) {
+                    close.acknowledged = true;
+                    if result.is_err() || !self.sessions.contains_key(&id) {
+                        self.finish_close(&id, result.map(|_| ()))?;
+                    }
+                }
+            }
             Work::Removed {
                 id,
                 method,
@@ -2895,20 +3237,13 @@ impl Gateway {
                 result,
             } => match result {
                 Ok(_) => {
+                    if self.protocol == ProtocolVersion::V2 {
+                        return reply.respond(v2::DeleteSessionResponse::new());
+                    }
                     self.mcp.forget(&id);
                     self.release_interactions(&id);
                     if let Some(Slot::Ready(mut session)) = self.sessions.remove(&id) {
-                        if let Some(command) = session.command.take() {
-                            command.cancelled.cancel();
-                            command
-                                .reply
-                                .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
-                        }
-                        if let Some(prompt) = session.prompt.take() {
-                            prompt
-                                .reply
-                                .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
-                        }
+                        session.cancel_pending(None)?;
                     }
                     match method {
                         "session.close" => reply.respond(acp::CloseSessionResponse::new())?,
@@ -2938,89 +3273,61 @@ impl Gateway {
                     }));
                 };
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(crate::protocol::session_not_found(id));
+                    return reply.respond_with_error(self.missing(id));
                 };
                 session.configuring = false;
-                match result {
-                    Ok(updated) => {
-                        let mut config = updated.config;
-                        if cursor.policy_revision != session.policy_revision
-                            && let (Some(policy), Some(current)) =
-                                (&mut config.policy, &session.config.policy)
-                        {
-                            policy.policy = current.policy.clone();
-                        }
-                        match updated.model_through {
-                            Some(through) if through < session.model_through => {
-                                config.model.clone_from(&session.config.model);
-                            }
-                            Some(through) => {
-                                session.model_through = through;
-                            }
-                            None if cursor.model_through != session.model_through => {
-                                config.model.clone_from(&session.config.model);
-                            }
-                            None => {}
-                        }
-                        let provider_moved = replace_config(session, config);
-                        let options = session.config.options();
-                        let current_mode = session
-                            .config
-                            .policy
-                            .as_ref()
-                            .map(|policy| policy.policy.preset);
-                        if mode {
-                            reply.respond(acp::SetSessionModeResponse::new())?;
-                        } else {
-                            reply.respond(acp::SetSessionConfigOptionResponse::new(
-                                options.clone(),
-                            ))?;
-                        }
-                        self.update_configured(&id, options).await?;
-                        if mode && let Some(mode) = current_mode {
-                            self.update(
-                                &id,
-                                acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(
-                                    crate::config::mode(mode),
-                                )),
-                            )
-                            .await?;
-                        }
-                        if provider_moved {
-                            self.rate_limits_refresh(&id);
-                        }
-                    }
+                let (mut config, through, error) = match result {
+                    Ok(updated) => (updated.config, updated.model_through, None),
                     Err(error) => {
-                        if let Some(refreshed) = refreshed
-                            && refreshed.branch == session.projection.branch
-                        {
-                            let mut config = refreshed.config;
-                            if cursor.policy_revision != session.policy_revision
-                                && let (Some(policy), Some(current)) =
-                                    (&mut config.policy, &session.config.policy)
-                            {
-                                policy.policy = current.policy.clone();
-                            }
-                            if let Some(through) = refreshed.model_through {
-                                if through < session.model_through {
-                                    config.model.clone_from(&session.config.model);
-                                } else {
-                                    session.model_through = through;
-                                }
-                            } else {
-                                config.model.clone_from(&session.config.model);
-                            }
-                            let provider_moved = replace_config(session, config);
-                            let options = session.config.options();
+                        let Some(current) =
+                            refreshed.filter(|r| r.branch == session.projection.branch)
+                        else {
                             reply.respond_with_error(error)?;
-                            self.update_configured(&id, options).await?;
-                            if provider_moved {
-                                self.rate_limits_refresh(&id);
-                            }
-                        } else {
-                            reply.respond_with_error(error)?;
-                        }
+                            return self.commands(&id);
+                        };
+                        (current.config, current.model_through, Some(error))
                     }
+                };
+                if cursor.policy_revision != session.policy_revision
+                    && config.preset.is_some()
+                    && session.config.preset.is_some()
+                {
+                    config.preset = session.config.preset;
+                }
+                match through {
+                    Some(sequence) if sequence >= session.model_through => {
+                        session.model_through = sequence
+                    }
+                    None if error.is_none() && cursor.model_through == session.model_through => {}
+                    _ => config.model.clone_from(&session.config.model),
+                }
+                let provider_moved = replace_config(session, config);
+                let current_mode = session.config.preset.filter(|_| mode && error.is_none());
+                if let Some(error) = error {
+                    reply.respond_with_error(error)?;
+                } else if self.protocol == ProtocolVersion::V2 {
+                    reply.respond(v2::SetSessionConfigOptionResponse::new(
+                        session.config.v2_options(),
+                    ))?;
+                } else if mode {
+                    reply.respond(acp::SetSessionModeResponse::new())?;
+                } else {
+                    reply.respond(acp::SetSessionConfigOptionResponse::new(
+                        session.config.options(),
+                    ))?;
+                }
+                self.update_configured(&id).await?;
+                if let Some(mode) = current_mode {
+                    self.update(
+                        &id,
+                        acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(
+                            crate::config::mode(mode),
+                        )),
+                    )
+                    .await?;
+                }
+                if provider_moved {
+                    self.rate_limits_refresh(&id);
                 }
                 self.commands(&id)?;
             }
@@ -3384,7 +3691,9 @@ impl Gateway {
                         }
                         self.title(&id, title, title_revision, title_source).await?;
                         self.commands(&id)?;
-                        if let Some(Slot::Ready(session)) = self.sessions.get(&id) {
+                        if self.protocol == ProtocolVersion::V2 {
+                            self.update_configured(&id).await?;
+                        } else if let Some(Slot::Ready(session)) = self.sessions.get(&id) {
                             self.update(
                                 &id,
                                 acp::SessionUpdate::ConfigOptionUpdate(
@@ -3419,31 +3728,62 @@ impl Gateway {
                 self.questions(&id);
                 self.finish_recovery();
             }
+            Work::Response { reply, result } => reply.respond_with_result(result)?,
             Work::Listed { reply, result } => match result {
                 Ok(sessions) => {
-                    let sessions = sessions
-                        .into_iter()
-                        .map(|session| {
-                            let updated_at = session
-                                .updated_at
-                                .map(|timestamp| {
-                                    time::OffsetDateTime::from_unix_timestamp_nanos(
-                                        i128::from(timestamp) * 1_000_000,
-                                    )
-                                    .map_err(|_| Error::internal_error())?
-                                    .format(&time::format_description::well_known::Rfc3339)
-                                    .map_err(|_| Error::internal_error())
-                                })
-                                .transpose()?;
-                            Ok(acp::SessionInfo::new(session.session_id, session.cwd)
-                                .title(session.title)
-                                .updated_at(updated_at))
-                        })
-                        .collect::<Result<Vec<_>, Error>>()?;
-                    reply.respond(acp::ListSessionsResponse::new(sessions))?;
+                    let mut v1_list = Vec::new();
+                    let mut v2_list = Vec::new();
+                    for row in sessions {
+                        let updated_at = row
+                            .updated_at
+                            .map(|timestamp| {
+                                time::OffsetDateTime::from_unix_timestamp_nanos(
+                                    i128::from(timestamp) * 1_000_000,
+                                )
+                                .map_err(|_| Error::internal_error())?
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .map_err(|_| Error::internal_error())
+                            })
+                            .transpose()?;
+                        if self.protocol == ProtocolVersion::V2 {
+                            v2_list.push(
+                                v2::SessionInfo::new(row.session_id, row.cwd)
+                                    .title(row.title)
+                                    .updated_at(updated_at),
+                            );
+                        } else {
+                            v1_list.push(
+                                acp::SessionInfo::new(row.session_id, row.cwd)
+                                    .title(row.title)
+                                    .updated_at(updated_at),
+                            );
+                        }
+                    }
+                    if self.protocol == ProtocolVersion::V2 {
+                        return reply.respond(v2::ListSessionsResponse::new(v2_list));
+                    }
+                    reply.respond(acp::ListSessionsResponse::new(v1_list))?;
                 }
                 Err(error) => reply.respond_with_error(error)?,
             },
+        }
+        Ok(())
+    }
+
+    fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
+        if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
+            session.removing = false;
+        }
+        if let Some(close) = self.closing.remove(id) {
+            for reply in close.replies {
+                match &result {
+                    Err(error) => reply.respond_with_error(error.clone())?,
+                    Ok(()) if close.method == "session.close" => {
+                        reply.respond(v2::CloseSessionResponse::new())?
+                    }
+                    Ok(()) => reply.respond(v2::DeleteSessionResponse::new())?,
+                }
+            }
         }
         Ok(())
     }
@@ -3480,25 +3820,7 @@ impl Gateway {
             self.mcp.forget(&closed.session_id);
             match self.sessions.remove(&closed.session_id) {
                 Some(Slot::Ready(mut session)) => {
-                    if let Some(command) = session.command.take() {
-                        command.cancelled.cancel();
-                        command
-                            .reply
-                            .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
-                    }
-                    if let Some(prompt) = session.prompt.take() {
-                        if !prompt.cancelled
-                            && let Some(reason) = closed.reason
-                        {
-                            prompt.reply.respond_with_error(
-                                Error::new(-32001, reason).data(json!({"code":"session_closed"})),
-                            )?;
-                        } else {
-                            prompt
-                                .reply
-                                .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
-                        }
-                    }
+                    session.cancel_pending(closed.reason)?;
                     if let Some((method, reply)) = session.pending_remove.take() {
                         if method == "session.close" {
                             reply.respond(acp::CloseSessionResponse::new())?;
@@ -3517,6 +3839,13 @@ impl Gateway {
                     }
                 }
                 None => {}
+            }
+            if self
+                .closing
+                .get(&closed.session_id)
+                .is_some_and(|close| close.acknowledged)
+            {
+                self.finish_close(&closed.session_id, Ok(()))?;
             }
             return Ok(());
         }
@@ -3546,7 +3875,7 @@ impl Gateway {
                 self.event_notice(decode_native::<DisplayNotice>(params)?.into())
                     .await?
             }
-            "session.model.progress" => {
+            "session.model.progress" if self.protocol == ProtocolVersion::V1 => {
                 let progress: Progress = decode_native(params)?;
                 let id = progress.session_id.clone();
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
@@ -3710,6 +4039,12 @@ impl Gateway {
             && session.title_revision.is_none_or(|old| revision > old)
         {
             session.title_revision = Some(revision);
+            if self.protocol == ProtocolVersion::V2 {
+                return self.update_v2(
+                    id,
+                    v2::SessionUpdate::SessionInfoUpdate(v2::SessionInfoUpdate::new().title(title)),
+                );
+            }
             let mut update = acp::SessionInfoUpdate::new().title(title);
             if let Some(source) = source {
                 update = update.meta(crate::protocol::lody(json!({"titleSource":source})));
@@ -3733,6 +4068,12 @@ impl Gateway {
     }
 
     fn lost(&mut self) -> Result<(), Error> {
+        for (_, closing) in self.closing.drain() {
+            for reply in closing.replies {
+                reply.respond_with_error(rpc::unavailable())?;
+            }
+        }
+
         self.recovering = true;
         self.recovering_sessions = 0;
         self.rate_limits = RateLimits::default();
@@ -4021,12 +4362,6 @@ impl Gateway {
                 _ => {}
             }
         }
-        let updates = session.projection.event(&notice.event);
-        let snapshots = session.subagents.event(
-            &notice.session_id,
-            &session.projection.branch,
-            &notice.event,
-        );
         if matches!(&notice.event.content, EventContent::PermissionChanged(_)) {
             session.config.event(&notice.event);
             session.policy_revision += 1;
@@ -4034,8 +4369,30 @@ impl Gateway {
         let config_update = matches!(
             &notice.event.content,
             EventContent::Configuration(_) | EventContent::PermissionChanged(_)
-        )
-        .then(|| session.config.options());
+        );
+        if self.protocol == ProtocolVersion::V2 {
+            session.projection.through = notice.event.sequence;
+            if config_update {
+                return self.update_configured(&notice.session_id).await;
+            }
+            if let EventContent::TurnEnd(end) = &notice.event.content
+                && matches!(end.outcome, TurnOutcome::Cancelled { .. })
+            {
+                return self.update_v2(
+                    &notice.session_id,
+                    v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
+                        v2::IdleStateUpdate::new().stop_reason(v2::StopReason::Cancelled),
+                    )),
+                );
+            }
+            return Ok(());
+        }
+        let updates = session.projection.event(&notice.event);
+        let snapshots = session.subagents.event(
+            &notice.session_id,
+            &session.projection.branch,
+            &notice.event,
+        );
         let mode_update = match &notice.event.content {
             EventContent::PermissionChanged(data) => Some(data.policy.preset),
             _ => None,
@@ -4059,8 +4416,8 @@ impl Gateway {
                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
             }
         }
-        if let Some(options) = config_update {
-            self.update_configured(&notice.session_id, options).await?;
+        if config_update {
+            self.update_configured(&notice.session_id).await?;
             self.commands(&notice.session_id)?;
         }
         if let Some(mode) = mode_update {
@@ -4180,6 +4537,9 @@ impl Gateway {
     }
 
     fn commands(&self, id: &str) -> Result<(), Error> {
+        if self.protocol == ProtocolVersion::V2 {
+            return Ok(());
+        }
         if let Some(Slot::Ready(session)) = self.sessions.get(id) {
             self.outbox.notify(
                 &self.cx,
@@ -4295,6 +4655,9 @@ impl Gateway {
     }
 
     fn usage(&mut self, id: &str) {
+        if self.protocol == ProtocolVersion::V2 {
+            return;
+        }
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return;
         };
@@ -4413,7 +4776,7 @@ fn decode_native<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Erro
     })
 }
 
-fn encode_native(value: impl Serialize) -> Result<Value, Error> {
+pub(crate) fn encode_native(value: impl Serialize) -> Result<Value, Error> {
     serde_json::to_value(value).map_err(|_| Error::internal_error())
 }
 

@@ -1,5 +1,5 @@
 use crate::rpc::Rpc;
-use agent_client_protocol::{Error, RequestCancellation, v1::schema as acp};
+use agent_client_protocol::{Error, RequestCancellation, v1::schema as acp, v2::schema as v2};
 use dim_client::{Client, callback::Capture};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,19 +30,26 @@ pub(crate) struct Method {
     pub terminal: Option<Vec<String>>,
     name: String,
 }
-impl Method {
-    pub(crate) fn value(&self) -> acp::AuthMethod {
-        if let Some(args) = &self.terminal {
-            acp::AuthMethod::Terminal(
-                acp::AuthMethodTerminal::new(self.id.clone(), self.name.clone()).args(args.clone()),
-            )
-        } else {
-            acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
-                self.id.clone(),
-                self.name.clone(),
-            ))
+macro_rules! auth_method {
+    ($name:ident, $wire:ident) => {
+        pub(crate) fn $name(&self) -> $wire::AuthMethod {
+            if let Some(args) = &self.terminal {
+                $wire::AuthMethod::Terminal(
+                    $wire::AuthMethodTerminal::new(self.id.clone(), self.name.clone())
+                        .args(args.clone()),
+                )
+            } else {
+                $wire::AuthMethod::Agent($wire::AuthMethodAgent::new(
+                    self.id.clone(),
+                    self.name.clone(),
+                ))
+            }
         }
-    }
+    };
+}
+impl Method {
+    auth_method!(value, acp);
+    auth_method!(v2_value, v2);
 }
 fn methods(
     providers: Vec<Provider>,
@@ -85,7 +92,11 @@ pub(crate) async fn discover(
     rpc: &Rpc,
     login: Option<&Login>,
     terminal: bool,
+    v2: bool,
 ) -> Result<Vec<Method>, Error> {
+    if v2 && (!rpc.supports("account.logout") || !rpc.supports("account.status")) {
+        return Ok(Vec::new());
+    }
     if !rpc.supports("account.providers") {
         return Ok(Vec::new());
     }
@@ -96,7 +107,16 @@ pub(crate) async fn discover(
     }
     Ok(methods(
         providers,
-        login.is_some_and(|login| login.open_browser.is_some()),
+        login.is_some_and(|login| login.open_browser.is_some())
+            && (!v2
+                || [
+                    "account.login.browser.begin",
+                    "account.login.browser.complete",
+                    "account.login.status",
+                    "account.login.cancel",
+                ]
+                .iter()
+                .all(|method| rpc.supports(method))),
         login
             .filter(|_| terminal)
             .and_then(|login| login.terminal_args.as_deref()),
@@ -141,7 +161,7 @@ pub(crate) async fn authenticate(
     method: Method,
     cancel: RequestCancellation,
     stop: CancellationToken,
-) -> Result<acp::AuthenticateResponse, Error> {
+) -> Result<(), Error> {
     #[derive(Deserialize)]
     struct Account {
         account: Option<Value>,
@@ -158,7 +178,7 @@ pub(crate) async fn authenticate(
         .typed("account.status", json!({"providerId":provider}))
         .await?;
     if account.account.is_some() {
-        return Ok(acp::AuthenticateResponse::new());
+        return Ok(());
     }
     let capture = Capture::bind(&login.redirect_uri)
         .await
@@ -199,7 +219,7 @@ pub(crate) async fn authenticate(
                     result?;
                     let account: Account = rpc.typed("account.status",json!({"providerId":provider})).await?;
                     return if account.account.is_some() {
-                        Ok(acp::AuthenticateResponse::new())
+                        Ok(())
                     } else {
                         Err(failed("Login did not produce an authenticated account"))
                     };
@@ -216,7 +236,7 @@ pub(crate) async fn authenticate(
                         Some("completed") => {
                             let account: Account = rpc.typed("account.status",json!({"providerId":provider})).await?;
                             return if account.account.is_some() {
-                                Ok(acp::AuthenticateResponse::new())
+                                Ok(())
                             } else {
                                 Err(failed("Login completed without an account"))
                             };
