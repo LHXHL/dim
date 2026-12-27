@@ -5822,7 +5822,7 @@ impl RpcService {
             provider.scoped_model(scope, &config.model)?;
         }
         Ok(Reply::ModelPreview(ModelPreviewResult {
-            permission_preset: config.permission_policy.preset,
+            permission_policy: config.permission_policy,
             model_preferences: crate::provider::adopted_selection_preferences(
                 config.model.config.as_ref(),
                 config.model.metadata.as_ref(),

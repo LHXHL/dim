@@ -1,6 +1,6 @@
 use crate::outbox::{Outbox, Reply as Responder};
 use crate::{
-    config::Config,
+    config::{Config, Initial, InitialPolicy, SelectedModel},
     goal::{self, Cancel},
     lody::{ActionName, GoalControl},
     projection::Projection,
@@ -11,9 +11,8 @@ use agent_client_protocol::{
     v2::schema as v2,
 };
 use dim_agent_types::{
-    GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PermissionPreset,
-    PreferenceUpdate, ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome,
-    UserInput,
+    GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PreferenceUpdate,
+    ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome, UserInput,
 };
 use dim_client::window::{
     DisplayMode, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES_LIMIT, LOAD_ROW_IDENTITY_LIMIT, Window,
@@ -1296,7 +1295,9 @@ impl Gateway {
                                 options
                             } else {
                                 let _guard = admission.read().await;
-                                let config = Config::preview(&rpc, &cwd, agent.as_deref()).await?;
+                                let (config, _) =
+                                    Config::preview(&rpc, &cwd, agent.as_deref(), Vec::new())
+                                        .await?;
                                 if let Some(model) = &config.model {
                                     crate::auth::ensure(&rpc, &model.provider_id, &managed).await?;
                                 }
@@ -1489,41 +1490,41 @@ impl Gateway {
                     let mut cwd = path.to_string_lossy().into_owned();
                     let result = async {
                         cwd = canonical(&path).await?;
-                        let (guard, preview) = if !initial.is_empty() {
-                            (
-                                Some(admission.clone().read_owned().await),
-                                Some(Config::preview(&rpc, &cwd, agent.as_deref()).await?),
-                            )
+                        let (guard, initial) = if !initial.is_empty() {
+                            let guard = admission.clone().read_owned().await;
+                            let (_, selected) =
+                                Config::preview(&rpc, &cwd, agent.as_deref(), initial).await?;
+                            (Some(guard), selected)
                         } else {
-                            (None, None)
-                        };
-                        let config = preview
-                            .as_ref()
-                            .map_or(config, |p| p.initial(&rpc, initial));
-                        let model = if let Some(model) = config.model_id {
-                            if !rpc.supports("provider.models.query") {
-                                return Err(Error::invalid_params());
-                            }
-                            let choices = match preview {
-                                Some(preview) => preview.models,
-                                None => crate::config::models(&rpc).await?,
+                            let model = if let Some(model) = config.model_id {
+                                if !rpc.supports("provider.models.query") {
+                                    return Err(Error::invalid_params());
+                                }
+                                let choices = crate::config::models(&rpc).await?;
+                                Some(
+                                    SelectedModel::find(&choices, &model)
+                                        .ok_or_else(Error::invalid_params)?,
+                                )
+                            } else {
+                                None
                             };
-                            let selected = choices
-                                .into_iter()
-                                .find(|choice| choice.unique_id && choice.id == model)
-                                .ok_or_else(Error::invalid_params)?;
-                            crate::auth::ensure(&rpc, &selected.provider, &managed).await?;
-                            Some(SelectedModel {
-                                provider: selected.provider,
-                                model_id: selected.id,
-                            })
-                        } else {
-                            None
+                            (
+                                None,
+                                Initial {
+                                    model,
+                                    permission_policy: config
+                                        .permission_preset
+                                        .map(|preset| InitialPolicy::Preset { preset }),
+                                    model_preferences: ModelPreferenceUpdate {
+                                        reasoning_effort: config.reasoning_effort,
+                                        service_tier: None,
+                                    },
+                                },
+                            )
                         };
-                        if model.is_none()
-                            && !managed.is_empty()
-                            && rpc.supports("provider.selection")
-                        {
+                        if let Some(model) = &initial.model {
+                            crate::auth::ensure(&rpc, &model.provider, &managed).await?;
+                        } else if !managed.is_empty() && rpc.supports("provider.selection") {
                             #[derive(Deserialize)]
                             struct Selection {
                                 selection: Option<Selected>,
@@ -1540,24 +1541,10 @@ impl Gateway {
                         }
                         #[derive(Serialize)]
                         #[serde(rename_all = "camelCase")]
-                        struct SelectedModel {
-                            provider: String,
-                            model_id: String,
-                        }
-                        #[derive(Serialize)]
-                        struct Policy {
-                            preset: PermissionPreset,
-                        }
-                        #[derive(Serialize)]
-                        #[serde(rename_all = "camelCase")]
                         struct Create<'a> {
                             cwd: &'a str,
-                            #[serde(skip_serializing_if = "Option::is_none")]
-                            model: Option<SelectedModel>,
-                            #[serde(skip_serializing_if = "Option::is_none")]
-                            permission_policy: Option<Policy>,
-                            #[serde(skip_serializing_if = "ModelPreferenceUpdate::is_empty")]
-                            model_preferences: ModelPreferenceUpdate,
+                            #[serde(flatten)]
+                            initial: Initial,
                             #[serde(skip_serializing_if = "Option::is_none")]
                             origin: Option<&'static str>,
                             #[serde(skip_serializing_if = "Option::is_none")]
@@ -1572,14 +1559,7 @@ impl Gateway {
                                 "session.create",
                                 encode_native(Create {
                                     cwd: &cwd,
-                                    model,
-                                    permission_policy: config
-                                        .permission_preset
-                                        .map(|preset| Policy { preset }),
-                                    model_preferences: ModelPreferenceUpdate {
-                                        reasoning_effort: config.reasoning_effort,
-                                        service_tier: None,
-                                    },
+                                    initial,
                                     origin: rpc.supports("session.create.origin").then_some("acp"),
                                     agent_id: agent,
                                 })?,

@@ -727,3 +727,90 @@ async fn temporary_stdio_capability_follows_server_policy_before_creation() {
         server.join().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_model_bypasses_a_disabled_default_route() {
+    let home = temp_dir("dim-acp-explicit-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    let plain = add_model_and_select(&mut native, &cwd, "gamma", &provider).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let preview = peer.ok("session/options", json!({"cwd":cwd})).await;
+    assert_eq!(option(&preview, "model")["currentValue"], "alpha");
+    assert!(
+        option(&preview, "model")["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["value"] == "gamma")
+    );
+    peer.ok("providers/disable", json!({"providerId":provider}))
+        .await;
+    let opened = peer
+        .ok(
+            "session/new",
+            json!({"cwd":cwd,"configOptions":[
+                {"configId":"model","type":"id","value":"gamma"},
+                {"configId":"effort","type":"id","value":"high"}
+            ]}),
+        )
+        .await;
+    assert_eq!(option(&opened, "model")["currentValue"], "gamma");
+    let adopted = native
+        .rpc(
+            "session.model.get",
+            json!({"sessionId":opened["sessionId"],"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(
+        adopted["result"]["configuration"]["model"]["providerId"],
+        plain
+    );
+    assert!(adopted["result"]["configuration"]["modelPreferences"]["reasoningEffort"].is_null());
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_mode_preserves_default_tool_rules() {
+    let home = temp_dir("dim-acp-mode-");
+    let mut config = ServerConfig::default();
+    config.session_defaults.permission_policy.allowed_tools = vec!["read".into()];
+    config.session_defaults.permission_policy.disallowed_tools = vec!["write".into()];
+    let server = start_configured(home.path(), false, config).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    reasoning_provider(&mut native, BASE).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let preview = peer.ok("session/options", json!({"cwd":home.path()})).await;
+    for mode in [
+        option(&preview, "mode")["currentValue"].clone(),
+        json!("workspace-write"),
+    ] {
+        let opened = peer
+            .ok(
+                "session/new",
+                json!({"cwd":home.path(),"configOptions":[
+                    {"configId":"mode","type":"id","value":mode}
+                ]}),
+            )
+            .await;
+        let policy = native
+            .rpc(
+                "session.permission.get",
+                json!({"sessionId":opened["sessionId"],"branchId":"main"}),
+            )
+            .await;
+        assert_eq!(
+            policy["result"]["policy"],
+            json!({"preset":mode,"allowedTools":["read"],"disallowedTools":["write"]})
+        );
+    }
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

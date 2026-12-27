@@ -2815,18 +2815,21 @@ async fn model_preview_uses_only_the_callers_temporary_provider_route() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn model_preview_reports_the_permission_preset_that_creation_adopts() {
+async fn model_preview_reports_the_permission_policy_that_creation_adopts() {
     let home = temp_dir("dim-preset-preview-");
     let mut config = ServerConfig::default();
     config.session_defaults.permission_policy.preset =
         dim_agent_types::PermissionPreset::WorkspaceWrite;
+    config.session_defaults.permission_policy.allowed_tools = vec!["read".into()];
+    config.session_defaults.permission_policy.disallowed_tools = vec!["write".into()];
     let server = start_configured(home.path(), false, config).await;
     let mut native = Client::new_version(&server, false, 3).await;
     reasoning_provider(&mut native, "http://127.0.0.1:1/v1").await;
     let params = json!({"cwd":home.path()});
     let preview = native.rpc("session.model.preview", params.clone()).await;
     assert_eq!(
-        preview["result"]["permissionPreset"], "workspace-write",
+        preview["result"]["permissionPolicy"],
+        json!({"preset":"workspace-write","allowedTools":["read"],"disallowedTools":["write"]}),
         "{preview}"
     );
     let created = native.rpc("session.create", params).await;
@@ -2838,7 +2841,7 @@ async fn model_preview_reports_the_permission_preset_that_creation_adopts() {
         )
         .await;
     assert_eq!(
-        policy["result"]["policy"]["preset"], preview["result"]["permissionPreset"],
+        policy["result"]["policy"], preview["result"]["permissionPolicy"],
         "{policy}"
     );
     server.shutdown();

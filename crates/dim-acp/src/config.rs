@@ -1,11 +1,11 @@
 use crate::rpc::Rpc;
 use agent_client_protocol::{Error, v1::schema as acp, v2::schema as v2};
 use dim_agent_types::{
-    ModelId, ModelReasoning, PermissionPolicy, PermissionPreset, PreferenceUpdate, ROOT_BRANCH_ID,
-    SessionConfigExpectation,
+    ModelId, ModelPreferenceUpdate, ModelReasoning, PermissionPolicy, PermissionPreset,
+    PreferenceUpdate, ROOT_BRANCH_ID,
 };
 use dim_client::wire::{AdoptedConfiguration, Configuration, Event, EventContent};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -27,10 +27,10 @@ pub(crate) struct Policy {
 }
 #[derive(Clone)]
 pub(crate) struct Model {
-    pub provider: String,
-    pub id: String,
-    pub name: String,
-    pub unique_id: bool,
+    provider: String,
+    id: String,
+    name: String,
+    unique_id: bool,
     efforts: Option<Vec<String>>,
 }
 fn effort_values(declared: bool, reasoning: Option<&ModelReasoning>) -> Option<Vec<String>> {
@@ -71,8 +71,42 @@ pub(crate) struct Config {
     pub usage_providers: HashSet<String>,
     pub preset: Option<PermissionPreset>,
     pub model: Option<Configuration>,
-    pub models: Vec<Model>,
+    models: Vec<Model>,
     pub catalog: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SelectedModel {
+    pub provider: String,
+    model_id: String,
+}
+impl SelectedModel {
+    pub(crate) fn find(models: &[Model], id: &str) -> Option<Self> {
+        let model = models.iter().find(|m| m.unique_id && m.id == id)?;
+        Some(Self {
+            provider: model.provider.clone(),
+            model_id: model.id.clone(),
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum InitialPolicy {
+    Preset { preset: PermissionPreset },
+    Full(PermissionPolicy),
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Initial {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<SelectedModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<InitialPolicy>,
+    #[serde(skip_serializing_if = "ModelPreferenceUpdate::is_empty")]
+    pub model_preferences: ModelPreferenceUpdate,
 }
 
 pub(crate) async fn models(rpc: &Rpc) -> Result<Vec<Model>, Error> {
@@ -349,64 +383,73 @@ impl Config {
         Some((values, adopted))
     }
 
-    pub(crate) async fn preview(rpc: &Rpc, cwd: &str, agent: Option<&str>) -> Result<Self, Error> {
+    pub(crate) async fn preview(
+        rpc: &Rpc,
+        cwd: &str,
+        agent: Option<&str>,
+        options: Vec<v2::InitialSessionConfigOption>,
+    ) -> Result<(Self, Initial), Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Preview {
             #[serde(flatten)]
             selection: dim_client::wire::AdoptedModel,
-            permission_preset: Option<PermissionPreset>,
+            permission_policy: Option<PermissionPolicy>,
         }
-        let mut args = json!({"cwd":cwd});
-        if let Some(agent) = agent {
-            args["agentId"] = json!(agent);
+        let models = models(rpc).await?;
+        let model = options
+            .iter()
+            .find(|o| o.config_id.0.as_ref() == "model")
+            .and_then(|o| o.value.as_id())
+            .and_then(|id| SelectedModel::find(&models, &id.0));
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Request<'a> {
+            cwd: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            agent_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model: Option<&'a SelectedModel>,
         }
+        let args = crate::gateway::encode_native(Request {
+            cwd,
+            agent_id: agent,
+            model: model.as_ref(),
+        })?;
         let preview: Preview = rpc.typed("session.model.preview", args).await?;
-        let preset = preview.permission_preset.filter(|_| {
+        let mut policy = preview.permission_policy.filter(|_| {
             rpc.supports("session.permission.get") && rpc.supports("session.permission.update")
         });
-        Ok(Self {
+        let config = Self {
             model: Some(preview.selection.into()),
-            preset,
+            preset: policy.as_ref().map(|p| p.preset),
             catalog: true,
-            models: models(rpc).await?,
+            models,
             ..Default::default()
-        })
-    }
-
-    pub(crate) fn initial(
-        &self,
-        rpc: &Rpc,
-        options: Vec<v2::InitialSessionConfigOption>,
-    ) -> SessionConfigExpectation {
-        let mut result = SessionConfigExpectation::default();
-        let mut model = self.selected();
+        };
+        let mut initial = Initial {
+            model,
+            ..Initial::default()
+        };
+        let efforts = config.selected().and_then(|m| m.efforts.as_ref());
         for option in options {
             let Some(value) = option.value.as_id() else {
                 continue;
             };
             let value = value.0.as_ref();
             match option.config_id.0.as_ref() {
-                "mode" if self.preset.is_some() && MODES.contains(&value) => {
-                    result.permission_preset = serde_json::from_value(json!(value)).ok()
-                }
-                "model" => {
-                    if let Some(selected) = self
-                        .models
-                        .iter()
-                        .find(|row| row.unique_id && row.id == value)
-                    {
-                        model = Some(selected);
-                        result.model_id = Some(value.to_owned());
-                        result.reasoning_effort = None;
+                "mode" if MODES.contains(&value) => {
+                    if let Some(mut policy) = policy.take() {
+                        policy.preset = serde_json::from_value(json!(value))
+                            .map_err(|_| Error::invalid_params())?;
+                        initial.permission_policy = Some(InitialPolicy::Full(policy));
                     }
                 }
-                "effort"
-                    if model
-                        .and_then(|m| m.efforts.as_ref())
-                        .is_some_and(|values| values.iter().any(|v| v == value)) =>
-                {
-                    result.reasoning_effort = if value == PROVIDER_DEFAULT {
+                "model" if initial.model.is_some() => {
+                    initial.model_preferences.reasoning_effort = None
+                }
+                "effort" if efforts.is_some_and(|values| values.iter().any(|v| v == value)) => {
+                    initial.model_preferences.reasoning_effort = if value == PROVIDER_DEFAULT {
                         rpc.supports("session.create.clearModelPreferences")
                             .then_some(PreferenceUpdate::CLEAR)
                     } else {
@@ -416,7 +459,7 @@ impl Config {
                 _ => {}
             }
         }
-        result
+        Ok((config, initial))
     }
 
     pub(crate) async fn recover_model(rpc: &Rpc, id: &str, value: &str) -> Result<Self, Error> {

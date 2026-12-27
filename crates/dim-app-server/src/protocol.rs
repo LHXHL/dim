@@ -1852,7 +1852,7 @@ pub struct PingResult {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPreviewResult {
-    pub permission_preset: dim_agent_types::PermissionPreset,
+    pub permission_policy: dim_agent_types::PermissionPolicy,
     pub model: ModelId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
