@@ -705,8 +705,14 @@ async fn wait_host_service_visible(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PeerOffersState {
+    version: u64,
+    services: bool,
+}
+
 struct RecordingPeerDispatch {
-    offers_services: watch::Sender<bool>,
+    offers_services: watch::Sender<PeerOffersState>,
 }
 
 impl Dispatch for RecordingPeerDispatch {
@@ -718,11 +724,22 @@ impl Dispatch for RecordingPeerDispatch {
                 .next()
                 .ok_or_else(|| SessionError::refused("missing offers".into()))?
                 .json()?;
+            let version = announced
+                .get("version")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| SessionError::refused("link.offers missing version".into()))?;
             let has_services = announced
                 .get("families")
                 .and_then(|v| v.as_array())
                 .is_some_and(|families| families.iter().any(|f| f.as_str() == Some("services")));
-            let _ = self.offers_services.send(has_services);
+            self.offers_services.send_if_modified(|current| {
+                if version <= current.version {
+                    return false;
+                }
+                current.version = version;
+                current.services = has_services;
+                true
+            });
             return Ok(SessionValue::Undefined);
         }
         Ok(SessionValue::Undefined)
@@ -739,7 +756,7 @@ async fn connect_raw_peer(
     let (channel, close_code) = dial_bridge_ws(addr, path, Some(bearer_token), Some(&proto))
         .await
         .expect("dial raw bridge ws");
-    let (offers_tx, mut offers_rx) = watch::channel(false);
+    let (offers_tx, mut offers_rx) = watch::channel(PeerOffersState::default());
     let conn = Connection::open(
         channel,
         Arc::new(RecordingPeerDispatch {
@@ -752,7 +769,7 @@ async fn connect_raw_peer(
         .await
         .expect("raw peer handshake timeout")
         .expect("raw peer handshake ready");
-    tokio::time::timeout(WAIT_TIMEOUT, offers_rx.wait_for(|offered| *offered))
+    tokio::time::timeout(WAIT_TIMEOUT, offers_rx.wait_for(|offers| offers.services))
         .await
         .expect("wait server services offer")
         .expect("offers channel open");
@@ -1716,7 +1733,7 @@ async fn revoking_reconnecting_and_tightening_policy_for_peer_a_leaves_peer_b_un
         dial_bridge_ws(bridge_addr, "/rutis", Some(token_a), Some(&proto))
             .await
             .expect("upgrade with peer-a token");
-    let (spoof_tx, _spoof_rx) = watch::channel(false);
+    let (spoof_tx, _spoof_rx) = watch::channel(PeerOffersState::default());
     let spoof_conn = Connection::open(
         spoof_channel,
         Arc::new(RecordingPeerDispatch {
@@ -2383,13 +2400,25 @@ async fn graceful_shutdown_keeps_mounted_relay_alive_to_kill_remote_command() {
         token_a,
     )
     .await;
-    envs.wait_target(
-        &target_a,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
-        WAIT_TIMEOUT,
-    )
-    .await
-    .expect("worker-a mounted");
+    if let Err(error) = envs
+        .wait_target(
+            &target_a,
+            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+    {
+        let mux_status = server.service::<BridgeMux>().map(|mux| mux.status());
+        let peer_session_state = peer_a.session.watch().borrow().clone();
+        let peer_close_code = *peer_a.close_code.borrow();
+        let targets = envs.targets();
+        let services = envs.available_services(&target_a);
+        let online = envs.is_online(&target_a);
+        let unhealthy = envs.is_unhealthy(&target_a);
+        panic!(
+            "worker-a mounted: {error:?} | peer_session={peer_session_state:?} peer_close_code={peer_close_code:?} targets={targets:?} services={services:?} online={online} unhealthy={unhealthy} mux={mux_status:?}"
+        );
+    }
 
     let mut client = RpcClient::connect(&server).await;
     let created = client
@@ -2495,7 +2524,7 @@ async fn audit_log_bounds_oversized_rejections_and_credential_rotation_blocks_st
     rotated_policy.peers[0].credential = PeerCredential::from_bearer_token(token_a_new);
     mux.update_policy(rotated_policy).await.unwrap();
 
-    let (offers_tx, _offers_rx) = watch::channel(false);
+    let (offers_tx, _offers_rx) = watch::channel(PeerOffersState::default());
     let stalled_conn = Connection::open(
         stalled_channel,
         Arc::new(RecordingPeerDispatch {
