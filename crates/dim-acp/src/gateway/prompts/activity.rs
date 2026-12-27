@@ -60,6 +60,28 @@ fn started(id: String, title: String) -> Update {
 }
 
 impl Session {
+    pub(in crate::gateway) async fn hydrate_v2(
+        &mut self,
+        rpc: &Rpc,
+        id: &str,
+        input: &str,
+    ) -> Result<(), Error> {
+        if self.v2.pending.iter().any(|p| p.holds(input)) {
+            return Ok(());
+        }
+        if let Some(user) = self.projection.inputs.get_mut(input) {
+            for block in &mut user.content {
+                if let ContentBlock::Image { source } = block
+                    && source.data.is_none()
+                    && let Some(file) = &source.file_id
+                {
+                    source.data = Some(image_data(rpc, id, file).await?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {
         let reason = match (self.v2.activity.deferred.take(), reason) {
             (Some(previous @ Reason::Error(_)), _) => previous,

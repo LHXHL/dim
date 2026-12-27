@@ -675,6 +675,47 @@ fn history(through: u64, before: Option<u64>, complete: bool, replace: bool) -> 
 
 const UNAVAILABLE_IMAGE: &str = "[Image omitted: the stored file could not be read.]";
 
+async fn image_data(rpc: &Rpc, id: &str, file_id: &str) -> Result<String, Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Read<'a> {
+        session_id: &'a str,
+        file_id: &'a str,
+        offset: usize,
+    }
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    #[derive(Deserialize)]
+    struct Chunk {
+        data: String,
+        eof: bool,
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let chunk: Chunk = rpc
+            .typed(
+                "attachment.read",
+                encode_native(Read {
+                    session_id: id,
+                    file_id,
+                    offset: bytes.len(),
+                })?,
+            )
+            .await?;
+        if chunk.eof {
+            break;
+        }
+        bytes.extend(
+            STANDARD
+                .decode(chunk.data)
+                .map_err(|_| Error::internal_error())?,
+        );
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(Error::internal_error());
+        }
+    }
+    Ok(STANDARD.encode(bytes))
+}
+
 fn stored_file_unreadable(error: &Error) -> bool {
     error.data.as_ref().is_some_and(|data| {
         data["code"] == "native_error" && data["nativeAppError"] == "storage_failed"
@@ -1084,48 +1125,20 @@ impl Gateway {
         else {
             return Ok(());
         };
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        #[derive(Deserialize)]
-        struct Chunk {
-            data: String,
-            eof: bool,
-        }
-        let mut bytes = Vec::new();
-        loop {
-            let chunk: Chunk = match self
-                .rpc
-                .typed(
-                    "attachment.read",
-                    json!({"sessionId":id,"fileId":file_id,"offset":bytes.len()}),
-                )
-                .await
-            {
-                Ok(chunk) => chunk,
-                Err(error) if stored_file_unreadable(&error) => {
-                    *block = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
-            };
-            if chunk.eof {
-                break;
+        image.data = match image_data(&self.rpc, id, &file_id).await {
+            Ok(data) => data,
+            Err(error) if stored_file_unreadable(&error) => {
+                *block = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
+                return Ok(());
             }
-            bytes.extend(
-                STANDARD
-                    .decode(chunk.data)
-                    .map_err(|_| Error::internal_error())?,
-            );
-            if bytes.len() > 16 * 1024 * 1024 {
-                return Err(Error::internal_error());
-            }
-        }
+            Err(error) => return Err(error),
+        };
         if let Some(meta) = &mut image.meta {
             meta.remove("fileId");
             if meta.is_empty() {
                 image.meta = None;
             }
         }
-        image.data = STANDARD.encode(bytes);
         Ok(())
     }
 
@@ -4512,6 +4525,11 @@ impl Gateway {
             session.projection.through = notice.event.sequence;
             if config_update {
                 return self.update_configured(&notice.session_id).await;
+            }
+            if let EventContent::InputApplied(input) = &notice.event.content {
+                session
+                    .hydrate_v2(&self.rpc, &notice.session_id, &input.input_id)
+                    .await?;
             }
             let updates = session.project_v2(&notice.event);
             for update in updates {

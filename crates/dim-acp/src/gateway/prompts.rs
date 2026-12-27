@@ -125,8 +125,15 @@ struct Page<'a> {
 
 impl Page<'_> {
     async fn read(&self, rpc: &Rpc) -> Result<(dim_client::wire::History, Option<u64>), Error> {
+        let args = encode_native(self)?;
         let page: dim_client::wire::History =
-            rpc.typed("session.history", encode_native(self)?).await?;
+            if rpc.supports("session.history.display") && rpc.supports("session.history.detail") {
+                rpc.typed::<DisplayPage>("session.history.display", args)
+                    .await?
+                    .into()
+            } else {
+                rpc.typed("session.history", args).await?
+            };
         let next = page.next(self.after, self.through).map_err(cursor_error)?;
         Ok((page, next))
     }
