@@ -6,7 +6,7 @@ use crate::{
     },
     host::{HostError, HostFuture, SessionFiles},
     host_platform::{HostPlatform, canonical_prefix},
-    session_grants::SessionGrantsHost,
+    session_grants::SessionGrants,
 };
 use dim_agent_runtime::{
     AgentBuilder, Feature, Names, SessionConfig, SessionLifecycle, SessionPhase, SessionScope,
@@ -122,7 +122,7 @@ struct Facts {
     config: Arc<SessionConfig>,
     platform: Arc<HostPlatform>,
     files: Arc<SessionFiles>,
-    grants: Arc<SessionGrantsHost>,
+    grants: Arc<SessionGrants>,
     worktrees: Arc<Worktrees>,
     storage: Arc<crate::file_storage::FileStorage>,
 }
@@ -191,7 +191,7 @@ impl ReadFileAccessFacts for Facts {
                 .info()
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
-            let grants = self.grants.0.grants(cancel.clone()).await?;
+            let grants = crate::session_grants::read_grants(&self.grants, cancel.clone()).await?;
             let path = PathBuf::from(&resolved.path);
             let mut facts = FileFacts {
                 workspace: resolved.workspace,
@@ -245,7 +245,7 @@ struct FileAccessFactsPlugin {
     platform: Key<HostPlatform>,
     storage: Key<FileStorage>,
     files: Key<SessionFiles>,
-    grants: Key<SessionGrantsHost>,
+    grants: Key<SessionGrants>,
     identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     environments: Key<SessionEnvironments>,

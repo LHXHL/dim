@@ -18,7 +18,7 @@ use std::time::Duration;
 use dim_agent_capabilities::environment::{
     DEFAULT_WAKE_TIMEOUT_MS, EnvManifestPlugin, EnvService, EnvironmentManifest,
     EnvironmentWakeError, EnvironmentWakeReply, EnvironmentWakeRequest, MAX_WAKE_TIMEOUT_MS,
-    MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM, parse_env_manifest_name,
+    MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM, parse_env_manifest_name,
     parse_env_service_name,
 };
 use dim_agent_capabilities::file_storage::FileStorage;
@@ -123,7 +123,7 @@ impl RegistryState {
     fn is_mounted(&self, target: &MountTarget) -> bool {
         self.manifests.contains(target)
             && self.services.get(target).is_some_and(|services| {
-                services.contains(SERVICE_FS_HOST) || services.contains(SERVICE_HOST_PLATFORM)
+                services.contains(SERVICE_FILE_STORAGE) || services.contains(SERVICE_HOST_PLATFORM)
             })
     }
 
@@ -308,7 +308,9 @@ impl RegistryInner {
                     .services
                     .iter()
                     .map(String::as_str)
-                    .filter(|service| matches!(*service, SERVICE_FS_HOST | SERVICE_HOST_PLATFORM))
+                    .filter(|service| {
+                        matches!(*service, SERVICE_FILE_STORAGE | SERVICE_HOST_PLATFORM)
+                    })
                     .collect();
                 if !expected.is_empty() {
                     let deadline = tokio::time::Instant::now() + MANIFEST_SERVICES_SETTLE;
@@ -1792,7 +1794,7 @@ impl DynPlugin for LocalEnvironmentPlugin {
                 arch: info.arch,
                 home: info.home,
                 roots,
-                services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
             };
             let plugin = EnvManifestPlugin::new(MountTarget::Local, manifest);
             plugin.apply(ctx).await
@@ -1846,10 +1848,10 @@ impl DynPlugin for ExposedEnvironmentPlugin {
             let platform = ctx.require_at(&self.platform)?;
             let _files = ctx.require_at(&self.files)?;
             let fs_dispatch = ctx
-                .get_at::<dyn HostDispatch>(&host_key(SERVICE_FS_HOST))
+                .get_at::<dyn HostDispatch>(&host_key(SERVICE_FILE_STORAGE))
                 .ok_or_else(|| {
                     rutis::Error::from(ErrorKind::PluginFailed(Box::new(std::io::Error::other(
-                        "fsHost dispatcher is unavailable for exposed environment",
+                        "fileStorage dispatcher is unavailable for exposed environment",
                     ))))
                 })?;
             let platform_dispatch = ctx
@@ -1859,7 +1861,10 @@ impl DynPlugin for ExposedEnvironmentPlugin {
                         "hostPlatform dispatcher is unavailable for exposed environment",
                     ))))
                 })?;
-            ctx.provide_at(host_key(&target.service_name(SERVICE_FS_HOST)), fs_dispatch)?;
+            ctx.provide_at(
+                host_key(&target.service_name(SERVICE_FILE_STORAGE)),
+                fs_dispatch,
+            )?;
             ctx.provide_at(
                 host_key(&target.service_name(SERVICE_HOST_PLATFORM)),
                 platform_dispatch,
@@ -1874,7 +1879,7 @@ impl DynPlugin for ExposedEnvironmentPlugin {
                 arch: info.arch,
                 home: info.home,
                 roots,
-                services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
             };
             let plugin = EnvManifestPlugin::new(target, manifest);
             plugin.apply(ctx).await

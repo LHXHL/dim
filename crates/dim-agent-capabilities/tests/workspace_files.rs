@@ -5536,7 +5536,7 @@ mod toolhost {
         defaults::mock_model_hosts(&mut builder);
         builder
             .session_value(Arc::new(
-                dim_agent_capabilities::session_grants::SessionGrantsHost(Arc::new(EmptyGrants)),
+                dim_agent_capabilities::session_grants::SessionGrants::new(Arc::new(EmptyGrants)),
             ))
             .process_value(Arc::new(dim_agent_capabilities::host::SessionFiles::new(
                 Arc::new(NoFiles),
@@ -5768,7 +5768,7 @@ use dim_agent_capabilities::{
         ExecShellRuntime, FileToolBoundary, HostFacts, HostPlatform, OutputEncoding, ShellEdition,
         ShellSource, ShellStatus, testing,
     },
-    session_grants::{ReadSessionGrants, SessionGrantsHost},
+    session_grants::{ReadSessionGrants, SessionGrants},
     workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::{
@@ -5915,7 +5915,7 @@ async fn agent(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::mock_model_hosts(&mut builder);
     builder
-        .session_value(Arc::new(SessionGrantsHost(Arc::new(EmptyGrants))))
+        .session_value(Arc::new(SessionGrants::new(Arc::new(EmptyGrants))))
         .process_value(Arc::new(SessionFiles::new(Arc::new(NoFiles))));
     defaults::install(&mut builder);
     dim_agent_capabilities::file_access::install(&mut builder);

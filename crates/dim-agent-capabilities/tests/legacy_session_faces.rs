@@ -1,7 +1,7 @@
 use dim_agent_capabilities::file_access::{
     WorktreeAssociation, WorktreeAssociationError, WorktreeAssociations, WorktreeDirectory,
 };
-use dim_agent_capabilities::host::{EmptyPromptHost, cancelled_on};
+use dim_agent_capabilities::host::{EmptyPrompt, cancelled_on};
 use dim_agent_capabilities::prompt_sources::{
     PromptLoadError, PromptRegistrationError, PromptSources, SessionLanguage,
     SessionLanguageChange, SessionLanguageReply,
@@ -419,7 +419,7 @@ async fn prompt_sources_shares_binding_and_wire_errors_cancellation_withdrawal_a
     let over_root = Ctx::root().unwrap();
     over_root
         .provide(PromptSources::over(
-            Arc::new(EmptyPromptHost),
+            Arc::new(EmptyPrompt),
             None,
             CancellationToken::new(),
         ))
@@ -446,7 +446,7 @@ async fn prompt_sources_shares_binding_and_wire_errors_cancellation_withdrawal_a
             .unwrap(),
     )
     .await
-    .expect_err("EmptyPromptHost reports unknown source");
+    .expect_err("EmptyPrompt reports unknown source");
     assert_eq!(over_missing.code(), Some("unknown"));
 }
 

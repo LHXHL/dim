@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
     host_platform::{HostPlatform, LaunchBoundary, SandboxBackendRequest, launch_boundary},
     permission::{AdviceReply, AdviceRequest, Decision, DecisionRequest, Permission},
     provider_service::{InvokeMode, InvokeRequest, ProviderService, SelectableRequest},
-    session_grants::SessionGrantsHost,
+    session_grants::SessionGrants,
     workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{
@@ -219,7 +219,7 @@ struct AutoReviewBranch {
     execution_settings: Option<Key<ExecutionSettings>>,
     provider: Option<Key<ProviderService>>,
     platform: Option<Key<HostPlatform>>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrants>>,
     files: Option<Key<SessionFiles>>,
     environments: Option<Key<SessionEnvironments>>,
 }
@@ -248,8 +248,8 @@ impl AutoReviewBranch {
                 .then(|| names.key::<HostPlatform>())
                 .transpose()?,
             grants: names
-                .registered::<SessionGrantsHost>()
-                .then(|| names.key::<SessionGrantsHost>())
+                .registered::<SessionGrants>()
+                .then(|| names.key::<SessionGrants>())
                 .transpose()?,
             files: names
                 .registered::<SessionFiles>()
@@ -332,7 +332,7 @@ struct AutoReviewer {
     execution_settings: Option<Key<ExecutionSettings>>,
     provider: Option<Key<ProviderService>>,
     platform: Option<Key<HostPlatform>>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrants>>,
     files: Option<Key<SessionFiles>>,
     environments: Option<Key<SessionEnvironments>>,
     unloading: CancellationToken,
@@ -1122,7 +1122,7 @@ fn canonical_json(value: &Value) -> Value {
 )]
 async fn build_snapshot(
     timeline: &Timeline,
-    grants: Option<&SessionGrantsHost>,
+    grants: Option<&SessionGrants>,
     files: Option<&SessionFiles>,
     session_id: &str,
     cwd: &str,
@@ -1373,9 +1373,16 @@ async fn build_snapshot(
     }
 
     let grants_summary = match grants {
-        Some(grants) => match grants.0.grants(cancel.clone()).await {
-            Ok(list) if list.is_empty() => "none".into(),
-            Ok(list) => list
+        Some(grants) => match grants
+            .read(
+                dim_agent_capabilities::Empty {},
+                dim_agent_capabilities::host::cancelled_on(cancel),
+            )
+            .await
+        {
+            Ok(snapshot) if snapshot.grants.is_empty() => "none".into(),
+            Ok(snapshot) => snapshot
+                .grants
                 .into_iter()
                 .take(24)
                 .map(|grant| {

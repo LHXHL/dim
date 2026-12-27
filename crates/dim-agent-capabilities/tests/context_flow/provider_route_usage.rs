@@ -184,7 +184,7 @@ async fn session_with(
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(model),
@@ -574,7 +574,7 @@ fn restored_builder(
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: Vec::new(),
             model: Some(model),

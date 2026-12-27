@@ -7,7 +7,7 @@ use axum::{
 };
 use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus, testing};
 #[cfg(unix)]
-use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
+use dim_agent_capabilities::toolchain::{InstalledToolchain, Toolchains};
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
     approval::{Approval, ApprovalToolMetas, DecideRequest},
@@ -516,8 +516,8 @@ async fn authorize_project(host: &MinimalHost, home: &Path) {
         .await
         .unwrap();
 }
-fn credentials_host(names: BTreeSet<String>) -> CredentialVariablesHost {
-    CredentialVariablesHost::new(Arc::new(move || names.clone()))
+fn credentials_host(names: BTreeSet<String>) -> CredentialVariables {
+    CredentialVariables::new(Arc::new(move || names.clone()))
 }
 
 impl Env {
@@ -574,10 +574,7 @@ impl Env {
             reason: "stdio does not need a shell".into(),
         })
         .unwrap();
-        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
-            bin,
-            root,
-        }]));
+        facts.toolchain = Some(Toolchains::fixed(vec![InstalledToolchain { bin, root }]));
         let platform = testing::platform_with(facts);
         Self::with_config_protected(
             |_, _| {},
@@ -657,7 +654,7 @@ impl Env {
         defaults::tool_host(&mut builder, Arc::new(MockTools));
         defaults::install_with_prompt(
             &mut builder,
-            Arc::new(EmptyPromptHost),
+            Arc::new(EmptyPrompt),
             Some(ConfigureUpdate {
                 sources: vec![],
                 model: Some(SessionConfig::default().model),
@@ -2954,7 +2951,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
         );
         dim_agent_capabilities::prompt_sources::install_fixed(
             &mut builder,
-            Arc::new(EmptyPromptHost),
+            Arc::new(EmptyPrompt),
             Some(ConfigureUpdate {
                 sources: vec![],
                 model: Some(ModelSelection {

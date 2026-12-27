@@ -3,7 +3,7 @@ use crate::plugin_manager::session_typescript::{ForeignRuntime, RuntimeState, Ru
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
 };
-use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
+use dim_agent_capabilities::toolchain::{InstalledToolchain, Toolchains};
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::Disposer;
@@ -1609,7 +1609,7 @@ impl DynPlugin for ToolchainSourcePlugin {
         Box::pin(async move {
             let port = ctx.clone();
             let service = self.service.clone();
-            let host = ToolchainSourceHost::new(Arc::new(move || {
+            let host = Toolchains::new(Arc::new(move || {
                 port.get_at(&service)
                     .map(|service| service.toolchains())
                     .unwrap_or_default()

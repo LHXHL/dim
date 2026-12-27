@@ -120,7 +120,7 @@ impl DynPlugin for WorkspaceToolsOwner {
 pub(crate) struct WorkspaceTools {
     ctx: Ctx,
     facts: Key<crate::file_access::FileAccessFacts>,
-    grants: Option<Key<crate::session_grants::SessionGrantsHost>>,
+    grants: Option<Key<crate::session_grants::SessionGrants>>,
     platform: Arc<HostPlatform>,
     host: HostInfo,
     cwd: PathBuf,
@@ -152,7 +152,7 @@ impl WorkspaceTools {
         cancel: CancellationToken,
     ) -> Result<Vec<crate::host_platform::SandboxGrant>, HostError> {
         let active = match self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) {
-            Some(grants) => grants.0.grants(cancel).await?,
+            Some(grants) => crate::session_grants::read_grants(&grants, cancel).await?,
             None => Vec::new(),
         };
         let mut entries = crate::session_grants::sandbox_grants(&active);
@@ -432,7 +432,7 @@ impl ToolDriver for WorkspaceTools {
 
 struct WorkspaceToolsPlugin {
     facts: Key<crate::file_access::FileAccessFacts>,
-    grants: Option<Key<crate::session_grants::SessionGrantsHost>>,
+    grants: Option<Key<crate::session_grants::SessionGrants>>,
     host: Key<ToolHost>,
     platform: Key<HostPlatform>,
     session_config: Key<SessionScope>,
@@ -449,8 +449,8 @@ impl WorkspaceToolsPlugin {
         Ok(Self {
             facts: names.key()?,
             grants: names
-                .registered::<crate::session_grants::SessionGrantsHost>()
-                .then(|| names.key::<crate::session_grants::SessionGrantsHost>())
+                .registered::<crate::session_grants::SessionGrants>()
+                .then(|| names.key::<crate::session_grants::SessionGrants>())
                 .transpose()?,
             host: names.key()?,
             platform: names.key()?,

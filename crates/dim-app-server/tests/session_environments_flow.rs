@@ -5,7 +5,7 @@ use std::time::Duration;
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     defaults,
-    environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM, SessionEnvironments},
+    environment::{MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM, SessionEnvironments},
     history::HistoryRenderer,
     host::{
         HostError, HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
@@ -512,7 +512,7 @@ async fn mount_remote_with_home(
     let target = MountTarget::remote(name).unwrap();
     envs.wait_target(
         &target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -2788,7 +2788,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
                     "arch": "x86_64",
                     "home": format!("/srv/{target}"),
                     "roots": [format!("/srv/{target}")],
-                    "services": ["fsHost", "hostPlatform"]
+                    "services": ["fileStorage", "hostPlatform"]
                 })))
             }))
         }
@@ -2814,7 +2814,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
             let dropped = self.dropped.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(DummyService),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -2871,7 +2871,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
                         "arch": "x86_64",
                         "home": format!("/srv/{target}"),
                         "roots": [format!("/srv/{target}")],
-                        "services": ["fsHost", "hostPlatform"]
+                        "services": ["fileStorage", "hostPlatform"]
                     })))
                 }
             }))
@@ -2902,7 +2902,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
             let describe_calls = self.describe_calls.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(DummyService),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -4270,7 +4270,7 @@ async fn remote_exec_large_output_preserves_absent_host_path_and_preview() {
                 "arch": "x86_64",
                 "home": self.remote_home,
                 "roots": [self.remote_root],
-                "services": ["fsHost", "hostPlatform"]
+                "services": ["fileStorage", "hostPlatform"]
             })))
         }
     }
@@ -4402,7 +4402,7 @@ async fn remote_exec_large_output_preserves_absent_host_path_and_preview() {
             let remote_root = self.remote_root.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(UnusedFsHost),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -4466,7 +4466,7 @@ async fn remote_exec_large_output_preserves_absent_host_path_and_preview() {
     let target = MountTarget::remote("remote-absent").unwrap();
     envs.wait_target(
         &target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -11324,8 +11324,8 @@ async fn mount_gated_remote(
             let release = self.release.clone();
             Box::pin(async move {
                 let backing_fs = ctx
-                    .get_at::<dyn HostDispatch>(&host_key(&format!("fsHost@{backing_name}")))
-                    .expect("backing fsHost");
+                    .get_at::<dyn HostDispatch>(&host_key(&format!("fileStorage@{backing_name}")))
+                    .expect("backing fileStorage");
                 let backing_platform = ctx
                     .get_at::<dyn HostDispatch>(&host_key(&format!("hostPlatform@{backing_name}")))
                     .expect("backing hostPlatform");
@@ -11333,7 +11333,7 @@ async fn mount_gated_remote(
                     .get_at::<dyn HostDispatch>(&host_key(&format!("env@{backing_name}")))
                     .expect("backing env");
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(GatedFsHost {
                         inner: backing_fs,
                         exact_agents,
@@ -11374,7 +11374,7 @@ async fn mount_gated_remote(
     let mount_target = MountTarget::remote(target).unwrap();
     envs.wait_target(
         &mount_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -13660,7 +13660,7 @@ async fn a_remote_read_started_before_a_disable_never_reaches_the_file_service()
                     "arch": "x86_64",
                     "home": home,
                     "roots": [home],
-                    "services": ["fsHost", "hostPlatform"]
+                    "services": ["fileStorage", "hostPlatform"]
                 })))
             }))
         }
@@ -13690,7 +13690,7 @@ async fn a_remote_read_started_before_a_disable_never_reaches_the_file_service()
             let slow_release = self.slow_release.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(DummyService {
                         reads: reads.clone(),
                     }),
@@ -13738,7 +13738,7 @@ async fn a_remote_read_started_before_a_disable_never_reaches_the_file_service()
         .unwrap()
         .wait_target(
             &target,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -15128,7 +15128,7 @@ mod background_disconnect {
                 "arch": "x86_64",
                 "home": self.remote_home,
                 "roots": [self.remote_root],
-                "services": ["fsHost", "hostPlatform"]
+                "services": ["fileStorage", "hostPlatform"]
             })))
         }
     }
@@ -15512,7 +15512,7 @@ mod background_disconnect {
             let kills = self.kills.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
-                    host_key(&format!("fsHost@{target}")),
+                    host_key(&format!("fileStorage@{target}")),
                     Arc::new(UnusedFsHost),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -15584,7 +15584,7 @@ mod background_disconnect {
             .expect("ExecutionEnvironments");
         envs.wait_target(
             &MountTarget::remote(target).unwrap(),
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -16258,7 +16258,7 @@ mod background_disconnect {
             .unwrap()
             .wait_target(
                 &config.target,
-                &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+                &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
                 WAIT_TIMEOUT,
             )
             .await
@@ -17617,14 +17617,14 @@ mod decoupled_and_on_demand_wake {
                 arch: std::env::consts::ARCH.to_owned(),
                 home: canonical.to_string_lossy().into_owned(),
                 roots: vec![canonical.to_string_lossy().into_owned()],
-                services: vec![SERVICE_FS_HOST.into()],
+                services: vec![SERVICE_FILE_STORAGE.into()],
             },
         ));
         wait_fiber_active(&manifest_view).await;
         let envs = server
             .service::<ExecutionEnvironments>()
             .expect("ExecutionEnvironments");
-        envs.wait_target(&target, &[SERVICE_FS_HOST], WAIT_TIMEOUT)
+        envs.wait_target(&target, &[SERVICE_FILE_STORAGE], WAIT_TIMEOUT)
             .await
             .expect("files-only target ready");
         (files_view, manifest_view)
@@ -17704,7 +17704,11 @@ mod decoupled_and_on_demand_wake {
             .find(|entry| entry["target"] == "worker-a")
             .expect("worker-a in session.env.get");
         assert_eq!(worker_view["online"], true, "{env_state}");
-        assert_eq!(worker_view["services"], json!(["fsHost"]), "{env_state}");
+        assert_eq!(
+            worker_view["services"],
+            json!(["fileStorage"]),
+            "{env_state}"
+        );
 
         run_turn(&mut client, &session_id, "exercise file tools and exec").await;
 
@@ -17722,7 +17726,7 @@ mod decoupled_and_on_demand_wake {
             &request,
             r#"<environment id=\"worker-a\" status=\"partial\""#,
         );
-        assert_prompt(&request, "<services>fsHost</services>");
+        assert_prompt(&request, "<services>fileStorage</services>");
         assert_prompt(&request, "<files>online</files>");
         assert_prompt(&request, "<execution>offline</execution>");
 
@@ -18411,7 +18415,7 @@ mod decoupled_and_on_demand_wake {
                         arch: std::env::consts::ARCH.to_owned(),
                         home: canonical.to_string_lossy().into_owned(),
                         roots: vec![canonical.to_string_lossy().into_owned()],
-                        services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                        services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
                     },
                 ));
                 wait_fiber_active(&manifest).await;
@@ -18419,7 +18423,7 @@ mod decoupled_and_on_demand_wake {
                     .environments
                     .wait_target(
                         &target,
-                        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+                        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
                         WAIT_TIMEOUT,
                     )
                     .await
@@ -18944,7 +18948,7 @@ mod decoupled_and_on_demand_wake {
 
         let worker_target = MountTarget::remote("worker-a").unwrap();
         coalesce_backend.cleanup().await;
-        envs.wait_target(&worker_target, &[SERVICE_FS_HOST], WAIT_TIMEOUT)
+        envs.wait_target(&worker_target, &[SERVICE_FILE_STORAGE], WAIT_TIMEOUT)
             .await
             .expect("worker-a returns to files-only after cleanup");
         while envs
@@ -19097,7 +19101,10 @@ mod decoupled_and_on_demand_wake {
                         environment: dim_app_server::environment::EnvironmentSnapshot {
                             target,
                             online: true,
-                            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                            services: vec![
+                                SERVICE_FILE_STORAGE.into(),
+                                SERVICE_HOST_PLATFORM.into(),
+                            ],
                             manifest: None,
                         },
                     });
@@ -19365,7 +19372,7 @@ mod decoupled_and_on_demand_wake {
                     environment: dim_app_server::environment::EnvironmentSnapshot {
                         target,
                         online: true,
-                        services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+                        services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
                         manifest: None,
                     },
                 })

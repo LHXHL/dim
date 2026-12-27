@@ -600,7 +600,7 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     data: {
       envs: [
         { target: "box", cwd: "/work", online: false, onDemand: true },
-        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fsHost"] },
+        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fileStorage"] },
       ],
       defaultEnv: "box",
       onDemandEnvs: ["box", "files-box"],
@@ -612,7 +612,7 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     data: {
       envs: [
         { target: "box", cwd: "/work", online: false, onDemand: true, services: [] },
-        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fsHost"] },
+        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fileStorage"] },
       ],
       defaultEnv: "box",
       version: 4,

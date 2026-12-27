@@ -1,7 +1,7 @@
 use crate::compaction_support;
 use crate::process_support;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-use dim_agent_capabilities::toolchain::ToolchainSourceHost;
+use dim_agent_capabilities::toolchain::Toolchains;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
     execution_settings::{ExecutionSettings, Switches},
@@ -227,7 +227,7 @@ impl Harness {
             root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
                 Switches::default(),
             )))?;
-            root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
+            root.provide_as::<Toolchains>(Arc::new(Toolchains::fixed(vec![])))?;
             Ok(())
         })
         .await

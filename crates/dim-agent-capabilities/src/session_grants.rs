@@ -1,6 +1,7 @@
 use crate::{
-    host::{HostError, HostFuture, SessionFiles},
+    host::{CancelledFn, HostError, HostFuture, SessionFiles, read_until_cancelled},
     host_platform::SandboxGrant,
+    port_faces::Empty,
 };
 use dim_agent_types::grant::{GrantKind, GrantMode, GrantScope, SessionGrant};
 use std::{
@@ -17,21 +18,109 @@ pub struct BoundGrantTarget {
     pub mode: GrantMode,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGrantsSnapshot {
+    pub grants: Vec<SessionGrant>,
+    pub revision: u64,
+}
+
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SessionGrantsError {
+    #[error("{message}")]
+    Failed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+}
+
+impl From<HostError> for SessionGrantsError {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::Cancelled(message) => Self::Cancelled { message },
+            HostError::Failed { message, .. } => Self::Failed { message },
+        }
+    }
+}
+
 pub trait ReadSessionGrants: Send + Sync + 'static {
     fn grants(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<SessionGrant>>;
     fn revision(&self) -> u64 {
         0
     }
-    fn persist_grant(&self, _scope: GrantScope, _target: BoundGrantTarget) -> HostFuture<'_, ()> {
-        Box::pin(async {
-            Err(HostError::failed(
-                "Session grants persistence is unavailable",
-            ))
-        })
+}
+
+pub trait PersistSessionGrant: Send + Sync + 'static {
+    fn persist_grant(&self, scope: GrantScope, target: BoundGrantTarget) -> HostFuture<'_, ()>;
+}
+
+pub struct SessionGrantStore(Arc<dyn PersistSessionGrant>);
+
+impl SessionGrantStore {
+    pub fn new(store: Arc<dyn PersistSessionGrant>) -> Self {
+        Self(store)
+    }
+
+    pub(crate) async fn persist_grant(
+        &self,
+        scope: GrantScope,
+        target: BoundGrantTarget,
+    ) -> Result<(), HostError> {
+        self.0.persist_grant(scope, target).await
     }
 }
 
-pub struct SessionGrantsHost(pub Arc<dyn ReadSessionGrants>);
+pub struct SessionGrants(Arc<dyn ReadSessionGrants>);
+
+impl SessionGrants {
+    pub fn new(reader: Arc<dyn ReadSessionGrants>) -> Self {
+        Self(reader)
+    }
+
+    pub fn empty() -> Self {
+        struct EmptyGrants;
+        impl ReadSessionGrants for EmptyGrants {
+            fn grants(&self, _: CancellationToken) -> HostFuture<'_, Vec<SessionGrant>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+        Self(Arc::new(EmptyGrants))
+    }
+}
+
+pub(crate) async fn read_grants(
+    grants: &SessionGrants,
+    cancel: CancellationToken,
+) -> Result<Vec<SessionGrant>, HostError> {
+    grants.0.grants(cancel).await
+}
+
+pub(crate) fn grants_revision(grants: &SessionGrants) -> u64 {
+    grants.0.revision()
+}
+
+impl dim_agent_runtime::PublicService for SessionGrants {}
+
+#[rutis::service(name = "sessionGrants")]
+impl SessionGrants {
+    pub async fn read(
+        &self,
+        _request: Empty,
+        cancelled: CancelledFn,
+    ) -> Result<SessionGrantsSnapshot, SessionGrantsError> {
+        let grants = read_until_cancelled(
+            cancelled,
+            || HostError::Cancelled("session grants read cancelled".into()),
+            |cancel| self.0.grants(cancel),
+        )
+        .await
+        .map_err(SessionGrantsError::from)?;
+        Ok(SessionGrantsSnapshot {
+            grants,
+            revision: self.0.revision(),
+        })
+    }
+}
 
 pub(crate) async fn session_file_grants(
     files: Option<&SessionFiles>,

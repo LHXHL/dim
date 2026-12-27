@@ -176,6 +176,16 @@
     { "old": "SqliteFace", "new": "StoreService::storage_report" },
     { "old": "sqliteStorage", "new": "store.storageReport" },
     { "old": "dim_app_server::storage::TitleFields", "new": "dim_app_server::protocol::TitleFields" },
-    { "old": "WorktreeFace", "new": "ManagedWorktreesService" }
+    { "old": "WorktreeFace", "new": "ManagedWorktreesService" },
+    { "old": "fsHost", "new": "fileStorage" },
+    { "old": "toolchainSourceHost", "new": "toolchains" },
+    { "old": "execShellSettingsHost", "new": "execShellSettings" },
+    { "old": "credentialVariablesHost", "new": "credentialVariables" },
+    { "old": "EmptyPromptHost", "new": "EmptyPrompt" },
+    { "old": "CredentialVariablesHost", "new": "CredentialVariables" },
+    { "old": "ExecShellSettingsHost", "new": "ExecShellSettingsService" },
+    { "old": "ToolchainSourceHost", "new": "Toolchains" },
+    { "old": "HookSourcesHost", "new": "HookSources" },
+    { "old": "SessionGrantsHost", "new": "SessionGrants" }
   ]
 }

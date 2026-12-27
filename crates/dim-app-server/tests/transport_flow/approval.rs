@@ -207,7 +207,7 @@ async fn setup_store(
     builder.session_value(rules.clone());
     dim_agent_capabilities::prompt_sources::install_fixed(
         &mut builder,
-        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         None,
     );
     defaults::install_with_prompt_capability(
@@ -290,7 +290,7 @@ async fn setup_store_tools(
     builder.session_value(Arc::new(PermissionRules::new(probe.clone())));
     dim_agent_capabilities::prompt_sources::install_fixed(
         &mut builder,
-        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         None,
     );
     defaults::install_with_prompt_capability(
@@ -1862,7 +1862,7 @@ async fn recovered_stopped_denial_snapshot_omits_rejected_reason_on_both_transpo
         restored_builder.session_value(Arc::new(PermissionRules::new(restored_probe)));
         dim_agent_capabilities::prompt_sources::install_fixed(
             &mut restored_builder,
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+            Arc::new(dim_agent_capabilities::host::EmptyPrompt),
             None,
         );
         defaults::install_with_prompt_capability(
@@ -1945,7 +1945,7 @@ async fn recovered_stopped_denial_snapshot_omits_rejected_reason_on_both_transpo
         reopened_builder.session_value(Arc::new(PermissionRules::new(reopened_probe)));
         dim_agent_capabilities::prompt_sources::install_fixed(
             &mut reopened_builder,
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+            Arc::new(dim_agent_capabilities::host::EmptyPrompt),
             None,
         );
         defaults::install_with_prompt_capability(
@@ -2635,7 +2635,7 @@ async fn setup_store_path_tools(
     builder.session_value(Arc::new(PermissionRules::new(probe.clone())));
     dim_agent_capabilities::prompt_sources::install_fixed(
         &mut builder,
-        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         None,
     );
     defaults::install_with_prompt_capability(

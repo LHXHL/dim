@@ -9,7 +9,7 @@ use crate::{
 use dim_agent_capabilities::{
     file_storage::{FileError, FileStorage, ReadRequest},
     hooks::{
-        HookGroup, HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost,
+        HookGroup, HookSourceId, HookSourceSnapshot, HookSourceState, HookSources,
         HookSourcesSnapshot, HooksDocument, ReadHookSources, entries,
     },
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
@@ -453,14 +453,21 @@ pub fn install(builder: &mut AgentBuilder) {
 }
 
 struct HookSourcesPlugin {
-    host: Key<HookSourcesHost>,
+    host: Key<HookSources>,
     service: Key<HooksService>,
+    identity: Key<dim_agent_runtime::SessionScope>,
+    environments: Option<Key<dim_agent_capabilities::environment::SessionEnvironments>>,
 }
 impl HookSourcesPlugin {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             host: names.key()?,
             service: names.key()?,
+            identity: names.key()?,
+            environments: names
+                .registered::<dim_agent_capabilities::environment::SessionEnvironments>()
+                .then(|| names.key::<dim_agent_capabilities::environment::SessionEnvironments>())
+                .transpose()?,
         })
     }
 }
@@ -469,12 +476,39 @@ impl DynPlugin for HookSourcesPlugin {
         "HookSources"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.service.erase()]
+        vec![self.service.erase(), self.identity.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let service = ctx.require_at(&self.service)?;
-            ctx.provide_at(self.host.clone(), Arc::new(HookSourcesHost(service)))?;
+            let identity = ctx.require_at(&self.identity)?;
+            let fallback_cwd = PathBuf::from(
+                identity
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config
+                    .cwd,
+            );
+            let ctx_handle = ctx.clone();
+            let environments = self.environments.clone();
+            let cwd = Arc::new(move || {
+                environments
+                    .as_ref()
+                    .and_then(|key| ctx_handle.get_at(key))
+                    .and_then(|envs| {
+                        envs.get()
+                            .envs
+                            .get(dim_agent_capabilities::environment::LOCAL_TARGET)
+                            .map(|entry| PathBuf::from(&entry.cwd))
+                    })
+                    .unwrap_or_else(|| fallback_cwd.clone())
+            });
+            ctx.provide_at(
+                self.host.clone(),
+                Arc::new(HookSources::with_workspace_cwd(service, cwd)),
+            )?;
             Ok(Effect::Done)
         })
     }

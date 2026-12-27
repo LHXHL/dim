@@ -640,9 +640,9 @@ async fn serve_with(setup: Setup) -> Served {
         None => defaults::install(&mut builder),
         Some(rules) => {
             use dim_agent_capabilities::{
-                host::EmptyPromptHost, model_provider::ModelProviderPlugin, prompt_sources,
+                host::EmptyPrompt, model_provider::ModelProviderPlugin, prompt_sources,
             };
-            prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+            prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
             builder.require_feature(Feature::new("held-rules").session(
                 "held-rules",
                 move |names| {

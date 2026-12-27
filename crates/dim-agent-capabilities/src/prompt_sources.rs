@@ -2,7 +2,7 @@ use crate::{
     context::block as context_block,
     environment::{
         EnvService, MountTarget, REMOTE_DESCRIBE_TIMEOUT, RemoteFsClient, RemoteHostInfo,
-        RemotePlatformClient, RemoteShellStatus, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
+        RemotePlatformClient, RemoteShellStatus, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM,
         SessionEnvSnapshot, SessionEnvironments, describe_env, env_service_online,
         resolve_managed_session_environments, resolve_remote_path, resolve_session_environments,
     },
@@ -439,7 +439,7 @@ async fn render_session_environments(
                 }
             }
             MountTarget::Remote(_) => {
-                let has_fs = env_service_online(ctx, target, EnvService::FsHost);
+                let has_fs = env_service_online(ctx, target, EnvService::FileStorage);
                 let has_platform = env_service_online(ctx, target, EnvService::HostPlatform);
                 let on_demand = snapshot.on_demand_envs.contains(target);
                 if has_fs || has_platform {
@@ -472,7 +472,7 @@ async fn render_session_environments(
                         has_partial = true;
                         let absent = if on_demand { "not_started" } else { "offline" };
                         let services = if has_fs {
-                            SERVICE_FS_HOST
+                            SERVICE_FILE_STORAGE
                         } else {
                             SERVICE_HOST_PLATFORM
                         };

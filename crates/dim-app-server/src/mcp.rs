@@ -34,7 +34,7 @@ use config::{
     McpSecrets, McpServerSettings, McpSettings,
 };
 use dim_agent_capabilities::file_storage::FileStorage;
-use dim_agent_capabilities::host::CredentialVariablesHost;
+use dim_agent_capabilities::host::CredentialVariables;
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -421,7 +421,7 @@ pub type McpPluginRefusal = (String, Option<&'static str>);
 
 pub struct McpService {
     settings: Arc<Settings>,
-    credentials: Arc<CredentialVariablesHost>,
+    credentials: Arc<CredentialVariables>,
     refused: Mutex<BTreeMap<String, McpPluginRefusal>>,
     publication: Arc<publication::Publication>,
     stopping: CancellationToken,
@@ -2113,7 +2113,7 @@ pub struct McpPlugin {
     files: Key<FileStorage>,
     methods: Key<crate::methods::ManagementMethods>,
     parts: Key<dim_agent_runtime::PartRegistry>,
-    credentials: Key<CredentialVariablesHost>,
+    credentials: Key<CredentialVariables>,
 }
 impl McpPlugin {
     pub fn new(names: &Names<'_>, home_root: usize) -> rutis::Result<Self> {

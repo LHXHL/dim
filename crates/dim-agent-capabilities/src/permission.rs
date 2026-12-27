@@ -11,7 +11,7 @@ use crate::{
         },
     },
     mcp_names::LegacyAlias,
-    session_grants::{BoundGrantTarget, SessionGrantsHost, resolve_grant_path_with_home},
+    session_grants::{BoundGrantTarget, SessionGrants, resolve_grant_path_with_home},
     tool_binding::ToolBinding,
     workspace_tools::{
         REQUEST_RESOURCE_ACCESS_TOOL,
@@ -317,7 +317,7 @@ pub struct Permission {
     closed: CancellationToken,
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrants>>,
     platform: Key<HostPlatform>,
     binding: Key<ToolBinding>,
     environments: Key<crate::environment::SessionEnvironments>,
@@ -1643,7 +1643,7 @@ impl Permission {
         });
         if let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) {
             let active = tokio::select! {
-                result = grants.0.grants(cancel.clone()) => result,
+                result = crate::session_grants::read_grants(&grants, cancel.clone()) => result,
                 _ = cancel.cancelled() => {
                     return Err(DecisionError::Cancelled {
                         reason: CANCELLED.into(),
@@ -2008,7 +2008,7 @@ pub struct PermissionPlugin {
     config: Key<SessionScope>,
     rules: Key<PermissionRules>,
     facts: Key<FileAccessFacts>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrants>>,
     identity: Key<SessionScope>,
     branch_lifecycle: Key<BranchLifecycle>,
     session_lifecycle: Key<SessionLifecycle>,
@@ -2027,8 +2027,8 @@ impl PermissionPlugin {
             rules: names.key()?,
             facts: names.key()?,
             grants: names
-                .registered::<SessionGrantsHost>()
-                .then(|| names.key::<SessionGrantsHost>())
+                .registered::<SessionGrants>()
+                .then(|| names.key::<SessionGrants>())
                 .transpose()?,
             identity: names.key()?,
             branch_lifecycle: names.key()?,

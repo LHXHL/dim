@@ -4,7 +4,7 @@ use dim_agent_capabilities::host::{
     HostFuture, ModalityConnection, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
     ModelStream,
 };
-use dim_agent_capabilities::session_grants::SessionGrantsHost;
+use dim_agent_capabilities::session_grants::SessionGrants;
 use dim_agent_capabilities::{defaults, host::ToolDriver};
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, Names, SessionConfig};
 use dim_agent_types::grant::GrantMode;
@@ -286,7 +286,7 @@ impl Plugin for FixturePlugin {
 #[derive(Default)]
 struct WorkspaceFacts {
     workspace: PathBuf,
-    grants: Mutex<Option<Arc<SessionGrantsHost>>>,
+    grants: Mutex<Option<Arc<SessionGrants>>>,
     swap: Mutex<Option<(PathBuf, PathBuf)>>,
 }
 impl WorkspaceFacts {
@@ -324,12 +324,23 @@ impl ReadFileAccessFacts for WorkspaceFacts {
                 })?;
             }
             let granted = match grants {
-                Some(host) => host.0.grants(cancel).await?.iter().any(|grant| match mode {
-                    GrantMode::Write => {
-                        access == FileAccess::WorkspaceReadWrite && grant.matches(&path, mode)
-                    }
-                    GrantMode::Read => grant.matches(&path, mode),
-                }),
+                Some(host) => host
+                    .read(
+                        dim_agent_capabilities::Empty {},
+                        dim_agent_capabilities::host::cancelled_on(&cancel),
+                    )
+                    .await
+                    .map_err(|error| {
+                        dim_agent_capabilities::host::HostError::failed(error.to_string())
+                    })?
+                    .grants
+                    .iter()
+                    .any(|grant| match mode {
+                        GrantMode::Write => {
+                            access == FileAccess::WorkspaceReadWrite && grant.matches(&path, mode)
+                        }
+                        GrantMode::Read => grant.matches(&path, mode),
+                    }),
                 None => false,
             };
             Ok(FileFacts {
@@ -348,7 +359,7 @@ impl ReadFileAccessFacts for WorkspaceFacts {
 
 struct FactsPart {
     service: Key<FileAccessFacts>,
-    grants: Key<SessionGrantsHost>,
+    grants: Key<SessionGrants>,
     facts: Arc<WorkspaceFacts>,
 }
 impl FactsPart {

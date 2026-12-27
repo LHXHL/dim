@@ -107,11 +107,14 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared(name_of::<execution_settings::ExecutionSettings>());
     register::<prompt_settings::PromptSettings>(catalog, None);
     catalog.register_shared(name_of::<prompt_settings::PromptSettings>());
-    register::<hooks::HookSourcesHost>(catalog, session);
+    register::<hooks::HookSources>(catalog, session);
+    catalog.register_shared_instance(name_of::<hooks::HookSources>(), SESSION_GROUP);
     register::<hooks::HooksRuntime>(catalog, session);
     register::<input_queue::SubmitChecks>(catalog, session);
     catalog.register_shared_instance("submitChecks", SESSION_GROUP);
-    register::<session_grants::SessionGrantsHost>(catalog, session);
+    register::<session_grants::SessionGrants>(catalog, session);
+    catalog.register_shared_instance(name_of::<session_grants::SessionGrants>(), SESSION_GROUP);
+    register::<session_grants::SessionGrantStore>(catalog, session);
     register::<file_access::FileAccessFacts>(catalog, session);
     catalog.register_shared(dim_agent_runtime::names::name_of::<
         file_access::WorktreeAssociations,
@@ -158,18 +161,18 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared_instance("branchLine", BRANCH_GROUP);
     register::<host_platform::HostPlatform>(catalog, None);
     catalog.register_shared("hostPlatform");
-    catalog.register::<file_storage::FileStorage>("fsHost");
-    catalog.register_shared("fsHost");
+    catalog.register::<file_storage::FileStorage>("fileStorage");
+    catalog.register_shared("fileStorage");
     register::<host::ModelHost>(catalog, None);
     register::<host::ProviderConnectionResolver>(catalog, None);
     register::<provider_service::ProviderService>(catalog, None);
     catalog.register_shared("providerService");
-    catalog.register_shared(name_of::<host::CredentialVariablesHost>());
+    catalog.register_shared(name_of::<host::CredentialVariables>());
     catalog.register_shared("sessionFiles");
     register::<workspace_tools::mentions::MentionIndex>(catalog, None);
     register::<skills::SkillsCatalog>(catalog, None);
     catalog.register_shared(name_of::<environment_clients::Connection>());
-    catalog.register_shared(name_of::<toolchain::ToolchainSourceHost>());
+    catalog.register_shared(name_of::<toolchain::Toolchains>());
     catalog.register_shared("skillsCatalog");
 }
 impl PublicService for approval::Approval {}

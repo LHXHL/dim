@@ -917,7 +917,7 @@ pub(crate) async fn stage_for_environment(
             crate::environment::env_service_mount_identity(
                 stage.ctx,
                 default_env,
-                crate::environment::EnvService::FsHost,
+                crate::environment::EnvService::FileStorage,
             ),
         )
     };

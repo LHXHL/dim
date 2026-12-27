@@ -2561,7 +2561,7 @@ impl DynPlugin for PluginManagerPlugin {
 mod tests {
     use super::*;
     use dim_agent_capabilities::file_storage::FileStoragePlugin;
-    use dim_agent_capabilities::host::CredentialVariablesHost;
+    use dim_agent_capabilities::host::CredentialVariables;
     use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus};
     use dim_agent_runtime::{Modules, wait_active};
     use std::ffi::OsString;
@@ -2602,10 +2602,8 @@ mod tests {
             dim_agent_runtime::PartRegistry::default(),
         ))
         .unwrap();
-        root.provide(CredentialVariablesHost::new(Arc::new(
-            BTreeSet::<String>::new,
-        )))
-        .unwrap();
+        root.provide(CredentialVariables::new(Arc::new(BTreeSet::<String>::new)))
+            .unwrap();
         let platform = HostPlatform::from_facts(
             HostFacts::from_process(ShellStatus::Unavailable {
                 code: "test",

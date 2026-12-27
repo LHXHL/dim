@@ -531,7 +531,7 @@ async fn start_host_with_switches(
     dim_app_server::auto_review::install(&mut builder);
     dim_agent_capabilities::prompt_sources::install_fixed(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         None,
     );
     defaults::install_with_prompt_capability(
@@ -1982,7 +1982,7 @@ async fn auto_review_checks_network_mode_sandbox_readiness() {
             dim_app_server::auto_review::install(&mut builder);
             dim_agent_capabilities::prompt_sources::install_fixed(
                 &mut builder,
-                Arc::new(EmptyPromptHost),
+                Arc::new(EmptyPrompt),
                 None,
             );
             defaults::install_with_prompt_capability(

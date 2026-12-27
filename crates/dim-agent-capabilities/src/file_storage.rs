@@ -1543,7 +1543,7 @@ impl Plugin for FileStoragePlugin {
             Some(target) => crate::environment::provide_targeted_marked_service(
                 ctx,
                 target,
-                crate::environment::SERVICE_FS_HOST,
+                crate::environment::SERVICE_FILE_STORAGE,
                 storage,
             )?,
             None => {
