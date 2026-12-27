@@ -282,6 +282,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_recovery_failure_is_not_captured_as_an_error() {
+        use dim_agent_types::{ModelOutputEndData, ProviderOutputBudgetFacts};
+        let failed = |budget| Event {
+            id: "event".into(),
+            sequence: 1,
+            create_at: 1,
+            parent_call_id: None,
+            content: EventContent::ModelEnd(Box::new(ModelOutputEndData {
+                turn_id: "turn".into(),
+                request_id: "request".into(),
+                outcome: ModelOutputOutcome::Failed {
+                    error: "The conversation is longer than the model accepts".into(),
+                    budget,
+                    presentation: None,
+                    failure: None,
+                },
+            })),
+        };
+        assert!(Captured::event(&failed(None)).is_some());
+        assert!(
+            Captured::event(&failed(Some(ProviderOutputBudgetFacts {
+                input_tokens: 34_153.,
+                context_window: 1_000_000.,
+                requested_max_tokens: 8_000.,
+                allowed_max_tokens: 0.,
+                ratio: 1.,
+            })))
+            .is_none(),
+            "a failure that will be recovered must not become the report's error"
+        );
+    }
+
+    #[test]
     fn the_observed_instant_keeps_the_stored_fraction_bytes() {
         let captured = Captured {
             message: "failed".into(),

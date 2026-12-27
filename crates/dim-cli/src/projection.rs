@@ -6294,6 +6294,87 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_request_that_will_be_recovered_draws_no_error() {
+        let budget = serde_json::json!({
+            "inputTokens": 34153.0, "contextWindow": 1000000.0,
+            "requestedMaxTokens": 8000.0, "allowedMaxTokens": 0.0, "ratio": 1.0,
+        });
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                model_end(
+                    1,
+                    failure_data(serde_json::json!({
+                        "failure": {"kind": "context_too_long",
+                            "reason": "This model's maximum context length is 1000000 tokens",
+                            "attempts": 1, "waitedMs": 0},
+                        "budget": budget,
+                    })),
+                ),
+                compaction_start(2),
+                compaction(
+                    3,
+                    Some(2),
+                    serde_json::json!({
+                        "status": "completed", "retain_from": "dim-2", "strategy": "summary",
+                        "replacement": [{"role": "user", "content": "<dim-summary>\nEarlier turns.\n</dim-summary>"}],
+                        "diagnostics": diagnostics(),
+                    }),
+                ),
+                model_end(
+                    4,
+                    serde_json::json!({"turn_id": "t1", "request_id": "r2",
+                        "status": "completed", "finish_reason": "end_turn"}),
+                ),
+                serde_json::json!({
+                    "sequence": 5, "create_at": 5000, "type": "turn", "name": "end",
+                    "data": {"turn_id": "t1", "status": "completed", "reason": "end_turn"},
+                }),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        assert!(
+            rows.iter().all(|row| row.kind != RowKind::Error),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_final_failure_keeps_one_error_with_its_contributors() {
+        let note = "Largest estimated parts: messages 34153 tokens, tools 5120 tokens";
+        let reason = format!("This model's maximum context length is 1000000 tokens. {note}");
+        let error = format!(
+            "The conversation is longer than the model accepts: {reason}. Compact the conversation or start a new session."
+        );
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                model_end(
+                    1,
+                    failure_data(serde_json::json!({
+                        "error": error,
+                        "failure": {"kind": "context_too_long", "reason": reason,
+                            "attempts": 1, "waitedMs": 0},
+                    })),
+                ),
+                serde_json::json!({
+                    "sequence": 2, "create_at": 2000, "type": "turn", "name": "end",
+                    "data": {"turn_id": "t1", "status": "failed", "error": error},
+                }),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let errors: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].text.contains(note), "{}", errors[0].text);
+    }
+
+    #[test]
     fn a_turn_failure_that_is_not_a_model_failure_still_prints() {
         let mut projection = Projection::default();
         apply(

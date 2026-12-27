@@ -246,7 +246,7 @@ async fn turns(session: &Session, texts: &[&str]) {
     }
 }
 
-async fn until(
+pub(super) async fn until(
     session: &Session,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
@@ -286,7 +286,7 @@ fn results_of(events: &[Arc<AgentEvent>], command: u64) -> usize {
         .count()
 }
 
-async fn consumed(session: &Session, sequence: u64) {
+pub(super) async fn consumed(session: &Session, sequence: u64) {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     while dispatch.borrow().sequence < sequence {
         dispatch.changed().await.unwrap();
@@ -651,7 +651,7 @@ pub(crate) fn assert_paired(events: &[Arc<AgentEvent>]) {
     }
 }
 
-async fn projected(timeline_session: &Session, branch: &str) -> Vec<Message> {
+pub(super) async fn projected(timeline_session: &Session, branch: &str) -> Vec<Message> {
     let through = timeline_session.sequence(branch).unwrap();
     let context = dim_agent_capabilities::history::HistoryRenderer::default()
         .context(
