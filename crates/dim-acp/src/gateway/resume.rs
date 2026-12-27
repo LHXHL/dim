@@ -455,9 +455,15 @@ async fn refresh_config(
     } else if let Some(cut) = through {
         cut
     } else {
-        directory(rpc, id)
-            .await?
-            .branches
+        let tree = directory(rpc, id).await?;
+        if tree
+            .default_branch_id
+            .as_deref()
+            .is_some_and(|current| current != branch)
+        {
+            return Err(busy());
+        }
+        tree.branches
             .into_iter()
             .find(|b| b.branch_id == branch)
             .ok_or_else(Error::internal_error)?
@@ -1218,12 +1224,11 @@ impl Gateway {
             Err(rpc::unavailable())
         } else if pending.cancelled() || self.closing.contains_key(&id) {
             Err(Error::request_cancelled())
-        } else if pending.replay
-            && pending
-                .held
-                .notices
-                .iter()
-                .any(|(method, params)| default_changed(method, params))
+        } else if pending
+            .held
+            .notices
+            .iter()
+            .any(|(method, params)| default_changed(method, params))
         {
             Err(busy())
         } else {

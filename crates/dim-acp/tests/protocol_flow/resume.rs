@@ -1598,3 +1598,39 @@ async fn failed_close_rechecks_a_switch_that_started_before_shutdown() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn live_resume_rejects_a_default_change_before_reporting_permissions() {
+    let (mut h, mut c) = configured_session().await;
+    h.request(3,"session/resume",json!({"sessionId":"session","cwd":"/tmp","configOptions":[{"configId":"mode","type":"id","value":"read-only"}]})).await;
+    c.answer("session.attach", json!({"sequence":9})).await;
+    c.directory("main").await;
+    for _ in 0..2 {
+        c.answer("session.permission.get", policy("full-access"))
+            .await;
+    }
+    c.answer("session.permission.update", json!({})).await;
+    c.answer("session.permission.get", policy("read-only"))
+        .await;
+    c.directory("main").await;
+    let refresh = c.call("session.permission.get").await;
+    c.event("main", changed("child", 12));
+    h.barrier(&mut c, 4).await;
+    c.ok(&refresh, policy("read-only"));
+    let response = h.frame().await;
+    assert_eq!(response["id"], 3, "{response}");
+    assert_eq!(response["error"]["code"], -32001);
+    c.answer("session.permission.get", policy("full-access"))
+        .await;
+    let read = c.call("session.turn.get").await;
+    assert_eq!(read["params"]["branchId"], "child");
+    c.ok(
+        &read,
+        json!({"branchId":"child","through":1,"turn":{"sequence":1,"turnId":"live","ended":false}}),
+    );
+    c.answer("session.permission.get", policy("full-access"))
+        .await;
+    c.directory("child").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    h.finish().await;
+}
