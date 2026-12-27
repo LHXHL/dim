@@ -1833,9 +1833,51 @@ async fn ending_a_branch_after_release_before_consumption_preserves_the_receipt(
         check["params"]["submissionId"],
         query["params"]["submissionId"]
     );
-    c.ok(&check, accepted("old", original, "released"));
+    c.ok(&check, accepted("old", original.clone(), "released"));
     assert_eq!(h.answer(3).await["result"]["messageId"], "released");
     h.prompt(4, "interrupted").await;
     assert_eq!(h.answer(4).await["result"]["messageId"], "released");
+    h.finish().await;
+
+    let (mut h, mut c) = open(true).await;
+    h.prompt(3, "interrupted").await;
+    let retry = c.call("session.input_lookup").await;
+    assert_eq!(
+        retry["params"]["submissionId"],
+        query["params"]["submissionId"]
+    );
+    c.ok(&retry, accepted("old", original, "released"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "released");
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_read_between_withdrawals_keeps_reconciliation_live_after_close_fails() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "queued").await;
+    let held = c.queued("held", 9).await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    let first = c.call("session.input.withdraw").await;
+    assert_eq!(first["params"]["inputId"], "held");
+    c.reject(&first, "operation_interrupted");
+    let read = c.call("session.input_lookup").await;
+    c.reject(&read, "service_reloading");
+    let retry = c.call("session.input.withdraw").await;
+    assert_eq!(retry["params"]["inputId"], "held");
+    c.reject(&retry, "operation_interrupted");
+    assert_eq!(
+        h.answer(4).await["error"]["data"]["nativeAppError"],
+        "operation_interrupted"
+    );
+    let check = c.call("session.input_lookup").await;
+    assert_eq!(
+        check["params"]["submissionId"],
+        read["params"]["submissionId"]
+    );
+    c.ok(&check, accepted("main", held, "released"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "held");
+    h.barrier(&mut c, 5).await;
     h.finish().await;
 }
