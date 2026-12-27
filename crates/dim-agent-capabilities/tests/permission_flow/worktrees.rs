@@ -374,12 +374,15 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         .line("main")
         .and_then(|owner| owner.service::<Permission>())
         .unwrap();
+    for directory in ["missing", "timeout", "closing"] {
+        std::fs::create_dir(probes.tree.join(directory)).unwrap();
+    }
     let git = probes.root.join("bin/git");
     let hidden = probes.root.join("hidden-git");
     std::fs::rename(&git, &hidden).unwrap();
     let missing = judge(
         &permission,
-        &probes.call("missing.txt"),
+        &probes.call("missing/file.txt"),
         Some("write_filesystem"),
         &CancellationToken::new(),
     )
@@ -395,7 +398,7 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         GUARD,
         judge(
             &permission,
-            &probes.call("timeout.txt"),
+            &probes.call("timeout/file.txt"),
             Some("write_filesystem"),
             &CancellationToken::new(),
         ),
@@ -410,7 +413,7 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
     assert_eq!(associations.0.load(Ordering::SeqCst), 0);
     let pending = {
         let permission = permission.clone();
-        let call = probes.call("closing.txt");
+        let call = probes.call("closing/file.txt");
         tokio::spawn(async move {
             judge(
                 &permission,
@@ -436,7 +439,7 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
     assert_eq!(
         judge(
             &permission,
-            &probes.call("after-close.txt"),
+            &probes.call("closing/after-close.txt"),
             Some("write_filesystem"),
             &CancellationToken::new(),
         )
