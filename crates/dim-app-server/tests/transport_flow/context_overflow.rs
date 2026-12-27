@@ -542,6 +542,7 @@ async fn structured_overflow_rejections_recover_once() {
     use axum::response::IntoResponse;
     for (format, body) in [
         (CHAT, json!({"error":{"code":"1261","message":"rejected"}})),
+        (CHAT, json!({"error":{"code":1261,"message":"rejected"}})),
         (
             CHAT,
             json!({"error":{"code":400,"type":"exceed_context_size_error","message":"rejected","n_prompt_tokens":30001,"n_ctx":30000}}),
@@ -568,6 +569,24 @@ async fn structured_overflow_rejections_recover_once() {
             assert_recovery(format, stream(&[body])).await;
         }
     }
+}
+
+#[tokio::test]
+async fn messages_numeric_overflow_recovers_once_before_and_during_streaming() {
+    use axum::response::IntoResponse;
+    let body = json!({"type":"error","error":{"type":"invalid_request_error","code":1261,"message":"rejected"}});
+    assert_recovery(
+        MESSAGES,
+        (StatusCode::BAD_REQUEST, Json(body.clone())).into_response(),
+    )
+    .await;
+    assert_recovery(MESSAGES, stream(&[body])).await;
+}
+
+#[tokio::test]
+async fn messages_stream_overflow_in_error_data_recovers_once() {
+    let frame = json!({"type":"error","error":{"type":"invalid_request_error","message":"rejected","data":{"error_type":"context_length_exceeded"}}});
+    assert_recovery(MESSAGES, stream(&[frame])).await;
 }
 
 #[tokio::test]
