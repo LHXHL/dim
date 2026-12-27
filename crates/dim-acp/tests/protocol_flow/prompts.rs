@@ -2406,10 +2406,102 @@ async fn old_release_after_cancellation_never_stops_a_later_turn() {
         }
         assert_eq!(h.answer(3).await["result"]["messageId"], "held");
         c.event("old", terminal("held", 11, "consumed"));
+        c.event("old", turn("other", 12, None));
+        for _ in 0..2 {
+            let read = c.input_turn("old", "held").await;
+            c.ok(&read,json!({"branchId":"old","through":12,"turn":{"turnId":"prior","sequence":10,"ended":true}}));
+        }
         h.barrier(&mut c, 5).await;
         c.event("main", turn("other", 10, Some("done")));
         assert_eq!(h.state("idle").await["stopReason"], "end_turn");
         h.barrier(&mut c, 6).await;
         h.finish().await;
     }
+}
+
+impl Controls {
+    async fn input_turn(&mut self, branch: &str, input: &str) -> Value {
+        let read = self.call("session.turn.get").await;
+        assert_eq!(
+            read["params"],
+            json!({"sessionId":"session","branchId":branch,"inputId":input})
+        );
+        read
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_input_consumed_before_lookup_stops_its_original_turn() {
+    for state in ["queued", "released"] {
+        let (mut h, mut c) = open(true).await;
+        h.prompt(3, "same").await;
+        let read = c.call("session.input_lookup").await;
+        h.cancel().await;
+        h.barrier(&mut c, 4).await;
+        c.event("old", terminal("k", 11, "applied"));
+        c.event("old", turn("b", 12, None));
+        c.event("old", terminal("k", 13, "consumed"));
+        h.barrier(&mut c, 5).await;
+        c.ok(&read, accepted("old", input(&read, "k", 10), state));
+        assert_eq!(h.answer(3).await["result"]["messageId"], "k");
+        let check = c.input_turn("old", "k").await;
+        c.ok(&check,json!({"branchId":"old","through":13,"turn":{"turnId":"b","sequence":12,"ended":false}}));
+        let stop = c.call("session.stop").await;
+        assert_eq!(stop["params"]["branchId"], "old");
+        c.ok(&stop, json!({}));
+        h.barrier(&mut c, 6).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_inputs_follow_edits_and_consumption_on_independent_branches() {
+    let (mut h, mut c) = open(true).await;
+    for (id, br, key) in [
+        (3, "first", "k"),
+        (4, "second", "l"),
+        (5, "third", "unused"),
+    ] {
+        h.prompt(id, key).await;
+        let lookup = c.call("session.input_lookup").await;
+        c.ok(&lookup, accepted(br, input(&lookup, key, id + 7), "queued"));
+    }
+    h.unkeyed(6, "/usage").await;
+    h.answer(6).await;
+    h.state("running").await;
+    h.state("idle").await;
+    h.cancel().await;
+    for _ in 0..3 {
+        c.call("session.input.withdraw").await;
+    }
+    for (id, br, key, seq) in [
+        (3, "first", "k", 13),
+        (4, "second", "l", 14),
+        (5, "third", "unused", 15),
+    ] {
+        c.event(br, terminal(key, seq, "applied"));
+        assert_eq!(h.answer(id).await["result"]["messageId"], key);
+        let check = c.input_turn(br, key).await;
+        c.ok(&check, json!({"branchId":br,"through":seq,"turn":null}));
+    }
+    c.event("third", terminal("unused", 16, "deleted"));
+    c.event("third", terminal("unused", 17, "consumed"));
+    c.event("first", replaced("k", "edit", 16));
+    let before = c.input_turn("first", "edit").await;
+    c.event("first", terminal("other", 18, "consumed"));
+    h.barrier(&mut c, 7).await;
+    for (br, key) in [("second", "l"), ("first", "edit")] {
+        c.event(br, terminal(key, 19, "consumed"));
+        let check = c.input_turn(br, key).await;
+        c.ok(&check,json!({"branchId":br,"through":19,"turn":{"turnId":"active","sequence":18,"ended":false}}));
+        let stop = c.call("session.stop").await;
+        assert_eq!(stop["params"]["branchId"], br);
+        c.ok(&stop, json!({}));
+    }
+    c.ok(
+        &before,
+        json!({"branchId":"first","through":16,"turn":null}),
+    );
+    h.barrier(&mut c, 8).await;
+    h.finish().await;
 }

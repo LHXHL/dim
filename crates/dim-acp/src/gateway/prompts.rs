@@ -20,6 +20,7 @@ pub(super) struct State {
     done: HashMap<v2::IdempotencyKey, String>,
     seen: HashMap<String, Notice>,
     stop: Stop,
+    cancelled_inputs: HashMap<String, (String, Check)>,
     close_error: Option<Error>,
     running_at_close: Option<bool>,
 }
@@ -32,6 +33,12 @@ enum Stop {
     Repeat(Uuid),
     RepeatCompact(Uuid, u64),
     Returned,
+}
+
+enum Check {
+    Needed,
+    Reading(Uuid),
+    Waiting,
 }
 
 struct Local {
@@ -145,6 +152,7 @@ pub(crate) enum Action {
     Cancel(Uuid),
     Command(Uuid, Result<Option<String>, Error>),
     Stopped(Uuid, Result<Value, Error>),
+    Checked(String, Uuid, Result<TurnRead, Error>),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
 }
@@ -207,6 +215,9 @@ impl State {
     fn lost(&mut self) {
         self.switching = None;
         self.awaiting_receipt.clear();
+        for (_, check) in self.cancelled_inputs.values_mut() {
+            *check = Check::Needed;
+        }
         for local in self.commands.drain(..) {
             local.cancel.cancel();
         }
@@ -240,8 +251,8 @@ impl State {
             match notice {
                 Notice::Released => {
                     let id = input.id.clone();
-                    let here = input.branch == current;
-                    return self.release(i, id, here);
+                    let branch = input.branch.clone();
+                    return self.release(i, id, branch, current);
                 }
                 Notice::Deleted(Some(next)) => {
                     input.id = next;
@@ -268,15 +279,26 @@ impl State {
     }
 
     pub(super) fn event(&mut self, notice: &EventNotice, current: &str) -> Result<(), Error> {
-        if let EventContent::InputDeleted(d) = &notice.event.content
-            && let Some(next) = &d.replaced_by
+        if let EventContent::InputConsumed(d) = &notice.event.content
+            && let Some((_, check)) = self.cancelled_inputs.get_mut(&d.input_id)
         {
-            if self.submitted.remove(&d.input_id) {
-                self.submitted.insert(next.clone());
-            }
-            for (_, id) in self.awaiting_receipt.values_mut() {
-                if *id == d.input_id {
-                    id.clone_from(next);
+            *check = Check::Needed;
+        }
+        if let EventContent::InputDeleted(d) = &notice.event.content {
+            let cancelled = self.cancelled_inputs.remove(&d.input_id);
+            let submitted = self.submitted.remove(&d.input_id);
+            if let Some(next) = &d.replaced_by {
+                if let Some((branch, _)) = cancelled {
+                    self.cancelled_inputs
+                        .insert(next.clone(), (branch, Check::Needed));
+                }
+                if submitted {
+                    self.submitted.insert(next.clone());
+                }
+                for (_, id) in self.awaiting_receipt.values_mut() {
+                    if *id == d.input_id {
+                        id.clone_from(next);
+                    }
                 }
             }
         }
@@ -340,9 +362,20 @@ impl State {
         }
         Ok(())
     }
-    fn release(&mut self, i: usize, mid: String, current: bool) -> Result<(), Error> {
-        if current && self.pending[i].cancel == Cancellation::Session {
-            self.stop = self.stop.cancel();
+    fn release(
+        &mut self,
+        i: usize,
+        mid: String,
+        branch: String,
+        current: &str,
+    ) -> Result<(), Error> {
+        if self.pending[i].cancel == Cancellation::Session {
+            if branch == current {
+                self.stop = self.stop.cancel();
+            } else {
+                self.cancelled_inputs
+                    .insert(mid.clone(), (branch, Check::Needed));
+            }
         }
         self.finish(i, Ok(mid))
     }
@@ -568,6 +601,35 @@ impl Gateway {
             }
             let v = &mut s.v2;
             let branch = s.projection.branch.clone();
+            if let Some((input, (target, check))) = v
+                .cancelled_inputs
+                .iter_mut()
+                .find(|(_, (_, check))| matches!(check, Check::Needed))
+            {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Query<'a> {
+                    #[serde(flatten)]
+                    target: Target<'a>,
+                    input_id: &'a str,
+                }
+                let token = Uuid::new_v4();
+                *check = Check::Reading(token);
+                let args = encode_native(Query {
+                    target: Target {
+                        session_id: &id,
+                        branch_id: target,
+                    },
+                    input_id: input,
+                })?;
+                let session = id.clone();
+                let input = input.clone();
+                self.spawn(async move {
+                    let result = rpc.typed("session.turn.get", args).await;
+                    Work::PromptV2(session, Action::Checked(input, token, result))
+                });
+                continue;
+            }
             for i in (0..v.pending.len()).rev() {
                 let (prior, rest) = v.pending.split_at_mut(i);
                 let p = &mut rest[0];
@@ -664,15 +726,7 @@ impl Gateway {
                 Stop::Withdraw if stoppable => {
                     let token = Uuid::new_v4();
                     v.stop = Stop::Sent(token);
-                    let args = encode_native(Target {
-                        session_id: &id,
-                        branch_id: &branch,
-                    })?;
-                    self.spawn(async move {
-                        let result = rpc.call("session.stop", args).await;
-                        Work::PromptV2(id, Action::Stopped(token, result))
-                    });
-                    return Ok(());
+                    return self.stop_v2(id, &branch, token);
                 }
                 _ if !active
                     && v.commands.is_empty()
@@ -763,6 +817,18 @@ impl Gateway {
             return Ok(());
         }
     }
+    fn stop_v2(&self, id: String, branch: &str, token: Uuid) -> Result<(), Error> {
+        let rpc = self.rpc.clone();
+        let args = encode_native(Target {
+            session_id: &id,
+            branch_id: branch,
+        })?;
+        self.spawn(async move {
+            let result = rpc.call("session.stop", args).await;
+            Work::PromptV2(id, Action::Stopped(token, result))
+        });
+        Ok(())
+    }
     pub(super) fn action_v2(&mut self, id: String, action: Action) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
@@ -822,6 +888,31 @@ impl Gateway {
             Action::Cancel(token) => {
                 if let Some(p) = v.pending.iter_mut().find(|p| p.token == token) {
                     p.cancel(Cancellation::Request)
+                }
+            }
+            Action::Checked(input, token, result) => {
+                let Some((branch, check)) = v.cancelled_inputs.get_mut(&input) else {
+                    return Ok(());
+                };
+                if !matches!(check, Check::Reading(t) if *t == token) {
+                    return Ok(());
+                }
+                *check = Check::Waiting;
+                let Ok(read) = result else { return Ok(()) };
+                if read.branch_id != *branch {
+                    return Err(Error::internal_error());
+                }
+                if let Some(turn) = read.turn {
+                    v.cancelled_inputs.remove(&input);
+                    if !turn.ended {
+                        return self.stop_v2(id, &read.branch_id, token);
+                    }
+                } else if read.input_deleted {
+                    v.cancelled_inputs.remove(&input);
+                    if let Some(next) = read.replaced_by {
+                        v.cancelled_inputs
+                            .insert(next, (read.branch_id, Check::Needed));
+                    }
                 }
             }
             Action::Stopped(token, result) => {
@@ -963,7 +1054,7 @@ impl Gateway {
                                         v.activity.released.insert(mid.clone());
                                     }
                                 }
-                                v.release(i, mid, r.branch_id == s.projection.branch)?;
+                                v.release(i, mid, r.branch_id, &s.projection.branch)?;
                             }
                             _ => {
                                 let origin = if r.replaced_by.is_some() {
