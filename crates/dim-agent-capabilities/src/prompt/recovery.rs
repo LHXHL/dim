@@ -1323,17 +1323,34 @@ impl Prompt {
 }
 
 impl Prompt {
+    fn recorded_failure(&self) -> Option<AgentError> {
+        self.timeline
+            .failure()
+            .map(AgentError::from)
+            .or_else(|| self.dispatcher.dispatch().failure.map(AgentError::from))
+            .or_else(|| self.scope.failure().map(AgentError::from))
+    }
+
     async fn await_written(&self, sequence: u64) -> Result<u64> {
-        tokio::select! {
+        #[cfg(feature = "testing")]
+        if sequence > self.timeline.sequence() {
+            test_pause(self, "await-written").await;
+        }
+        let published = tokio::select! {
+            biased;
             result = self.publisher.await_published(sequence) => result,
             _ = self.branch_phase.closing() => {
                 Err(AgentError::Cancelled("prompt adoption".into()))
             }
             _ = self.lifecycle.cancelled() => Err(AgentError::Closed("Prompt".into())),
-        }
+        };
+        published.map_err(|error| self.recorded_failure().unwrap_or(error))
     }
 
     pub(super) async fn advance(&self, through: u64) -> Result<u64> {
+        if let Some(error) = self.recorded_failure() {
+            return Err(error);
+        }
         if self.branch_phase.phase() != BranchPhase::Active {
             let through = self.timeline.sequence().min(through);
             self.recover_sources(through).await?;
@@ -1356,17 +1373,13 @@ impl Prompt {
             &self.branch_phase.identity().branch_id,
         );
         let progress = tokio::select! {
+            biased;
             result = self.dispatcher.reached(through) => result.map_err(AgentError::from),
             _ = self.lifecycle.cancelled() => Err(AgentError::Closed("Prompt".into())),
             _ = self.branch_phase.closing() => Err(AgentError::Cancelled("prompt adoption".into())),
         };
         if let Err(error) = progress {
-            return Err(self
-                .timeline
-                .failure()
-                .map(AgentError::from)
-                .or_else(|| self.dispatcher.dispatch().failure.map(AgentError::from))
-                .unwrap_or(error));
+            return Err(self.recorded_failure().unwrap_or(error));
         }
         let written = self.projection.lock().unwrap().written_result;
         #[cfg(feature = "testing")]
