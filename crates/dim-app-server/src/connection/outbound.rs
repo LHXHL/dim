@@ -1,4 +1,4 @@
-use crate::close::{CloseReason, CloseRecorder, OutputChannel};
+use crate::connection::close::{CloseReason, CloseRecorder, OutputChannel};
 use crate::protocol::Outbound;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};

@@ -1,8 +1,11 @@
+#[cfg(windows)]
+mod pipe_client;
+
 use crate::{
     ServerConfig, ShutdownReason, collaboration, hooks_settings, permission_rules,
-    runtime_manager::Runtimes,
+    plugin_manager::runtime_manager::Runtimes,
+    plugin_manager::session_typescript::{PythonConfig, SessionTypeScriptConfig},
     serve,
-    session_typescript::{PythonConfig, SessionTypeScriptConfig},
 };
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
@@ -188,7 +191,7 @@ pub fn run_with(
             return Err("--connect-pipe cannot be combined with server options".into());
         }
         #[cfg(windows)]
-        return crate::pipe_client::run(name).map_err(Into::into);
+        return crate::cli::pipe_client::run(name).map_err(Into::into);
         #[cfg(not(windows))]
         {
             let _ = name;

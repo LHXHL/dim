@@ -27,7 +27,7 @@ use tokio::sync::watch;
 fn crossing_instance_names() -> [(String, &'static str); 18] {
     [
         (
-            name_of::<crate::ui_extensions::UiResources>(),
+            name_of::<crate::ui::extensions::UiResources>(),
             SESSION_GROUP,
         ),
         (name_of::<crate::mcp::McpSession>(), SESSION_GROUP),
@@ -109,17 +109,17 @@ pub struct SessionTypeScriptConfig {
     pub js_runtime: PathBuf,
     pub anchor: PathBuf,
     pub python: Option<PythonConfig>,
-    pub acquire: Option<Arc<crate::runtime_manager::Runtimes>>,
+    pub acquire: Option<Arc<crate::plugin_manager::runtime_manager::Runtimes>>,
     pub rows: Vec<Value>,
 }
 
 impl SessionTypeScriptConfig {
     pub fn acquired(
         home: &std::path::Path,
-        runtimes: Arc<crate::runtime_manager::Runtimes>,
+        runtimes: Arc<crate::plugin_manager::runtime_manager::Runtimes>,
         rows: Vec<Value>,
     ) -> Self {
-        use crate::runtime_manager::Kind;
+        use crate::plugin_manager::runtime_manager::Kind;
         let python = runtimes.plan(Kind::Python);
         Self {
             node: runtimes.plan(Kind::Node).interpreter.clone(),

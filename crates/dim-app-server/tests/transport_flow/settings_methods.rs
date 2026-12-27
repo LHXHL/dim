@@ -1,7 +1,7 @@
 use super::*;
 use dim_agent_runtime::Names;
 use dim_app_server::{
-    session_typescript::SessionTypeScriptConfig,
+    plugin_manager::session_typescript::SessionTypeScriptConfig,
     settings::{Settings, SettingsChanged, SourceDeclaration, settings_changes},
 };
 use rutis::Ctx;

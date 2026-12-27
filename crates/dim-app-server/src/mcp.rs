@@ -2,6 +2,7 @@ mod auth;
 pub mod config;
 mod discovery;
 mod elicitation;
+pub(crate) mod identity;
 mod import;
 pub(crate) mod management;
 mod publication;

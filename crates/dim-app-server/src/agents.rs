@@ -222,7 +222,7 @@ pub(crate) fn local_project_cwd(config: &SessionConfig) -> Option<String> {
 
 fn effective_attach_cwd<'a>(
     config: &'a SessionConfig,
-    inherited: Option<&'a Result<crate::session_environments::InheritedEnvironments, String>>,
+    inherited: Option<&'a Result<crate::environment::session::InheritedEnvironments, String>>,
 ) -> Result<&'a str, &'a str> {
     match inherited {
         Some(Ok(inherited)) => Ok(inherited.cwd()),
@@ -2181,7 +2181,7 @@ impl AgentIndex {
             Some(session) => {
                 let member = self.member_environment(id, session.config()).await?;
                 let inherited = member.as_ref().map(|member| {
-                    crate::session_environments::inherited_from_state(
+                    crate::environment::session::inherited_from_state(
                         session.config(),
                         &member.state,
                     )
@@ -2215,7 +2215,7 @@ impl AgentIndex {
                     self.seed_member_instructions(id, &member.leader).await?;
                 }
                 let inherited = member.as_ref().map(|member| {
-                    crate::session_environments::inherited_from_state(&config, &member.state)
+                    crate::environment::session::inherited_from_state(&config, &member.state)
                 });
                 if let Some(expected) = expected_cwd {
                     check_expected_cwd(effective_attach_cwd(&config, inherited.as_ref()), expected)
@@ -4483,7 +4483,7 @@ impl DynPlugin for AgentsPlugin {
                 "SessionEnvironments",
                 move |mount| {
                     Ok(Some(
-                        Box::new(crate::session_environments::SessionEnvironmentsPlugin::new(
+                        Box::new(crate::environment::session::SessionEnvironmentsPlugin::new(
                             mount.names,
                             with_store,
                         )?) as Box<dyn DynPlugin>,

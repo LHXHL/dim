@@ -2,7 +2,7 @@
 
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
-use dim_app_server::session_typescript::{PythonConfig, SessionTypeScriptConfig};
+use dim_app_server::plugin_manager::session_typescript::{PythonConfig, SessionTypeScriptConfig};
 use dim_app_server::{ServerConfig, serve};
 use dim_migration::import::SessionImport;
 use serde_json::{Value, json};

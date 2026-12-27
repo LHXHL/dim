@@ -1088,7 +1088,9 @@ impl Shell {
     async fn launch_unloading(
         session: Value,
         grace: Duration,
-        session_typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
+        session_typescript: Option<
+            dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig,
+        >,
     ) -> Self {
         let home = PathBuf::from("/tmp").join(format!("dsh-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new()
@@ -1203,7 +1205,9 @@ impl Shell {
     async fn launch_unloading_with_model(
         session: Value,
         grace: Duration,
-        session_typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
+        session_typescript: Option<
+            dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig,
+        >,
         driver: Arc<dyn dim_agent_capabilities::host::ModelDriver>,
     ) -> Self {
         let home = PathBuf::from("/tmp").join(format!("dsh-{}", uuid::Uuid::new_v4()));

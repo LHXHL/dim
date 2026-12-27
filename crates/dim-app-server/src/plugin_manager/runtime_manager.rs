@@ -1,5 +1,5 @@
 use crate::methods::ManagementMethods;
-use crate::session_typescript::{ForeignRuntime, RuntimeState, RuntimeStatus};
+use crate::plugin_manager::session_typescript::{ForeignRuntime, RuntimeState, RuntimeStatus};
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
 };
@@ -23,10 +23,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-const PINS: &str = include_str!("../../../runtime/runtimes.json");
-const NODE_PACKAGE: &str = include_str!("../../../runtime/package.json");
-const NODE_LOCK: &str = include_str!("../../../runtime/package-lock.json");
-const PYTHON_REQUIREMENTS: &str = include_str!("../../../runtime/python-requirements.txt");
+const PINS: &str = include_str!("../../../../runtime/runtimes.json");
+const NODE_PACKAGE: &str = include_str!("../../../../runtime/package.json");
+const NODE_LOCK: &str = include_str!("../../../../runtime/package-lock.json");
+const PYTHON_REQUIREMENTS: &str = include_str!("../../../../runtime/python-requirements.txt");
 const NPM_CACHE: &str = ".npm-cache";
 
 #[derive(Deserialize)]

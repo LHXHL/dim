@@ -25,7 +25,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::e2b_environment::{
+use crate::environment::e2b::{
     E2bEnvironments, ProvisionedE2bGuard, generated_e2b_target_name, map_rpc_error,
 };
 use crate::environment::{EnvironmentAvailabilityChanged, ExecutionEnvironments};

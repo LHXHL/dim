@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::SessionConfig;
 use dim_agent_types::{Message, ModelId, ModelRequest, ModelSelection, Role};
-use dim_app_server::session_typescript::SessionTypeScriptConfig;
+use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui_extensions::{ExtensionsChanged, UiExtensions};
+use crate::ui::extensions::{ExtensionsChanged, UiExtensions};
 use rutis::host::FiberStatusChanged;
 use tokio::sync::watch;
 

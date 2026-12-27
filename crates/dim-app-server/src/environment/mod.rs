@@ -1,3 +1,7 @@
+pub mod e2b;
+pub mod session;
+pub mod shared;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

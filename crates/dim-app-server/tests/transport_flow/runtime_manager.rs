@@ -1,7 +1,7 @@
 use super::*;
 use dim_app_server::{
-    runtime_manager::{Environment, Kind, RuntimeService, Runtimes},
-    session_typescript::SessionTypeScriptConfig,
+    plugin_manager::runtime_manager::{Environment, Kind, RuntimeService, Runtimes},
+    plugin_manager::session_typescript::SessionTypeScriptConfig,
 };
 use std::path::{Path, PathBuf};
 

@@ -531,7 +531,7 @@ impl Collaboration {
             _ => None,
         };
         let member_environments =
-            crate::session_environments::resolve_member_environments(&self.index, leader_id)
+            crate::environment::session::resolve_member_environments(&self.index, leader_id)
                 .await
                 .map_err(member_create_failed)?;
         let (host, owned) = match target {

@@ -1,13 +1,15 @@
 pub(crate) mod acquire;
 mod management;
 mod record;
+pub mod runtime_manager;
+pub mod session_typescript;
 mod tools;
 
 use crate::hooks_settings::HooksService;
 use crate::mcp::McpService;
 use crate::methods::ManagementMethods;
 use crate::settings::{Settings, SettingsScope};
-use crate::ui_extensions::UiExtensions;
+use crate::ui::extensions::UiExtensions;
 use acquire::PluginsDir;
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, Progress, RpcError};
 use dim_agent_capabilities::skills::{PluginRoot, SkillIssue, SkillRoot, SkillsCatalog};
@@ -60,7 +62,7 @@ fn not_found(what: &str) -> PluginError {
     PluginError::new("plugin_not_found", format!("no plugin {what:?}"))
 }
 
-fn packages_error(error: crate::runtime_manager::PackagesError) -> PluginError {
+fn packages_error(error: crate::plugin_manager::runtime_manager::PackagesError) -> PluginError {
     let code = match error.code {
         "node_unavailable" => "node_unavailable",
         _ => "dependencies_failed",
@@ -106,7 +108,7 @@ fn module(name: &str, id: &str, dir: &Path, code: &record::Code) -> String {
         if code.isolated {
             return format!(
                 "{}:{entry}",
-                crate::session_typescript::isolated_node_row(name)
+                crate::plugin_manager::session_typescript::isolated_node_row(name)
             );
         }
         return entry.into_owned();
@@ -284,10 +286,11 @@ impl State {
                         tracing::warn!(%name, %error, "Python plugin link refused");
                     }
                     if code.isolated {
-                        let iso = crate::session_typescript::isolated_node_row(&name);
+                        let iso =
+                            crate::plugin_manager::session_typescript::isolated_node_row(&name);
                         rows.push(json!({
                             "id": iso,
-                            "name": crate::session_typescript::isolated_node_module(&iso),
+                            "name": crate::plugin_manager::session_typescript::isolated_node_module(&iso),
                         }));
                     }
                     let config = self.config_of(&name, &code.config);
@@ -585,7 +588,7 @@ pub(crate) struct Manager {
     state: Arc<State>,
     loader: Arc<Loader>,
     ctx: Ctx,
-    runtimes: Key<crate::runtime_manager::RuntimeService>,
+    runtimes: Key<crate::plugin_manager::runtime_manager::RuntimeService>,
     owners: Owners,
     settings: Key<Settings>,
 }
@@ -852,7 +855,7 @@ impl Owners {
             match self.ctx.get_at(&self.ui) {
                 Some(ui) => {
                     if let Err(error) = ui
-                        .register(crate::ui_extensions::RegisterRequest {
+                        .register(crate::ui::extensions::RegisterRequest {
                             plugin: plugin.to_owned(),
                             name: manifest.name.clone(),
                             package: manifest.ui.clone(),
@@ -1004,7 +1007,7 @@ impl Owners {
         if kinds.contains(&Kind::Ui)
             && let Some(ui) = self.ctx.get_at(&self.ui)
         {
-            ui.withdraw(crate::ui_extensions::PluginRequest {
+            ui.withdraw(crate::ui::extensions::PluginRequest {
                 plugin: plugin.to_owned(),
             })
             .await;
@@ -1061,7 +1064,7 @@ impl Owners {
     async fn refused(&self, plugin: &str, manifest: &Manifest) -> Vec<Refusal> {
         let mut found = Vec::new();
         if let Some(ui) = self.ctx.get_at(&self.ui)
-            && let Some(error) = ui.refusal(crate::ui_extensions::PluginRequest {
+            && let Some(error) = ui.refusal(crate::ui::extensions::PluginRequest {
                 plugin: plugin.to_owned(),
             })
         {
@@ -1696,7 +1699,8 @@ impl Manager {
                 });
                 if same {
                     if code.isolated {
-                        let iso = crate::session_typescript::isolated_node_row(name);
+                        let iso =
+                            crate::plugin_manager::session_typescript::isolated_node_row(name);
                         if let Err(error) = self.loader.reload(&iso).await {
                             tracing::warn!(%iso, %error, "isolated plugin runtime reload refused");
                         }
@@ -2078,9 +2082,9 @@ impl Manager {
         if let Some(code) = &manifest.code {
             if request_runtime && let Some(runtimes) = self.ctx.get_at(&self.runtimes) {
                 let runtime = if is_python(code) {
-                    crate::runtime_manager::Kind::Python
+                    crate::plugin_manager::runtime_manager::Kind::Python
                 } else {
-                    crate::runtime_manager::Kind::Node
+                    crate::plugin_manager::runtime_manager::Kind::Node
                 };
                 if let Err(error) = runtimes.install(runtime) {
                     tracing::warn!(%error, "the runtime configuration did not read");
@@ -2122,11 +2126,12 @@ impl Manager {
         if !code.isolated || status["status"] == "running" {
             return status;
         }
-        let iso = crate::session_typescript::isolated_node_row(name);
+        let iso = crate::plugin_manager::session_typescript::isolated_node_row(name);
         if let Some(runtime) = self
             .ctx
-            .get_at(&crate::session_typescript::RuntimeStatus::key(&iso))
-            && let crate::session_typescript::RuntimeState::Down(why) = runtime.state()
+            .get_at(&crate::plugin_manager::session_typescript::RuntimeStatus::key(&iso))
+            && let crate::plugin_manager::session_typescript::RuntimeState::Down(why) =
+                runtime.state()
         {
             return json!({"status": "failed", "error": why});
         }
@@ -2334,7 +2339,7 @@ pub(crate) struct PluginManagerPlugin {
     mcp: Key<McpService>,
     hooks: Key<HooksService>,
     ui: Key<UiExtensions>,
-    runtimes: Key<crate::runtime_manager::RuntimeService>,
+    runtimes: Key<crate::plugin_manager::runtime_manager::RuntimeService>,
     settings: Key<Settings>,
 }
 

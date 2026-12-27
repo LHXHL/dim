@@ -1,11 +1,11 @@
-use crate::close::{CloseReason, CloseRecorder};
-use crate::outbound::MAX_FRAME_BYTES;
+use crate::connection::close::{CloseReason, CloseRecorder};
+use crate::connection::outbound::MAX_FRAME_BYTES;
 use crate::session_tree::{default_line, ended_head, lines};
 use crate::{
     ServerConfig,
     agents::{AgentIndex, DeleteOutcome, SessionUse},
+    connection::outbound::{Admission, Frame, Sender},
     control::ProcessActivity,
-    outbound::{Admission, Frame, Sender},
     protocol::*,
     skills_management::skills_face_error,
 };
@@ -33,8 +33,10 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 mod attention;
+pub(crate) mod close;
 mod host_config;
 mod mcp;
+pub(crate) mod outbound;
 mod replace;
 mod subscription;
 mod tree;
@@ -3355,7 +3357,7 @@ impl Connection {
         };
         let _session_use = held;
         if !owned_envs.is_empty()
-            && let Some(e2b) = rpc.ctx.get::<crate::e2b_environment::E2bEnvironments>()
+            && let Some(e2b) = rpc.ctx.get::<crate::environment::e2b::E2bEnvironments>()
         {
             for target in owned_envs {
                 e2b.bind_owner_session(&target, session.id().to_owned());
@@ -3430,7 +3432,7 @@ struct CreateEnvsPlan {
     worktree_requested: bool,
     owned: Vec<dim_agent_capabilities::environment::MountTarget>,
     provisions: Vec<PlannedProvisionEnv>,
-    e2b: Option<Arc<crate::e2b_environment::E2bEnvironments>>,
+    e2b: Option<Arc<crate::environment::e2b::E2bEnvironments>>,
 }
 
 impl CreateEnvsPlan {
@@ -3523,7 +3525,7 @@ async fn plan_create_environments(
         if on_demand
             && rpc
                 .ctx
-                .get::<crate::e2b_environment::E2bEnvironments>()
+                .get::<crate::environment::e2b::E2bEnvironments>()
                 .is_some_and(|e2b| e2b.manages(&target))
         {
             return Err(RpcError::invalid(
@@ -3620,7 +3622,7 @@ async fn plan_create_environments(
     } else {
         Some(
             rpc.ctx
-                .get::<crate::e2b_environment::E2bEnvironments>()
+                .get::<crate::environment::e2b::E2bEnvironments>()
                 .ok_or_else(|| {
                     RpcError::app(
                         -32000,
@@ -3651,7 +3653,7 @@ async fn provision_create_environments(
         Option<dim_agent_runtime::SessionEnvironmentsConfig>,
         BTreeSet<String>,
         Vec<dim_agent_capabilities::environment::MountTarget>,
-        Option<crate::e2b_environment::ProvisionedE2bGuard>,
+        Option<crate::environment::e2b::ProvisionedE2bGuard>,
     ),
     RpcError,
 > {
@@ -3668,7 +3670,7 @@ async fn provision_create_environments(
         None
     } else {
         let e2b = plan.e2b.expect("e2b manager validated");
-        let mut guard = crate::e2b_environment::ProvisionedE2bGuard::new(e2b);
+        let mut guard = crate::environment::e2b::ProvisionedE2bGuard::new(e2b);
         for entry in plan.provisions {
             let connected = tokio::select! {
                 biased;
@@ -3686,7 +3688,7 @@ async fn provision_create_environments(
                 Ok(reply) => reply,
                 Err(error) => {
                     guard.rollback().await;
-                    return Err(crate::e2b_environment::map_rpc_error(error));
+                    return Err(crate::environment::e2b::map_rpc_error(error));
                 }
             };
             let actual_target = reply.status.target;
@@ -3903,10 +3905,10 @@ pub(crate) struct ConnectionHub {
     pub(crate) replies: TaskTracker,
     closing: CancellationToken,
     rpc: RwLock<Option<Arc<RpcService>>>,
-    pub(crate) web: crate::web_entry::WebEntry,
+    pub(crate) web: crate::web::entry::WebEntry,
     pub(crate) uploads: tokio::sync::Semaphore,
     staging: tokio::sync::OnceCell<Arc<UploadStaging>>,
-    pub(crate) ui: Arc<crate::ui_host::UiHost>,
+    pub(crate) ui: Arc<crate::ui::host::UiHost>,
     ui_presence: Mutex<UiPresence>,
     #[cfg(feature = "testing")]
     follow_hold: Mutex<Option<Arc<crate::FollowHold>>>,
@@ -4016,10 +4018,10 @@ impl ConnectionHub {
         config: Arc<ServerConfig>,
         control: Arc<ProcessActivity>,
         ctx: Ctx,
-        ui: Arc<crate::ui_host::UiHost>,
+        ui: Arc<crate::ui::host::UiHost>,
     ) -> Self {
         Self {
-            web: crate::web_entry::WebEntry::new(config.web_assets.clone()),
+            web: crate::web::entry::WebEntry::new(config.web_assets.clone()),
             ui,
             ui_presence: Mutex::new(UiPresence::default()),
             connections: Mutex::new(HashMap::new()),
@@ -4441,7 +4443,7 @@ impl ConnectionHub {
 pub(crate) struct ConnectionPlugin {
     config: Arc<ServerConfig>,
     control: Key<ProcessActivity>,
-    ui: Key<crate::ui_host::UiHost>,
+    ui: Key<crate::ui::host::UiHost>,
     clients: Key<dim_agent_capabilities::environment_clients::Connection>,
     parts: Key<dim_agent_runtime::PartRegistry>,
 }
@@ -5289,7 +5291,7 @@ impl RpcService {
                     })
                     .map(|_| Reply::empty());
                 if result.is_ok()
-                    && let Some(e2b) = self.ctx.get::<crate::e2b_environment::E2bEnvironments>()
+                    && let Some(e2b) = self.ctx.get::<crate::environment::e2b::E2bEnvironments>()
                 {
                     e2b.disconnect_owned_by(&params.session_id).await;
                 }
@@ -5298,7 +5300,8 @@ impl RpcService {
             Call::Delete(params) if params.require_inactive => {
                 match self.index.delete_if_inactive(&params.session_id).await {
                     Ok(DeleteOutcome::Removed(deleted)) => {
-                        if let Some(e2b) = self.ctx.get::<crate::e2b_environment::E2bEnvironments>()
+                        if let Some(e2b) =
+                            self.ctx.get::<crate::environment::e2b::E2bEnvironments>()
                         {
                             e2b.disconnect_owned_by(&params.session_id).await;
                         }
@@ -5324,7 +5327,7 @@ impl RpcService {
                         RpcError::from(error)
                     });
                 if result.is_ok()
-                    && let Some(e2b) = self.ctx.get::<crate::e2b_environment::E2bEnvironments>()
+                    && let Some(e2b) = self.ctx.get::<crate::environment::e2b::E2bEnvironments>()
                 {
                     e2b.disconnect_owned_by(&params.session_id).await;
                 }
