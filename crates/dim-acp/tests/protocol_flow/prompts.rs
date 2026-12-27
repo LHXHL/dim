@@ -1292,7 +1292,11 @@ async fn released_before_disconnect_reports_a_missing_start_or_a_whole_gap() {
         let mut end = turn("offline", 79, Some("failed"));
         end["data"] = json!({"turn_id":"offline","status":"failed","error":"offline failure"});
         let events = if end_visible { vec![end] } else { vec![] };
-        c.answer("session.history", page(80, json!(events))).await;
+        c.answer(
+            "session.history",
+            json!({"through":80,"nextBefore":1,"nextAfter":80,"events":events}),
+        )
+        .await;
         c.answer("session.turn.get",json!({"branchId":"main","through":80,"turn":{"turnId":"offline","sequence":79,"ended":true,"outcome":{"status":"failed","error":"offline failure"}}})).await;
         h.state("running").await;
         assert_eq!(h.state("idle").await["error"]["message"], "offline failure");
@@ -1316,15 +1320,7 @@ async fn replayed_end_is_not_reported_again_after_a_second_disconnect() {
         c.directory("main").await;
         c.answer(
             "session.history",
-            page(
-                12,
-                json!([
-                    e,
-                    terminal("one", 10, "applied"),
-                    turn("t", 11, None),
-                    turn("t", 12, Some("done"))
-                ]),
-            ),
+            json!({"through":12,"nextBefore":1,"nextAfter":12,"events":[e,terminal("one",10,"applied"),turn("t",11,None),turn("t",12,Some("done"))]}),
         )
         .await;
         let result = json!({"branchId":"main","through":12,"turn":{"turnId":"t","sequence":12,"ended":true,"outcome":{"status":"completed","reason":"done"}}});
