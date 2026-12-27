@@ -16,7 +16,7 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
@@ -106,9 +106,31 @@ struct QueueState {
     entries: Vec<Entry>,
     queued: usize,
     turn: TurnSlot,
+    compactions: HashSet<u64>,
     ending: bool,
 }
 impl QueueState {
+    fn can_release_queue(&self) -> bool {
+        !self.ending && self.turn.is_idle() && self.compactions.is_empty()
+    }
+    fn release_next_queue(&mut self) -> Vec<Decision> {
+        if !self.can_release_queue() {
+            return Vec::new();
+        }
+        let Some(next) = self.entries.iter().find(|entry| {
+            matches!(
+                entry.kind,
+                EntryKind::Input {
+                    mode: InputMode::Queue,
+                    released: false
+                }
+            )
+        }) else {
+            return Vec::new();
+        };
+        let next = next.id.clone();
+        self.release(&next)
+    }
     fn step(&mut self, event: &AgentEvent) -> Vec<Decision> {
         match &event.kind {
             EventKind::InputMessage(data) => {
@@ -136,6 +158,18 @@ impl QueueState {
                     self.turn = TurnSlot::Idle;
                 }
                 self.settle()
+            }
+            EventKind::ContextCompact(_) => {
+                self.compactions.insert(event.sequence);
+                Vec::new()
+            }
+            EventKind::ContextCompaction(data) => {
+                if let Some(command) = data.command
+                    && self.compactions.remove(&command)
+                {
+                    return self.release_next_queue();
+                }
+                Vec::new()
             }
             EventKind::TurnEnd(data) => {
                 let mut decisions = self.end_turn(&data.turn_id);
@@ -202,7 +236,7 @@ impl QueueState {
             ) && entry.id != id
         });
         match mode {
-            InputMode::Queue if !self.turn.is_idle() || held_queue => Vec::new(),
+            InputMode::Queue if !self.can_release_queue() || held_queue => Vec::new(),
             _ => self.release(id),
         }
     }
@@ -226,18 +260,7 @@ impl QueueState {
             }
             !ended
         });
-        if let Some(next) = self.entries.iter().find(|entry| {
-            matches!(
-                entry.kind,
-                EntryKind::Input {
-                    mode: InputMode::Queue,
-                    released: false
-                }
-            )
-        }) {
-            let next = next.id.clone();
-            decisions.extend(self.release(&next));
-        }
+        decisions.extend(self.release_next_queue());
         decisions
     }
     fn withdraw(&mut self, id: &str, steer: Option<InputMessageData>) -> Vec<Decision> {
@@ -913,6 +936,8 @@ impl DynPlugin for InputQueuePlugin {
                         "turn/end",
                         "branch/end",
                         "stop/interrupt",
+                        "context/compact",
+                        "context/compaction",
                         "input/applied",
                         "input/deleted",
                     ]
