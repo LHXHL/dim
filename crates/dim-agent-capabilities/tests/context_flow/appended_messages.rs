@@ -2,7 +2,9 @@ use super::*;
 use crate::host_flows::{StoredImages, sent_parts, stored_png};
 use dim_agent_capabilities::{
     context::model::ProductContextModel,
-    context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
+    context::summary_strategy::{
+        ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin, TargetRule,
+    },
 };
 
 const WINDOW: u64 = 1_000_000;
@@ -211,6 +213,7 @@ enum Edit {
     RequestId,
     RecordWithFirstAppend,
     LargeOnce,
+    LargeEveryTime,
     ExtensionOnce,
     MissingTurnInput,
     Third,
@@ -279,6 +282,9 @@ impl PrepareContext for Editing {
                         .push(Arc::new(Message::text(Role::User, "host context")));
                 }
             }
+            Edit::LargeEveryTime => request
+                .messages
+                .push(Arc::new(Message::text(Role::User, "z".repeat(24_000)))),
             Edit::LargeOnce | Edit::ExtensionOnce if call == 1 => {
                 if matches!(self.edit, Edit::ExtensionOnce) {
                     request
@@ -406,7 +412,13 @@ fn session_builder(
         move |names| {
             Ok(Box::new(ProductSummaryStrategyPlugin::new(
                 names,
-                ProductSummaryStrategyConfig::default(),
+                ProductSummaryStrategyConfig {
+                    target: matches!(edit, Edit::LargeEveryTime).then_some(TargetRule {
+                        output_share: 1.,
+                        input_share: 0.1,
+                    }),
+                    ..Default::default()
+                },
             )?))
         },
     ));
@@ -1834,4 +1846,115 @@ async fn only_appended_requests_keep_the_highest_report_for_the_same_call() {
         );
         agent.close().await.unwrap();
     }
+}
+
+struct LimitedProvider;
+impl ModelDriver for LimitedProvider {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let count = local_tokens(&request);
+        Box::pin(async move {
+            if is_summarizer(&request) {
+                return Ok(stream("summary", usage(count)));
+            }
+            if count > 36_000. {
+                return Err(HostError::Failed {
+                    message: "Context too long".into(),
+                    kind: HostErrorKind::Http {
+                        status: Some(400),
+                        code: None,
+                    },
+                    model: Some(Box::new(ModelFailureFacts {
+                        kind: ModelFailureKind::ContextTooLong,
+                        http_rejection: true,
+                        ..ModelFailureFacts::unknown(None)
+                    })),
+                    budget: None,
+                    presentation: None,
+                });
+            }
+            Ok(stream("好", usage(count + 2_000.)))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overflow_recovery_counts_the_append_and_resends_it_once() {
+    let (agent, session) = session_with(
+        Edit::LargeEveryTime,
+        Arc::new(LimitedProvider),
+        100_000,
+        8_000,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    for _ in 0..3 {
+        assert_eq!(fed.feed("x".repeat(32_000)).await.ended, Some("completed"));
+    }
+    let before = fed.seen;
+    let recovered = fed.feed("x".repeat(32_000)).await;
+    assert_eq!(recovered.ended, Some("completed"), "{recovered:?}");
+    assert_eq!(
+        recovered.start,
+        Some(CompactionTrigger::ProviderOutputBudgetExhausted)
+    );
+    assert_eq!(recovered.result, Some("completed"));
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    let mut calls = Vec::new();
+    let mut budgets = Vec::new();
+    let mut compactions = Vec::new();
+    for event in &events[before..] {
+        match &event.kind {
+            EventKind::ModelCall(call) => calls.push(&call.request),
+            EventKind::ContextBudget(budget) => budgets.push(budget),
+            EventKind::ContextCompaction(data) => compactions.push(&data.outcome),
+            _ => {}
+        }
+    }
+    assert_eq!(calls.len(), 2);
+    let suffix = Message::text(Role::User, "z".repeat(24_000));
+    for request in &calls {
+        assert!(
+            request
+                .messages
+                .last()
+                .is_some_and(|m| m.as_ref() == &suffix)
+        );
+        assert_eq!(
+            request
+                .messages
+                .iter()
+                .filter(|m| m.as_ref() == &suffix)
+                .count(),
+            1
+        );
+    }
+    let rejected = local_tokens(calls[0]);
+    let resent = local_tokens(calls[1]);
+    assert!(rejected > 36_000. && resent <= 36_000.);
+    assert_eq!(budgets.len(), 2);
+    for budget in budgets {
+        assert_eq!(budget.baseline_source, BaselineSource::ProviderBaseline);
+        assert_eq!(budget.baseline_prompt_tokens, fed.turns[0].usage);
+        assert_eq!(budget.estimated_input_tokens, rejected + 2_000.);
+    }
+    let [ContextCompactionResult::Completed { diagnostics, .. }] = compactions.as_slice() else {
+        panic!("expected exactly one completed compaction");
+    };
+    let target = diagnostics.strategy.details["targetTokens"]
+        .as_f64()
+        .unwrap();
+    assert_eq!(target, (rejected / 1_000.).floor() * 100.);
+    assert_eq!(diagnostics.estimated_output_tokens, Some(resent));
+    println!("rejected={rejected}, target={target}, resent={resent}");
+    let next = fed.feed("next".into()).await;
+    assert_eq!(next.start, None);
+    assert_eq!(next.source(), BaselineSource::FullEstimate);
+    assert_eq!(next.estimate(), next.local.unwrap());
+    printed(&fed.turns);
+    agent.close().await.unwrap();
 }
