@@ -4412,13 +4412,12 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) else {
             return Ok(());
         };
-        if self.protocol == ProtocolVersion::V2 {
-            if notice.branch_id != session.projection.branch
-                || notice.event.sequence <= session.projection.through
-            {
-                session.v2.event(&notice.branch_id, &notice.event)?;
-                return self.drive_v2(notice.session_id);
-            }
+        if self.protocol == ProtocolVersion::V2
+            && (notice.branch_id != session.projection.branch
+                || notice.event.sequence <= session.projection.through)
+        {
+            session.v2.event(&notice.branch_id, &notice.event)?;
+            return self.drive_v2(notice.session_id);
         }
         if notice.branch_id != session.projection.branch {
             return Ok(());
