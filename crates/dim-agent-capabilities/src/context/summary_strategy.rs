@@ -2,7 +2,7 @@ use crate::{
     history::{summary_message, truncate_middle},
     host::*,
     model_provider::invoke_with_recovery,
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
 };
 use dim_agent_runtime::{Names, SessionScope};
 use dim_agent_types::*;
@@ -112,7 +112,7 @@ pub struct ProductSummaryStrategyPlugin {
     model: Key<ModelHost>,
     resolver: Key<ProviderConnectionResolver>,
     guide: Key<GuideEntries>,
-    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
+    settings: Option<Key<crate::prompt::settings::PromptSettings>>,
     config: ProductSummaryStrategyConfig,
 }
 impl ProductSummaryStrategyPlugin {
@@ -124,8 +124,8 @@ impl ProductSummaryStrategyPlugin {
             resolver: names.key()?,
             guide: names.key()?,
             settings: names
-                .registered::<crate::prompt_settings::PromptSettings>()
-                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
+                .registered::<crate::prompt::settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt::settings::PromptSettings>())
                 .transpose()?,
             config,
         })

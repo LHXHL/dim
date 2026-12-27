@@ -4728,8 +4728,8 @@ async fn a_failed_prompt_hook_proceeds_and_the_reply_names_it() {
 async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose() {
     use dim_agent_capabilities::{
         Empty,
+        host_platform::toolchain::{RegisterToolchainRequest, Toolchains},
         skills::{PluginRoot, SetSkillEnabled, SkillRoot, SkillsCatalog},
-        toolchain::{RegisterToolchainRequest, Toolchains},
     };
     use dim_app_server::{
         hooks_settings::{HooksService, RegisterHooksPlugin},
@@ -4963,7 +4963,7 @@ async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_isolated_plugin_crash_recovery_and_compat_plugins_flow() {
-    use dim_agent_capabilities::{Empty, toolchain::Toolchains};
+    use dim_agent_capabilities::{Empty, host_platform::toolchain::Toolchains};
 
     let home = home();
     let platform_home = home.join("user-home");

@@ -1,6 +1,6 @@
 use crate::{Result, ServerError, methods::ManagementMethods};
 use dim_agent_capabilities::{
-    methods::SessionMethods, prompt_guide::GuideEntries, tool_registry::ToolRegistry,
+    methods::SessionMethods, prompt::guide::GuideEntries, tool_registry::ToolRegistry,
 };
 use dim_agent_runtime::{AgentBuilder, BRANCH_GROUP, PartRegistry, SESSION_GROUP, names::name_of};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, Key, PluginFactory, TypeKey};
@@ -67,7 +67,7 @@ fn crossing_instance_names() -> [(String, &'static str); 18] {
             SESSION_GROUP,
         ),
         (
-            name_of::<dim_agent_capabilities::approval::Approval>(),
+            name_of::<dim_agent_capabilities::permission::approval::Approval>(),
             BRANCH_GROUP,
         ),
         (
@@ -79,11 +79,11 @@ fn crossing_instance_names() -> [(String, &'static str); 18] {
             SESSION_GROUP,
         ),
         (
-            name_of::<dim_agent_capabilities::input_queue::InputQueue>(),
+            name_of::<dim_agent_capabilities::agent_loop::input_queue::InputQueue>(),
             BRANCH_GROUP,
         ),
         (
-            name_of::<dim_agent_capabilities::wait::Wait>(),
+            name_of::<dim_agent_capabilities::agent_loop::wait::Wait>(),
             BRANCH_GROUP,
         ),
     ]

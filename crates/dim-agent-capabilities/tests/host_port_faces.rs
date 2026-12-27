@@ -1,17 +1,17 @@
-use dim_agent_capabilities::execution_settings::ExecutionSettingsError;
+use dim_agent_capabilities::agent_loop::prompt_suggestion::PromptSuggestionSettingsError;
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
 use dim_agent_capabilities::host::{
     HostError, HostErrorKind, HostFuture, ModelPortError, cancelled_on,
 };
 use dim_agent_capabilities::host_platform::ExecShellSettingsService;
-use dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsError;
-use dim_agent_capabilities::provider_service::{
+use dim_agent_capabilities::host_platform::execution_settings::ExecutionSettingsError;
+use dim_agent_capabilities::host_platform::toolchain::{
+    InstalledToolchain, ToolchainSourceReply, ToolchainView, Toolchains,
+};
+use dim_agent_capabilities::model_provider::service::{
     AdoptStartupAdopted, AdoptStartupFn, AdoptStartupReply, AdoptStartupRequest,
     ProviderOperations, ProviderService, ResolveRequest, RetainStartupRequest, SelectableReply,
     SelectableRequest, StartupInput, StartupTarget,
-};
-use dim_agent_capabilities::toolchain::{
-    InstalledToolchain, ToolchainSourceReply, ToolchainView, Toolchains,
 };
 use dim_agent_types::{ModalityModelSnapshot, ModelId, ModelProtocol, ModelSelection};
 use futures_util::FutureExt;
@@ -89,7 +89,8 @@ async fn the_installed_runtimes_answer_the_same_through_the_binding_and_the_face
             root: "/home/runtimes/python".into(),
         },
     ];
-    dim_agent_capabilities::toolchain::provide(&root, &Toolchains::fixed(installed)).unwrap();
+    dim_agent_capabilities::host_platform::toolchain::provide(&root, &Toolchains::fixed(installed))
+        .unwrap();
     let binding = root.get::<Toolchains>().unwrap();
     let listed = wire_without_request::<ToolchainSourceReply>(&root, "toolchains", "list").await;
     assert_eq!(
@@ -129,7 +130,8 @@ async fn a_runtime_whose_path_cannot_cross_is_left_out_and_the_others_still_list
             root: "/home/runtimes/odd".into(),
         },
     ];
-    dim_agent_capabilities::toolchain::provide(&root, &Toolchains::fixed(installed)).unwrap();
+    dim_agent_capabilities::host_platform::toolchain::provide(&root, &Toolchains::fixed(installed))
+        .unwrap();
     let listed = root
         .get::<Toolchains>()
         .unwrap()
@@ -147,7 +149,9 @@ async fn a_runtime_whose_path_cannot_cross_is_left_out_and_the_others_still_list
 
 #[tokio::test]
 async fn toolchain_runtime_registration_withdraws_when_caller_ctx_disposes() {
-    use dim_agent_capabilities::toolchain::{RegisterToolchainRequest, WithdrawToolchainRequest};
+    use dim_agent_capabilities::host_platform::toolchain::{
+        RegisterToolchainRequest, WithdrawToolchainRequest,
+    };
     use rutis::Plugin;
 
     struct RegisterOnce {
@@ -188,7 +192,8 @@ async fn toolchain_runtime_registration_withdraws_when_caller_ctx_disposes() {
         bin: "/home/runtimes/node/bin".into(),
         root: "/home/runtimes/node".into(),
     }];
-    dim_agent_capabilities::toolchain::provide(&root, &Toolchains::fixed(base)).unwrap();
+    dim_agent_capabilities::host_platform::toolchain::provide(&root, &Toolchains::fixed(base))
+        .unwrap();
     let host = root.get::<Toolchains>().unwrap();
 
     let view = root.plugin(RegisterOnce { host: host.clone() });
@@ -250,7 +255,7 @@ impl ProviderOperations for SelectableOwner {
 
     fn preferences(
         &self,
-        _request: dim_agent_capabilities::provider_service::PreferencesRequest,
+        _request: dim_agent_capabilities::model_provider::service::PreferencesRequest,
         _cancel: CancellationToken,
     ) -> HostFuture<'_, ModelSelection> {
         Box::pin(async { Err(HostError::failed("not offered")) })
@@ -279,9 +284,9 @@ impl ProviderOperations for SelectableOwner {
 
     fn invoke(
         &self,
-        _request: dim_agent_capabilities::provider_service::InvokeRequest,
+        _request: dim_agent_capabilities::model_provider::service::InvokeRequest,
         _cancel: CancellationToken,
-    ) -> HostFuture<'_, dim_agent_capabilities::provider_service::InvokeReply> {
+    ) -> HostFuture<'_, dim_agent_capabilities::model_provider::service::InvokeReply> {
         Box::pin(async { Err(HostError::failed("not offered")) })
     }
 
@@ -482,7 +487,7 @@ impl ProviderOperations for FailingOwner {
 
     fn preferences(
         &self,
-        _request: dim_agent_capabilities::provider_service::PreferencesRequest,
+        _request: dim_agent_capabilities::model_provider::service::PreferencesRequest,
         _cancel: CancellationToken,
     ) -> HostFuture<'_, ModelSelection> {
         Box::pin(async { Err(HostError::failed("not offered")) })
@@ -498,9 +503,9 @@ impl ProviderOperations for FailingOwner {
 
     fn invoke(
         &self,
-        _request: dim_agent_capabilities::provider_service::InvokeRequest,
+        _request: dim_agent_capabilities::model_provider::service::InvokeRequest,
         _cancel: CancellationToken,
-    ) -> HostFuture<'_, dim_agent_capabilities::provider_service::InvokeReply> {
+    ) -> HostFuture<'_, dim_agent_capabilities::model_provider::service::InvokeReply> {
         Box::pin(async { Err(HostError::failed("not offered")) })
     }
 }
@@ -558,13 +563,13 @@ fn the_port_errors_cross_as_code_and_message() {
 #[tokio::test]
 async fn read_faces_obey_pre_cancel_non_cooperative_cancel_and_drop_cancel() {
     use dim_agent_capabilities::{
-        execution_settings::{ExecutionSettings, ExecutionSettingsRead, Switches},
-        host::{HostFuture, cancelled_on},
-        permission::{PermissionRules, PermissionRulesError, ReadCommandRules},
-        prompt_settings::{PromptSettings, PromptSettingsError, PromptSettingsRead},
-        prompt_suggestion::{
+        agent_loop::prompt_suggestion::{
             PromptSuggestionConfig, PromptSuggestionSettings, PromptSuggestionSettingsRead,
         },
+        host::{HostFuture, cancelled_on},
+        host_platform::execution_settings::{ExecutionSettings, ExecutionSettingsRead, Switches},
+        permission::{PermissionRules, PermissionRulesError, ReadCommandRules},
+        prompt::settings::{PromptSettings, PromptSettingsError, PromptSettingsRead},
     };
     use dim_agent_types::CommandRule;
     use std::time::Duration;
@@ -762,7 +767,7 @@ impl PromptRead {
         })
     }
 }
-impl dim_agent_capabilities::prompt_settings::PromptSettingsRead for PromptRead {
+impl dim_agent_capabilities::prompt::settings::PromptSettingsRead for PromptRead {
     fn base(
         &self,
         cancel: CancellationToken,
@@ -784,7 +789,7 @@ impl dim_agent_capabilities::prompt_settings::PromptSettingsRead for PromptRead 
 }
 #[tokio::test]
 async fn prompt_override_ports_forward_missing_text_and_owner_failures() {
-    use dim_agent_capabilities::prompt_settings::{PromptSettings, PromptSettingsError};
+    use dim_agent_capabilities::prompt::settings::{PromptSettings, PromptSettingsError};
     for failure in [None, Some(HostError::failed("prompts settings: closed"))] {
         let owner = PromptSettings::new(Arc::new(PromptRead {
             started: None,

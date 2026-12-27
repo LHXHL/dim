@@ -59,7 +59,7 @@ pub struct ExecutionSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuggestionSetting {
     pub revision: String,
-    pub document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig,
+    pub document: dim_agent_capabilities::agent_loop::prompt_suggestion::PromptSuggestionConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]

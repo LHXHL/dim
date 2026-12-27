@@ -3,8 +3,8 @@ use super::*;
 use dim_agent_capabilities::shell::session::{CallContext, ShellCommandRequest, ShellSession};
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    file_access::WorktreeDirectory,
     model_provider::ModelProviderPlugin,
+    permission::file_access::WorktreeDirectory,
     permission::{Decision, DecisionError, DecisionRequest, Permission},
     shell::session::ShellSessionPlugin,
     workspace_tools::WorkspaceToolsConfig,
@@ -219,7 +219,7 @@ async fn host(work: &Work) -> RunningServer {
     defaults::mock_model_hosts(&mut builder);
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     builder.require_feature(
         Feature::new("ShellSession").branch("ShellSession", |names| {
             Ok(Box::new(ShellSessionPlugin::session(names)?))

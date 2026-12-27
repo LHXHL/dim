@@ -134,7 +134,7 @@ pub async fn materialize(
                         }) if !required => {
                             *part = MessagePart::Text {
                                 provider_metadata: None,
-                                text: crate::images::MISSING_STORED_FILE.into(),
+                                text: crate::file_storage::images::MISSING_STORED_FILE.into(),
                                 start_time: None,
                                 end_time: None,
                             };
@@ -161,7 +161,8 @@ pub async fn materialize(
                                     ..
                                 }) if !required => {
                                     *block = ToolContentBlock::Text {
-                                        text: crate::images::MISSING_STORED_FILE.into(),
+                                        text: crate::file_storage::images::MISSING_STORED_FILE
+                                            .into(),
                                     };
                                 }
                                 Err(error) => return Err(error),
@@ -188,7 +189,7 @@ pub async fn materialize(
 }
 
 pub(crate) fn check_image_budget(bytes: usize) -> Result<(), HostError> {
-    if bytes > crate::images::REQUEST_IMAGE_BYTES {
+    if bytes > crate::file_storage::images::REQUEST_IMAGE_BYTES {
         return Err(HostError::classified(
             HostErrorKind::InvalidRequest,
             "Model request images exceed 32 MiB of encoded data",
@@ -226,7 +227,7 @@ pub async fn store_result(
     files: &SessionFiles,
     session: &str,
     result: &mut dim_agent_types::ToolResult,
-    decode_budget: &Arc<crate::images::ImageDecodeBudget>,
+    decode_budget: &Arc<crate::file_storage::images::ImageDecodeBudget>,
     cancel: &CancellationToken,
 ) -> Result<(), HostError> {
     let ToolContent::Blocks(blocks) = &mut result.content else {
@@ -240,7 +241,7 @@ pub async fn store_result(
             let data = source.data.as_deref().ok_or_else(|| {
                 HostError::classified(HostErrorKind::InvalidRequest, "Image data is missing")
             })?;
-            if data.len() as u64 >= crate::images::base64_len(IMAGE_MAX_BYTES) {
+            if data.len() as u64 >= crate::file_storage::images::base64_len(IMAGE_MAX_BYTES) {
                 let decoded = decoded_len(data)?;
                 if decoded > IMAGE_MAX_BYTES {
                     *block = ToolContentBlock::Text {
@@ -257,13 +258,17 @@ pub async fn store_result(
             let budget = decode_budget.clone();
             let token = cancel.clone();
             let accepted = tokio::task::spawn_blocking(move || {
-                crate::images::scale_image_with_budget(std::io::Cursor::new(bytes), &budget, &token)
+                crate::file_storage::images::scale_image_with_budget(
+                    std::io::Cursor::new(bytes),
+                    &budget,
+                    &token,
+                )
             })
             .await
             .map_err(|e| HostError::failed(e.to_string()))?;
             let accepted = match accepted {
                 Ok(accepted) => accepted,
-                Err(crate::images::ImageRefusal::Cancelled) => {
+                Err(crate::file_storage::images::ImageRefusal::Cancelled) => {
                     return Err(HostError::Cancelled("Image processing cancelled".into()));
                 }
                 Err(_) => {

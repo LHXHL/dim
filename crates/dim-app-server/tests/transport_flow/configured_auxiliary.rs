@@ -5,7 +5,7 @@ use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     host::{AuxiliaryErrorCode, AuxiliaryReply, AuxiliaryRequest, ModelPortError},
     model_provider::ModelProviderPlugin,
-    provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
+    model_provider::service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
     timeline_tree::BranchToolConfig,
     workspace_tools::WorkspaceToolsConfig,
 };

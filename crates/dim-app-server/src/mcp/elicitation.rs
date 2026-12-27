@@ -1,6 +1,6 @@
 use dim_agent_capabilities::{
+    host::session_broadcast::{AttentionSource, SessionNotice, notify},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
-    session_broadcast::{AttentionSource, SessionNotice, notify},
 };
 use dim_agent_types::PendingRequestSummary;
 use rmcp::{

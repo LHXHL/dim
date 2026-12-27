@@ -1,7 +1,7 @@
 use base64::Engine;
-use dim_agent_capabilities::execution_settings::{ExecutionSettings, Switches};
+use dim_agent_capabilities::host_platform::execution_settings::{ExecutionSettings, Switches};
+use dim_agent_capabilities::host_platform::toolchain::{InstalledToolchain, Toolchains};
 use dim_agent_capabilities::host_platform::*;
-use dim_agent_capabilities::toolchain::{InstalledToolchain, Toolchains};
 use rutis::host::CtxHost;
 use std::{
     ffi::OsString,
@@ -429,7 +429,7 @@ async fn unchanged_shell_preferences_reuse_detection_and_edits_recover() {
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root
-        .provide(dim_agent_capabilities::toolchain::Toolchains::fixed(vec![]))
+        .provide(dim_agent_capabilities::host_platform::toolchain::Toolchains::fixed(vec![]))
         .unwrap();
     let platform = root.plugin(
         HostPlatformPlugin::new(
@@ -7662,9 +7662,9 @@ async fn confined_helper_honors_sandbox_backend_when_bwrap_fails_or_rejects_unsh
 #[cfg(all(unix, not(target_os = "macos")))]
 #[tokio::test]
 async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execution_state() {
-    use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
+    use dim_agent_capabilities::agent_loop::execution_prompt::{SNAPSHOT_SOURCE, register_parts};
+    use dim_agent_capabilities::defaults::adapters::{DefaultPrepareModelPlugin, EchoModel};
     use dim_agent_capabilities::defaults::{self, NoTools};
-    use dim_agent_capabilities::execution_settings::prompt::{SNAPSHOT_SOURCE, register_parts};
     use dim_agent_capabilities::history::HistoryRenderer;
     use dim_agent_capabilities::host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost, PrepareContextHost,
@@ -8406,8 +8406,8 @@ if [ -f /tmp/dim-per-cmd-only.txt ]; then echo PER_CMD_TMP=present; else echo PE
 #[cfg(unix)]
 #[tokio::test]
 async fn session_close_cleans_up_session_tmpdir_across_exec_and_persistent_shell() {
-    use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
     use dim_agent_capabilities::defaults;
+    use dim_agent_capabilities::defaults::adapters::{DefaultPrepareModelPlugin, EchoModel};
     use dim_agent_capabilities::history::HistoryRenderer;
     use dim_agent_capabilities::host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost, PrepareContextHost,

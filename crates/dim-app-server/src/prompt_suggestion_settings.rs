@@ -1,5 +1,5 @@
 use crate::settings::{Settings, SourceDeclaration};
-use dim_agent_capabilities::prompt_suggestion::{PromptSuggestionSettings, SOURCE};
+use dim_agent_capabilities::agent_loop::prompt_suggestion::{PromptSuggestionSettings, SOURCE};
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};

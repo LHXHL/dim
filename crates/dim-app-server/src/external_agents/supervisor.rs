@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dim_agent_capabilities::external_agent::{
+use dim_agent_capabilities::agent_loop::external_agent::{
     DescribeReply, DescribeRequest, parse_external_agent_service_name,
 };
 use dim_agent_runtime::{Names, PartRegistry, PartScope};

@@ -77,7 +77,7 @@ fn read_board(board: &objc2_app_kit::NSPasteboard) -> Result<Source> {
             let image = if format == "public.tiff"
                 && image::guess_format(&bytes).ok() == Some(image::ImageFormat::Tiff)
             {
-                use dim_agent_capabilities::images::{
+                use dim_agent_capabilities::file_storage::images::{
                     ImageKind, ImageRefusal, ImageSize, decode_limits, decode_refusal,
                 };
                 use image::ImageDecoder;
@@ -123,7 +123,7 @@ fn read_board(board: &objc2_app_kit::NSPasteboard) -> Result<Source> {
 mod native_flow {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use dim_agent_capabilities::images::MAX_EDGE;
+    use dim_agent_capabilities::file_storage::images::MAX_EDGE;
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{NSPasteboard, NSPasteboardItem};
     use objc2_foundation::{NSArray, NSData, NSString};
@@ -545,7 +545,7 @@ pub async fn read() -> Result<Source> {
 mod windows_flow {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use dim_agent_capabilities::images::MAX_EDGE;
+    use dim_agent_capabilities::file_storage::images::MAX_EDGE;
     use std::{
         mem::{size_of, size_of_val},
         ptr,

@@ -878,7 +878,7 @@ pub struct AgentDriverConfigList {
 pub struct AgentDriverConfigPatch {
     pub agent_id: String,
     pub domain: String,
-    pub scope: dim_agent_capabilities::external_agent::ConfigScope,
+    pub scope: dim_agent_capabilities::agent_loop::external_agent::ConfigScope,
     pub entry_id: String,
     pub patch: Value,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -2141,7 +2141,7 @@ pub struct AgentInfo {
     pub description: String,
     pub sessions: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2152,7 +2152,7 @@ pub struct AgentDetail {
     pub description: String,
     pub sessions: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
     pub profile: crate::agents::AgentProfile,
 }
 #[derive(Debug, Serialize)]
@@ -2212,9 +2212,9 @@ pub enum Reply {
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
     AgentDetail(AgentDetail),
-    AgentDriverProbe(dim_agent_capabilities::external_agent::ProbeReply),
-    AgentDriverConfigList(dim_agent_capabilities::external_agent::ConfigListReply),
-    AgentDriverConfigPatch(dim_agent_capabilities::external_agent::ConfigPatchReply),
+    AgentDriverProbe(dim_agent_capabilities::agent_loop::external_agent::ProbeReply),
+    AgentDriverConfigList(dim_agent_capabilities::agent_loop::external_agent::ConfigListReply),
+    AgentDriverConfigPatch(dim_agent_capabilities::agent_loop::external_agent::ConfigPatchReply),
     HostConfig(HostConfigResult),
     BasePrompt(BasePromptResult),
     Permission(PermissionResult),

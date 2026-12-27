@@ -1,6 +1,6 @@
 use super::*;
 use crate::session_tree::lines;
-use dim_agent_capabilities::provider_service::{
+use dim_agent_capabilities::model_provider::service::{
     AutoCompactWindow, AutoCompactWindowElevation, StartupConnectionInput, StartupInput,
 };
 use dim_agent_runtime::Session;
@@ -619,7 +619,7 @@ impl ProviderService {
         {
             if let Ok(Some(state)) = session
                 .line(&branch.id)
-                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
                 && let Some(previous) = state
                     .configuration
                     .as_ref()
@@ -659,7 +659,7 @@ impl ProviderService {
         for branch in lines(&session).unwrap_or_default() {
             if let Ok(Some(state)) = session
                 .line(&branch.id)
-                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
                 && let Some(source) = state
                     .configuration
                     .as_ref()

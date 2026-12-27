@@ -1,11 +1,11 @@
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, MockTools},
-    approval::{Approval, DecideRequest},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, MockTools},
     history::HistoryRenderer,
     host::*,
     host_platform::{HostPlatform, testing},
     methods::{RpcError, SessionMethods},
+    permission::approval::{Approval, DecideRequest},
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
         ToolSourceSet, definition, tool_provider_changes,

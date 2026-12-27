@@ -1,7 +1,7 @@
 use crate::agents::AgentIndex;
 use crate::protocol::{ApprovalDecision, ApprovalGrantScope};
 use crate::session_tree::lines;
-use dim_agent_capabilities::{approval::DecideRequest, methods::RpcError};
+use dim_agent_capabilities::{methods::RpcError, permission::approval::DecideRequest};
 use dim_agent_runtime::{AgentError, LineCall, RouteError};
 use dim_agent_types::ApprovalRequestData;
 
@@ -685,7 +685,8 @@ mod tests {
                 .id
                 .clone();
             let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
-            let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
+            use dim_agent_capabilities::agent_loop::narrative::testing::Narrative;
+            let recall = Narrative::new(&history)
                 .answer("later-turn", &recall_args);
             let ToolContent::Text(recall_text) = recall.content else {
                 panic!("expected text recall content");
@@ -917,8 +918,9 @@ mod tests {
                 .id
                 .clone();
             let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
-            let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
-                .answer("later-turn", &recall_args);
+            let recall =
+                dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&history)
+                    .answer("later-turn", &recall_args);
             let ToolContent::Text(recall_text) = recall.content else {
                 panic!("expected text recall content");
             };
@@ -1001,8 +1003,9 @@ mod tests {
                 .id
                 .clone();
             let recall_args = serde_json::from_value(json!({"open": accepted_turn})).unwrap();
-            let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
-                .answer("later-turn", &recall_args);
+            let recall =
+                dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&history)
+                    .answer("later-turn", &recall_args);
             let ToolContent::Text(recall_text) = recall.content else {
                 panic!("expected text recall content");
             };
@@ -1078,7 +1081,9 @@ mod tests {
         }
 
         struct CallerCancelTool {
-            approval: Arc<std::sync::OnceLock<Arc<dim_agent_capabilities::approval::Approval>>>,
+            approval: Arc<
+                std::sync::OnceLock<Arc<dim_agent_capabilities::permission::approval::Approval>>,
+            >,
             cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
             calls: Arc<AtomicUsize>,
         }
@@ -1111,7 +1116,7 @@ mod tests {
                             })
                         });
                     let approval = approval.get().expect("branch approval service").clone();
-                    let request = dim_agent_capabilities::approval::AdmitRequest::new(
+                    let request = dim_agent_capabilities::permission::approval::AdmitRequest::new(
                         dim_agent_types::ApprovalCallData {
                             name: "confirm".into(),
                             input: Default::default(),
@@ -1183,7 +1188,9 @@ mod tests {
             let session = agent.get_session(&sid).unwrap();
             let approval = session
                 .line("main")
-                .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+                .and_then(|owner| {
+                    owner.service::<dim_agent_capabilities::permission::approval::Approval>()
+                })
                 .unwrap();
             let _ = approval_slot.set(approval);
             assert!(
@@ -1318,8 +1325,9 @@ mod tests {
                 .id
                 .clone();
             let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
-            let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
-                .answer("later-turn", &recall_args);
+            let recall =
+                dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&history)
+                    .answer("later-turn", &recall_args);
             let ToolContent::Text(recall_text) = recall.content else {
                 panic!("expected text recall content");
             };
@@ -1402,8 +1410,9 @@ mod tests {
                 .id
                 .clone();
             let recall_args = serde_json::from_value(json!({"open": accepted_turn})).unwrap();
-            let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
-                .answer("later-turn", &recall_args);
+            let recall =
+                dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&history)
+                    .answer("later-turn", &recall_args);
             let ToolContent::Text(recall_text) = recall.content else {
                 panic!("expected text recall content");
             };
@@ -1716,9 +1725,10 @@ mod tests {
                 .id
                 .clone();
             let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
-            let recall =
-                dim_agent_capabilities::narrative::testing::Narrative::new(&restored_history)
-                    .answer("later-turn", &recall_args);
+            let recall = dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(
+                &restored_history,
+            )
+            .answer("later-turn", &recall_args);
             let ToolContent::Text(recall_text) = recall.content else {
                 panic!("expected text recall content");
             };
@@ -1842,8 +1852,10 @@ mod tests {
             let accepted_recall_args =
                 serde_json::from_value(json!({"open": accepted_turn})).unwrap();
             let accepted_recall =
-                dim_agent_capabilities::narrative::testing::Narrative::new(&reopened_history)
-                    .answer("later-turn", &accepted_recall_args);
+                dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(
+                    &reopened_history,
+                )
+                .answer("later-turn", &accepted_recall_args);
             let ToolContent::Text(accepted_recall_text) = accepted_recall.content else {
                 panic!("expected text recall content");
             };

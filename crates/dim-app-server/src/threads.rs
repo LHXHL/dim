@@ -2,13 +2,13 @@ use crate::agents::{AgentIndex, ThreadTargetGuard, ThreadTargetLifecycle};
 use crate::protocol::{PROTOCOL_VERSION, SessionOrigin};
 use crate::storage::{SessionStore, ThreadReferenceTarget};
 use dim_agent_capabilities::{
-    context::block as context_block,
-    host::{HostError, HostFuture, ToolExecutionContext},
-    input_queue::{
+    agent_loop::input_queue::{
         CheckCancelled, ResolvedReferences, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
-    narrative::{self, NarrativeSource, Person, Query, StoredNarrativeSource},
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    agent_loop::narrative::{self, NarrativeSource, Person, Query, StoredNarrativeSource},
+    context::block as context_block,
+    host::{HostError, HostFuture, ToolExecutionContext},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TimelineTree,
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
 };

@@ -58,7 +58,7 @@ impl Captured {
         let observed = json!({
             "operation": self.operation,
             "code": self.code,
-            "observedAt": dim_agent_capabilities::timestamp::format(self.observed_at),
+            "observedAt": dim_agent_capabilities::host_platform::timestamp::format(self.observed_at),
             "clientVersion": dim_agent_capabilities::build::current(),
         });
         json!({"error":{"kind":"observed","observed":observed}})

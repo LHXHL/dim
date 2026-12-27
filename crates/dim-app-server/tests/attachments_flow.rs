@@ -1,7 +1,7 @@
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    adapters::{EchoModel, MockTools},
     defaults,
+    defaults::adapters::{EchoModel, MockTools},
     file_storage::FileStoragePlugin,
     host::{HostFuture, ModelConnection, ModelDriver, ModelStream, SessionFiles},
     methods::{RpcError, SessionMethods},

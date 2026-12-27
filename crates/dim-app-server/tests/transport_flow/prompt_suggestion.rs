@@ -2,7 +2,8 @@ use super::*;
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
-use dim_agent_capabilities::adapters::DefaultPrepareModelPlugin;
+use dim_agent_capabilities::agent_loop::prompt_suggestion;
+use dim_agent_capabilities::defaults::adapters::DefaultPrepareModelPlugin;
 use dim_agent_capabilities::defaults::{self as capability_defaults};
 use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_capabilities::host::{
@@ -11,7 +12,6 @@ use dim_agent_capabilities::host::{
     ResolveContextModel,
 };
 use dim_agent_capabilities::model_provider::ModelProviderPlugin;
-use dim_agent_capabilities::prompt_suggestion;
 use dim_agent_capabilities::timeline_tree::BranchToolConfig;
 use dim_agent_capabilities::workspace_tools::WorkspaceToolsConfig;
 use dim_agent_runtime::testing::branch_events;
@@ -117,7 +117,7 @@ impl Scripted {
 }
 
 fn last_text(request: &ModelRequest) -> Option<String> {
-    match &dim_agent_capabilities::adapters::EchoModel::last_message(request)?.content {
+    match &dim_agent_capabilities::defaults::adapters::EchoModel::last_message(request)?.content {
         MessageContent::Text(text) => Some(text.clone()),
         MessageContent::Parts(parts) => parts.iter().find_map(|part| match part {
             MessagePart::Text { text, .. } => Some(text.clone()),
@@ -426,7 +426,7 @@ impl Held {
         let session = fixture.server.agent().unwrap().get_session(id).unwrap();
         let settings = session
             .line("main")
-            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration

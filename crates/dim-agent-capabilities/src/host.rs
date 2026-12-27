@@ -1,3 +1,5 @@
+pub(crate) mod port_faces;
+pub mod session_broadcast;
 use crate::history::HistoryEntry;
 use dim_agent_runtime::{AgentError, CAPABILITY_RELOADING, PromptSourceTarget};
 use dim_agent_types::*;
@@ -517,13 +519,13 @@ where
     T::deserialize(deserializer).map(Some)
 }
 impl ModelConnection {
-    pub fn image_destination(&self) -> crate::images::ImageDestination<'_> {
+    pub fn image_destination(&self) -> crate::file_storage::images::ImageDestination<'_> {
         let (protocol, preset) = match self {
             Self::Http(connection) => (Some(connection.protocol), connection.preset.as_deref()),
             Self::Bedrock(_) => (Some(ModelProtocol::Bedrock), None),
             Self::Local => (None, None),
         };
-        crate::images::ImageDestination { protocol, preset }
+        crate::file_storage::images::ImageDestination { protocol, preset }
     }
 }
 
@@ -1527,10 +1529,10 @@ impl SessionFiles {
             .iter()
             .map(|(media_type, bytes)| (media_type.as_str(), *bytes))
             .collect();
-        crate::images::RequestImageBudget::new(None)
+        crate::file_storage::images::RequestImageBudget::new(None)
             .check_submission(
                 &images,
-                crate::images::ImageDestination {
+                crate::file_storage::images::ImageDestination {
                     protocol: None,
                     preset: None,
                 },

@@ -158,7 +158,7 @@ impl Drop for CancelWaiter {
 impl ExecShellSettingsService {
     pub async fn read(
         &self,
-        _request: crate::port_faces::Empty,
+        _request: crate::host::port_faces::Empty,
         cancelled: crate::host::CancelledFn,
     ) -> Result<ExecShellSettings, ExecShellSettingsError> {
         let (storage, root, relative) = self

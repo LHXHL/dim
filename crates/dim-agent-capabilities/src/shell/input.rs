@@ -8,7 +8,7 @@ use crate::{
     methods::{
         Interruption, MethodCall, MethodDecl, Progress, RpcError, SessionMethods, params, reply,
     },
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{

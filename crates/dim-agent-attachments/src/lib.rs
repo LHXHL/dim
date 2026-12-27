@@ -73,7 +73,7 @@ fn put_error(error: SessionFileError) -> RpcError {
 
 fn prepare_image(
     path: String,
-    decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
+    decode_budget: Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(tempfile::NamedTempFile, &'static str), RpcError> {
     use std::io::{BufReader, Write};
@@ -103,13 +103,15 @@ fn prepare_image(
             "Image source exceeds 16 MiB",
         ));
     }
-    let image = dim_agent_capabilities::images::scale_image_with_budget(
+    let image = dim_agent_capabilities::file_storage::images::scale_image_with_budget(
         BufReader::new(file),
         &decode_budget,
         &cancel,
     )
     .map_err(|error| match error {
-        dim_agent_capabilities::images::ImageRefusal::Cancelled => RpcError::reloading(),
+        dim_agent_capabilities::file_storage::images::ImageRefusal::Cancelled => {
+            RpcError::reloading()
+        }
         other => RpcError::invalid(format!("Invalid image: {other:?}")),
     })?;
     let mut temporary =
@@ -183,7 +185,7 @@ impl DynPlugin for AttachmentsPlugin {
                 }),
             )?;
             let decode_budget = ctx
-                .get::<dim_agent_capabilities::images::ImageDecodeBudget>()
+                .get::<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>()
                 .unwrap_or_default();
             SessionMethods::register_handler(
                 &methods,

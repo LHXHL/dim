@@ -2352,7 +2352,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
         "beta"
     );
 
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
     let adopted = || {
         session
             .line("main")
@@ -2563,7 +2563,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
             .unwrap()
             .entries
             .keys()
-            .any(|(source, _)| source == dim_agent_capabilities::prompt_sources::SESSION)
+            .any(|(source, _)| source == dim_agent_capabilities::prompt::sources::SESSION)
     );
     let before = adopted();
     assert_eq!(
@@ -3391,7 +3391,7 @@ impl Plugin for ContextHostPlugin {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_progress_follows_a_reloaded_provider() {
     use dim_agent_capabilities::{
-        adapters::{DefaultPrepareModelPlugin, EchoModel},
+        defaults::adapters::{DefaultPrepareModelPlugin, EchoModel},
         history::HistoryRenderer,
         host::{CompactionStrategyHost, ContextModelHost, ModelHost},
     };

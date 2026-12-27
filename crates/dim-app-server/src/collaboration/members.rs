@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use dim_agent_capabilities::narrative::Query;
+use dim_agent_capabilities::agent_loop::narrative::Query;
 use dim_agent_types::{CollaborationMessageMode, CollaborationOutcome, JsonObject};
 use rutis::Ctx;
 use rutis::host::BoxFuture;

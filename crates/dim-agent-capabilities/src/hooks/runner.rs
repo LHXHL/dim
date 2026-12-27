@@ -1,6 +1,6 @@
 use crate::{
-    approval::{Approval, DecideRequest},
-    branch_input::append_own,
+    agent_loop::branch_input::append_own,
+    agent_loop::input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
     context::block::{element, raw},
     hooks::{
         HookEvent, HookHandler, HookSourceId, HookSources, HookSourcesSnapshot, OnFailure, handlers,
@@ -10,10 +10,10 @@ use crate::{
         HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
-    input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    permission::approval::{Approval, DecideRequest},
     permission::{AdviceReply, AdviceRequest, AdvisorOutcome, AdvisorRun, Decision, Permission},
-    tool_binding::ToolBinding,
     tool_registry::ToolRegistry,
+    workspace_tools::tool_binding::ToolBinding,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_runtime::{
@@ -984,7 +984,7 @@ fn alias(
     if let (Some(server), Some(original)) = (server, original) {
         return vec![
             format!("mcp__{server}__{original}"),
-            crate::mcp_names::legacy(server, original),
+            crate::tool_registry::mcp_names::legacy(server, original),
         ];
     }
     match (name, risk) {
@@ -1260,9 +1260,9 @@ impl Branch {
                 .chain(bound.iter().map(fields))
                 .chain(declared.as_deref().unwrap_or_default().iter().map(fields)),
             |name, server, original| match self.binding.legacy_alias(request_id, name) {
-                crate::mcp_names::LegacyAlias::Unique(_) => true,
-                crate::mcp_names::LegacyAlias::Ambiguous(_) => false,
-                crate::mcp_names::LegacyAlias::None => {
+                crate::tool_registry::mcp_names::LegacyAlias::Unique(_) => true,
+                crate::tool_registry::mcp_names::LegacyAlias::Ambiguous(_) => false,
+                crate::tool_registry::mcp_names::LegacyAlias::None => {
                     self.binding.origin_selects(server, original, name)
                 }
             },
@@ -1959,8 +1959,11 @@ impl Branch {
             .results
             .into_iter()
             .filter(|item| {
-                crate::tool_executor::SettlementDisposition::of(tags.as_deref(), &item.call_id)
-                    .is_none()
+                crate::workspace_tools::tool_executor::SettlementDisposition::of(
+                    tags.as_deref(),
+                    &item.call_id,
+                )
+                .is_none()
             })
             .collect();
         if results.is_empty() {
@@ -2964,7 +2967,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pretooluse_matcher_selects_by_current_name_or_either_alias() {
-        let legacy = crate::mcp_names::legacy("docs", "lookup/item");
+        let legacy = crate::tool_registry::mcp_names::legacy("docs", "lookup/item");
         let aliases = alias("unused", None, Some("docs"), Some("lookup/item"));
         let document = |matcher: &str| {
             serde_json::from_value::<HooksDocument>(serde_json::json!({
@@ -2986,7 +2989,7 @@ mod tests {
                 document: Some(document(matcher)),
             }],
         };
-        let name = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        let name = crate::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
         assert!(
             !handlers(
                 &snapshot(&name),

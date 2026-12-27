@@ -501,7 +501,7 @@ async fn start_server(ws: &TempWorkspace, disable_local_stdio: bool) -> RunningS
     );
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     let models = AimuxModels::from_config(
         serde_json::from_value::<ModelConfigFile>(json!({
             "defaultModel": {"providerId": "local", "modelId": "scripted"},

@@ -4,7 +4,7 @@ use dim_agent_capabilities::{
     file_storage::FileStorage,
     host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    session_grants::{
+    permission::session_grants::{
         BoundGrantTarget, GrantRemovalTargets, PersistSessionGrant, ReadSessionGrants,
         SessionGrantStore, SessionGrants, resolve_grant_path_with_home,
         resolve_grant_removal_targets, select_grant_removal_target,

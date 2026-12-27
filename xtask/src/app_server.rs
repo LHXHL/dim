@@ -1,12 +1,12 @@
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
     context::model::ProductContextModel,
     context::summary_strategy::ProductSummaryStrategyConfig,
     defaults,
+    defaults::adapters::DefaultPrepareModelPlugin,
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
     model_provider::ModelProviderPlugin,
-    prompt_sources::PromptSourcesConfig,
+    prompt::sources::PromptSourcesConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, SessionConfig, SessionLines};
@@ -231,7 +231,7 @@ pub async fn serve_home(
     }
     dim_modality::install(&mut builder);
     dim_image_understanding::install(&mut builder);
-    dim_agent_capabilities::prompt_suggestion::install(&mut builder);
+    dim_agent_capabilities::agent_loop::prompt_suggestion::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     let mut scheduler = dim_agent_scheduler::SchedulerTexts::default();

@@ -1,7 +1,7 @@
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    adapters::MockTools,
     defaults,
+    defaults::adapters::MockTools,
     history::HistoryRenderer,
     host::{HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream},
 };
@@ -542,7 +542,7 @@ async fn a_mixed_batch_settles_valid_calls_and_unoffered_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_to_the_former_minted_name_recovers_as_unoffered() {
-    let legacy = dim_agent_capabilities::mcp_names::legacy("docs", "lookup/item");
+    let legacy = dim_agent_capabilities::tool_registry::mcp_names::legacy("docs", "lookup/item");
     let scripted = |rounds: &[&str]| ScriptedModel {
         scripts: rounds
             .iter()

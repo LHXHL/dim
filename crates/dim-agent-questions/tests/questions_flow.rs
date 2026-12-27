@@ -1,11 +1,11 @@
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, MockTools},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, MockTools},
     history::HistoryRenderer,
+    host::session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
     host::*,
     methods::{RpcError, SessionMethods},
-    session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
     tool_registry::{AdoptionId, ClaimCalls, ReleaseClaims, RunCall, ToolError, ToolRegistry},
 };
 use dim_agent_runtime::testing::branch_events;

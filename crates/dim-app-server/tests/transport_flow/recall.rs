@@ -155,7 +155,7 @@ async fn both_profiles_declare_recall() {
                 .contains("open any line by its id"),
             "{recall}"
         );
-        for (field, declared) in dim_agent_capabilities::narrative::query_properties() {
+        for (field, declared) in dim_agent_capabilities::agent_loop::narrative::query_properties() {
             assert_eq!(
                 recall["parameters"]["properties"][&field]["description"],
                 declared["description"],

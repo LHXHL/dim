@@ -86,7 +86,7 @@ mod option_path {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         match path {
-            Some(path) => crate::os_string::serialize(path, serializer),
+            Some(path) => crate::host_platform::os_string::serialize(path, serializer),
             None => serializer.serialize_none(),
         }
     }

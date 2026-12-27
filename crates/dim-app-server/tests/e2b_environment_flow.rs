@@ -2553,7 +2553,7 @@ async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     let server = serve(
         builder,
         ServerConfig {

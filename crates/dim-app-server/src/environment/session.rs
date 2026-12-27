@@ -6,12 +6,12 @@ use dim_agent_capabilities::environment::{
     EnvironmentManifest, MountTarget, SessionEnvError, SessionEnvState, SessionEnvironments,
     SessionEnvironmentsState, wait_for_version_change,
 };
+use dim_agent_capabilities::host::session_broadcast::{SessionNotice, notify};
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params,
 };
+use dim_agent_capabilities::prompt::sources as prompt_sources;
 use dim_agent_capabilities::prompt::{self, Prompt};
-use dim_agent_capabilities::prompt_sources;
-use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     BranchDirectoryState, ConfigureOutcome, LineCall, Names, RouteError, RoutedSession,

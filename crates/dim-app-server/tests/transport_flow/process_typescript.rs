@@ -1132,11 +1132,11 @@ async fn node_process_typescript_held_apply_does_not_hold_native_startup() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_the_five_host_ports_through_the_product_owners() {
     use dim_agent_capabilities::{
-        execution_settings::ExecutionSettings,
+        agent_loop::prompt_suggestion::PromptSuggestionSettings,
         host::cancelled_on,
-        prompt_suggestion::PromptSuggestionSettings,
-        provider_service::{ProviderService, ResolveRequest, SelectableRequest},
-        toolchain::Toolchains,
+        host_platform::execution_settings::ExecutionSettings,
+        host_platform::toolchain::Toolchains,
+        model_provider::service::{ProviderService, ResolveRequest, SelectableRequest},
     };
     let home = home();
     let mut parts = session_typescript::fixture();
@@ -1962,7 +1962,7 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
-    use dim_agent_capabilities::{host::cancelled_on, prompt_settings::PromptSettings};
+    use dim_agent_capabilities::{host::cancelled_on, prompt::settings::PromptSettings};
     let home = home();
     let mut parts = session_typescript::fixture();
     parts.rows = vec![json!({

@@ -22,7 +22,7 @@ use dim_agent_capabilities::host_platform::{
     ConfinedReply, ConfinedRequest, HostPlatform, HostPlatformError, OutputLimits, SystemServices,
 };
 use dim_agent_capabilities::methods::{Progress, RpcError};
-use dim_agent_capabilities::provider_service::ProviderService;
+use dim_agent_capabilities::model_provider::service::ProviderService;
 use dim_agent_capabilities::settings::Settings;
 use dim_agent_types::ModelId;
 use jiff::{SignedDuration, Timestamp};

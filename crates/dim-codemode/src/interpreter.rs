@@ -7,7 +7,7 @@ use crate::{
 };
 use dim_agent_capabilities::{
     host::ToolExecutionContext,
-    tool_executor::{NestedGate, ToolExecutor},
+    workspace_tools::tool_executor::{NestedGate, ToolExecutor},
 };
 use dim_agent_types::{
     JsonObject, ToolCall, ToolContent, ToolContentBlock, ToolDefinition, ToolEffect, ToolResult,

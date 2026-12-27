@@ -1,7 +1,7 @@
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel},
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel},
     history::HistoryRenderer,
     host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelChunk, ModelConnection,
@@ -322,15 +322,15 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
             let identity = ctx.require_at(&self.identity)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let emitter = ctx.clone();
-            let channel = dim_agent_capabilities::session_broadcast::session_channel(
+            let channel = dim_agent_capabilities::host::session_broadcast::session_channel(
                 &identity.identity().session_id,
             );
             let drained = Arc::new(tokio::sync::Notify::new());
             let fence = drained.clone();
-            ctx.listen::<dim_agent_capabilities::session_broadcast::SessionBroadcast>()
+            ctx.listen::<dim_agent_capabilities::host::session_broadcast::SessionBroadcast>()
                 .name(channel.clone())
                 .on(move |event, _| {
-                    if matches!(&event.record, dim_agent_capabilities::session_broadcast::SessionBroadcastEvent::Fence { recipient, .. } if recipient == "test.loading")
+                    if matches!(&event.record, dim_agent_capabilities::host::session_broadcast::SessionBroadcastEvent::Fence { recipient, .. } if recipient == "test.loading")
                     {
                         fence.notify_one();
                     }
@@ -350,7 +350,8 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
                         let result: std::result::Result<(), dim_agent_runtime::AgentError> =
                             async move {
                                 if lifecycle.phase() == dim_agent_runtime::SessionPhase::Loading {
-                                    use dim_agent_capabilities::session_broadcast as broadcast;
+                                    use dim_agent_capabilities::host::session_broadcast
+                                        as broadcast;
                                     let fence = broadcast::SessionBroadcastEvent::Fence {
                                         recipient: "test.loading".into(),
                                         token: 0,
@@ -3161,7 +3162,7 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
-    dim_agent_capabilities::prompt_sources::install_fixed(
+    dim_agent_capabilities::prompt::sources::install_fixed(
         &mut builder,
         Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         None,
@@ -3294,7 +3295,7 @@ async fn a_session_typescript_part_reads_hook_sources_and_session_grants() {
         }
     }
     struct StaticGrants;
-    impl dim_agent_capabilities::session_grants::ReadSessionGrants for StaticGrants {
+    impl dim_agent_capabilities::permission::session_grants::ReadSessionGrants for StaticGrants {
         fn grants(
             &self,
             _: CancellationToken,
@@ -3320,7 +3321,7 @@ async fn a_session_typescript_part_reads_hook_sources_and_session_grants() {
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
-    dim_agent_capabilities::prompt_sources::install_fixed(
+    dim_agent_capabilities::prompt::sources::install_fixed(
         &mut builder,
         Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         None,
@@ -3330,7 +3331,9 @@ async fn a_session_typescript_part_reads_hook_sources_and_session_grants() {
             Arc::new(StaticHooks),
         )))
         .session_value(Arc::new(
-            dim_agent_capabilities::session_grants::SessionGrants::new(Arc::new(StaticGrants)),
+            dim_agent_capabilities::permission::session_grants::SessionGrants::new(Arc::new(
+                StaticGrants,
+            )),
         ))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
@@ -3382,7 +3385,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         extract::{Path, State},
         routing::get,
     };
-    use dim_agent_capabilities::{permission::PermissionRules, prompt_sources::PromptSources};
+    use dim_agent_capabilities::{permission::PermissionRules, prompt::sources::PromptSources};
     use dim_agent_runtime::PromptSourceTarget;
     use dim_agent_types::PromptScope;
     type Probe = (InstanceId, rutis::Ctx, Arc<PromptSources>);
@@ -3462,7 +3465,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
                 }))
             },
         ));
-    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
     let server = serve(
         builder,
         ServerConfig {
@@ -3911,7 +3914,7 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_wait_and_tool_host_faces_cross_the_bridge() {
-    use dim_agent_capabilities::wait::{self, Wait};
+    use dim_agent_capabilities::agent_loop::wait::{self, Wait};
 
     let home = std::env::temp_dir().join(format!(
         "dm-wait-host-{}",

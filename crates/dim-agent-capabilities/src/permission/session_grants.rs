@@ -1,7 +1,8 @@
 use crate::{
-    host::{CancelledFn, HostError, HostFuture, SessionFiles, read_until_cancelled},
+    host::{
+        CancelledFn, HostError, HostFuture, SessionFiles, port_faces::Empty, read_until_cancelled,
+    },
     host_platform::SandboxGrant,
-    port_faces::Empty,
 };
 use dim_agent_types::grant::{GrantKind, GrantMode, GrantScope, SessionGrant};
 use std::{

@@ -1,6 +1,6 @@
 use crate::support;
 
-use dim_agent_capabilities::{adapters::MockTools, defaults};
+use dim_agent_capabilities::{defaults, defaults::adapters::MockTools};
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature};
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_client::{Client, Message};
