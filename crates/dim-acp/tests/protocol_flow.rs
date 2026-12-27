@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf},
-    net::UnixListener,
+    net::{TcpListener, UnixListener},
     sync::{mpsc, oneshot},
     time::{Instant, timeout_at},
 };
@@ -65,6 +65,14 @@ struct Harness {
 }
 
 async fn start(daemon: Daemon) -> (Harness, Controls) {
+    start_with(daemon, 64 * 1024, "http://127.0.0.1:9/callback".into()).await
+}
+
+async fn start_with(
+    daemon: Daemon,
+    buffer_size: usize,
+    redirect_uri: String,
+) -> (Harness, Controls) {
     let deadline = Instant::now() + LIMIT;
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let endpoint = home.path().join("daemon.sock");
@@ -141,7 +149,7 @@ async fn start(daemon: Daemon) -> (Harness, Controls) {
     })
     .await
     .unwrap();
-    let (peer, transport) = tokio::io::duplex(64 * 1024);
+    let (peer, transport) = tokio::io::duplex(buffer_size);
     let (reader, writer) = tokio::io::split(transport);
     let (gateway, finished) = AcpGateway::new(
         client,
@@ -154,7 +162,7 @@ async fn start(daemon: Daemon) -> (Harness, Controls) {
     );
     let gateway = gateway.login(Login {
         directory: "https://fixture.invalid".into(),
-        redirect_uri: "http://127.0.0.1:9/callback".into(),
+        redirect_uri,
         open_browser: Some(|_| false),
         terminal_args: Some(vec!["dimcode".into()]),
     });
@@ -468,36 +476,140 @@ async fn hold_three_requests() -> (Harness, Controls) {
     (harness, controls)
 }
 
-fn assert_at_most_one_answer_per_request(replies: &[Value]) {
+fn assert_closing_answer_once_per_request(replies: &[Value], expected: &[u64]) {
     let mut ids: Vec<_> = replies
         .iter()
         .filter_map(|reply| reply["id"].as_u64())
         .collect();
-    for id in &ids {
-        assert!((10..13).contains(id), "{replies:?}");
-    }
-    let total = ids.len();
+    assert_eq!(replies.len(), expected.len(), "{replies:?}");
     ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), total, "{replies:?}");
+    assert_eq!(ids, expected, "{replies:?}");
+    for reply in replies {
+        assert!(reply.get("result").is_none(), "{reply}");
+        assert_eq!(reply["error"]["code"], json!(-32800), "{reply}");
+        assert_eq!(
+            reply["error"]["message"],
+            json!("ACP connection is closing"),
+            "{reply}"
+        );
+        assert_eq!(
+            reply["error"]["data"],
+            json!({"code": "connection_closing"}),
+            "{reply}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn closing_the_client_write_end_answers_each_held_request_at_most_once() {
+async fn closing_the_client_write_end_answers_each_held_request_once() {
     let (mut harness, _controls) = hold_three_requests().await;
     harness.shutdown().await;
     let replies = harness.read_until_close().await;
-    assert_at_most_one_answer_per_request(&replies);
+    assert_closing_answer_once_per_request(&replies, &[10, 11, 12]);
     harness.finish().await;
 }
 
 #[tokio::test]
-async fn unloading_the_gateway_answers_each_held_request_at_most_once() {
+async fn unloading_the_gateway_answers_each_held_request_once() {
     let (mut harness, _controls) = hold_three_requests().await;
     harness.dispose().await;
     let replies = harness.read_until_close().await;
-    assert_at_most_one_answer_per_request(&replies);
+    assert_closing_answer_once_per_request(&replies, &[10, 11, 12]);
     harness.finish().await;
+}
+
+#[tokio::test]
+async fn shutdown_bounds_a_request_that_does_not_stop() {
+    for stop_gateway in [false, true] {
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        let (mut harness, mut controls) =
+            start_with(Daemon::HoldProviders, 64 * 1024, redirect_uri).await;
+        harness
+            .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+            .await;
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","id":10,"method":"providers/list","params":{}}),
+        )
+        .await;
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","id":11,"method":"authenticate","params":{"methodId":PROVIDER_ID}}),
+        )
+        .await;
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","id":12,"method":"providers/list","params":{}}),
+        )
+        .await;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(controls.next_method().await);
+        }
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            vec![
+                "account.login.browser.begin",
+                "provider.routes.list",
+                "provider.routes.list",
+            ]
+        );
+        let started = Instant::now();
+        if stop_gateway {
+            harness.dispose().await;
+        } else {
+            harness.shutdown().await;
+        }
+        let replies = harness.read_until_close().await;
+        assert_closing_answer_once_per_request(&replies, &[10, 11, 12]);
+        harness.finish().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown took {:?} (stop_gateway={stop_gateway})",
+            started.elapsed()
+        );
+    }
+}
+
+#[tokio::test]
+async fn shutdown_bounds_a_client_that_does_not_read() {
+    for stop_gateway in [false, true] {
+        let (mut harness, mut controls) = start_with(
+            Daemon::HoldProviders,
+            1024,
+            "http://127.0.0.1:9/callback".into(),
+        )
+        .await;
+        harness
+            .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+            .await;
+        for id in 10..26 {
+            send(
+                &mut harness.writer,
+                json!({"jsonrpc":"2.0","id":id,"method":"providers/list","params":{}}),
+            )
+            .await;
+        }
+        for _ in 0..16 {
+            assert_eq!(controls.next_method().await, "provider.routes.list");
+        }
+        let started = Instant::now();
+        if stop_gateway {
+            harness.dispose().await;
+        } else {
+            harness.shutdown().await;
+        }
+        harness.finish().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "shutdown took {:?} (stop_gateway={stop_gateway})",
+            started.elapsed()
+        );
+    }
 }
 
 #[tokio::test]
