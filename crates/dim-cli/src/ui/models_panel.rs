@@ -472,7 +472,7 @@ impl ModelsPanel {
         let mut focused_row = None;
         if let Some(model) = self.selected_model() {
             let mut summary = self.summary(model);
-            if model.provider_id == crate::login::CHATGPT_PROVIDER_ID {
+            if model.provider_id == crate::commands::login::CHATGPT_PROVIDER_ID {
                 summary = format!("{} · {summary}", t("Using ChatGPT plan"));
             }
             lines.push(fg(&truncate_cells(&summary, inner), &p.muted));

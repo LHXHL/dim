@@ -1399,7 +1399,7 @@ pub(super) async fn launch_configured(
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let socket_dir = private_temp_dir("ds5c-");
     let server = serve(

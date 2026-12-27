@@ -14,7 +14,7 @@ const HOME: &str = "crates/dim-agent-types/src/events.rs";
 
 const UNRELATED: [(&str, &str, &str); 4] = [
     (
-        "crates/dim-app-server/src/storage/sqlite.rs",
+        "crates/dim-app-server/src/storage/sqlite/mod.rs",
         "is_readonly(\"main\")",
         "SQLite's main schema",
     ),
@@ -627,7 +627,7 @@ mod tests {
                     "pub const ROOT_BRANCH_ID: &str = \"main\";\npub const DEFAULT_BRANCH_ID: &str = ROOT_BRANCH_ID;\n",
                 ),
                 (
-                    "crates/dim-app-server/src/storage/sqlite.rs",
+                    "crates/dim-app-server/src/storage/sqlite/mod.rs",
                     "fn check(connection: &Connection) {\n    let _ = connection.is_readonly(\"main\");\n}\n",
                 ),
             ],
@@ -714,7 +714,7 @@ mod tests {
         );
         assert_eq!(
             findings(
-                "crates/dim-app-server/src/storage/sqlite.rs",
+                "crates/dim-app-server/src/storage/sqlite/mod.rs",
                 "fn check(connection: &Connection) {\n    let _ = connection.is_readonly(\"main\");\n}\n",
                 &mut Vec::new()
             )
@@ -913,7 +913,7 @@ mod tests {
             "struct S {\n    #[cfg(test)]\n    name: [u8; \"main\".len()],\n}\n\nenum E {\n    #[cfg(test)]\n    A([u8; \"main\".len()]),\n}\n\nextern \"C\" {\n    #[cfg(test)]\n    fn ext(name: [u8; \"main\".len()]);\n}\n",
         ),
         (
-            "crates/dim-app-server/src/storage/sqlite.rs",
+            "crates/dim-app-server/src/storage/sqlite/mod.rs",
             "fn check(connection: &Connection) {\n    if let Ok(false) = connection.is_readonly(\"main\") { let b = \"main\"; }\n}\n",
         ),
         (
@@ -1110,10 +1110,10 @@ mod tests {
     #[test]
     fn an_allowlist_entry_covers_only_the_literal_it_spans() {
         let both = "fn check(connection: &Connection) {\n    if let Ok(false) = connection.is_readonly(\"main\") { let b = \"main\"; }\n}\n";
-        let errors = bounded("crates/dim-app-server/src/storage/sqlite.rs", both);
+        let errors = bounded("crates/dim-app-server/src/storage/sqlite/mod.rs", both);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            errors[0].contains("storage/sqlite.rs:2: `\"main\"` names neither"),
+            errors[0].contains("storage/sqlite/mod.rs:2: `\"main\"` names neither"),
             "{errors:?}"
         );
     }

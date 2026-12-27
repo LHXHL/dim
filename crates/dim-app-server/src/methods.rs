@@ -1,3 +1,5 @@
+pub mod settings;
+pub(crate) mod storage;
 pub use dim_agent_capabilities::methods::ManagementMethods;
 use dim_agent_capabilities::methods::{
     Accepted, CallSite, Check, MethodListed, MethodRegistrationError, MethodTable, ReservedMethods,

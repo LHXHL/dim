@@ -38,8 +38,8 @@
   "leafPluginServerDependencies": [],
   "rootModuleCaps": {
     "dim-agent-capabilities": 20,
-    "dim-app-server": 50,
-    "dim-cli": 35
+    "dim-app-server": 16,
+    "dim-cli": 12
   },
   "capabilitiesHostBridges": [
     {

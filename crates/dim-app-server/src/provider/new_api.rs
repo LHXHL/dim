@@ -1,5 +1,5 @@
 use super::failure;
-use crate::model_catalog::{ModelEntry, NewApiEndpoint as Endpoint};
+use crate::provider::model_catalog::{ModelEntry, NewApiEndpoint as Endpoint};
 use dim_agent_capabilities::host::{HostError, ModelProtocol};
 use serde::Deserialize;
 use serde_json::Value;

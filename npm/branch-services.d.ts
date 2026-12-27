@@ -3338,6 +3338,440 @@ export interface ScheduleJobs {
   history(request: JobHistoryRequest, cancelled: () => void | Promise<void>): Promise<JobHistoryReply>
 }
 
+export type ProgressKind = "text" | "thinking" | "tool_output"
+
+export type EmitProgressRequest = {
+  turnId: string
+  kind: ProgressKind
+  partId: string
+  callId?: string | null
+  delta: string
+}
+
+export type EmitProgressReply = Record<string, never>
+
+export type ExternalAgentError =
+  | { code: "not_installed"; message: string }
+  | { code: "auth_required"; message: string }
+  | { code: "invalid_input"; message: string }
+  | { code: "unsupported"; message: string }
+  | { code: "already_running"; message: string }
+  | { code: "turn_inactive"; message: string }
+  | { code: "revision_conflict"; message: string }
+  | { code: "process_failed"; message: string }
+  | { code: "cleanup_timeout"; message: string }
+  | { code: "unavailable"; message: string }
+
+export type ExternalToolCallResult = {
+  callId: string
+  result: import('./plugin.js').ToolResult
+}
+
+export type ExternalStepFact =
+  | { kind: "thinking"; delta: string }
+  | { kind: "text"; delta: string }
+  | { kind: "tool_use_start"; callId: string; name: string }
+  | { kind: "tool_call"; calls: { id: string; name: string; input: { [key: string]: unknown } }[] }
+  | { kind: "tool_completed"; callId: string; result: import('./plugin.js').ToolResult }
+  | { kind: "tool_result"; results: ExternalToolCallResult[] }
+  | { kind: "model_usage"; usage: import('./plugin.js').ProviderUsage }
+
+export type CommitBatchRequest = {
+  turnId: string
+  events: ExternalStepFact[]
+}
+
+export type CommitBatchReply = Record<string, never>
+
+export type RequestApprovalRequest = {
+  turnId: string
+  call: ApprovalCallData
+  reason: string
+  env?: string | null
+}
+
+export type ExternalApprovalDecision = "allow" | "deny"
+
+export type RequestApprovalReply = {
+  decision: ExternalApprovalDecision
+  reason?: string | null
+}
+
+export type RequestQuestionRequest = {
+  turnId: string
+  questions: QuestionItem[]
+}
+
+export type RequestQuestionReply = {
+  answers?: QuestionAnswer[] | null
+  declined?: boolean
+}
+
+export interface ExternalTurnSink {
+  /** @throws {ExternalAgentErrorThrown} */
+  emitProgress(request: EmitProgressRequest): Promise<EmitProgressReply>
+  /** @throws {ExternalAgentErrorThrown} */
+  commitBatch(request: CommitBatchRequest): Promise<CommitBatchReply>
+  /** @throws {ExternalAgentErrorThrown} */
+  requestApproval(request: RequestApprovalRequest): Promise<RequestApprovalReply>
+  /** @throws {ExternalAgentErrorThrown} */
+  requestQuestion(request: RequestQuestionRequest): Promise<RequestQuestionReply>
+}
+
+export type AgentDescriptionsReply = {
+  leader?: string | null
+  member?: string | null
+}
+
+export type DestinationRequest = {
+  memberSessionId: string
+}
+
+export type ApprovalDestination = {
+  branchId: string
+  delegationId: string
+  agentId: string
+  interactive: boolean
+  approvalTools: boolean
+}
+
+export interface CollaborationSession {
+  agentDescriptions(): Promise<AgentDescriptionsReply>
+  approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
+}
+
+export type CollaborationMessageMode = "append" | "steer"
+
+export type MemberReadQuery = {
+  about?: string | null
+  tool?: string | null
+  before?: string | null
+  open?: string | null
+  offset?: number | bigint | null
+}
+
+export type MemberCall =
+  | { op: "catalog"; leaderSessionId: string }
+  | { op: "members"; leaderSessionId: string }
+  | { op: "start"; leaderSessionId: string; requestId: string; agentId: string; sessionId?: string | null; cwd: string; senderAgentId: string; senderName: string; prompt: string }
+  | { op: "wait"; leaderSessionId: string; agentId: string; sessionId: string; inputId: string }
+  | { op: "cancel"; leaderSessionId: string; agentId: string; sessionId: string; inputId?: string | null; reason: string }
+  | { op: "message"; leaderSessionId: string; senderAgentId: string; senderName: string; relation: string; agentId: string; sessionId: string; content: string; mode: CollaborationMessageMode }
+  | { op: "read"; leaderSessionId: string; agentId: string; sessionId: string; query: MemberReadQuery }
+  | { op: "close"; leaderSessionId: string; agentId: string; sessionId: string }
+
+export type MemberProfile = {
+  name: string
+  description: string
+  systemPrompt?: string
+  tools?: string[] | null
+  model?: ModelId | null
+}
+
+export type MemberCatalogEntry = {
+  agentId: string
+  name: string
+  description: string
+  profile: MemberProfile
+}
+
+export type MemberStatus = "working" | "idle" | "closed"
+
+export type MemberParticipant = {
+  agentId: string
+  sessionId: string
+  name: string
+  status: MemberStatus
+}
+
+export type CollaborationOutcome =
+  | { status: "completed" }
+  | { status: "failed"; reason: string }
+  | { status: "cancelled"; reason: string }
+
+export type MemberReply =
+  | { kind: "catalog"; agents: MemberCatalogEntry[] }
+  | { kind: "members"; members: MemberParticipant[] }
+  | { kind: "started"; agentId: string; sessionId: string; inputId: string }
+  | { kind: "settled"; lastTurnId?: string | null; text: string; outcome: CollaborationOutcome }
+  | { kind: "delivered"; inputId: string }
+  | { kind: "read"; text: string }
+  | { kind: "ack" }
+
+export type MemberRegistrationError =
+  | { code: "invalid"; message: string }
+  | { code: "duplicate"; message: string }
+  | { code: "closed"; message: string }
+
+export interface CollaborationMembers {
+  /** @throws {MemberRegistrationErrorThrown} */
+  register(namespace: string, dispatch: (arg0: MemberCall) => MemberReply | Promise<MemberReply>): Promise<void>
+  registered(): Promise<string[]>
+}
+
+export type MemberError =
+  | { code: "agent_not_found"; message: string }
+  | { code: "member_not_found"; message: string }
+  | { code: "busy"; message: string }
+  | { code: "member_closed"; message: string }
+  | { code: "unavailable"; message: string }
+  | { code: "invalid_input"; message: string }
+  | { code: "failed"; message: string }
+
+export interface PeerMemberService {
+  /** @throws {MemberErrorThrown} */
+  call(request: MemberCall): Promise<MemberReply>
+}
+
+export type NotifyRequest = {
+  connectionId: string
+  callId: string
+  method: string
+  params?: import('./plugin.js').BridgeJsonObject
+}
+
+export type CallChannelError =
+  | { code: "undeclared"; message: string }
+  | { code: "gone"; message: string }
+  | { code: "too_large"; message: string }
+
+export type ClosedRequest = {
+  connectionId: string
+}
+
+/** Process service `callChannel` for connection-bound notifications and close waiting. */
+export interface CallChannel {
+  /**
+   * Sends one notification to the calling row's connection after `request.callId`'s reply.
+   * @throws {CallChannelErrorThrown}
+   */
+  notify(request: NotifyRequest): Promise<void>
+  /** @throws {CallChannelErrorThrown} */
+  closed(request: ClosedRequest): Promise<void>
+}
+
+export type EnvService = "fileStorage" | "hostPlatform"
+
+export type EnvironmentWakeRequest = {
+  target: string
+  service: EnvService
+  timeoutMs?: number | bigint | null
+}
+
+export type EnvironmentWakeReply = { status: "ready" } | { status: "not_registered" }
+
+export type EnvironmentWakeError =
+  | { code: "invalid"; message: string }
+  | { code: "timeout"; target: string; service: EnvService }
+  | { code: "cancelled"; target: string; service: EnvService }
+  | { code: "failed"; target: string; service: EnvService; message: string }
+
+export interface EnvironmentWake {
+  /** @throws {EnvironmentWakeErrorThrown} */
+  wake(request: EnvironmentWakeRequest, cancelled: () => void | Promise<void>): Promise<EnvironmentWakeReply>
+}
+
+export type CreateWorktreeRequest = {
+  source: string
+  base?: string | null
+  branch?: string | null
+}
+
+export type WorktreeServiceError =
+  | { code: "worktree_unavailable"; message: string }
+  | { code: "worktree_invalid"; message: string }
+  | { code: "worktree_branch_exists"; message: string }
+  | { code: "worktree_not_found"; message: string }
+  | { code: "worktree_in_use"; message: string }
+  | { code: "worktree_git_failed"; message: string }
+  | { code: "worktree_store_failed"; message: string }
+  | { code: "worktree_interrupted"; message: string }
+  | { code: "start_failed"; message: string }
+
+export type Empty2 = Record<string, never>
+
+export type WorktreeView = {
+  taskId: string
+  repository?: string | null
+  sourceCwd?: string | null
+  root: string
+  branch?: string | null
+  head?: string | null
+  dirty: number | bigint
+  untracked: number | bigint
+  lastUsedAtMs?: number | bigint | null
+  sessions: string[]
+  missing: boolean
+  gitMissing: boolean
+  unknown: boolean
+  unregistered: boolean
+}
+
+export type WorktreeListReply = {
+  worktrees: WorktreeView[]
+}
+
+export type PruneSelectionRequest = {
+  olderThanMs?: number | bigint | null
+  keep?: number | bigint | null
+  force: boolean
+}
+
+export type KeptWorktree = {
+  worktree: WorktreeView
+  reason: string
+}
+
+export type PruneSelection = {
+  candidates: WorktreeView[]
+  kept: KeptWorktree[]
+}
+
+export type RemoveWorktreeRequest = {
+  taskId: string
+  force: boolean
+}
+
+export type RemoveWorktreeReply = {
+  removed: boolean
+}
+
+export interface ManagedWorktreesService {
+  /** @throws {WorktreeServiceErrorThrown} */
+  create(request: CreateWorktreeRequest, start: (arg0: CreatedWorktreeReply) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, discard: () => void | Promise<void>): Promise<{ worktree: CreatedWorktreeReply; result: import('./plugin.js').BridgeJsonValue }>
+  /** @throws {WorktreeServiceErrorThrown} */
+  list(request: Empty2): Promise<WorktreeListReply>
+  /** @throws {WorktreeServiceErrorThrown} */
+  pruneSelection(request: PruneSelectionRequest): Promise<PruneSelection>
+  /** @throws {WorktreeServiceErrorThrown} */
+  remove(request: RemoveWorktreeRequest): Promise<RemoveWorktreeReply>
+}
+
+export type RegisterMcpPlugin = {
+  plugin: string
+  dir: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+export type McpFaceError =
+  | { code: "mcp_invalid_config"; message: string; reason?: string | null }
+  | { code: "mcp_settings_conflict"; message: string }
+  | { code: "mcp_settings_read"; message: string }
+  | { code: "service_reloading" }
+  | { code: "operation_interrupted"; message: string }
+  | { code: "mcp_local_stdio_disabled"; message: string }
+  | { code: "mcp_target_not_allowed"; message: string }
+  | { code: "mcp_target_offline"; message: string }
+  | { code: "mcp_unavailable"; message: string }
+
+export type McpPluginRequest = {
+  plugin: string
+}
+
+export interface McpService {
+  /** @throws {McpFaceErrorThrown} */
+  register(request: RegisterMcpPlugin): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  withdraw(request: McpPluginRequest): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  registerRuntime(request: RegisterMcpPlugin): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  withdrawRuntime(request: McpPluginRequest): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  refusal(request: McpPluginRequest): Promise<[string, string | null] | null>
+}
+
+export type McpSourceState =
+  | { state: "disabled" }
+  | { state: "connecting" }
+  | { state: "ready"; version: string }
+  | { state: "failed"; message: string }
+  | { state: "disconnected"; message: string }
+  | { state: "authRequired"; expired: boolean }
+
+export type McpSessionState = {
+  servers: Record<string, McpSourceState>
+  catalogError?: string | null
+  closed: boolean
+}
+
+export type McpWidgetResult = {
+  server: string
+  name: string
+  description?: string | null
+  inputSchema: JsonSchema
+  uri: string
+  mimeType: string
+  text?: string | null
+  blob?: string | null
+  app?: import('./plugin.js').BridgeJsonObject | null
+}
+
+export type McpAppCallResult = {
+  content: ToolContent
+  structuredContent?: import('./plugin.js').BridgeJsonObject | null
+  isError?: boolean | null
+  meta?: import('./plugin.js').BridgeJsonObject | null
+}
+
+export interface McpSession {
+  state(): Promise<McpSessionState>
+  /** @throws {McpErrorThrown} */
+  refresh(): Promise<void>
+  /** @throws {McpAppErrorThrown} */
+  widget(published: string): Promise<McpWidgetResult>
+  /** @throws {McpAppErrorThrown} */
+  call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
+}
+
+export type RegisterHooksPlugin = {
+  plugin: string
+  dir: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+export type HooksFaceError =
+  | { code: "unknown_source"; message: string }
+  | { code: "invalid"; message: string }
+  | { code: "invalid_scope"; message: string }
+  | { code: "invalid_document"; message: string; reason?: string | null }
+  | { code: "user_only"; message: string }
+  | { code: "conflict"; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "storage"; message: string }
+
+export type HooksPluginRequest = {
+  plugin: string
+}
+
+export type HookRefusal = {
+  detail: string
+  reason?: string | null
+}
+
+export type HookSourcesRequest = {
+  cwd: string
+}
+
+export interface HooksService {
+  /** @throws {HooksFaceErrorThrown} */
+  register(request: RegisterHooksPlugin): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  withdraw(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  registerRuntime(request: RegisterHooksPlugin): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  withdrawRuntime(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  refusal(request: HooksPluginRequest): Promise<HookRefusal | null>
+  /** @throws {HooksFaceErrorThrown} */
+  sources(request: HookSourcesRequest): Promise<HookSourcesSnapshot>
+}
+
 export type AvailabilityReply = {
   available: boolean
 }
@@ -3522,364 +3956,6 @@ export interface DimAccount {
   search(request: WebSearchRequest, cancelled: () => void | Promise<void>): Promise<WebSearchResponse>
   /** @throws {AccountErrorThrown} */
   title(request: TitleRequest, cancelled: () => void | Promise<void>): Promise<TitleReply>
-}
-
-export type AgentDescriptionsReply = {
-  leader?: string | null
-  member?: string | null
-}
-
-export type DestinationRequest = {
-  memberSessionId: string
-}
-
-export type ApprovalDestination = {
-  branchId: string
-  delegationId: string
-  agentId: string
-  interactive: boolean
-  approvalTools: boolean
-}
-
-export interface CollaborationSession {
-  agentDescriptions(): Promise<AgentDescriptionsReply>
-  approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
-}
-
-export type CollaborationMessageMode = "append" | "steer"
-
-export type MemberReadQuery = {
-  about?: string | null
-  tool?: string | null
-  before?: string | null
-  open?: string | null
-  offset?: number | bigint | null
-}
-
-export type MemberCall =
-  | { op: "catalog"; leaderSessionId: string }
-  | { op: "members"; leaderSessionId: string }
-  | { op: "start"; leaderSessionId: string; requestId: string; agentId: string; sessionId?: string | null; cwd: string; senderAgentId: string; senderName: string; prompt: string }
-  | { op: "wait"; leaderSessionId: string; agentId: string; sessionId: string; inputId: string }
-  | { op: "cancel"; leaderSessionId: string; agentId: string; sessionId: string; inputId?: string | null; reason: string }
-  | { op: "message"; leaderSessionId: string; senderAgentId: string; senderName: string; relation: string; agentId: string; sessionId: string; content: string; mode: CollaborationMessageMode }
-  | { op: "read"; leaderSessionId: string; agentId: string; sessionId: string; query: MemberReadQuery }
-  | { op: "close"; leaderSessionId: string; agentId: string; sessionId: string }
-
-export type MemberProfile = {
-  name: string
-  description: string
-  systemPrompt?: string
-  tools?: string[] | null
-  model?: ModelId | null
-}
-
-export type MemberCatalogEntry = {
-  agentId: string
-  name: string
-  description: string
-  profile: MemberProfile
-}
-
-export type MemberStatus = "working" | "idle" | "closed"
-
-export type MemberParticipant = {
-  agentId: string
-  sessionId: string
-  name: string
-  status: MemberStatus
-}
-
-export type CollaborationOutcome =
-  | { status: "completed" }
-  | { status: "failed"; reason: string }
-  | { status: "cancelled"; reason: string }
-
-export type MemberReply =
-  | { kind: "catalog"; agents: MemberCatalogEntry[] }
-  | { kind: "members"; members: MemberParticipant[] }
-  | { kind: "started"; agentId: string; sessionId: string; inputId: string }
-  | { kind: "settled"; lastTurnId?: string | null; text: string; outcome: CollaborationOutcome }
-  | { kind: "delivered"; inputId: string }
-  | { kind: "read"; text: string }
-  | { kind: "ack" }
-
-export type MemberRegistrationError =
-  | { code: "invalid"; message: string }
-  | { code: "duplicate"; message: string }
-  | { code: "closed"; message: string }
-
-export interface CollaborationMembers {
-  /** @throws {MemberRegistrationErrorThrown} */
-  register(namespace: string, dispatch: (arg0: MemberCall) => MemberReply | Promise<MemberReply>): Promise<void>
-  registered(): Promise<string[]>
-}
-
-export type MemberError =
-  | { code: "agent_not_found"; message: string }
-  | { code: "member_not_found"; message: string }
-  | { code: "busy"; message: string }
-  | { code: "member_closed"; message: string }
-  | { code: "unavailable"; message: string }
-  | { code: "invalid_input"; message: string }
-  | { code: "failed"; message: string }
-
-export interface PeerMemberService {
-  /** @throws {MemberErrorThrown} */
-  call(request: MemberCall): Promise<MemberReply>
-}
-
-export type NotifyRequest = {
-  connectionId: string
-  callId: string
-  method: string
-  params?: import('./plugin.js').BridgeJsonObject
-}
-
-export type CallChannelError =
-  | { code: "undeclared"; message: string }
-  | { code: "gone"; message: string }
-  | { code: "too_large"; message: string }
-
-export type ClosedRequest = {
-  connectionId: string
-}
-
-/** Process service `callChannel` for connection-bound notifications and close waiting. */
-export interface CallChannel {
-  /**
-   * Sends one notification to the calling row's connection after `request.callId`'s reply.
-   * @throws {CallChannelErrorThrown}
-   */
-  notify(request: NotifyRequest): Promise<void>
-  /** @throws {CallChannelErrorThrown} */
-  closed(request: ClosedRequest): Promise<void>
-}
-
-export type EnvService = "fileStorage" | "hostPlatform"
-
-export type EnvironmentWakeRequest = {
-  target: string
-  service: EnvService
-  timeoutMs?: number | bigint | null
-}
-
-export type EnvironmentWakeReply = { status: "ready" } | { status: "not_registered" }
-
-export type EnvironmentWakeError =
-  | { code: "invalid"; message: string }
-  | { code: "timeout"; target: string; service: EnvService }
-  | { code: "cancelled"; target: string; service: EnvService }
-  | { code: "failed"; target: string; service: EnvService; message: string }
-
-export interface EnvironmentWake {
-  /** @throws {EnvironmentWakeErrorThrown} */
-  wake(request: EnvironmentWakeRequest, cancelled: () => void | Promise<void>): Promise<EnvironmentWakeReply>
-}
-
-export type ProgressKind = "text" | "thinking" | "tool_output"
-
-export type EmitProgressRequest = {
-  turnId: string
-  kind: ProgressKind
-  partId: string
-  callId?: string | null
-  delta: string
-}
-
-export type EmitProgressReply = Record<string, never>
-
-export type ExternalAgentError =
-  | { code: "not_installed"; message: string }
-  | { code: "auth_required"; message: string }
-  | { code: "invalid_input"; message: string }
-  | { code: "unsupported"; message: string }
-  | { code: "already_running"; message: string }
-  | { code: "turn_inactive"; message: string }
-  | { code: "revision_conflict"; message: string }
-  | { code: "process_failed"; message: string }
-  | { code: "cleanup_timeout"; message: string }
-  | { code: "unavailable"; message: string }
-
-export type ExternalToolCallResult = {
-  callId: string
-  result: import('./plugin.js').ToolResult
-}
-
-export type ExternalStepFact =
-  | { kind: "thinking"; delta: string }
-  | { kind: "text"; delta: string }
-  | { kind: "tool_use_start"; callId: string; name: string }
-  | { kind: "tool_call"; calls: { id: string; name: string; input: { [key: string]: unknown } }[] }
-  | { kind: "tool_completed"; callId: string; result: import('./plugin.js').ToolResult }
-  | { kind: "tool_result"; results: ExternalToolCallResult[] }
-  | { kind: "model_usage"; usage: import('./plugin.js').ProviderUsage }
-
-export type CommitBatchRequest = {
-  turnId: string
-  events: ExternalStepFact[]
-}
-
-export type CommitBatchReply = Record<string, never>
-
-export type RequestApprovalRequest = {
-  turnId: string
-  call: ApprovalCallData
-  reason: string
-  env?: string | null
-}
-
-export type ExternalApprovalDecision = "allow" | "deny"
-
-export type RequestApprovalReply = {
-  decision: ExternalApprovalDecision
-  reason?: string | null
-}
-
-export type RequestQuestionRequest = {
-  turnId: string
-  questions: QuestionItem[]
-}
-
-export type RequestQuestionReply = {
-  answers?: QuestionAnswer[] | null
-  declined?: boolean
-}
-
-export interface ExternalTurnSink {
-  /** @throws {ExternalAgentErrorThrown} */
-  emitProgress(request: EmitProgressRequest): Promise<EmitProgressReply>
-  /** @throws {ExternalAgentErrorThrown} */
-  commitBatch(request: CommitBatchRequest): Promise<CommitBatchReply>
-  /** @throws {ExternalAgentErrorThrown} */
-  requestApproval(request: RequestApprovalRequest): Promise<RequestApprovalReply>
-  /** @throws {ExternalAgentErrorThrown} */
-  requestQuestion(request: RequestQuestionRequest): Promise<RequestQuestionReply>
-}
-
-export type RegisterHooksPlugin = {
-  plugin: string
-  dir: string
-  document: import('./plugin.js').BridgeJsonValue
-}
-
-export type HooksFaceError =
-  | { code: "unknown_source"; message: string }
-  | { code: "invalid"; message: string }
-  | { code: "invalid_scope"; message: string }
-  | { code: "invalid_document"; message: string; reason?: string | null }
-  | { code: "user_only"; message: string }
-  | { code: "conflict"; message: string }
-  | { code: "unsynced"; message: string }
-  | { code: "closed"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "storage"; message: string }
-
-export type HooksPluginRequest = {
-  plugin: string
-}
-
-export type HookRefusal = {
-  detail: string
-  reason?: string | null
-}
-
-export type HookSourcesRequest = {
-  cwd: string
-}
-
-export interface HooksService {
-  /** @throws {HooksFaceErrorThrown} */
-  register(request: RegisterHooksPlugin): Promise<void>
-  /** @throws {HooksFaceErrorThrown} */
-  withdraw(request: HooksPluginRequest): Promise<void>
-  /** @throws {HooksFaceErrorThrown} */
-  registerRuntime(request: RegisterHooksPlugin): Promise<void>
-  /** @throws {HooksFaceErrorThrown} */
-  withdrawRuntime(request: HooksPluginRequest): Promise<void>
-  /** @throws {HooksFaceErrorThrown} */
-  plugins(): Promise<string[]>
-  refusal(request: HooksPluginRequest): Promise<HookRefusal | null>
-  /** @throws {HooksFaceErrorThrown} */
-  sources(request: HookSourcesRequest): Promise<HookSourcesSnapshot>
-}
-
-export type RegisterMcpPlugin = {
-  plugin: string
-  dir: string
-  document: import('./plugin.js').BridgeJsonValue
-}
-
-export type McpFaceError =
-  | { code: "mcp_invalid_config"; message: string; reason?: string | null }
-  | { code: "mcp_settings_conflict"; message: string }
-  | { code: "mcp_settings_read"; message: string }
-  | { code: "service_reloading" }
-  | { code: "operation_interrupted"; message: string }
-  | { code: "mcp_local_stdio_disabled"; message: string }
-  | { code: "mcp_target_not_allowed"; message: string }
-  | { code: "mcp_target_offline"; message: string }
-  | { code: "mcp_unavailable"; message: string }
-
-export type McpPluginRequest = {
-  plugin: string
-}
-
-export interface McpService {
-  /** @throws {McpFaceErrorThrown} */
-  register(request: RegisterMcpPlugin): Promise<void>
-  /** @throws {McpFaceErrorThrown} */
-  withdraw(request: McpPluginRequest): Promise<void>
-  /** @throws {McpFaceErrorThrown} */
-  registerRuntime(request: RegisterMcpPlugin): Promise<void>
-  /** @throws {McpFaceErrorThrown} */
-  withdrawRuntime(request: McpPluginRequest): Promise<void>
-  /** @throws {McpFaceErrorThrown} */
-  plugins(): Promise<string[]>
-  refusal(request: McpPluginRequest): Promise<[string, string | null] | null>
-}
-
-export type McpSourceState =
-  | { state: "disabled" }
-  | { state: "connecting" }
-  | { state: "ready"; version: string }
-  | { state: "failed"; message: string }
-  | { state: "disconnected"; message: string }
-  | { state: "authRequired"; expired: boolean }
-
-export type McpSessionState = {
-  servers: Record<string, McpSourceState>
-  catalogError?: string | null
-  closed: boolean
-}
-
-export type McpWidgetResult = {
-  server: string
-  name: string
-  description?: string | null
-  inputSchema: JsonSchema
-  uri: string
-  mimeType: string
-  text?: string | null
-  blob?: string | null
-  app?: import('./plugin.js').BridgeJsonObject | null
-}
-
-export type McpAppCallResult = {
-  content: ToolContent
-  structuredContent?: import('./plugin.js').BridgeJsonObject | null
-  isError?: boolean | null
-  meta?: import('./plugin.js').BridgeJsonObject | null
-}
-
-export interface McpSession {
-  state(): Promise<McpSessionState>
-  /** @throws {McpErrorThrown} */
-  refresh(): Promise<void>
-  /** @throws {McpAppErrorThrown} */
-  widget(published: string): Promise<McpWidgetResult>
-  /** @throws {McpAppErrorThrown} */
-  call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
 }
 
 export type CatalogRequest = {
@@ -4105,82 +4181,6 @@ export interface UiResources {
   stat(request: ResourceRequest): Promise<ResourceStat>
   /** @throws {ResourceErrorThrown} */
   read(request: ResourcePageRequest): Promise<ResourcePage>
-}
-
-export type CreateWorktreeRequest = {
-  source: string
-  base?: string | null
-  branch?: string | null
-}
-
-export type WorktreeServiceError =
-  | { code: "worktree_unavailable"; message: string }
-  | { code: "worktree_invalid"; message: string }
-  | { code: "worktree_branch_exists"; message: string }
-  | { code: "worktree_not_found"; message: string }
-  | { code: "worktree_in_use"; message: string }
-  | { code: "worktree_git_failed"; message: string }
-  | { code: "worktree_store_failed"; message: string }
-  | { code: "worktree_interrupted"; message: string }
-  | { code: "start_failed"; message: string }
-
-export type Empty2 = Record<string, never>
-
-export type WorktreeView = {
-  taskId: string
-  repository?: string | null
-  sourceCwd?: string | null
-  root: string
-  branch?: string | null
-  head?: string | null
-  dirty: number | bigint
-  untracked: number | bigint
-  lastUsedAtMs?: number | bigint | null
-  sessions: string[]
-  missing: boolean
-  gitMissing: boolean
-  unknown: boolean
-  unregistered: boolean
-}
-
-export type WorktreeListReply = {
-  worktrees: WorktreeView[]
-}
-
-export type PruneSelectionRequest = {
-  olderThanMs?: number | bigint | null
-  keep?: number | bigint | null
-  force: boolean
-}
-
-export type KeptWorktree = {
-  worktree: WorktreeView
-  reason: string
-}
-
-export type PruneSelection = {
-  candidates: WorktreeView[]
-  kept: KeptWorktree[]
-}
-
-export type RemoveWorktreeRequest = {
-  taskId: string
-  force: boolean
-}
-
-export type RemoveWorktreeReply = {
-  removed: boolean
-}
-
-export interface ManagedWorktreesService {
-  /** @throws {WorktreeServiceErrorThrown} */
-  create(request: CreateWorktreeRequest, start: (arg0: CreatedWorktreeReply) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, discard: () => void | Promise<void>): Promise<{ worktree: CreatedWorktreeReply; result: import('./plugin.js').BridgeJsonValue }>
-  /** @throws {WorktreeServiceErrorThrown} */
-  list(request: Empty2): Promise<WorktreeListReply>
-  /** @throws {WorktreeServiceErrorThrown} */
-  pruneSelection(request: PruneSelectionRequest): Promise<PruneSelection>
-  /** @throws {WorktreeServiceErrorThrown} */
-  remove(request: RemoveWorktreeRequest): Promise<RemoveWorktreeReply>
 }
 
 export type RunProgram = {
@@ -4928,21 +4928,21 @@ export interface Services {
   timelineContext: TimelineContext
   timelineStore: TimelineStoreFace
   scheduleJobs: ScheduleJobs
-  dimAccount: DimAccount
+  externalTurnSink: ExternalTurnSink
   collaborationSession: CollaborationSession
   collaborationMembers: CollaborationMembers
   collaborationMember: PeerMemberService
   callChannel: CallChannel
   environmentWake: EnvironmentWake
-  externalTurnSink: ExternalTurnSink
-  hooksService: HooksService
+  managedWorktrees: ManagedWorktreesService
   mcpService: McpService
   mcpSession: McpSession
+  hooksService: HooksService
+  dimAccount: DimAccount
   store: StoreService
   listenAddresses: ListenAddresses
   uiExtensions: UiExtensions
   uiResources: UiResources
-  managedWorktrees: ManagedWorktreesService
   codeModeLine: CodeModeLine
   codeModeSlots: CodeModeSlots
   eventHub: EventHub

@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use crate::management;
+use crate::commands::management;
 use crate::model::session::{
     ActionKind, Area, EntryState, ManagementAction, ManagementDetail, ManagementEntry,
     ManagementRefusal, ManagementReply, ManagementRequest, ManagementResult, ManagementView,
@@ -143,7 +143,7 @@ impl ManagementPanel {
 
     fn open_create(&mut self) {
         if !self.offers(ActionKind::Add) {
-            self.message = Some(Err(crate::management::unsupported(
+            self.message = Some(Err(crate::commands::management::unsupported(
                 &self.area,
                 Some(ActionKind::Add),
             )));

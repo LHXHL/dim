@@ -31,6 +31,11 @@ use tokio_util::task::TaskTracker;
 use url::Url;
 use uuid::Uuid;
 
+use crate::environment::sandbox_settings::{
+    ENDPOINT_CONTRACT, EndpointBinarySource, EndpointPlatform, SandboxSettings,
+    SandboxSettingsError, default_endpoint_release_version, is_allowed_release_url,
+    is_incompatible_endpoint_release_tag, parse_endpoint_binary_source,
+};
 use crate::environment::{
     EnvironmentError, EnvironmentSnapshot, ExecutionBackend, ExecutionEnvironments,
     ExecutionProviderError, ExecutionProviderTargetStatus, ExecutionProvisionRequest,
@@ -38,11 +43,6 @@ use crate::environment::{
 };
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
-use crate::sandbox_settings::{
-    ENDPOINT_CONTRACT, EndpointBinarySource, EndpointPlatform, SandboxSettings,
-    SandboxSettingsError, default_endpoint_release_version, is_allowed_release_url,
-    is_incompatible_endpoint_release_tag, parse_endpoint_binary_source,
-};
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const MIN_SANDBOX_TIMEOUT_SECONDS: u64 = 10;

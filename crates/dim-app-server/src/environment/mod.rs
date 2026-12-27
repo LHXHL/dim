@@ -1,7 +1,12 @@
 pub mod e2b;
+pub(crate) mod exec_shell_settings;
+pub(crate) mod execution_settings;
 mod providers;
+pub mod sandbox_settings;
 pub mod session;
 pub mod shared;
+pub(crate) mod workspace_files;
+pub(crate) mod worktrees;
 
 pub use providers::{
     EnvironmentWake, ExecutionBackend, ExecutionProviderError, ExecutionProviderGuard,

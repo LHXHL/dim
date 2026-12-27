@@ -3,7 +3,7 @@ use std::path::PathBuf;
 #[derive(Clone)]
 pub struct Initial {
     pub text: String,
-    pub images: Vec<crate::images::Attached>,
+    pub images: Vec<crate::media::images::Attached>,
 }
 
 #[derive(Clone)]

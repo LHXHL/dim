@@ -13,7 +13,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::Feature;
 use dim_agent_runtime::SessionLines;
 use dim_app_server::{
-    managed_provider::{
+    provider::managed_provider::{
         AccountSnapshot, AccountView, CredentialLease, ExecutionAuthorization, LeaseOwner,
         ManagedCatalog, ManagedError, ManagedFuture, ManagedModel, ManagedProvider,
         ManagedProviderRow, ProviderDescriptor, WebSearchRequest, WebSearchResponse,
@@ -23,7 +23,7 @@ use dim_app_server::{
             Usage,
         },
     },
-    model_catalog::ModelEntry,
+    provider::model_catalog::ModelEntry,
 };
 use rutis::Ctx;
 use rutis::host::BoxFuture;
@@ -610,7 +610,7 @@ async fn an_injected_managed_provider_serves_accounts_and_recovers_credentials()
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -1201,7 +1201,7 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -3216,7 +3216,7 @@ async fn a_bound_submission_joined_before_a_default_move_is_refused() {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))

@@ -7,8 +7,8 @@ use super::{
     theme::Palette,
 };
 use crate::{
-    devices::{display_host, link_label},
-    sharing::{self, Status},
+    commands::devices::{display_host, link_label},
+    commands::sharing::{self, Status},
 };
 use serde::Deserialize;
 use std::{

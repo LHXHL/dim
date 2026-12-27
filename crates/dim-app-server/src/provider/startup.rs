@@ -1,5 +1,5 @@
 use super::*;
-use crate::session_tree::lines;
+use crate::agents::session_tree::lines;
 use dim_agent_capabilities::model_provider::service::{
     AutoCompactWindow, AutoCompactWindowElevation, StartupConnectionInput, StartupInput,
 };

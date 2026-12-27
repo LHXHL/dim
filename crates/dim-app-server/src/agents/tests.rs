@@ -651,10 +651,12 @@ async fn agent_creation_timeout_shuts_down_late_instance_under_original_admissio
         "timed-out creation must retain admission until the late instance shuts down"
     );
     assert!(
-        !crate::control::try_pause(&activity),
+        !crate::connection::control::try_pause(&activity),
         "idle pause must fail while the late creation still holds admission"
     );
-    assert!(crate::control::request_shutdown(&activity, false));
+    assert!(crate::connection::control::request_shutdown(
+        &activity, false
+    ));
     drop(held);
     tokio::time::timeout(Duration::from_secs(10), async {
         while activity.holds() > 0 {

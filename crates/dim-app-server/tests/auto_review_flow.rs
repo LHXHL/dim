@@ -20,7 +20,9 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::*;
 use dim_app_server::{
-    auto_review::{AutoReviewConfig, AutoReviewDecisionRecord, EXTENSION_KEY, ReviewOutcome},
+    permissions::auto_review::{
+        AutoReviewConfig, AutoReviewDecisionRecord, EXTENSION_KEY, ReviewOutcome,
+    },
     settings::SettingsPlugin,
     storage::{SqliteStorage, SqliteTimelineStore},
 };
@@ -528,7 +530,7 @@ async fn start_host_with_switches(
         ])))
     });
     builder.plugin(|names| Ok(Box::new(SettingsPlugin::new(names, 0, Vec::new())?)));
-    dim_app_server::auto_review::install(&mut builder);
+    dim_app_server::permissions::auto_review::install(&mut builder);
     dim_agent_capabilities::prompt::sources::install_fixed(
         &mut builder,
         Arc::new(EmptyPrompt),
@@ -1979,7 +1981,7 @@ async fn auto_review_checks_network_mode_sandbox_readiness() {
                 ])))
             });
             builder.plugin(|names| Ok(Box::new(SettingsPlugin::new(names, 0, Vec::new())?)));
-            dim_app_server::auto_review::install(&mut builder);
+            dim_app_server::permissions::auto_review::install(&mut builder);
             dim_agent_capabilities::prompt::sources::install_fixed(
                 &mut builder,
                 Arc::new(EmptyPrompt),

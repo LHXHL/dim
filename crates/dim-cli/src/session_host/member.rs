@@ -84,7 +84,7 @@ impl Observation {
         }
         if event.sequence > self.cursor {
             self.cursor = event.sequence;
-            self.goal_stale |= crate::goal::changed(&event.content);
+            self.goal_stale |= crate::model::goal::changed(&event.content);
             self.context_stale |= matches!(
                 event.content,
                 EventContent::ModelEnd(_)

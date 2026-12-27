@@ -10,15 +10,15 @@ fn status() -> Status {
         lan_enabled: true,
         tailnet_enabled: false,
         tailnet_config: Default::default(),
-        types: vec![crate::sharing::LinkStatus {
+        types: vec![crate::commands::sharing::LinkStatus {
             id: "lan".into(),
             state: "ready".into(),
             routes: vec![
-                crate::sharing::LinkRoute {
+                crate::commands::sharing::LinkRoute {
                     address: "192.168.1.42:7443".into(),
                     interface: Some("eth0".into()),
                 },
-                crate::sharing::LinkRoute {
+                crate::commands::sharing::LinkRoute {
                     address: "192.168.2.42:7443".into(),
                     interface: Some("docker0".into()),
                 },
@@ -146,7 +146,7 @@ fn the_authorized_devices_page_states_that_it_lists_account_authorizations_only(
 fn a_narrow_panel_keeps_the_ipv6_address_readable() {
     let endpoint = "[fd7a:115c:a1e0:ab12:4843:cd96:6260:1]:7443";
     let mut status = status();
-    status.types[0].routes = vec![crate::sharing::LinkRoute {
+    status.types[0].routes = vec![crate::commands::sharing::LinkRoute {
         address: endpoint.into(),
         interface: None,
     }];

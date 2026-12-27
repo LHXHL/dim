@@ -3,11 +3,11 @@ use dim_agent_capabilities::tool_registry::{ToolProvider, ToolRegistry, ToolSour
 use dim_agent_runtime::Names;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
-use dim_app_server::account::{
+use dim_app_server::provider::account::{
     AccountError, AccountFuture, AccountOperations, AvailabilityReply, CatalogReply,
     CredentialReply, CredentialRequest, DimAccount, RejectedRequest, TitleReply, TitleRequest,
 };
-use dim_app_server::managed_provider::{
+use dim_app_server::provider::managed_provider::{
     AccountSnapshot, CredentialLease, ManagedCatalog, ManagedError, ManagedFuture, ManagedProvider,
     ManagedProviderBinding, ManagedProviderRow, ProviderDescriptor, WebSearchHit, WebSearchRequest,
     WebSearchResponse,
@@ -38,7 +38,7 @@ fn account(signed_in: bool) -> AccountSnapshot {
     AccountSnapshot {
         credential_epoch: "epoch".into(),
         generation: u64::from(signed_in) + 1,
-        account: signed_in.then(|| dim_app_server::managed_provider::AccountView {
+        account: signed_in.then(|| dim_app_server::provider::managed_provider::AccountView {
             issuer: "https://accounts.example".into(),
             subject: "subject".into(),
             uid: None,
@@ -253,7 +253,8 @@ impl AccountOperations for SearchProvider {
     ) -> AccountFuture<'_, TitleReply> {
         Box::pin(async {
             Ok(TitleReply::Unavailable {
-                reason: dim_app_server::account::TitleUnavailableReason::UnsupportedProvider,
+                reason:
+                    dim_app_server::provider::account::TitleUnavailableReason::UnsupportedProvider,
             })
         })
     }
