@@ -1958,3 +1958,138 @@ async fn overflow_recovery_counts_the_append_and_resends_it_once() {
     printed(&fed.turns);
     agent.close().await.unwrap();
 }
+
+struct InterleavedUsage {
+    calls: AtomicUsize,
+    prompt: std::sync::Mutex<Option<Arc<dim_agent_capabilities::prompt::Prompt>>>,
+    reports: [f64; 2],
+}
+
+impl ModelDriver for InterleavedUsage {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        if is_summarizer(&request) || self.calls.fetch_add(1, Ordering::SeqCst) != 1 {
+            return Box::pin(
+                async move { Ok(stream("好", usage(local_tokens(&request) + 1_000.))) },
+            );
+        }
+        let prompt = self.prompt.lock().unwrap().take();
+        let [first, last] = self.reports;
+        Box::pin(async move {
+            let revision = futures_util::stream::once(async move {
+                if let Some(prompt) = prompt {
+                    let metadata = RequestMetadata {
+                        trace_id: Some("updated".into()),
+                        ..Default::default()
+                    };
+                    let outcome = prompt
+                        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                            model: Some(selection(100_000, 8_000, Some(metadata))),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(outcome, ConfigureOutcome::Adopted);
+                }
+                Ok(ModelChunk::Usage(usage(last)))
+            });
+            Ok(Box::pin(stream("好", usage(first)).chain(revision)) as ModelStream)
+        })
+    }
+}
+
+enum TraceChange {
+    None,
+    Update,
+    UpdateThenRestore,
+}
+
+async fn revised_estimate(edit: Edit, change: TraceChange, reports: [f64; 2], bytes: usize) -> f64 {
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let builder = || {
+        session_builder(
+            edit,
+            Arc::new(ProductContextModel),
+            100_000,
+            8_000,
+            Some(store.clone()),
+            None,
+        )
+    };
+    let driver = Arc::new(InterleavedUsage {
+        calls: AtomicUsize::new(0),
+        prompt: Default::default(),
+        reports,
+    });
+    let (mut agent, session) = start(builder(), driver.clone()).await;
+    if !matches!(change, TraceChange::None) {
+        *driver.prompt.lock().unwrap() = Some(session.line("main").unwrap().service().unwrap());
+    }
+    let mut fed = Fed::new(session);
+    fed.feed("a".repeat(128_000)).await;
+    let second = fed.feed("a".repeat(120_000)).await;
+    assert_eq!(second.usage, Some(reports[1]));
+    if matches!(change, TraceChange::UpdateThenRestore) {
+        let id = fed.session.id().to_owned();
+        agent.close().await.unwrap();
+        agent = start_agent(builder(), driver).await;
+        fed.session = agent
+            .restore_session(id, RestoreSessionOptions::default())
+            .await
+            .unwrap();
+    }
+    fed.feed("a".repeat(bytes)).await;
+    printed(&fed.turns);
+    agent.close().await.unwrap();
+    let third = &fed.turns[2];
+    println!("third estimate={}", third.estimate());
+    assert_eq!(third.result, Some("completed"));
+    assert_eq!(
+        third.budget.as_ref().unwrap().baseline_prompt_tokens,
+        Some(reports[0])
+    );
+    third.estimate()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interleaved_trace_update_keeps_the_appended_report() {
+    let reports = [71_266.25, 64_766.25];
+    let control = revised_estimate(Edit::LargeOnce, TraceChange::None, reports, 64_000).await;
+    let updated = revised_estimate(Edit::LargeOnce, TraceChange::Update, reports, 64_000).await;
+    assert_eq!(updated, control);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interleaved_trace_update_keeps_the_larger_positive_correction() {
+    let reports = [71_266., 69_366.];
+    let control = revised_estimate(Edit::LargeOnce, TraceChange::None, reports, 48_000).await;
+    let updated = revised_estimate(Edit::LargeOnce, TraceChange::Update, reports, 48_000).await;
+    assert_eq!(updated, control);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interleaved_trace_update_preserves_the_appended_report_after_restore() {
+    let restored = revised_estimate(
+        Edit::LargeOnce,
+        TraceChange::UpdateThenRestore,
+        [71_266.25, 64_766.25],
+        64_000,
+    )
+    .await;
+    assert_eq!(restored, 81_273.25);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interleaved_trace_update_keeps_the_higher_report_without_an_append() {
+    revised_estimate(
+        Edit::None,
+        TraceChange::Update,
+        [71_266.25, 64_766.25],
+        64_000,
+    )
+    .await;
+}

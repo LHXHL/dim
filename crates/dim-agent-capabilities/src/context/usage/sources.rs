@@ -1028,16 +1028,18 @@ impl ContextUsage {
         let Some(Configuration::Ready { counter }) = &summary.configuration else {
             return Ok(());
         };
-        let appended = candidate
-            .as_ref()
-            .is_some_and(|call| call.calibration.appended);
         if let Some(mut calibration) = summary
             .calibration
             .as_ref()
-            .filter(|current| !appended && current.request_id == request_id)
+            .filter(|current| current.request_id == request_id)
             .cloned()
         {
-            if calibration.prompt_tokens == prompt_tokens {
+            let can_lower = candidate
+                .as_ref()
+                .is_some_and(|call| !call.calibration.appended);
+            if calibration.prompt_tokens == prompt_tokens
+                || (prompt_tokens < calibration.prompt_tokens && !can_lower)
+            {
                 return Ok(());
             }
             calibration.prompt_tokens = prompt_tokens;
@@ -1076,7 +1078,7 @@ impl ContextUsage {
         {
             return Ok(());
         }
-        if appended {
+        if basis.appended {
             let correction = prompt_tokens - basis.local;
             if correction <= 0.
                 || summary.calibration.as_ref().is_some_and(|current| {
