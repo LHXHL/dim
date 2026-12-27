@@ -112,19 +112,16 @@ fn observe_requests(gateway: &mut Wire, mut server: UnixStream, replies: mpsc::S
     assert!(pending.lock().unwrap().is_empty());
 }
 
-fn connect(
-    home: &Home,
-    endpoint: std::path::PathBuf,
-) -> (Wire, Peer, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
-    let mut native = Wire::new(UnixStream::connect(&endpoint).unwrap());
+fn native_client(endpoint: &std::path::Path) -> Wire {
+    let mut native = Wire::new(UnixStream::connect(endpoint).unwrap());
     native.0.get_ref().set_read_timeout(Some(PATIENCE)).unwrap();
     native.send(json!({"jsonrpc":"2.0","id":1,"method":"hello",
         "params":{"protocolVersion":4,"clientKind":"cli"}}));
     response(&mut native, 1);
-    let (tx, rx) = mpsc::channel();
-    let observer = home.daemon(move |wire| {
-        observe_requests(wire, UnixStream::connect(endpoint).unwrap(), tx);
-    });
+    native
+}
+
+fn suggestion_peer(home: &Home) -> Peer {
     let mut peer = Peer::spawn(
         home.command()
             .arg("--model-config")
@@ -132,6 +129,19 @@ fn connect(
             .arg("acp"),
     );
     initialize(&mut peer, Some(1));
+    peer
+}
+
+fn connect(
+    home: &Home,
+    endpoint: std::path::PathBuf,
+) -> (Wire, Peer, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
+    let native = native_client(&endpoint);
+    let (tx, rx) = mpsc::channel();
+    let observer = home.daemon(move |wire| {
+        observe_requests(wire, UnixStream::connect(endpoint).unwrap(), tx);
+    });
+    let peer = suggestion_peer(home);
     (native, peer, rx, observer)
 }
 
@@ -302,6 +312,79 @@ fn a_withdrawn_goal_does_not_predict_for_another_clients_running_turn() {
 #[test]
 fn a_paused_goal_predicts_once_for_its_own_completed_turn() {
     paused_goal(GoalOrder::GoalOnly);
+}
+
+#[test]
+fn a_goal_continuation_started_during_disconnect_does_not_request_a_prediction() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/model.sock");
+    let _server = model_server(&home, &endpoint);
+    let mut native = native_client(&endpoint);
+    configure(&mut native, true, 20);
+    let socket = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let (connection, disconnect) = mpsc::channel();
+    let (closed, lost) = mpsc::channel();
+    let (resume, ready) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let observer = thread::spawn(move || {
+        let mut wire = accept_native(&listener);
+        connection
+            .send(wire.0.get_ref().try_clone().unwrap())
+            .unwrap();
+        observe_requests(
+            &mut wire,
+            UnixStream::connect(&endpoint).unwrap(),
+            tx.clone(),
+        );
+        closed.send(()).unwrap();
+        ready.recv_timeout(PATIENCE).unwrap();
+        let mut wire = accept_native(&listener);
+        observe_requests(&mut wire, UnixStream::connect(&endpoint).unwrap(), tx);
+    });
+    let mut peer = suggestion_peer(&home);
+    let session = open(&mut peer, &home);
+    native.send(json!({"jsonrpc":"2.0","id":4,"method":"session.attach",
+        "params":{"sessionId":session}}));
+    response(&mut native, 4);
+    session_goal::prompt(&mut peer, 3, &session, "set");
+    let first = model.next("Reach Venus");
+    session_goal::wait_status(&mut peer, 0, "active");
+    session_goal::barrier(&mut peer, 4);
+    let start = peer.updates.len();
+    disconnect
+        .recv_timeout(PATIENCE)
+        .unwrap()
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    lost.recv_timeout(PATIENCE).unwrap();
+    answer(first, "First orbit");
+    let continuation = model.next("continuation");
+    resume.send(()).unwrap();
+    peer.wait_update_after(start, "recovered history", &|frame| {
+        frame["params"]["update"]["_meta"]["dim/history"]["replace"] == true
+    });
+    session_goal::wait_status(&mut peer, start, "active");
+    peer.send(
+        5,
+        "_lody/session/goal",
+        json!({"sessionId":session,"action":"pause"}),
+    );
+    assert_eq!(peer.response(5)["result"]["goal"]["status"], "paused");
+    answer(continuation, "Final orbit");
+    completed(&mut peer, 3);
+    assert!(
+        peer.updates[start..]
+            .iter()
+            .any(|frame| frame["params"]["update"]["content"]["text"] == "Final orbit")
+    );
+    session_goal::barrier(&mut peer, 6);
+    peer.close();
+    observer.join().unwrap();
+    assert!(rx.try_recv().is_err(), "unexpected suggestion request");
+    assert!(model.requests.try_recv().is_err(), "unexpected model call");
 }
 
 fn notice(wire: &mut Wire, turn: &str, kind: &str, detail: &str) {
