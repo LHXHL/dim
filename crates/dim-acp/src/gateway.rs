@@ -2169,7 +2169,7 @@ impl Gateway {
                         self.initialized = true;
                         reply.respond(
                             acp::InitializeResponse::new(
-                                agent_client_protocol::schema::ProtocolVersion::LATEST,
+                                agent_client_protocol::schema::ProtocolVersion::V1,
                             )
                             .agent_info(acp::Implementation::new("dimcode", &self.version))
                             .auth_methods(
@@ -3554,7 +3554,7 @@ impl Gateway {
 
     fn restore(&mut self, same_instance: bool, generation: u64, deadline: tokio::time::Instant) {
         if !same_instance {
-            eprintln!("ACP reconnected to a new App Server instance; restoring persisted sessions");
+            rpc::report_new_instance();
         }
         let sessions: Vec<_> = self
             .sessions

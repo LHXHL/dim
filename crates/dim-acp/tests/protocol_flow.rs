@@ -36,6 +36,12 @@ enum Daemon {
     Answer,
     HoldProviders,
     RecordAndReject,
+    BeforeFirstPacket {
+        archives: usize,
+        reconnects: usize,
+        instance: &'static str,
+    },
+    ReconnectStalled,
 }
 
 struct Controls {
@@ -65,6 +71,47 @@ struct Harness {
 }
 
 async fn start(daemon: Daemon) -> (Harness, Controls) {
+    start_with(daemon, false).await
+}
+
+async fn greeted(
+    instance: &str,
+    listener: &UnixListener,
+    deadline: Instant,
+) -> (
+    BufReader<tokio::net::unix::OwnedReadHalf>,
+    tokio::net::unix::OwnedWriteHalf,
+) {
+    let (stream, _) = listener.accept().await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    let hello = read_frame(&mut read, deadline).await.unwrap();
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":hello["id"],"result":{
+            "instanceId":instance,"serverVersion":"fixture","protocolVersion":3,
+            "daemonProfile":{"kind":"product"},"features":FEATURES}}),
+    )
+    .await;
+    (read, write)
+}
+
+async fn wait_for_native_reader(write: &mut tokio::net::unix::OwnedWriteHalf) {
+    let padding = [b' '; 16 * 1024];
+    loop {
+        match write.try_write(&padding) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("App Server disconnected before the first packet: {error}"),
+        }
+    }
+    write
+        .write_all(&padding)
+        .await
+        .expect("the RPC reader must keep draining the App Server socket");
+}
+
+async fn start_with(daemon: Daemon, v2: bool) -> (Harness, Controls) {
     let deadline = Instant::now() + LIMIT;
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let endpoint = home.path().join("daemon.sock");
@@ -73,17 +120,42 @@ async fn start(daemon: Daemon) -> (Harness, Controls) {
     let (release, released) = oneshot::channel();
     let (method_sink, methods) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
-        let hello = read_frame(&mut read, deadline).await.unwrap();
-        send(
-            &mut write,
-            json!({"jsonrpc":"2.0","id":hello["id"],"result":{
-                "instanceId":"fixture","serverVersion":"fixture","protocolVersion":3,
-                "daemonProfile":{"kind":"product"},"features":FEATURES}}),
-        )
-        .await;
+        let (mut read, mut write) = greeted("fixture", &listener, deadline).await;
+        if daemon == Daemon::ReconnectStalled {
+            drop((read, write));
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let hello = read_frame(&mut stream, deadline).await.unwrap();
+            assert_eq!(hello["method"], "hello");
+            method_sink.send("reconnecting".into()).unwrap();
+            assert!(read_frame(&mut stream, deadline).await.is_none());
+            method_sink.send("closed".into()).unwrap();
+            return;
+        }
+        if let Daemon::BeforeFirstPacket {
+            archives,
+            reconnects,
+            instance,
+        } = daemon
+        {
+            for index in 0..archives {
+                send(
+                    &mut write,
+                    json!({"jsonrpc":"2.0","method":"session.archive.changed",
+                    "params":{"sessionId":format!("archived-{index}")}}),
+                )
+                .await;
+                if (index + 1) % 64 == 0 && index + 1 < archives {
+                    wait_for_native_reader(&mut write).await;
+                }
+            }
+            for _ in 0..reconnects {
+                drop((read, write));
+                (read, write) = greeted(instance, &listener, deadline).await;
+            }
+            wait_for_native_reader(&mut write).await;
+            method_sink.send("consumed".to_owned()).unwrap();
+        }
         let (frames, mut requests) = mpsc::unbounded_channel();
         let reader = tokio::spawn(async move {
             while let Some(frame) = read_frame(&mut read, deadline).await {
@@ -158,6 +230,7 @@ async fn start(daemon: Daemon) -> (Harness, Controls) {
         open_browser: Some(|_| false),
         terminal_args: Some(vec!["dimcode".into()]),
     });
+    let gateway = if v2 { gateway.protocol_v2() } else { gateway };
     let root = rutis::Ctx::root().unwrap();
     let mounted = root.plugin(gateway);
     (&mounted).await.unwrap();
@@ -556,4 +629,217 @@ async fn session_new_parses_only_stdio_servers_and_no_system_prompt() {
         }
         harness.finish().await;
     }
+}
+
+fn first_packets() -> [(&'static str, Value); 4] {
+    [
+        (
+            "protocol 1",
+            json!({"protocolVersion": 1, "clientCapabilities": {
+                "_meta": {"lody": {"sessionHistory": {"version": 2}}}}}),
+        ),
+        (
+            "a newer protocol",
+            json!({"protocolVersion": 3, "info": {"name": "fixture-client", "version": "1.0"},
+                "capabilities": {"_meta": {"lody": {"sessionHistory": {"version": 2}}}}}),
+        ),
+        (
+            "protocol 2",
+            json!({"protocolVersion": 2, "info": {"name": "fixture-client", "version": "1.0"},
+                "capabilities": {"_meta": {"lody": {"sessionHistory": {"version": 2}}}}}),
+        ),
+        (
+            "both protocols",
+            json!({"protocolVersion": 2, "info": {"name": "fixture-client", "version": "1.0"},
+                "capabilities": {"_meta": {"lody": {"sessionHistory": {"version": 2}}}},
+                "clientInfo": {"name": "fixture-client", "version": "0.1"},
+                "clientCapabilities": {
+                    "auth": {"terminal": true},
+                    "_meta": {"lody": {"elicitation": {"version": 1}}}}}),
+        ),
+    ]
+}
+
+async fn assert_providers_listed(harness: &mut Harness, name: &str) {
+    send(
+        &mut harness.writer,
+        json!({"jsonrpc":"2.0","id":200,"method":"providers/list","params":{}}),
+    )
+    .await;
+    let listed = harness.reply(200).await;
+    assert_eq!(
+        listed["result"],
+        json!({"providers": []}),
+        "{name}: {listed}"
+    );
+}
+
+#[tokio::test]
+async fn every_first_packet_keeps_the_version_one_reply_on_a_product_connection() {
+    for (index, (name, params)) in first_packets().into_iter().enumerate() {
+        let (mut harness, _controls) = start(Daemon::Answer).await;
+        let reply = harness.initialize(index as u64 + 1, params).await;
+        assert_eq!(
+            reply["result"],
+            initialize_result(agent_auth()),
+            "{name}: {reply}"
+        );
+        assert_providers_listed(&mut harness, name).await;
+        harness.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choice() {
+    for (index, (name, params)) in first_packets().into_iter().enumerate() {
+        let (mut harness, _controls) = start_with(Daemon::Answer, true).await;
+        let id = index as u64 + 1;
+        let reply = harness.initialize(id, params).await;
+        if index == 0 {
+            assert_eq!(
+                reply["result"],
+                initialize_result(agent_auth()),
+                "{name}: {reply}"
+            );
+            assert_providers_listed(&mut harness, name).await;
+            let repeated = harness
+                .initialize(
+                    50,
+                    json!({"protocolVersion": 2, "info": {"name": "again", "version": "1.0"}}),
+                )
+                .await;
+            assert_eq!(
+                repeated["error"]["code"],
+                json!(-32600),
+                "{name}: {repeated}"
+            );
+            harness.finish().await;
+            continue;
+        }
+        assert_eq!(
+            reply["result"]["protocolVersion"],
+            json!(2),
+            "{name}: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["info"],
+            json!({"name": "dimcode", "version": env!("CARGO_PKG_VERSION")}),
+            "{name}: {reply}"
+        );
+        assert!(
+            reply["result"].get("agentInfo").is_none(),
+            "{name}: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["capabilities"],
+            json!({}),
+            "{name}: {reply}"
+        );
+        assert!(
+            reply["result"].get("authMethods").is_none(),
+            "{name}: {reply}"
+        );
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","id":201,"method":"providers/list","params":{}}),
+        )
+        .await;
+        let unlisted = harness.reply(201).await;
+        assert_eq!(
+            unlisted["error"]["code"],
+            json!(-32601),
+            "{name}: {unlisted}"
+        );
+        let lowered = harness
+            .initialize(51, json!({"protocolVersion": 1, "clientCapabilities": {}}))
+            .await;
+        assert_eq!(lowered["error"]["code"], json!(-32022), "{name}: {lowered}");
+        assert_eq!(
+            lowered["error"]["data"],
+            json!({"requested": 1, "supported": [2]}),
+            "{name}: {lowered}"
+        );
+        harness.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_reconnect_before_the_first_packet_keeps_the_handshake_and_providers_usable() {
+    assert_usable_after(0, 1, "fixture").await;
+}
+
+#[tokio::test]
+async fn a_new_instance_before_the_first_packet_works_without_a_stderr_reader() {
+    const CHILD: &str = "DIM_TEST_ACP_CLOSED_STDERR";
+    const COMPLETED: &str = "DIM_TEST_ACP_CLOSED_STDERR_COMPLETED";
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        std::panic::set_hook(Box::new(|info| println!("{info}")));
+        assert_usable_after(0, 1, "replacement").await;
+        println!("{COMPLETED}");
+        return;
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .stderr(writer)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains(COMPLETED),
+        "closed stderr child did not complete the test ({}): {stdout}",
+        child.status
+    );
+}
+
+#[tokio::test]
+async fn archive_broadcasts_before_the_first_packet_do_not_exhaust_the_gateway() {
+    assert_usable_after(320, 0, "fixture").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_reconnects_before_the_first_packet_do_not_exhaust_the_gateway() {
+    assert_usable_after(1, 128, "fixture").await;
+}
+
+async fn assert_usable_after(archives: usize, reconnects: usize, instance: &'static str) {
+    let (mut harness, mut controls) = start(Daemon::BeforeFirstPacket {
+        archives,
+        reconnects,
+        instance,
+    })
+    .await;
+    assert_eq!(controls.next_method().await, "consumed");
+    let reply = harness
+        .initialize(
+            1,
+            json!({"protocolVersion": 1, "clientCapabilities": {
+                "_meta": {"lody": {"sessionHistory": {"version": 2}}}}}),
+        )
+        .await;
+    assert_eq!(reply["result"], initialize_result(agent_auth()), "{reply}");
+    assert_providers_listed(&mut harness, "after the reconnect").await;
+    harness.shutdown().await;
+    let rest = harness.read_until_close().await;
+    assert!(rest.is_empty(), "{rest:?}");
+    harness.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_expiry_before_the_first_packet_ends_the_gateway() {
+    let (mut harness, mut controls) = start(Daemon::ReconnectStalled).await;
+    assert_eq!(controls.next_method().await, "reconnecting");
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(controls.next_method().await, "closed");
+    let _ = harness.writer.write_all(b"[]\n").await;
+    assert_eq!(harness.read_frame().await, None);
+    let error = (&mut harness.finished).await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("daemon_unavailable"), "{error}");
+    harness.dispose().await;
+    harness.root.shutdown().await.unwrap();
+    harness.server.await.unwrap();
 }
