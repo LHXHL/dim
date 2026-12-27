@@ -1078,38 +1078,53 @@ fn wrong_branch_and_short_reads_each_fail_after_one_retry() {
 
 #[test]
 fn failed_refresh_cannot_republish_null_on_fast_resume() {
-    let home = Home::new();
-    let (signal, wait) = mpsc::sync_channel(0);
-    let daemon = home.daemon(move |wire| {
-        begin(wire, "clear");
-        marker(wire, 9, "append");
-        let first = wire.read("session.goal.get");
-        marker(wire, 10, "append");
-        wire.send(
-            json!({"jsonrpc":"2.0","id":first["id"],"error":{"code":-32000,"message":"Failed"}}),
+    for changed in [false, true] {
+        let home = Home::new();
+        let cwd = fs::canonicalize(&home.0).unwrap();
+        let (signal, wait) = mpsc::sync_channel(0);
+        let daemon = home.daemon(move |wire| {
+            begin(wire, "clear");
+            marker(wire, 9, "append");
+            let first = wire.read("session.goal.get");
+            if changed {
+                marker(wire, 10, "append");
+            }
+            wire.send(json!({
+                "jsonrpc":"2.0","id":first["id"],
+                "error":{"code":-32000,"message":"Failed"}
+            }));
+            if changed {
+                reject_read(wire);
+            }
+            signal.send(()).unwrap();
+            listed(wire);
+            read(wire, 10, view("active"));
+            detached_eof(wire);
+        });
+        let mut peer = mock(&home);
+        assert!(latest(&peer).is_null());
+        wait.recv_timeout(PATIENCE).unwrap();
+        barrier(&mut peer, 3);
+        let from = peer.updates.len();
+        peer.send(
+            4,
+            "session/resume",
+            json!({"sessionId":"session","cwd":cwd,"mcpServers":[]}),
         );
-        reject_read(wire);
-        signal.send(()).unwrap();
-        listed(wire);
-        read(wire, 10, view("active"));
-        detached_eof(wire);
-    });
-    let mut peer = mock(&home);
-    assert!(latest(&peer).is_null());
-    wait.recv_timeout(PATIENCE).unwrap();
-    barrier(&mut peer, 3);
-    let from = peer.updates.len();
-    peer.send(
-        4,
-        "session/resume",
-        json!({"sessionId":"session","cwd":home.0,"mcpServers":[]}),
-    );
-    assert!(peer.response(4)["error"].is_null());
-    wait_status(&mut peer, from, "active");
-    let seen: Vec<_> = peer.updates[from..].iter().filter_map(snapshot).collect();
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    close(peer);
-    daemon.join().unwrap();
+        assert!(peer.response(4)["error"].is_null());
+        assert!(
+            peer.updates[from..]
+                .iter()
+                .filter_map(snapshot)
+                .all(|goal| !goal.is_null()),
+            "fast resume published the invalidated null snapshot"
+        );
+        wait_status(&mut peer, from, "active");
+        let seen: Vec<_> = peer.updates[from..].iter().filter_map(snapshot).collect();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        close(peer);
+        daemon.join().unwrap();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1117,6 +1132,7 @@ enum RecoveryCase {
     ShortBranch,
     OtherTurn,
     OwnedTurn,
+    ConsumedBeforeLoss,
     Unconfirmed,
 }
 
@@ -1137,6 +1153,31 @@ fn recovering_goal(case: RecoveryCase) {
             change(&mut wire, "session.goal.set", 9);
         }
         read(&mut wire, 9, view("active"));
+        if case == RecoveryCase::ConsumedBeforeLoss {
+            marker(&mut wire, 9, "queue");
+            notify(
+                &mut wire,
+                event(
+                    10,
+                    "open",
+                    "turn",
+                    "start",
+                    json!({"turn_id":"active-turn"}),
+                ),
+            );
+            notify(
+                &mut wire,
+                event(
+                    11,
+                    "consumed",
+                    "input",
+                    "consumed",
+                    json!({"input_id":"goal-9"}),
+                ),
+            );
+            marker(&mut wire, 12, "append");
+            read(&mut wire, 12, view("active"));
+        }
         ready.recv_timeout(PATIENCE).unwrap();
         drop(wire);
         let mut wire = accept_native(&listener);
@@ -1147,7 +1188,7 @@ fn recovering_goal(case: RecoveryCase) {
         let (branch, through) = match case {
             RecoveryCase::ShortBranch => ("other", 3),
             RecoveryCase::OtherTurn => ("other", 16),
-            RecoveryCase::OwnedTurn => ("main", 12),
+            RecoveryCase::OwnedTurn | RecoveryCase::ConsumedBeforeLoss => ("main", 12),
             RecoveryCase::Unconfirmed => ("main", 9),
         };
         wire.reply(
@@ -1203,7 +1244,10 @@ fn recovering_goal(case: RecoveryCase) {
         );
         command_methods(&mut wire, GOALS);
         let current = wire.read("session.turn.get");
-        let running = matches!(case, RecoveryCase::OtherTurn | RecoveryCase::OwnedTurn);
+        let running = matches!(
+            case,
+            RecoveryCase::OtherTurn | RecoveryCase::OwnedTurn | RecoveryCase::ConsumedBeforeLoss
+        );
         let active =
             running.then(|| json!({"turnId":"active-turn","sequence":through,"ended":false}));
         wire.reply(
@@ -1217,7 +1261,10 @@ fn recovering_goal(case: RecoveryCase) {
             &get,
             json!({"branchId":branch,"through":through,"goal":goal}),
         );
-        if case == RecoveryCase::OwnedTurn {
+        if matches!(
+            case,
+            RecoveryCase::OwnedTurn | RecoveryCase::ConsumedBeforeLoss
+        ) {
             change(&mut wire, "session.stop", 13);
             notify(
                 &mut wire,
@@ -1244,7 +1291,10 @@ fn recovering_goal(case: RecoveryCase) {
     }
     release.send(()).unwrap();
     wait.recv_timeout(PATIENCE).unwrap();
-    if matches!(case, RecoveryCase::OtherTurn | RecoveryCase::OwnedTurn) {
+    if matches!(
+        case,
+        RecoveryCase::OtherTurn | RecoveryCase::OwnedTurn | RecoveryCase::ConsumedBeforeLoss
+    ) {
         cancel(&mut peer, "session");
         peer.send(5, "session/list", json!({}));
         assert_eq!(
@@ -1259,7 +1309,10 @@ fn recovering_goal(case: RecoveryCase) {
     } else {
         assert_eq!(reply["result"]["stopReason"], "cancelled");
         let native = &reply["result"]["_meta"]["dim"]["nativeCancellation"];
-        if case == RecoveryCase::OwnedTurn {
+        if matches!(
+            case,
+            RecoveryCase::OwnedTurn | RecoveryCase::ConsumedBeforeLoss
+        ) {
             assert!(native.is_null(), "{reply}");
         } else {
             assert_eq!(native, "unconfirmed", "{reply}");
@@ -1285,6 +1338,7 @@ fn recovery_detaches_cancelled_goal_before_replaying_another_branch() {
 
 #[test]
 fn recovery_stops_the_consuming_turn_only_once() {
+    recovering_goal(RecoveryCase::ConsumedBeforeLoss);
     recovering_goal(RecoveryCase::OwnedTurn);
 }
 
