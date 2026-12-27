@@ -301,16 +301,15 @@ async fn late_stop_and_old_end_do_not_finish_the_following_turn() {
         } else {
             c.ok(&stop, json!({}));
         }
-        h.request(4, "session/list", json!({})).await;
-        c.answer("session.list", json!([])).await;
-        h.answer(4).await;
         if end_first {
+            c.unseen().await;
             c.ok(&stop, json!({}));
         } else {
+            h.barrier(&mut c, 4).await;
             c.event("main", turn("a", 10, Some("cancelled")));
             assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+            c.unseen().await;
         }
-        c.unseen().await;
         let submit = c.call("session.submit").await;
         let event = input(&submit, "next", 11);
         c.event("main", event.clone());

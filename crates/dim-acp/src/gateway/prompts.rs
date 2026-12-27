@@ -23,14 +23,14 @@ pub(super) struct State {
     close_error: Option<Error>,
     running_at_close: Option<bool>,
 }
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 enum Stop {
     #[default]
     None,
     Withdraw,
-    Sent,
-    Repeat,
-    RepeatCompact(u64),
+    Sent(Uuid),
+    Repeat(Uuid),
+    RepeatCompact(Uuid, u64),
     Returned,
 }
 
@@ -144,7 +144,7 @@ impl Pending {
 pub(crate) enum Action {
     Cancel(Uuid),
     Command(Uuid, Result<Option<String>, Error>),
-    Stopped(Result<Value, Error>),
+    Stopped(Uuid, Result<Value, Error>),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
 }
@@ -174,7 +174,24 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
         .to_string()
 }
 
+impl Stop {
+    fn cancel(self) -> Self {
+        match self {
+            Self::Sent(token) | Self::Repeat(token) | Self::RepeatCompact(token, _) => {
+                Self::Repeat(token)
+            }
+            _ => Self::Withdraw,
+        }
+    }
+}
+
 impl State {
+    pub(super) fn change_view(&mut self) {
+        self.stop = match self.stop {
+            Stop::Withdraw | Stop::Repeat(_) => Stop::Withdraw,
+            _ => Stop::None,
+        };
+    }
     pub(super) fn recheck(&mut self) {
         for p in &mut self.pending {
             match p.stage {
@@ -197,7 +214,7 @@ impl State {
         self.seen.clear();
         if matches!(
             self.stop,
-            Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_)
+            Stop::Sent(_) | Stop::Repeat(_) | Stop::RepeatCompact(..)
         ) {
             self.stop = Stop::Withdraw;
         }
@@ -325,10 +342,7 @@ impl State {
     }
     fn release(&mut self, i: usize, mid: String, current: bool) -> Result<(), Error> {
         if current && self.pending[i].cancel == Cancellation::Session {
-            self.stop = match self.stop {
-                Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_) => Stop::Repeat,
-                _ => Stop::Withdraw,
-            };
+            self.stop = self.stop.cancel();
         }
         self.finish(i, Ok(mid))
     }
@@ -396,12 +410,7 @@ impl State {
         for p in &mut self.pending {
             p.cancel(Cancellation::Session);
         }
-        if !matches!(
-            self.stop,
-            Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_)
-        ) {
-            self.stop = Stop::Withdraw;
-        }
+        self.stop = self.stop.cancel();
     }
 }
 
@@ -653,18 +662,23 @@ impl Gateway {
                     return Ok(());
                 }
                 Stop::Withdraw if stoppable => {
-                    v.stop = Stop::Sent;
+                    let token = Uuid::new_v4();
+                    v.stop = Stop::Sent(token);
                     let args = encode_native(Target {
                         session_id: &id,
                         branch_id: &branch,
                     })?;
                     self.spawn(async move {
                         let result = rpc.call("session.stop", args).await;
-                        Work::PromptV2(id, Action::Stopped(result))
+                        Work::PromptV2(id, Action::Stopped(token, result))
                     });
                     return Ok(());
                 }
-                Stop::Returned | Stop::Withdraw if !active && v.commands.is_empty() => {
+                _ if !active
+                    && v.commands.is_empty()
+                    && !self.resumes.contains_key(&id)
+                    && !s.switch_dirty =>
+                {
                     v.stop = Stop::None
                 }
                 Stop::None => {}
@@ -810,20 +824,24 @@ impl Gateway {
                     p.cancel(Cancellation::Request)
                 }
             }
-            Action::Stopped(result) => {
-                v.stop = if v.stop == Stop::Repeat
-                    || matches!(
-                        v.stop,
-                        Stop::RepeatCompact(seq) if v.activity.compacting.contains(&seq)
-                    ) {
-                    Stop::Withdraw
-                } else if result.is_ok() {
-                    Stop::Returned
-                } else {
-                    Stop::None
+            Action::Stopped(token, result) => {
+                v.stop = match v.stop {
+                    Stop::Repeat(t) if t == token => Stop::Withdraw,
+                    Stop::RepeatCompact(t, seq)
+                        if t == token && v.activity.compacting.contains(&seq) =>
+                    {
+                        Stop::Withdraw
+                    }
+                    Stop::Sent(t) | Stop::RepeatCompact(t, _) if t == token => {
+                        if result.is_ok() {
+                            Stop::Returned
+                        } else {
+                            Stop::None
+                        }
+                    }
+                    _ => return Ok(()),
                 };
             }
-
             Action::Retry(op) => {
                 if let Some(p) = v
                     .pending

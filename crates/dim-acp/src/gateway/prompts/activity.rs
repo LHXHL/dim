@@ -395,7 +395,9 @@ impl Session {
                 {
                     match self.v2.stop {
                         Stop::Returned => self.v2.stop = Stop::Withdraw,
-                        Stop::Sent => self.v2.stop = Stop::RepeatCompact(event.sequence),
+                        Stop::Sent(token) => {
+                            self.v2.stop = Stop::RepeatCompact(token, event.sequence)
+                        }
                         _ => {}
                     }
                 }

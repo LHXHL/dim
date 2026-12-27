@@ -160,6 +160,7 @@ fn default_changed(method: &str, params: &Value) -> bool {
 
 impl Session {
     fn adopt(&mut self, session: Session, questions: Vec<PendingQuestionBatch>) {
+        self.v2.change_view();
         self.v2.activity = session.v2.activity;
         self.v2.root_through = self.v2.root_through.max(session.v2.root_through);
         self.projection = session.projection;
