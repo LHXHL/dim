@@ -56,7 +56,8 @@ pub async fn input_replacements(
     branch: &str,
     deleted: u64,
 ) -> Result<HashMap<u64, String>> {
-    let end = tree.batch_end_at(branch, deleted).await?;
+    let head = tree.line(branch.into())?.head;
+    let end = tree.page_end(branch.into(), 0, deleted, head).await?;
     let rank = end - deleted + 1;
     let mut messages = query(deleted, &["input/message"], &["id", "position.sequence"]);
     messages.query.order_by.push(dim_agent_runtime::QueryOrder {
@@ -73,7 +74,12 @@ pub async fn input_replacements(
     let mut links = HashMap::with_capacity(rows.len());
     for (sequence, row) in (deleted..=end).zip(rows.into_iter().rev()) {
         let [id, position] = row.values.try_into().expect("input identity and position");
-        if sequence == deleted && tree.batch_end_at(branch, decode(position)?).await? != end {
+        if sequence == deleted
+            && tree
+                .page_end(branch.into(), 0, decode(position)?, end)
+                .await?
+                != end
+        {
             return Ok(HashMap::new());
         }
         links.insert(sequence, decode(id)?);

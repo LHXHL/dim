@@ -2,6 +2,7 @@ use dim_agent_runtime::{
     BranchLifecycle, Dispatcher, Names, SessionLifecycle, SessionScope, Timeline,
 };
 use dim_agent_types::{AgentEvent, ApprovalRespondData, EventKind};
+use futures_util::FutureExt;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Event};
 use serde::{Deserialize, Serialize};
@@ -232,8 +233,10 @@ impl DynPlugin for SessionBroadcastPlugin {
                         EventKind::InputMessage(_) | EventKind::InputDeleted(_)
                     ) {
                         let end = timeline
-                            .hot_batch_end(event.sequence)
-                            .expect("dispatched events remain in memory");
+                            .batch_end_at(event.sequence)
+                            .now_or_never()
+                            .expect("dispatched events remain in memory")
+                            .expect("the dispatched sequence is in bounds");
                         let mut batch = messages.lock().unwrap();
                         let (previous_end, pending) = &mut *batch;
                         if *previous_end != end {
