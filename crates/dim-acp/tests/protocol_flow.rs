@@ -1576,4 +1576,5 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
     }
 }
 
+#[path = "protocol_flow/prompts.rs"]
 mod prompts;

@@ -813,4 +813,5 @@ async fn initial_mode_preserves_default_tool_rules() {
     server.join().await.unwrap();
 }
 
+#[path = "acp_v2/prompts.rs"]
 mod prompts;
