@@ -1396,6 +1396,7 @@ fn cancellation_of_a_sent_goal_with_lost_reply_is_unconfirmed() {
 fn cancellation_checks_the_turn_at_the_read_position_after_a_missed_withdrawal() {
     let home = Home::new();
     let (miss, wait) = mpsc::sync_channel(0);
+    let (resume, ready) = mpsc::sync_channel(0);
     let daemon = home.daemon(move |wire| {
         begin(wire, "clear");
         let set = wire.read("session.goal.set");
@@ -1409,6 +1410,7 @@ fn cancellation_checks_the_turn_at_the_read_position_after_a_missed_withdrawal()
         wire.reply(&withdraw, json!({"status":"notHeld"}));
         miss.send(()).unwrap();
         listed(wire);
+        ready.recv_timeout(PATIENCE).unwrap();
         notify(
             wire,
             event(
@@ -1432,6 +1434,7 @@ fn cancellation_checks_the_turn_at_the_read_position_after_a_missed_withdrawal()
     cancel(&mut peer, "session");
     wait.recv_timeout(PATIENCE).unwrap();
     barrier(&mut peer, 4);
+    resume.send(()).unwrap();
     expect_stop(&mut peer, 3, "cancelled");
     wait_status(&mut peer, 0, "paused");
     close(peer);
@@ -1658,6 +1661,7 @@ fn ended(n: u64, turn: &str) -> Value {
 fn revision_cancel_after_release_checks_consumption_at_turn_end() {
     let home = Home::new();
     let (started, wait) = mpsc::sync_channel(0);
+    let (resume, ready) = mpsc::sync_channel(0);
     let daemon = home.daemon(move |wire| {
         begin(wire, "clear");
         let set = wire.read("session.goal.set");
@@ -1692,6 +1696,7 @@ fn revision_cancel_after_release_checks_consumption_at_turn_end() {
         );
         started.send(()).unwrap();
         listed(wire);
+        ready.recv_timeout(PATIENCE).unwrap();
         wire.reply(&pause, json!({"sequence":10}));
         change(wire, "session.stop", 14);
         notify(wire, ended(14, "T"));
@@ -1739,6 +1744,7 @@ fn revision_cancel_after_release_checks_consumption_at_turn_end() {
     cancel(&mut b, "session");
     wait.recv_timeout(PATIENCE).unwrap();
     barrier(&mut b, 4);
+    resume.send(()).unwrap();
     let reply = response_within(&mut b, 3, PATIENCE);
     assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
     assert_eq!(
