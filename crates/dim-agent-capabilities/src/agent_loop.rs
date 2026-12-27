@@ -591,7 +591,10 @@ impl NativeAgentLoop {
         Ok(Some(interrupt.sequence))
     }
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
-        if slot.is_some() || self.compaction.lock().unwrap().running() {
+        if slot.is_some()
+            || self.lifecycle.is_cancelled()
+            || self.compaction.lock().unwrap().running()
+        {
             return Ok(());
         }
         if !self.driven() {

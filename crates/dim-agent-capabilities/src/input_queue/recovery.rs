@@ -51,6 +51,66 @@ fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
         .map_err(|error| AgentError::fault("InputQueue", error.to_string()))
 }
 
+fn pending_compactions(through: u64) -> TimelineQuery {
+    let equal = |path: &str, value: Value| QueryFilter::Compare {
+        left: QueryOperand::Field { path: path.into() },
+        comparison: QueryComparison::Eq,
+        right: QueryOperand::Value { value },
+    };
+    let related = |inner: &str, outer: &str| QueryFilter::Compare {
+        left: QueryOperand::Field { path: inner.into() },
+        comparison: QueryComparison::Eq,
+        right: QueryOperand::Outer { path: outer.into() },
+    };
+    let mut request = query(through, &[], &["kind", "position.sequence", "data.command"]);
+    request.query.filter = Some(QueryFilter::Or {
+        conditions: vec![
+            QueryFilter::And {
+                conditions: vec![
+                    equal("kind", json!("context/compaction-start")),
+                    QueryFilter::Present {
+                        value: QueryOperand::Field {
+                            path: "data.command".into(),
+                        },
+                    },
+                    QueryFilter::Not {
+                        condition: Box::new(QueryFilter::Exists {
+                            condition: Box::new(QueryFilter::And {
+                                conditions: vec![
+                                    equal("kind", json!("context/compaction")),
+                                    related("data.start", "position.sequence"),
+                                ],
+                            }),
+                        }),
+                    },
+                ],
+            },
+            QueryFilter::And {
+                conditions: vec![
+                    equal("kind", json!("context/compact")),
+                    QueryFilter::Not {
+                        condition: Box::new(QueryFilter::Exists {
+                            condition: Box::new(QueryFilter::And {
+                                conditions: vec![
+                                    field(
+                                        "kind",
+                                        vec![
+                                            json!("context/compaction"),
+                                            json!("context/compaction-start"),
+                                        ],
+                                    ),
+                                    related("data.command", "position.sequence"),
+                                ],
+                            }),
+                        }),
+                    },
+                ],
+            },
+        ],
+    });
+    request
+}
+
 fn pending_inputs(through: u64, handover: bool, fields: &[&str]) -> TimelineQuery {
     let mut request = query(through, &["input/message"], fields);
     let present = QueryFilter::Present {
@@ -318,6 +378,26 @@ impl InputQueue {
                 }
             }
         }
+        let mut compactions = pending_compactions(through);
+        loop {
+            let reply = self.timeline.query(compactions.clone()).await?;
+            dim_agent_runtime::opening_advanced(context);
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("current compaction commands")
+            };
+            for row in rows {
+                let [kind, sequence, command] =
+                    <[_; 3]>::try_from(row.values).expect("compaction command fields");
+                let command = if decode::<String>(kind)? == "context/compact" {
+                    decode(sequence)?
+                } else {
+                    decode(command)?
+                };
+                state.compactions.insert(command);
+            }
+            let Some(next) = reply.next else { break };
+            compactions.page.as_mut().unwrap().after = Some(next);
+        }
         let mut entries = Vec::new();
         let mut decisions = Vec::new();
         let mut latest_driver = 0;
@@ -567,7 +647,7 @@ impl InputQueue {
                     return None;
                 };
                 if mode == InputMode::Queue {
-                    if !state.turn.is_idle() || held {
+                    if !state.can_release_queue() || held {
                         return None;
                     }
                     held = true;
