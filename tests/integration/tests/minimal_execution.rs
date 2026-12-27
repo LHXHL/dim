@@ -840,7 +840,11 @@ async fn a_direct_shell_call_needs_no_title_and_rejects_an_invalid_one_before_st
             .await
             .unwrap_err();
         assert!(
-            error.reason.contains("nonblank single-line"),
+            matches!(
+                &error,
+                dim_agent_capabilities::shell::session::ShellCommandError::InvalidTitle { message }
+                    if message.contains("nonblank single-line")
+            ),
             "{title:?}: {error}"
         );
     }

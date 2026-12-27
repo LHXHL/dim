@@ -7968,9 +7968,10 @@ async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execut
     let refused = run_shell("after-bwrap-break", "printf nope".into())
         .await
         .expect_err("broken bwrap must refuse shell reuse and launch");
+    let refused_message = refused.to_string();
     assert!(
-        refused.reason.contains("isolation is unavailable")
-            || refused.reason.contains("readiness probe failed"),
+        refused_message.contains("isolation is unavailable")
+            || refused_message.contains("readiness probe failed"),
         "{refused:?}"
     );
 

@@ -389,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn the_encoded_image_budget_stops_adaptation_before_the_remaining_images() {
         let opened = Arc::new(Files::new());
-        let files = SessionFiles(opened.clone());
+        let files = SessionFiles::new(opened.clone());
         let mut request = ModelRequest::new(
             "provider",
             "model",
@@ -478,7 +478,7 @@ mod tests {
         );
         let adapted = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -531,7 +531,7 @@ mod tests {
         );
         let adapted = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -569,7 +569,7 @@ mod tests {
         );
         let error = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -608,7 +608,7 @@ mod tests {
         );
         let error = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -649,7 +649,7 @@ mod tests {
         );
         let error = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -674,7 +674,7 @@ mod tests {
         );
         let adapted = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )

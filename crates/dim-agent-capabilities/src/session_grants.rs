@@ -41,8 +41,7 @@ pub(crate) async fn session_file_grants(
     let Some(files) = files else {
         return Ok(Vec::new());
     };
-    let owned = files
-        .0
+    let owned = AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
         .owned_paths(session_id.to_owned())
         .await
         .map_err(|error| HostError::failed(error.to_string()))?;

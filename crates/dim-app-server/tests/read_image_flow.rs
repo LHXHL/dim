@@ -508,7 +508,9 @@ async fn an_offloaded_read_result_registers_its_output_path() {
         .with_home(home.clone()),
     );
     let registered = Arc::new(Mutex::new(Vec::new()));
-    let owner = Arc::new(SessionFiles(Arc::new(RecordedOutputs(registered.clone()))));
+    let owner = Arc::new(SessionFiles::new(Arc::new(RecordedOutputs(
+        registered.clone(),
+    ))));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);

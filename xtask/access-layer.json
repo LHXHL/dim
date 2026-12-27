@@ -1,41 +1,5 @@
 {
-  "allow": [
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/worktrees.rs",
-      "item": "WorktreeFace"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "SessionFiles::0"
-    },
-    {
-      "kind": "wide-error-code",
-      "file": "npm/branch-services.d.ts",
-      "item": "ShellCommandErrorThrown"
-    },
-    {
-      "kind": "plugin-captured-service",
-      "file": "crates/dim-app-server/src/mcp/temporary.rs",
-      "item": "BindingPlugin::files"
-    },
-    {
-      "kind": "cross-scope-plugin-state",
-      "file": "crates/dim-app-server/src/mcp/temporary.rs",
-      "item": "BindingPlugin::changed"
-    },
-    {
-      "kind": "cross-scope-plugin-state",
-      "file": "crates/dim-app-server/src/mcp/temporary.rs",
-      "item": "BindingPlugin::owner"
-    },
-    {
-      "kind": "cross-scope-plugin-state",
-      "file": "crates/dim-app-server/src/mcp/temporary.rs",
-      "item": "BindingPlugin::ready"
-    }
-  ],
+  "allow": [],
   "removed": [
     "agentConfig",
     "auxiliaryModel",

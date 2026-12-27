@@ -445,8 +445,10 @@ async fn overflow_files(
                 if let Some(file) = event.files().get(&session_id).cloned() {
                     return (session_id, Some(file));
                 }
-                let stored = service
-                    .0
+                let stored =
+                    AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(
+                        &*service,
+                    )
                     .put(
                         session_id.clone(),
                         EVENT_FILE.to_owned(),

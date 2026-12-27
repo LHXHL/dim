@@ -3813,16 +3813,16 @@ async fn remote_session_files_auto_stage_rewrite_and_never_leak_local_paths() {
     let session_files = server
         .service::<dim_agent_capabilities::host::SessionFiles>()
         .expect("SessionFiles service");
-    let stored_blob = session_files
-        .0
-        .put(
-            session_id.clone(),
-            "blob.bin".into(),
-            binary_payload.clone(),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("store binary session file");
+    let stored_blob =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*session_files)
+            .put(
+                session_id.clone(),
+                "blob.bin".into(),
+                binary_payload.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("store binary session file");
 
     let submitted = client
         .rpc(
@@ -3946,16 +3946,16 @@ async fn remote_session_files_auto_stage_rewrite_and_never_leak_local_paths() {
     );
 
     let overflow_payload = b"{\"event\":\"from-hub\"}".to_vec();
-    let stored_event = session_files
-        .0
-        .put(
-            session_id.clone(),
-            "event.json".into(),
-            overflow_payload.clone(),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("store overflow event file");
+    let stored_event =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*session_files)
+            .put(
+                session_id.clone(),
+                "event.json".into(),
+                overflow_payload.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("store overflow event file");
     let event_local_path = stored_event.path.to_str().unwrap().to_owned();
     live_session(&server, &session_id)
         .line("main")
