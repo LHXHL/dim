@@ -51,6 +51,36 @@ fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
         .map_err(|error| AgentError::fault("InputQueue", error.to_string()))
 }
 
+pub async fn input_replacements(
+    tree: &TimelineTree,
+    branch: &str,
+    deleted: u64,
+) -> Result<HashMap<u64, String>> {
+    let end = tree.batch_end_at(branch, deleted).await?;
+    let rank = end - deleted + 1;
+    let mut messages = query(deleted, &["input/message"], &["id", "position.sequence"]);
+    messages.query.order_by.push(dim_agent_runtime::QueryOrder {
+        key: dim_agent_runtime::QueryOrderKey::Position,
+        direction: dim_agent_runtime::TimelineQueryDirection::Descending,
+    });
+    messages.page.as_mut().unwrap().limit = NonZeroU64::new(rank).unwrap();
+    let QueryOutput::Rows { rows } = tree.read(branch.into(), messages).await?.result else {
+        unreachable!("input identities")
+    };
+    if rows.len() as u64 != rank {
+        return Ok(HashMap::new());
+    }
+    let mut links = HashMap::with_capacity(rows.len());
+    for (sequence, row) in (deleted..=end).zip(rows.into_iter().rev()) {
+        let [id, position] = row.values.try_into().expect("input identity and position");
+        if sequence == deleted && tree.batch_end_at(branch, decode(position)?).await? != end {
+            return Ok(HashMap::new());
+        }
+        links.insert(sequence, decode(id)?);
+    }
+    Ok(links)
+}
+
 fn pending_compactions(through: u64) -> TimelineQuery {
     let equal = |path: &str, value: Value| QueryFilter::Compare {
         left: QueryOperand::Field { path: path.into() },

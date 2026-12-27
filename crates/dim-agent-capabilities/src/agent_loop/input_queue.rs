@@ -1,5 +1,6 @@
 mod pending;
 mod recovery;
+pub use recovery::input_replacements;
 pub(crate) use recovery::{inherit_operator_appends, settle_stored_line};
 
 use crate::{

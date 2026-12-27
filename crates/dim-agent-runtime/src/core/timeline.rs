@@ -930,11 +930,8 @@ impl Timeline {
         if sequence == 0 {
             return Ok(0);
         }
-        {
-            let data = self.0.data.lock().unwrap();
-            if let Some(record) = data.hot_get(sequence) {
-                return Ok(record.batch_end);
-            }
+        if let Some(end) = self.hot_batch_end(sequence) {
+            return Ok(end);
         }
         self.0.store.batch_end_at(&self.0.key, sequence).await
     }
@@ -1194,6 +1191,15 @@ impl Publication {
 }
 
 impl Timeline {
+    pub fn hot_batch_end(&self, sequence: u64) -> Option<u64> {
+        self.0
+            .data
+            .lock()
+            .unwrap()
+            .hot_get(sequence)
+            .map(|record| record.batch_end)
+    }
+
     pub async fn restore(
         ctx: Ctx,
         key: TimelineKey,

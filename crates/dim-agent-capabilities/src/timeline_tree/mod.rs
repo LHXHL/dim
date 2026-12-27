@@ -653,6 +653,18 @@ pub async fn lock_default(tree: &TimelineTree, expected: &str) -> Option<OwnedMu
 }
 
 impl TimelineTree {
+    pub(crate) async fn batch_end_at(&self, branch: &str, sequence: u64) -> Result<u64> {
+        self.store
+            .batch_end_at(
+                &TimelineKey {
+                    session_id: self.session_id.clone(),
+                    branch_id: branch.into(),
+                },
+                sequence,
+            )
+            .await
+    }
+
     async fn replacement(&self, creation_key: &str) -> Result<Option<Replacement>> {
         let Some((info, ready)) = self.creation_by_key(creation_key) else {
             return Ok(None);
