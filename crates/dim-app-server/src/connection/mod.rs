@@ -1077,6 +1077,13 @@ impl Connection {
                                                 })
                                                 .filter(|_| trusted),
                                         );
+                                        if !self.hub.config().mcp_disable_local_stdio
+                                            && features.iter().any(|method| {
+                                                method == "mcp.temporary.capabilities"
+                                            })
+                                        {
+                                            features.push("mcp.temporary.stdio".to_owned());
+                                        }
                                         if params.submission_authorization.is_some() {
                                             features.retain(|name| {
                                                 BoundAccess::feature(name)

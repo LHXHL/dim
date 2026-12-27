@@ -713,7 +713,10 @@ impl Gateway {
         let rpc = &self.rpc;
         let mcp = self.mcp.supported().then(|| {
             v2::McpCapabilities::new()
-                .stdio(v2::McpStdioCapabilities::new())
+                .stdio(
+                    rpc.supports("mcp.temporary.stdio")
+                        .then(v2::McpStdioCapabilities::new),
+                )
                 .http(v2::McpHttpCapabilities::new())
         });
         let mut session = v2::SessionCapabilities::new().mcp(mcp);
@@ -1446,7 +1449,10 @@ impl Gateway {
                     (
                         args.cwd.into_inner(),
                         0,
-                        crate::mcp::v2_servers(args.mcp_servers),
+                        crate::mcp::v2_servers(
+                            args.mcp_servers,
+                            rpc.supports("mcp.temporary.stdio"),
+                        ),
                         args.config_options,
                     )
                 } else {

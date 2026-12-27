@@ -1470,7 +1470,7 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
             .await;
         assert_eq!(
             init["result"]["capabilities"]["session"],
-            json!({"delete":{},"mcp":{"http":{},"stdio":{}}})
+            json!({"delete":{},"mcp":{"http":{}}})
         );
         harness.request(2,"session/new",json!({"cwd":"/tmp","mcpServers":[{"type":"http","name":"fixture","url":"http://127.0.0.1:1/mcp"}]})).await;
         assert_eq!(harness.reply(2).await["result"]["sessionId"], "session");

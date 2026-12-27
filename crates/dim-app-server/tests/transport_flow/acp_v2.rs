@@ -676,3 +676,54 @@ async fn duplicate_model_ids_preserve_initial_effort() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temporary_stdio_capability_follows_server_policy_before_creation() {
+    for disabled in [true, false] {
+        let home = temp_dir("dim-acp-stdio-");
+        let server = start_configured(
+            home.path(),
+            false,
+            ServerConfig {
+                mcp_disable_local_stdio: disabled,
+                ..ServerConfig::default()
+            },
+        )
+        .await;
+        let mut native = Client::new_version(&server, false, 3).await;
+        reasoning_provider(&mut native, BASE).await;
+        let mut peer = Peer::connect(&server).await;
+        let init = peer.initialize().await;
+        let mcp = &init["capabilities"]["session"]["mcp"];
+        assert_eq!(mcp["http"], json!({}), "{init}");
+        if disabled {
+            peer.error(
+                "session/new",
+                json!({
+                    "cwd":home.path(),
+                    "mcpServers":[{"type":"stdio","name":"disabled","command":"/unused"}]
+                }),
+                -32602,
+            )
+            .await;
+            assert_eq!(
+                native
+                    .rpc("session.summaries", json!({"includeClosed":true}))
+                    .await["result"],
+                json!([])
+            );
+        }
+        assert_eq!(mcp.get("stdio").is_some(), !disabled, "{init}");
+        assert_eq!(
+            native
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!("mcp.temporary.stdio")),
+            !disabled
+        );
+        peer.finish().await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}

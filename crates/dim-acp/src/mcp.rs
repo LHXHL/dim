@@ -33,11 +33,11 @@ pub(crate) fn servers(input: Vec<acp::McpServer>) -> Result<Servers, Error> {
     }
     Ok(result)
 }
-pub(crate) fn v2_servers(input: Vec<v2::McpServer>) -> Result<Servers, Error> {
+pub(crate) fn v2_servers(input: Vec<v2::McpServer>, stdio: bool) -> Result<Servers, Error> {
     let mut result = BTreeMap::new();
     for server in input {
         let (name, configuration) = match server {
-            v2::McpServer::Stdio(server) if server.command.0.is_absolute() => (
+            v2::McpServer::Stdio(server) if stdio && server.command.0.is_absolute() => (
                 server.name,
                 json!({"command":server.command,"args":server.args,"env":pairs(server.env.into_iter().map(|v|(v.name,v.value)))?}),
             ),
