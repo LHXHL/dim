@@ -77,10 +77,16 @@ pub struct ShellCommandRequest {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[error("{reason}")]
-pub struct ShellCommandError {
-    pub reason: String,
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ShellCommandError {
+    #[error("{message}")]
+    InvalidTitle { message: String },
+    #[error("{message}")]
+    Environment { message: String },
+    #[error("{message}")]
+    Closed { message: String },
+    #[error("{message}")]
+    Failed { message: String },
 }
 
 #[derive(Clone)]
@@ -444,8 +450,8 @@ impl ShellSession {
                 return RemoteShellLookup::Offline(Box::new(env_offline_result(target)));
             }
             Err(error) => {
-                return RemoteShellLookup::Failed(ShellCommandError {
-                    reason: error.to_string(),
+                return RemoteShellLookup::Failed(ShellCommandError::Environment {
+                    message: error.to_string(),
                 });
             }
         };
@@ -477,8 +483,8 @@ impl ShellSession {
         if self.lifecycle.is_cancelled() {
             drop(map);
             child.close_session().await;
-            return RemoteShellLookup::Failed(ShellCommandError {
-                reason: "shell session closed".into(),
+            return RemoteShellLookup::Failed(ShellCommandError::Closed {
+                message: "shell session closed".into(),
             });
         }
         let replaced = map.insert(target.clone(), child.clone());
@@ -497,8 +503,8 @@ impl ShellSession {
             title.trim().is_empty()
                 || title.contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
         }) {
-            return Err(ShellCommandError {
-                reason: INVALID_TITLE_REASON.into(),
+            return Err(ShellCommandError::InvalidTitle {
+                message: INVALID_TITLE_REASON.into(),
             });
         }
         let scope = if let Some((ctx, key, fallback)) = &self.env_routing {
@@ -517,8 +523,8 @@ impl ShellSession {
                         .unwrap_or_else(|_| env_not_allowed_result(&target)));
                 }
                 Err(error) => {
-                    return Err(ShellCommandError {
-                        reason: error.to_string(),
+                    return Err(ShellCommandError::Environment {
+                        message: error.to_string(),
                     });
                 }
             };
@@ -587,8 +593,8 @@ impl ShellSession {
             .this
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| ShellCommandError {
-                reason: "shell session closed".into(),
+            .ok_or_else(|| ShellCommandError::Closed {
+                message: "shell session closed".into(),
             })?;
         this.run_in_queue(request, scope).await
     }
@@ -610,7 +616,7 @@ impl ShellSession {
             cancel,
         )
         .await
-        .map_err(|reason| ShellCommandError { reason })
+        .map_err(|message| ShellCommandError::Failed { message })
     }
 
     #[expect(
@@ -1624,14 +1630,13 @@ impl ShellSession {
                 let oversized = reply.output_bytes > OUTPUT_LIMIT_BYTES || reply.output_truncated;
                 if self.host.is_local()
                     && oversized
-                    && let Some(owner) = self
-                        .owner
-                        .as_ref()
-                        .filter(|owner| owner.0.uses_blob_store())
+                    && let Some(owner) = self.owner.as_ref().filter(|owner| {
+                        AsRef::<dyn crate::host::SessionFilesService>::as_ref(&***owner)
+                            .uses_blob_store()
+                    })
                     && output_path.exists()
                 {
-                    match owner
-                        .0
+                    match AsRef::<dyn crate::host::SessionFilesService>::as_ref(&**owner)
                         .store_output(
                             self.session_id.clone(),
                             format!("{command_id}.log"),
@@ -1859,16 +1864,16 @@ impl ShellSession {
     }
 
     fn uses_blob_store(&self) -> bool {
-        self.owner
-            .as_ref()
-            .is_some_and(|owner| owner.0.uses_blob_store())
+        self.owner.as_ref().is_some_and(|owner| {
+            AsRef::<dyn crate::host::SessionFilesService>::as_ref(&**owner).uses_blob_store()
+        })
     }
 
     async fn register_output(&self, path: &Path) -> Result<(), String> {
         let Some(owner) = &self.owner else {
             return Ok(());
         };
-        if owner.0.uses_blob_store() {
+        if AsRef::<dyn crate::host::SessionFilesService>::as_ref(&**owner).uses_blob_store() {
             return Ok(());
         }
         if !path.starts_with(&self.config.output_dir) {
@@ -1877,8 +1882,7 @@ impl ShellSession {
                 path.display()
             ));
         }
-        owner
-            .0
+        AsRef::<dyn crate::host::SessionFilesService>::as_ref(&**owner)
             .register(self.session_id.clone(), path.to_path_buf())
             .await
             .map_err(|failure| failure.to_string())

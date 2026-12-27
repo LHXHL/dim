@@ -182,7 +182,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
         )?))
     });
     let agent = MinimalHost::start_with(&builder, |root, _| {
-        root.provide_as::<SessionFiles>(Arc::new(SessionFiles(Arc::new(GraphFiles))))?;
+        root.provide_as::<SessionFiles>(Arc::new(SessionFiles::new(Arc::new(GraphFiles))))?;
         root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
             Default::default(),
         )))?;

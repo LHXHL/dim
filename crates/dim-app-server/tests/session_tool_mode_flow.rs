@@ -321,8 +321,7 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
                 assert_eq!(child.result.content, outer.result.content);
             }
         }
-        let bytes = files
-            .0
+        let bytes = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files)
             .read(
                 session.id().into(),
                 source.file_id.clone().unwrap(),

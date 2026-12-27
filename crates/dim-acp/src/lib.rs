@@ -8,18 +8,24 @@ mod lody;
 mod mcp;
 mod outbox;
 mod projection;
+mod protocol;
 mod providers;
 mod rpc;
 
-use agent_client_protocol::{Agent, Error, UntypedMessage};
+use agent_client_protocol::{Agent, ConnectTo, Error, UntypedMessage};
 use dim_client::Client;
 use futures_util::{SinkExt, StreamExt};
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Plugin};
-use std::{future::Future, io, sync::Mutex, time::Duration};
+use std::{
+    future::Future,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::oneshot,
+    sync::{Semaphore, mpsc, oneshot},
 };
 use tokio_util::{
     codec::{FramedRead, FramedWrite, LinesCodec},
@@ -45,6 +51,7 @@ struct Inputs {
     version: String,
     done: oneshot::Sender<dim_client::Result<()>>,
     login: Option<auth::Login>,
+    protocols: Protocols,
 }
 
 pub struct AcpGateway(Mutex<Option<Inputs>>);
@@ -65,6 +72,7 @@ impl AcpGateway {
                 version,
                 done,
                 login: None,
+                protocols: Protocols::V1,
             }))),
             finished,
         )
@@ -72,6 +80,12 @@ impl AcpGateway {
 
     pub fn login(self, login: auth::Login) -> Self {
         self.0.lock().unwrap().as_mut().unwrap().login = Some(login);
+        self
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn protocol_v2(self) -> Self {
+        self.0.lock().unwrap().as_mut().unwrap().protocols = Protocols::V1WithV2;
         self
     }
 }
@@ -106,11 +120,127 @@ impl Plugin for AcpGateway {
                 version,
                 done,
                 login,
+                protocols,
             } = inputs;
-            let result = serve(client, io, agent_id, version, login, stop).await;
+            let result = serve(client, io, agent_id, version, login, protocols, stop).await;
             let _ = done.send(result);
         });
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Protocols {
+    V1,
+    #[cfg(feature = "testing")]
+    V1WithV2,
+}
+
+impl Protocols {
+    fn router(self, v1: V1) -> agent_client_protocol::AgentProtocolRouter {
+        let router = Agent.protocol_router().with_v1(v1);
+        #[cfg(feature = "testing")]
+        {
+            if matches!(self, Self::V1WithV2) {
+                return router.with_v2(v2_side());
+            }
+        }
+        router
+    }
+}
+
+struct V1 {
+    rpc: rpc::Rpc,
+    mcp: mcp::Bindings,
+    messages: mpsc::Receiver<gateway::Incoming>,
+    incoming: mpsc::Sender<gateway::Incoming>,
+    tasks: TaskTracker,
+    stop: CancellationToken,
+    work_stop: CancellationToken,
+    agent_id: Option<String>,
+    version: String,
+    login: Option<auth::Login>,
+    outbox: outbox::Outbox,
+}
+
+impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
+    async fn connect_to(
+        self,
+        client: impl agent_client_protocol::ConnectTo<agent_client_protocol::Agent>,
+    ) -> Result<(), Error> {
+        let notifications = self.incoming.clone();
+        let foreground = self.incoming.clone();
+        let foreground_stop = self.stop.clone();
+        let replies = self.outbox.clone();
+        let foreground_outbox = self.outbox.clone();
+        let foreground_tasks = self.tasks.clone();
+        let reply_tasks = self.tasks.clone();
+        let reply_stop = self.work_stop.clone();
+        let requests = Arc::new(Semaphore::new(128));
+        Agent
+            .v1()
+            .name("Dim ACP Gateway")
+            .on_receive_request(
+                async move |request: UntypedMessage, responder, _cx| {
+                    let permit = requests.clone().try_acquire_owned().ok();
+                    let admitted = permit.is_some();
+                    let responder = outbox::Reply::new(
+                        responder.into_raw(),
+                        replies.clone(),
+                        &reply_tasks,
+                        reply_stop.clone(),
+                        permit,
+                    );
+                    if !admitted {
+                        return responder.respond_with_error(Error::new(
+                            -32001,
+                            "ACP has 128 requests in flight",
+                        ));
+                    }
+                    if let Err(error) = self
+                        .incoming
+                        .try_send(gateway::Incoming::Request(request, Box::new(responder)))
+                        && let gateway::Incoming::Request(_, responder) = error.into_inner()
+                    {
+                        (*responder)
+                            .respond_with_error(Error::new(-32001, "ACP request queue is full"))?;
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |notification: UntypedMessage, _cx| {
+                    notifications
+                        .try_send(gateway::Incoming::Notification(notification))
+                        .map_err(|_| Error::new(-32001, "ACP notification queue is full"))?;
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client, async move |cx| {
+                let native = self
+                    .rpc
+                    .subscribe()
+                    .inspect_err(|error| self.outbox.fail(error))?;
+                gateway::Gateway::new(
+                    self.rpc,
+                    cx,
+                    foreground,
+                    foreground_tasks,
+                    foreground_stop,
+                    self.work_stop,
+                    self.agent_id,
+                    self.version,
+                    self.login,
+                    foreground_outbox,
+                    self.mcp,
+                )
+                .run(self.messages, native)
+                .await
+                .inspect_err(|error| self.outbox.fail(error))
+            })
+            .await
     }
 }
 
@@ -120,6 +250,7 @@ async fn serve(
     agent_id: Option<String>,
     version: String,
     login: Option<auth::Login>,
+    protocols: Protocols,
     stop: CancellationToken,
 ) -> dim_client::Result<()> {
     let tasks = TaskTracker::new();
@@ -152,85 +283,41 @@ async fn serve(
             }
         },
     );
-    let (rpc, native) = rpc::Rpc::start(client, &native_tasks, native_stop.clone());
+    let (rpc, failed) = rpc::Rpc::start(client, &native_tasks, native_stop.clone());
     let mcp = mcp::Bindings::start(rpc.clone(), &tasks, work_stop.clone());
-    let gateway_mcp = mcp.clone();
-    let (incoming, messages) = tokio::sync::mpsc::channel(128);
-    let notifications = incoming.clone();
-    let foreground = incoming.clone();
-    let foreground_stop = stop.clone();
-    let foreground_work_stop = work_stop.clone();
-    let replies = outbox.clone();
-    let foreground_outbox = outbox.clone();
-    let foreground_tasks = tasks.clone();
-    let reply_tasks = tasks.clone();
-    let reply_stop = work_stop.clone();
-    let requests = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
-    let connection = Agent
-        .v1()
-        .name("Dim ACP Gateway")
-        .on_receive_request(
-            async move |request: UntypedMessage, responder, _cx| {
-                let permit = requests.clone().try_acquire_owned().ok();
-                let admitted = permit.is_some();
-                let responder = outbox::Reply::new(
-                    responder.into_raw(),
-                    replies.clone(),
-                    &reply_tasks,
-                    reply_stop.clone(),
-                    permit,
-                );
-                if !admitted {
-                    return responder
-                        .respond_with_error(Error::new(-32001, "ACP has 128 requests in flight"));
-                }
-                if let Err(error) =
-                    incoming.try_send(gateway::Incoming::Request(request, Box::new(responder)))
-                    && let gateway::Incoming::Request(_, responder) = error.into_inner()
-                {
-                    (*responder)
-                        .respond_with_error(Error::new(-32001, "ACP request queue is full"))?;
-                }
-                Ok(())
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_notification(
-            async move |notification: UntypedMessage, _cx| {
-                notifications
-                    .try_send(gateway::Incoming::Notification(notification))
-                    .map_err(|_| Error::new(-32001, "ACP notification queue is full"))?;
-                Ok(())
-            },
-            agent_client_protocol::on_receive_notification!(),
-        )
-        .connect_with(
-            agent_client_protocol::Lines::new(Box::pin(outgoing), incoming_frames),
-            async move |cx| {
-                gateway::Gateway::new(
-                    rpc,
-                    cx,
-                    foreground,
-                    foreground_tasks,
-                    foreground_stop,
-                    foreground_work_stop,
-                    agent_id,
-                    version,
-                    login,
-                    foreground_outbox,
-                    gateway_mcp,
-                )
-                .run(messages, native)
-                .await
-            },
-        );
+    let (incoming, messages) = mpsc::channel(128);
+    let connection = protocols
+        .router(V1 {
+            rpc: rpc.clone(),
+            mcp: mcp.clone(),
+            messages,
+            incoming,
+            tasks: tasks.clone(),
+            stop: stop.clone(),
+            work_stop: work_stop.clone(),
+            agent_id,
+            version,
+            login,
+            outbox: outbox.clone(),
+        })
+        .connect_to(agent_client_protocol::Lines::new(
+            Box::pin(outgoing),
+            incoming_frames,
+        ));
     let result = {
         tokio::pin!(connection);
         tokio::select! {
             biased;
+            Ok(()) = failed => Err(rpc::unavailable().into()),
             result = &mut connection => result.map_err(Into::into),
             () = work_stop.cancelled() => drain_connection(&mut connection).await,
-            () = stop.cancelled() => drain_connection(&mut connection).await,
+            () = stop.cancelled() => {
+                if rpc.waiting_for_subscription() {
+                    Ok(())
+                } else {
+                    drain_connection(&mut connection).await
+                }
+            }
             () = outbox.failed() => Err(outbox.error().into()),
         }
     };
@@ -242,7 +329,7 @@ async fn serve(
     native_tasks.close();
     native_tasks.wait().await;
     let _ = tokio::time::timeout(TASK_DRAIN_TIMEOUT, tasks.wait()).await;
-    result
+    outbox.failure().map_or(result, |error| Err(error.into()))
 }
 
 async fn drain_connection(
@@ -250,4 +337,18 @@ async fn drain_connection(
 ) -> dim_client::Result<()> {
     let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection).await;
     Ok(())
+}
+
+#[cfg(feature = "testing")]
+fn v2_side() -> impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> {
+    use agent_client_protocol::v2;
+    Agent.v2().name("Dim ACP Gateway").on_receive_request(
+        async |request: v2::schema::InitializeRequest, responder, _cx| {
+            responder.respond(v2::schema::InitializeResponse::new(
+                request.protocol_version,
+                v2::schema::Implementation::new("dimcode", env!("CARGO_PKG_VERSION")),
+            ))
+        },
+        agent_client_protocol::on_receive_request!(),
+    )
 }

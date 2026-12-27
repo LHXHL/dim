@@ -32,8 +32,7 @@ pub async fn image(
     })?;
     let mut bytes = Vec::new();
     loop {
-        let chunk = files
-            .0
+        let chunk = AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
             .read(
                 session.to_owned(),
                 id.clone(),
@@ -274,8 +273,7 @@ pub async fn store_result(
                     continue;
                 }
             };
-            let stored = files
-                .0
+            let stored = AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
                 .put(
                     session.to_owned(),
                     "image".into(),
@@ -338,7 +336,7 @@ impl SessionFiles {
                 .map_err(|error| SessionFileFailure::Invalid {
                     message: error.to_string(),
                 })?;
-        self.0
+        AsRef::<dyn crate::host::SessionFilesService>::as_ref(self)
             .put(
                 request.session_id,
                 request.name,
@@ -354,7 +352,7 @@ impl SessionFiles {
         caller: &Ctx,
         request: ImportSessionFile,
     ) -> Result<StoredSessionFile, SessionFileFailure> {
-        self.0
+        AsRef::<dyn crate::host::SessionFilesService>::as_ref(self)
             .import(
                 request.session_id,
                 request.name,
@@ -370,7 +368,7 @@ impl SessionFiles {
         caller: &Ctx,
         request: SessionFileRef,
     ) -> Result<u64, SessionFileFailure> {
-        self.0
+        AsRef::<dyn crate::host::SessionFilesService>::as_ref(self)
             .size(
                 request.session_id,
                 request.file_id,
@@ -385,8 +383,7 @@ impl SessionFiles {
         caller: &Ctx,
         request: ReadSessionFile,
     ) -> Result<SessionFilePage, SessionFileFailure> {
-        let bytes = self
-            .0
+        let bytes = AsRef::<dyn crate::host::SessionFilesService>::as_ref(self)
             .read(
                 request.session_id,
                 request.file_id,
@@ -405,7 +402,7 @@ impl SessionFiles {
         &self,
         request: SessionFilePath,
     ) -> Result<SessionFileRegistered, SessionFileFailure> {
-        self.0
+        AsRef::<dyn crate::host::SessionFilesService>::as_ref(self)
             .register(request.session_id, request.path.into())
             .await
             .map_err(SessionFileFailure::from)?;
@@ -417,8 +414,7 @@ impl SessionFiles {
         request: SessionFilePath,
     ) -> Result<SessionFileOwns, SessionFileFailure> {
         Ok(SessionFileOwns {
-            owned: self
-                .0
+            owned: AsRef::<dyn crate::host::SessionFilesService>::as_ref(self)
                 .owns(request.session_id, request.path.into())
                 .await
                 .map_err(SessionFileFailure::from)?,
@@ -430,8 +426,7 @@ impl SessionFiles {
         request: SessionFileSession,
     ) -> Result<SessionFilePaths, SessionFileFailure> {
         Ok(SessionFilePaths {
-            paths: self
-                .0
+            paths: AsRef::<dyn crate::host::SessionFilesService>::as_ref(self)
                 .owned_paths(request.session_id)
                 .await
                 .map_err(SessionFileFailure::from)?,
@@ -530,8 +525,7 @@ async fn read_session_file_bytes(
                 "Session file staging cancelled".into(),
             ));
         }
-        let chunk = files
-            .0
+        let chunk = AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
             .read(
                 session_id.to_owned(),
                 file_id.to_owned(),
@@ -1005,14 +999,15 @@ pub(crate) async fn stage_for_environment(
                     continue;
                 };
                 let bytes = match stage.files {
-                    Some(files) => match files
-                        .0
-                        .size(stage.session_id.to_owned(), file_id.clone(), cancel.clone())
-                        .await
-                    {
-                        Ok(size) => size,
-                        Err(_) => continue,
-                    },
+                    Some(files) => {
+                        match AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
+                            .size(stage.session_id.to_owned(), file_id.clone(), cancel.clone())
+                            .await
+                        {
+                            Ok(size) => size,
+                            Err(_) => continue,
+                        }
+                    }
                     None => continue,
                 };
                 let mention = AttachmentMention {
@@ -1058,8 +1053,7 @@ pub(crate) async fn stage_for_environment(
             let outcome = if let Some((file_id, name)) = extract_session_file_from_path(&file_path)
             {
                 let owned = match stage.files {
-                    Some(files) => files
-                        .0
+                    Some(files) => AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
                         .size(stage.session_id.to_owned(), file_id.clone(), cancel.clone())
                         .await
                         .is_ok(),

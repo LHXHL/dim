@@ -9,7 +9,7 @@ description = "Client-host ACP gateway over Dim's public RPC v3"
 
 [dependencies]
 tempfile = "3"
-agent-client-protocol = { version = "=5.10.0", features = ["unstable_session_fork", "unstable_llm_providers"] }
+agent-client-protocol = { version = "=5.10.0", features = ["unstable_llm_providers", "unstable_protocol_v2", "unstable_session_fork"] }
 dim-client.workspace = true
 dim-agent-types.workspace = true
 rutis.workspace = true
@@ -22,7 +22,11 @@ uuid.workspace = true
 base64 = "0.22"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 
+[features]
+testing = []
+
 [dev-dependencies]
+dim-acp = { path = ".", features = ["testing"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 

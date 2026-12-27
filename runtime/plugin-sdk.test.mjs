@@ -419,8 +419,8 @@ const schedulerErrorData: SchedulerError = schedulerError.data;
 void [schedulerCode, schedulerErrorData];
 const stored: Promise<{ revision: number | bigint; title?: { text: string; source: 'auto' | 'manual' } | null }> = store.metadata({ sessionId: at.sessionId });
 void stored;
-const created: Promise<{ worktree: WorktreeReply; result: unknown }> =
-  managed.create({ source: '/tmp/source' }, async worktree => ({ result: { worktree } }));
+const created: Promise<{ worktree: WorktreeReply; result: BridgeJsonValue }> =
+  managed.create({ source: '/tmp/source' }, async worktree => ({ worktree }), async () => {});
 void created;
 void managed.list({});
 void managed.remove({ taskId: 'abc123', force: false });

@@ -3408,3 +3408,6 @@ async fn reduced_image_retries_do_not_replace_the_full_image_baseline() {
     );
     agent.close().await.unwrap();
 }
+
+#[path = "summary_overflow.rs"]
+mod summary_overflow;

@@ -3223,7 +3223,7 @@ impl DynPlugin for SessionStorePlugin {
                     })
                 },
             ))))?;
-            let binding = Arc::new(SessionFiles(Arc::new(files)));
+            let binding = Arc::new(SessionFiles::new(Arc::new(files)));
             ctx.provide_as::<SessionFiles>(binding)?;
             Ok(Effect::Done)
         })

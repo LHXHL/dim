@@ -2383,18 +2383,20 @@ async fn a_dropped_managed_create_caller_rolls_back_the_worktree() {
             Ok(BridgeValue::future(async move {
                 reached.notify_one();
                 release.notified().await;
-                Ok(BridgeValue::Data(json!({"result": {}})))
+                Ok(BridgeValue::Data(json!({})))
             }))
         }
     });
+    let discard = BridgeValue::callback(|_| Ok(BridgeValue::Data(json!(null))));
     let create = face
         .invoke(
             "create",
-            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback, discard]),
         )
         .expect("the create call starts")
         .reference()
         .expect("the create call answers a future");
+    let retained = create.clone();
     let waiter = tokio::spawn(async move { create.wait_async().await });
     tokio::time::timeout(Duration::from_secs(30), reached.notified())
         .await
@@ -2410,6 +2412,7 @@ async fn a_dropped_managed_create_caller_rolls_back_the_worktree() {
     })
     .await
     .expect("the dropped caller's worktree is removed");
+    drop(retained);
     assert!(!branch_exists(&work.repo, "dim/aaaaaa"));
     server.shutdown();
     server.join().await.unwrap();
@@ -2477,36 +2480,32 @@ async fn a_dropped_caller_after_success_runs_the_callback_discard() {
             let agent_id = agent_id.clone();
             Ok(BridgeValue::future(async move {
                 record_session_under_worktree(&store, &agent_id, &session_id, &worktree).await?;
-                let discard_store = store.clone();
-                let discard_id = session_id.clone();
-                let discard = BridgeValue::callback(move |_| {
-                    let store = discard_store.clone();
-                    let id = discard_id.clone();
-                    Ok(BridgeValue::future(async move {
-                        store.delete_session(&id).await.map_err(|error| {
-                            rutis_bridge::session::Error::value(error.to_string())
-                        })?;
-                        Ok(BridgeValue::Data(json!({})))
-                    }))
-                });
-                let mut fields = std::collections::BTreeMap::new();
-                fields.insert(
-                    "result".into(),
-                    BridgeValue::Data(json!({"sessionId": session_id})),
-                );
-                fields.insert("discard".into(), discard);
-                Ok(BridgeValue::Record(fields))
+                Ok(BridgeValue::Data(json!({"sessionId": session_id})))
             }))
         }
+    });
+    let discard_store = store.clone();
+    let discard_id = session_id.clone();
+    let discard = BridgeValue::callback(move |_| {
+        let store = discard_store.clone();
+        let id = discard_id.clone();
+        Ok(BridgeValue::future(async move {
+            store
+                .delete_session(&id)
+                .await
+                .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+            Ok(BridgeValue::Data(json!(null)))
+        }))
     });
     let create = face
         .invoke(
             "create",
-            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback, discard]),
         )
         .expect("the create call starts")
         .reference()
         .expect("the create call answers a future");
+    let retained = create.clone();
     let waiter = tokio::spawn(async move { create.wait_async().await });
     tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
         .await
@@ -2525,6 +2524,7 @@ async fn a_dropped_caller_after_success_runs_the_callback_discard() {
     })
     .await
     .expect("the discarded Session and worktree are settled");
+    drop(retained);
     assert!(store.has_records(&unrelated_id).await.unwrap());
     assert!(!root.exists());
     assert!(!branch_exists(&work.repo, "dim/aaaaaa"));
@@ -2579,10 +2579,11 @@ async fn a_lost_start_reply_keeps_the_callback_session_and_worktree() {
             }))
         }
     });
+    let discard = BridgeValue::callback(|_| Ok(BridgeValue::Data(json!(null))));
     let create = face
         .invoke(
             "create",
-            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback, discard]),
         )
         .expect("the create call starts")
         .reference()
@@ -2648,25 +2649,19 @@ async fn an_unreachable_discard_keeps_the_callback_session_and_worktree() {
             let agent_id = agent_id.clone();
             Ok(BridgeValue::future(async move {
                 record_session_under_worktree(&store, &agent_id, &session_id, &worktree).await?;
-                let discard = BridgeValue::callback(|_| {
-                    Err(rutis_bridge::session::Error::value(
-                        "the discard peer is disconnected",
-                    ))
-                });
-                let mut fields = std::collections::BTreeMap::new();
-                fields.insert(
-                    "result".into(),
-                    BridgeValue::Data(json!({"sessionId": session_id})),
-                );
-                fields.insert("discard".into(), discard);
-                Ok(BridgeValue::Record(fields))
+                Ok(BridgeValue::Data(json!({"sessionId": session_id})))
             }))
         }
+    });
+    let discard = BridgeValue::callback(|_| {
+        Err(rutis_bridge::session::Error::value(
+            "the discard peer is disconnected",
+        ))
     });
     let create = face
         .invoke(
             "create",
-            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback, discard]),
         )
         .expect("the create call starts")
         .reference()
@@ -2719,10 +2714,11 @@ async fn a_failed_managed_start_rolls_back_the_worktree() {
             "injected start failure",
         ))
     });
+    let discard = BridgeValue::callback(|_| Ok(BridgeValue::Data(json!(null))));
     let create = face
         .invoke(
             "create",
-            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback, discard]),
         )
         .expect("the create call starts")
         .reference()
