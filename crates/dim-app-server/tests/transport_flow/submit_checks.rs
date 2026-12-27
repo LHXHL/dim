@@ -1517,9 +1517,13 @@ async fn across_branches_is_explicit_and_branch_local_results_are_unchanged() {
 }
 
 async fn check_receipt(client: &mut Client, request: &Value, event: &Value, state: &str) {
-    let mut expected = json!({
+    let expected = json!({
         "event":event,"branchId":request["branchId"],"inserted":false,"state":state
     });
+    check_answers(client, request, expected).await;
+}
+
+async fn check_answers(client: &mut Client, request: &Value, mut expected: Value) {
     let retried = client.rpc("session.submit", request.clone()).await;
     assert_eq!(retried["result"], expected, "{retried}");
     expected["status"] = json!("accepted");
@@ -1533,6 +1537,46 @@ async fn check_receipt(client: &mut Client, request: &Value, event: &Value, stat
         )
         .await;
     assert_eq!(answer["result"], expected, "{answer}");
+}
+
+async fn edited_input(client: &mut Client, request: &Value, edits: &[&str]) -> Value {
+    let inserted = client.rpc("session.submit", request.clone()).await;
+    assert_ok(&inserted);
+    let mut expected = json!({
+        "event":inserted["result"]["event"],"branchId":request["branchId"],
+        "inserted":false,"state":"queued"
+    });
+    let mut current = expected["event"]["id"].clone();
+    for text in edits {
+        let update = client.rpc("session.input.update", json!({
+            "sessionId":request["sessionId"],"branchId":request["branchId"],"inputId":current,
+            "user":{"content":[{"type":"text","text":text}]}
+        })).await;
+        assert_eq!(update["result"]["status"], "updated", "{update}");
+        current = update["result"]["inputId"].clone();
+        expected["replacedBy"] = current.clone();
+        check_answers(client, request, expected.clone()).await;
+    }
+    let mut local = request.clone();
+    local.as_object_mut().unwrap().remove("acrossBranches");
+    assert_eq!(
+        client.rpc("session.submit", local).await["result"],
+        json!({"event":expected["event"]})
+    );
+    let lookup = client
+        .rpc(
+            "session.input_lookup",
+            json!({
+                "sessionId":request["sessionId"],"branchId":request["branchId"],
+                "submissionId":request["submissionId"]
+            }),
+        )
+        .await;
+    assert_eq!(
+        lookup["result"],
+        json!({"status":"accepted","event":expected["event"]})
+    );
+    expected
 }
 
 async fn across_branch_states(config: ServerConfig) {
@@ -1555,6 +1599,45 @@ async fn across_branch_states(config: ServerConfig) {
     let child = open_child(&mut client, id, "child").await;
     session.idle(&child).await.unwrap();
     switch_default(&mut client, id, &child).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                across_branches(id, &child, "tool:hold {}"),
+            )
+            .await,
+    );
+    settled("the first tool holds queued edits", tools.started()).await;
+    let cancelled = across_branches(id, &child, "cancel after edit");
+    let mut deleted = edited_input(&mut client, &cancelled, &["changed"]).await;
+    let removed = client
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId":id,"branchId":child,"inputId":deleted["replacedBy"]
+            }),
+        )
+        .await;
+    assert_eq!(removed["result"]["status"], "deleted", "{removed}");
+    deleted["state"] = json!("deleted");
+    check_answers(&mut client, &cancelled, deleted.clone()).await;
+    let promoted = across_branches(id, &child, "steer after edits");
+    let mut steered = edited_input(&mut client, &promoted, &["first edit", "second edit"]).await;
+    let steer = client
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId":id,"branchId":child,"inputId":steered["replacedBy"],
+                "steer":{"content":[{"type":"text","text":"send now"}]}
+            }),
+        )
+        .await;
+    assert_eq!(steer["result"]["status"], "deleted", "{steer}");
+    tools.add_permits(1);
+    session.idle(&child).await.unwrap();
+    steered["replacedBy"] = steer["result"]["steer"]["inputId"].clone();
+    steered["state"] = json!("released");
+    check_answers(&mut client, &promoted, steered.clone()).await;
     let mut messages = Vec::new();
     for text in [
         "tool:hold {}",
@@ -1588,6 +1671,18 @@ async fn across_branch_states(config: ServerConfig) {
         .await;
     assert_eq!(withdrawn["result"]["status"], "deleted", "{withdrawn}");
     check_receipt(&mut client, &messages[1].0, &messages[1].1, "deleted").await;
+    let closing = across_branches(id, &child, "edit before close");
+    let mut discarded = edited_input(&mut client, &closing, &["still held"]).await;
+    discarded["state"] = json!("deleted");
+    let edits = [
+        (cancelled, deleted),
+        (promoted, steered),
+        (closing, discarded),
+    ];
+    for (request, _) in &edits {
+        let key = request["submissionId"].as_str().unwrap();
+        assert_eq!(submission_inputs(&session, &child, key).await, 1);
+    }
     switch_default(&mut client, id, "main").await;
     assert_ok(
         &client
@@ -1657,6 +1752,9 @@ async fn across_branch_states(config: ServerConfig) {
     for ((request, event), state) in messages.iter().zip(["released", "deleted", "deleted"]) {
         check_receipt(&mut client, request, event, state).await;
     }
+    for (request, expected) in &edits {
+        check_answers(&mut client, request, expected.clone()).await;
+    }
     drop(client);
     drop(session);
     drop(agent);
@@ -1678,6 +1776,15 @@ async fn across_branch_states(config: ServerConfig) {
             let result = client.rpc("session.submit", retry).await;
             assert_eq!(result["result"]["event"], *event, "{result}");
             check_receipt(&mut client, request, event, state).await;
+        }
+        for (mut request, expected) in edits {
+            request["branchId"] = json!("main");
+            check_answers(&mut client, &request, expected).await;
+            let key = request["submissionId"].as_str().unwrap();
+            assert_eq!(
+                submission_inputs(&agent.get_session(id).unwrap(), "main", key).await,
+                0
+            );
         }
         server.shutdown();
         server.join().await.unwrap();

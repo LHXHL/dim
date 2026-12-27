@@ -44,60 +44,80 @@ async fn submission_receipt(
     branch_id: String,
     input_id: &str,
 ) -> Result<SubmissionReceipt, RpcError> {
-    let result = tree
-        .read(
-            branch_id.clone(),
-            TimelineQuery {
-                scope: TimelineQueryScope::Branch,
-                from: None,
-                through: None,
-                include_publishing: false,
-                query: QuerySpec {
-                    filter: Some(QueryFilter::And {
-                        conditions: vec![
-                            QueryFilter::In {
-                                value: QueryOperand::Field {
-                                    path: "kind".into(),
+    let mut through = None;
+    let mut replaced_by = None;
+    let state = loop {
+        let current = replaced_by.as_deref().unwrap_or(input_id);
+        let result = tree
+            .read(
+                branch_id.clone(),
+                TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: None,
+                    through,
+                    include_publishing: false,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: vec![
+                                QueryFilter::In {
+                                    value: QueryOperand::Field {
+                                        path: "kind".into(),
+                                    },
+                                    values: vec![
+                                        "input/applied".into(),
+                                        "input/consumed".into(),
+                                        "input/deleted".into(),
+                                    ],
                                 },
-                                values: vec![
-                                    "input/applied".into(),
-                                    "input/consumed".into(),
-                                    "input/deleted".into(),
-                                ],
-                            },
-                            QueryFilter::In {
-                                value: QueryOperand::Field {
-                                    path: "data.input_id".into(),
+                                QueryFilter::In {
+                                    value: QueryOperand::Field {
+                                        path: "data.input_id".into(),
+                                    },
+                                    values: vec![current.into()],
                                 },
-                                values: vec![input_id.into()],
-                            },
-                        ],
+                            ],
+                        }),
+                        select: QuerySelect::Events,
+                        group_by: vec![],
+                        pick: Some(QueryPick::First),
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: std::num::NonZeroU64::MIN,
+                        after: None,
                     }),
-                    select: QuerySelect::Events,
-                    group_by: vec![],
-                    pick: Some(QueryPick::First),
-                    order_by: vec![],
                 },
-                page: Some(QueryPage {
-                    limit: std::num::NonZeroU64::MIN,
-                    after: None,
-                }),
-            },
-        )
-        .await?;
-    let QueryOutput::Events { events } = result.result else {
-        unreachable!("input disposition selects events")
-    };
-    let state = match events.first().map(|row| &row.event.kind) {
-        None => SubmissionState::Queued,
-        Some(EventKind::InputApplied(_) | EventKind::InputConsumed(_)) => SubmissionState::Released,
-        Some(EventKind::InputDeleted(_)) => SubmissionState::Deleted,
-        _ => unreachable!("only input releases and deletions were selected"),
+            )
+            .await?;
+        let QueryOutput::Events { events } = result.result else {
+            unreachable!("input disposition selects events")
+        };
+        let Some(row) = events.first() else {
+            break SubmissionState::Queued;
+        };
+        match &row.event.kind {
+            EventKind::InputApplied(_) | EventKind::InputConsumed(_) => {
+                break SubmissionState::Released;
+            }
+            EventKind::InputDeleted(_) => {
+                let deleted = row.position.sequence;
+                let Some(next) = input_replacements(tree, &branch_id, deleted)
+                    .await?
+                    .remove(&deleted)
+                else {
+                    break SubmissionState::Deleted;
+                };
+                through = Some(result.through);
+                replaced_by = Some(next);
+            }
+            _ => unreachable!("only input releases and deletions were selected"),
+        }
     };
     Ok(SubmissionReceipt {
         branch_id,
         inserted: false,
         state: Some(state),
+        replaced_by,
     })
 }
 
@@ -548,6 +568,7 @@ impl Connection {
                 branch_id: branch,
                 inserted: true,
                 state: None,
+                replaced_by: None,
             })
         } else {
             None

@@ -2182,6 +2182,8 @@ pub struct SubmissionReceipt {
     pub inserted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<SubmissionState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
