@@ -1650,6 +1650,9 @@ impl Gateway {
                             {
                                 return Err(Error::invalid_params());
                             }
+                            if action == ActionName::Resume && uploading.is_cancelled() {
+                                return Err(Error::request_cancelled());
+                            }
                             sent = true;
                             let change = change_goal(&rpc, &id, &conversation, action,
                                 control.objective);
@@ -2283,7 +2286,9 @@ impl Gateway {
                     state.floor = state.floor.max(state.dirty);
                     state.read = None;
                     let retried = std::mem::take(&mut state.retry);
-                    if matches!(&session.prompt, Some(p) if p.goal.is_some() && !p.cancelled) {
+                    if session.prompt.as_ref().is_some_and(|p| {
+                        !p.cancelled && p.goal.as_ref().is_some_and(|run| run.sequence.is_some())
+                    }) {
                         if retried {
                             let prompt = session.prompt.take().unwrap();
                             return prompt.reply.respond_with_error(error.clone());
@@ -2782,25 +2787,32 @@ impl Gateway {
                             let rejected = !sent
                                 || error.data.as_ref().is_some_and(|data| {
                                     data["code"] == "request_too_large"
-                                        || prompt.goal.is_some()
-                                            && data["nativeAppError"].is_string()
-                                        || matches!(
-                                            data["nativeAppError"].as_str(),
+                                        || match data["nativeAppError"].as_str() {
+                                            Some(
+                                                "operation_interrupted" | "publication_unknown",
+                                            )
+                                            | None => false,
                                             Some(
                                                 "invalid_params"
-                                                    | "session_invalid_input"
-                                                    | "session_closed"
-                                                    | "session_build_failed"
-                                                    | "service_reloading"
-                                                    | "unknown_method"
-                                                    | "input_blocked"
-                                            )
-                                        )
+                                                | "session_invalid_input"
+                                                | "session_closed"
+                                                | "session_build_failed"
+                                                | "service_reloading"
+                                                | "unknown_method"
+                                                | "input_blocked",
+                                            ) => true,
+                                            Some(_) => prompt.goal.is_some(),
+                                        }
                                 });
                             if prompt.cancelled {
-                                prompt.reply.respond(cancelled_prompt(false))?;
+                                prompt.reply.respond(cancelled_prompt(
+                                    prompt.goal.is_some() && !rejected,
+                                ))?;
                             } else if !rejected {
-                                prompt.reply.respond_with_error(Error::new(-32001,"Submission outcome is unknown; load this Session before sending again").data(json!({"code":"submission_unknown","sessionId":id,"submissionId":prompt.submission})))?;
+                                prompt.reply.respond_with_error(submission_unknown(
+                                    &id,
+                                    &prompt.submission,
+                                ))?;
                             } else if error
                                 .data
                                 .as_ref()

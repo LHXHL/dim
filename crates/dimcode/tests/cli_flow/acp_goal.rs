@@ -2177,3 +2177,132 @@ fn revision_late_clear_cannot_restore_a_snapshot_invalidated_by_failure() {
     close(b);
     daemon.join().unwrap();
 }
+
+#[test]
+fn background_errors_cannot_finish_a_resume_before_submission() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        begin(wire, "user");
+        let preread = wire.read("session.goal.get");
+        marker(wire, 9, "append");
+        let first = wire.read("session.goal.get");
+        marker(wire, 10, "append");
+        wire.send(json!({
+            "jsonrpc":"2.0","id":first["id"],
+            "error":{"code":-32000,"message":"Goal read failed"}
+        }));
+        reject_read(wire);
+        wire.reply(
+            &preread,
+            json!({"branchId":"main","through":10,"goal":view("user")}),
+        );
+        change(wire, "session.goal.resume", 11);
+        read(wire, 11, view("completed"));
+        detached_eof(wire);
+    });
+    let mut b = mock(&home);
+    prompt(&mut b, 3, "session", "resume");
+    expect_stop(&mut b, 3, "end_turn");
+    assert_eq!(latest(&b)["status"], "complete");
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn cancel_during_resume_preread_prevents_the_write() {
+    let home = Home::new();
+    let (tx, rx) = mpsc::sync_channel(0);
+    let (go, ready) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        begin(wire, "user");
+        let preread = wire.read("session.goal.get");
+        tx.send(()).unwrap();
+        ready.recv_timeout(PATIENCE).unwrap();
+        wire.reply(
+            &preread,
+            json!({"branchId":"main","through":8,"goal":view("user")}),
+        );
+        detached_eof(wire);
+    });
+    let mut b = mock(&home);
+    prompt(&mut b, 3, "session", "resume");
+    rx.recv_timeout(PATIENCE).unwrap();
+    cancel(&mut b, "session");
+    prompt(&mut b, 4, "session", "set");
+    assert_eq!(b.response(4)["error"]["data"]["code"], "session_busy");
+    go.send(()).unwrap();
+    let result = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
+    assert!(
+        result["result"]["_meta"]["dim"]["nativeCancellation"].is_null(),
+        "{result}"
+    );
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn interruption_after_consumption_is_an_unknown_outcome() {
+    for (code, cancelled) in [
+        ("operation_interrupted", true),
+        ("operation_interrupted", false),
+        ("publication_unknown", true),
+        ("publication_unknown", false),
+    ] {
+        let home = Home::new();
+        let (go, ready) = mpsc::sync_channel(0);
+        let daemon = home.daemon(move |wire| {
+            begin(wire, "clear");
+            let set = wire.read("session.goal.set");
+            marker(wire, 9, "queue");
+            read(wire, 9, view("active"));
+            notify(
+                wire,
+                event(10, "open", "turn", "start", json!({"turn_id":"turn"})),
+            );
+            notify(
+                wire,
+                event(
+                    11,
+                    "used",
+                    "input",
+                    "consumed",
+                    json!({"input_id":"goal-9"}),
+                ),
+            );
+            marker(wire, 12, "append");
+            read(wire, 12, view("active"));
+            ready.recv_timeout(PATIENCE).unwrap();
+            wire.send(json!({
+                "jsonrpc":"2.0","id":set["id"],
+                "error":{"code":-32000,"message":"Interrupted","data":{"appError":code}}
+            }));
+            detached_eof(wire);
+        });
+        let mut b = mock(&home);
+        prompt(&mut b, 3, "session", "set");
+        wait_status(&mut b, 0, "active");
+        if cancelled {
+            cancel(&mut b, "session");
+            cancel(&mut b, "session");
+            prompt(&mut b, 4, "session", "set");
+            assert_eq!(b.response(4)["error"]["data"]["code"], "session_busy");
+        }
+        go.send(()).unwrap();
+        let result = response_within(&mut b, 3, PATIENCE);
+        if cancelled {
+            assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
+            assert_eq!(
+                result["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+                "{result}"
+            );
+        } else {
+            assert_eq!(
+                result["error"]["data"]["code"], "submission_unknown",
+                "{result}"
+            );
+        }
+        close(b);
+        daemon.join().unwrap();
+    }
+}
