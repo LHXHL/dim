@@ -2171,3 +2171,47 @@ async fn external_close_settles_waiters_but_never_overrides_a_sent_close() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn waiting_delete_requires_its_own_result_after_external_close() {
+    for succeeds in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        h.prompt(3, "pending").await;
+        let lookup = c.call("session.input_lookup").await;
+        for id in [4, 5] {
+            h.request(id, "session/delete", json!({"sessionId":"session"}))
+                .await;
+        }
+        h.barrier(&mut c, 6).await;
+        c.frames
+            .send(
+                json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}),
+            )
+            .unwrap();
+        assert_eq!(h.answer(3).await["error"]["code"], -32001);
+        c.ok(&lookup, json!({"status":"unknown"}));
+        let delete = tokio::select! {
+            call = c.call("session.delete") => call,
+            frame = h.frame() => panic!("delete replied before deletion: {frame}"),
+        };
+        assert_eq!(
+            delete["params"],
+            json!({"sessionId":"session","requireInactive":true})
+        );
+        if succeeds {
+            c.ok(&delete, json!({"deleted":true}));
+        } else {
+            c.reject(&delete, "session_active");
+        }
+        for id in [4, 5] {
+            let answer = h.answer(id).await;
+            if succeeds {
+                assert_eq!(answer["result"], json!({}));
+            } else {
+                assert_eq!(answer["error"]["data"]["nativeAppError"], "session_active");
+            }
+        }
+        h.barrier(&mut c, 7).await;
+        h.finish().await;
+    }
+}

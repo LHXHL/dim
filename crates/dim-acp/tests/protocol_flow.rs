@@ -121,7 +121,11 @@ async fn greeted(
         }
         Daemon::Script => {
             features.retain(|name| name.starts_with("session."));
-            features.extend(["session.methods", "session.turn.get.inputId"]);
+            features.extend([
+                "session.methods",
+                "session.turn.get.inputId",
+                "session.delete",
+            ]);
         }
         Daemon::V2Auth => {
             features.retain(|name| !name.starts_with("provider.routes."));

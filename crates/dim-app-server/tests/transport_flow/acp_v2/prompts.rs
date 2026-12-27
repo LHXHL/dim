@@ -668,3 +668,32 @@ async fn cross_connection_move_after_lookup() {
 async fn cross_connection_move_before_lookup() {
     cross_connection(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_close_preserves_the_pending_delete() {
+    let mut f = Fixture::start().await;
+    let mut native = Client::new_version(f.server(), false, 3).await;
+    let (paused, release) = dim_acp::lookup_gate::install(f.id.clone());
+    let pending = f.send("pending").await;
+    settled("lookup", paused).await.unwrap();
+    let one = f
+        .peer
+        .send("session/delete", json!({"sessionId":f.id}))
+        .await;
+    let two = f
+        .peer
+        .send("session/delete", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(f.store.rows(&f.id).iter().any(|(_, count)| *count > 0));
+    assert_ok(&native.rpc("session.close", json!({"sessionId":f.id})).await);
+    let prompt = f.peer.reply(pending).await;
+    assert_eq!(f.peer.reply(one).await["result"], json!({}));
+    assert_eq!(f.peer.reply(two).await["result"], json!({}));
+    release.send(()).unwrap();
+    f.peer.ok("session/list", json!({})).await;
+    let rows = f.store.rows(&f.id);
+    assert!(rows.iter().all(|(_, count)| *count == 0), "{rows:?}");
+    assert!(prompt["error"].is_object());
+    f.finish().await;
+}

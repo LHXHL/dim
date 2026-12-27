@@ -2075,16 +2075,13 @@ impl Gateway {
                 }
                 if method == "session.delete" && !self.sessions.contains_key(&id) {
                     self.spawn(async move {
-                        let result = rpc
-                            .call(method, json!({"sessionId":id,"requireInactive":true}))
-                            .await
-                            .and_then(|result| {
-                                if !v2 && result["deleted"] == false {
-                                    Err(crate::protocol::session_not_found(id.clone()))
-                                } else {
-                                    Ok(result)
-                                }
-                            });
+                        let result = Self::delete_inactive(&rpc, &id).await.and_then(|result| {
+                            if !v2 && result["deleted"] == false {
+                                Err(crate::protocol::session_not_found(id.clone()))
+                            } else {
+                                Ok(result)
+                            }
+                        });
                         Work::Removed {
                             id,
                             method,
@@ -3921,6 +3918,23 @@ impl Gateway {
         Ok(())
     }
 
+    async fn delete_inactive(rpc: &Rpc, id: &str) -> Result<Value, Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Delete<'a> {
+            session_id: &'a str,
+            require_inactive: bool,
+        }
+        rpc.call(
+            "session.delete",
+            encode_native(Delete {
+                session_id: id,
+                require_inactive: true,
+            })?,
+        )
+        .await
+    }
+
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removing = false;
@@ -3992,12 +4006,20 @@ impl Gateway {
                 }
                 None => {}
             }
-            if self
-                .closing
-                .get(&closed.session_id)
-                .is_some_and(|close| close.stage != CloseStage::Sent)
-            {
-                self.finish_close(&closed.session_id, Ok(()))?;
+            let id = closed.session_id;
+            if let Some(close) = self.closing.get_mut(&id) {
+                match close.stage {
+                    CloseStage::Sent => {}
+                    CloseStage::Waiting if close.method == "session.delete" => {
+                        close.stage = CloseStage::Sent;
+                        let rpc = self.rpc.clone();
+                        self.spawn(async move {
+                            let result = Self::delete_inactive(&rpc, &id).await;
+                            Work::Closed { id, result }
+                        });
+                    }
+                    _ => self.finish_close(&id, Ok(()))?,
+                }
             }
             return Ok(());
         }
