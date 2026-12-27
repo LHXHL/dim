@@ -125,7 +125,7 @@ pub struct ServerConfig {
     pub provider_adoption: provider::CatalogAdoption,
     pub user_agent: Option<String>,
     pub file_roots: Vec<PathBuf>,
-    pub workspace_boundary: Option<dim_agent_capabilities::workspace_tools::FileToolBoundary>,
+    pub workspace_boundary: Option<dim_agent_capabilities::host_platform::FileToolBoundary>,
     pub session_defaults: SessionConfig,
     pub hello_timeout: Duration,
     pub write_timeout: Duration,
@@ -1159,7 +1159,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let (Some(store), Some(boundary)) = (&secret_store, &config.workspace_boundary) {
         for protected in store.protected_paths() {
             let canonical_protected =
-                dim_agent_capabilities::workspace_tools::files::canonical_prefix(protected.clone())
+                dim_agent_capabilities::host_platform::canonical_prefix(protected.clone())
                     .unwrap_or(protected);
             if boundary
                 .write_space()
@@ -2228,7 +2228,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     use dim_agent_runtime::{SESSION_GROUP, names::register};
     register::<storage::SqliteStorage>(catalog, None);
-    catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
     catalog.register_shared("store");
     register::<worktrees::ManagedWorktrees>(catalog, None);
@@ -2315,6 +2314,10 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     ] {
         builder.internal_name(name, reason);
     }
+    builder.internal_name(
+        &dim_agent_runtime::names::name_of::<storage::SqliteStorage>(),
+        "owner-api",
+    );
 }
 
 pub fn catalog() -> dim_agent_runtime::names::ServiceCatalog {

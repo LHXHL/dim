@@ -725,7 +725,7 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
     )
     .unwrap();
 
-    let boundary = dim_agent_capabilities::workspace_tools::FileToolBoundary {
+    let boundary = dim_agent_capabilities::host_platform::FileToolBoundary {
         workspace: boundary_home.clone(),
         home: boundary_home.clone(),
         write_roots: Vec::new(),
@@ -941,7 +941,7 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_protection() {
-    use dim_agent_capabilities::workspace_tools::FileToolBoundary;
+    use dim_agent_capabilities::host_platform::FileToolBoundary;
     use std::process::Stdio;
 
     let temp = private_temp_dir("dim-platform-home-");

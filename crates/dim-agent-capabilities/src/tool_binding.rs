@@ -975,6 +975,12 @@ impl DynPlugin for ToolBindingPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let opening = ctx.require_at(&self.opening)?;
             let mount = crate::host_config::restore(ctx, &registry, &timeline, &dispatcher).await?;
+            crate::prompt::seed_skills(
+                &prompt,
+                mount
+                    .effective_skills(crate::tool_registry::session_config(&registry))
+                    .map(<[String]>::to_vec),
+            );
             let settled = crate::host_config::settled_instructions(&registry);
             let binding = Arc::new(ToolBinding {
                 registry: registry.clone(),

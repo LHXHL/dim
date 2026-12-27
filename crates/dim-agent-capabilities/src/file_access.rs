@@ -5,9 +5,8 @@ use crate::{
         WorkspaceResolveRootInput,
     },
     host::{HostError, HostFuture, SessionFiles},
-    host_platform::HostPlatform,
+    host_platform::{HostPlatform, canonical_prefix},
     session_grants::SessionGrantsHost,
-    workspace_tools::files::canonical_prefix,
 };
 use dim_agent_runtime::{
     AgentBuilder, Feature, Names, SessionConfig, SessionLifecycle, SessionPhase, SessionScope,

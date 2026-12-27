@@ -18,8 +18,10 @@ use futures_util::{SinkExt, StreamExt};
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Plugin};
 use std::{
+    future::Future,
     io,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -32,6 +34,10 @@ use tokio_util::{
 };
 
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
+const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const MCP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Io {
     pub reader: Box<dyn AsyncRead + Unpin + Send>,
@@ -150,6 +156,7 @@ struct V1 {
     incoming: mpsc::Sender<gateway::Incoming>,
     tasks: TaskTracker,
     stop: CancellationToken,
+    work_stop: CancellationToken,
     agent_id: Option<String>,
     version: String,
     login: Option<auth::Login>,
@@ -168,7 +175,7 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
         let foreground_outbox = self.outbox.clone();
         let foreground_tasks = self.tasks.clone();
         let reply_tasks = self.tasks.clone();
-        let reply_stop = self.stop.clone();
+        let reply_stop = self.work_stop.clone();
         let requests = Arc::new(Semaphore::new(128));
         Agent
             .v1()
@@ -219,6 +226,7 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
                     foreground,
                     foreground_tasks,
                     foreground_stop,
+                    self.work_stop,
                     self.agent_id,
                     self.version,
                     self.login,
@@ -243,6 +251,7 @@ async fn serve(
 ) -> dim_client::Result<()> {
     let tasks = TaskTracker::new();
     let native_tasks = TaskTracker::new();
+    let work_stop = CancellationToken::new();
     let native_stop = CancellationToken::new();
     let incoming_frames = FramedRead::new(io.reader, LinesCodec::new_with_max_length(FRAME_LIMIT))
         .map(|line| line.map_err(io::Error::other));
@@ -256,7 +265,7 @@ async fn serve(
                 if line.len() > FRAME_LIMIT {
                     return Err(io::Error::other("ACP frame exceeds 16 MiB"));
                 }
-                tokio::time::timeout(std::time::Duration::from_secs(5), writer.send(line.clone()))
+                tokio::time::timeout(FRAME_WRITE_TIMEOUT, writer.send(line.clone()))
                     .await
                     .map_err(|_| {
                         io::Error::new(
@@ -271,16 +280,17 @@ async fn serve(
         },
     );
     let (rpc, failed) = rpc::Rpc::start(client, &native_tasks, native_stop.clone());
-    let mcp = mcp::Bindings::start(rpc.clone(), &tasks, stop.clone());
+    let mcp = mcp::Bindings::start(rpc.clone(), &tasks, work_stop.clone());
     let (incoming, messages) = mpsc::channel(128);
     let connection = protocols
         .router(V1 {
-            rpc,
+            rpc: rpc.clone(),
             mcp: mcp.clone(),
             messages,
             incoming,
             tasks: tasks.clone(),
             stop: stop.clone(),
+            work_stop: work_stop.clone(),
             agent_id,
             version,
             login,
@@ -290,21 +300,39 @@ async fn serve(
             Box::pin(outgoing),
             incoming_frames,
         ));
-    let result = tokio::select! {
-        result = connection => result.map_err(Into::into),
-        Ok(()) = failed => Err(rpc::unavailable().into()),
-        () = stop.cancelled() => Ok(()),
-        () = outbox.failed() => Err(outbox.error().into()),
+    let result = {
+        tokio::pin!(connection);
+        tokio::select! {
+            biased;
+            result = &mut connection => result.map_err(Into::into),
+            Ok(()) = failed => Err(rpc::unavailable().into()),
+            () = work_stop.cancelled() => drain_connection(&mut connection).await,
+            () = stop.cancelled() => {
+                if rpc.waiting_for_subscription() {
+                    Ok(())
+                } else {
+                    drain_connection(&mut connection).await
+                }
+            }
+            () = outbox.failed() => Err(outbox.error().into()),
+        }
     };
-    stop.cancel();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), mcp.close()).await;
+    work_stop.cancel();
+    let _ = tokio::time::timeout(MCP_CLOSE_TIMEOUT, mcp.close()).await;
     tasks.close();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), tasks.wait()).await;
+    let _ = tokio::time::timeout(TASK_DRAIN_TIMEOUT, tasks.wait()).await;
     native_stop.cancel();
     native_tasks.close();
     native_tasks.wait().await;
-    tasks.wait().await;
+    let _ = tokio::time::timeout(TASK_DRAIN_TIMEOUT, tasks.wait()).await;
     result
+}
+
+async fn drain_connection(
+    connection: &mut (impl Future<Output = Result<(), Error>> + Unpin),
+) -> dim_client::Result<()> {
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection).await;
+    Ok(())
 }
 
 #[cfg(feature = "testing")]

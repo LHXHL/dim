@@ -178,8 +178,7 @@ async fn resolve_workspace_root_relaxed(raw: String) -> Result<PathBuf, RpcError
         ));
     }
     tokio::task::spawn_blocking(move || {
-        dim_agent_capabilities::workspace_tools::files::canonical_prefix(path.clone())
-            .unwrap_or(path)
+        dim_agent_capabilities::host_platform::canonical_prefix(path.clone()).unwrap_or(path)
     })
     .await
     .map_err(|error| {

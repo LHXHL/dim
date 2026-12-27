@@ -12,6 +12,8 @@ pub const OUTPUT_PREVIEW_MAX_LINES: usize = 2_000;
 pub const OUTPUT_PREVIEW_MAX_BYTES: usize = 50 * 1024;
 pub const PREVIEW_BUFFER_HEADROOM_BYTES: usize = OUTPUT_PREVIEW_MAX_BYTES * 2;
 pub const OUTPUT_FILE_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
+pub(crate) const OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
+pub(crate) const OUTPUT_PAGE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 pub const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
 
 #[derive(Default)]

@@ -117,7 +117,6 @@ impl TitleWriter {
     }
 }
 
-#[rutis::service(name = "store")]
 impl SessionStore {
     pub async fn metadata(&self, session_id: &str) -> Result<SessionMetadata, MetadataError> {
         match &self.backend {

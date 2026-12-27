@@ -3,16 +3,19 @@ use crate::{
     file_access::FileAccessFacts,
     file_storage::{WorkspaceResolveReply, WorkspaceResolveRequest},
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled, read_until_cancelled},
-    host_platform::HostPlatform,
+    host_platform::{
+        HostPlatform,
+        path::{
+            Access, PathFailure, canonical_prefix, resolve_bounded_path, resolve_path_failure,
+            windows_path,
+        },
+    },
     mcp_names::LegacyAlias,
     session_grants::{BoundGrantTarget, SessionGrantsHost, resolve_grant_path_with_home},
     tool_binding::ToolBinding,
     workspace_tools::{
         REQUEST_RESOURCE_ACCESS_TOOL,
-        files::{
-            Access, PathFailure, canonical_prefix, local_boundary, not_sent_message,
-            resolve_bounded_path, resolve_path_failure, scope_failure_text, windows_path,
-        },
+        files::{local_boundary, not_sent_message, scope_failure_text},
         is_human_required_tool, resource_request,
     },
 };

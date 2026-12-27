@@ -115,6 +115,12 @@ impl Rpc {
         (Self { calls, state }, failed)
     }
 
+    pub(crate) fn waiting_for_subscription(&self) -> bool {
+        self.state
+            .read()
+            .is_ok_and(|state| matches!(state.delivery, Delivery::Waiting(_)))
+    }
+
     pub(crate) fn subscribe(&self) -> Result<mpsc::Receiver<Native>, Error> {
         let mut state = self.state.write().map_err(|_| unavailable())?;
         if !matches!(state.delivery, Delivery::Waiting(_)) {

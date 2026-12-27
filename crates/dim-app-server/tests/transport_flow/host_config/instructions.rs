@@ -4027,10 +4027,13 @@ async fn r6_project_off_between_refresh_checks_keeps_independent_user() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() {
     const SKILLS_FEATURE: &str = "session.host_config.skills";
+    const SKILLS_UPDATE_FEATURE: &str = "session.host_config.update.skills";
     let home = private_temp_dir("di-matrix-");
     let (server, mut setup, _) = product(home.path(), None).await;
     let mut none = Client::new_version(&server, false, 4).await;
     let mut only_skills = Client::new_version_offering(&server, false, 4, &[SKILLS_FEATURE]).await;
+    let mut only_skills_update =
+        Client::new_version_offering(&server, false, 4, &[SKILLS_UPDATE_FEATURE]).await;
     let mut only_instr_query = Client::new_version_offering(&server, false, 4, &[FEATURE]).await;
     let mut only_instr_update =
         Client::new_version_offering(&server, false, 4, &[UPDATE_FEATURE]).await;
@@ -4038,8 +4041,16 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
         Client::new_version_offering(&server, false, 4, &[FEATURE, SKILLS_FEATURE]).await;
     let mut update_and_skills =
         Client::new_version_offering(&server, false, 4, &[UPDATE_FEATURE, SKILLS_FEATURE]).await;
+    let mut skills_update_and_instr_update =
+        Client::new_version_offering(&server, false, 4, &[UPDATE_FEATURE, SKILLS_UPDATE_FEATURE])
+            .await;
 
-    for feature in [FEATURE, UPDATE_FEATURE, SKILLS_FEATURE] {
+    for feature in [
+        FEATURE,
+        UPDATE_FEATURE,
+        SKILLS_FEATURE,
+        SKILLS_UPDATE_FEATURE,
+    ] {
         assert!(
             update_and_skills
                 .features
@@ -4102,6 +4113,7 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
                        user: &str,
                        r_none: Value,
                        r_skills: Value,
+                       r_skills_update: Value,
                        r_query: Value,
                        r_update: Value,
                        r_query_skills: Value,
@@ -4114,6 +4126,7 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
             r_skills,
             json!({"version": v, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST", "skills": ["docs-style"]})
         );
+        assert_eq!(r_skills_update, r_skills);
         let instr = json!({
             "version": v, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST",
             "projectInstructions": project, "userInstructions": user
@@ -4134,6 +4147,7 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
         "auto",
         none.rpc(GET, get.clone()).await["result"].clone(),
         only_skills.rpc(GET, get.clone()).await["result"].clone(),
+        only_skills_update.rpc(GET, get.clone()).await["result"].clone(),
         only_instr_query.rpc(GET, get.clone()).await["result"].clone(),
         only_instr_update.rpc(GET, get.clone()).await["result"].clone(),
         query_and_skills.rpc(GET, get.clone()).await["result"].clone(),
@@ -4146,11 +4160,27 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
             json!({"sessionId": id, "expectedVersion": 0, "skills": []}),
         )
         .await;
-    assert_eq!(skills_update["error"]["code"], -32602, "{skills_update}");
-    assert_eq!(
-        skills_update["error"]["data"]["appError"], "invalid_params",
-        "{skills_update}"
+    assert_ok(&skills_update);
+    assert!(
+        skills_update["result"].get("skills").is_none(),
+        "a client without the update capability keeps the previous reply shape: {skills_update}"
     );
+    let cleared = update_and_skills.rpc(GET, json!({"sessionId": id})).await;
+    assert_ok(&cleared);
+    assert_eq!(cleared["result"]["skills"], json!([]), "{cleared}");
+    assert_eq!(
+        cleared["result"]["version"], skills_update["result"]["version"],
+        "{cleared}"
+    );
+
+    let skills_update = skills_update_and_instr_update
+        .rpc(
+            UPDATE,
+            json!({"sessionId": id, "expectedVersion": skills_update["result"]["version"], "skills": ["docs-style"]}),
+        )
+        .await;
+    assert_ok(&skills_update);
+    assert_eq!(skills_update["result"]["skills"], json!(["docs-style"]));
 
     let empty = update_and_skills
         .rpc(UPDATE, json!({"sessionId": id, "expectedVersion": 0}))
@@ -4162,15 +4192,15 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
         "appendSystemPrompt",
         "projectInstructions",
         "userInstructions",
+        "skills",
     ] {
         assert!(empty_msg.contains(field), "{empty_msg}");
     }
-    assert!(!empty_msg.contains("skills"), "{empty_msg}");
 
     let disable_project = only_skills
         .rpc(
             UPDATE,
-            json!({"sessionId": id, "expectedVersion": 0, "projectInstructions": "off"}),
+            json!({"sessionId": id, "expectedVersion": skills_update["result"]["version"], "projectInstructions": "off"}),
         )
         .await;
     assert_ok(&disable_project);
@@ -4187,6 +4217,7 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
         "auto",
         none.rpc(GET, get.clone()).await["result"].clone(),
         only_skills.rpc(GET, get.clone()).await["result"].clone(),
+        only_skills_update.rpc(GET, get.clone()).await["result"].clone(),
         only_instr_query.rpc(GET, get.clone()).await["result"].clone(),
         only_instr_update.rpc(GET, get.clone()).await["result"].clone(),
         query_and_skills.rpc(GET, get.clone()).await["result"].clone(),

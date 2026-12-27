@@ -570,6 +570,10 @@ pub struct ToolRegistry {
     closed: CancellationToken,
 }
 
+pub(crate) fn session_config(registry: &ToolRegistry) -> &SessionConfig {
+    &registry.config
+}
+
 #[cfg(test)]
 impl ToolRegistry {
     pub(crate) fn empty_for_test() -> Self {

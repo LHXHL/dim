@@ -167,6 +167,13 @@
     { "old": "CompactionSettingsHost", "new": "CompactionSettingsBinding" },
     { "old": "CompactionSettingsCell", "new": "CompactionSettingsBinding" },
     { "old": "dim_agent_capabilities::shell_session", "new": "dim_agent_capabilities::shell::session" },
-    { "old": "dim_agent_capabilities::context_preparation", "new": "dim_agent_capabilities::context::preparation" }
+    { "old": "dim_agent_capabilities::context_preparation", "new": "dim_agent_capabilities::context::preparation" },
+    { "old": "dim_agent_capabilities::workspace_tools::files::canonical_prefix", "new": "dim_agent_capabilities::host_platform::canonical_prefix" },
+    { "old": "dim_agent_capabilities::workspace_tools::FileToolBoundary", "new": "dim_agent_capabilities::host_platform::FileToolBoundary" },
+    { "old": "dim_agent_capabilities::workspace_tools::files::FileToolBoundary", "new": "dim_agent_capabilities::host_platform::FileToolBoundary" },
+    { "old": "dim_agent_capabilities::workspace_tools::background::OUTPUT_PAGE_BYTES", "new": "dim_agent_capabilities::host_platform::output::OUTPUT_PAGE_BYTES" },
+    { "old": "dim_agent_capabilities::workspace_tools::background::OUTPUT_PAGE_BYTES_MAX", "new": "dim_agent_capabilities::host_platform::output::OUTPUT_PAGE_BYTES_MAX" },
+    { "old": "SqliteFace", "new": "StoreService::storage_report" },
+    { "old": "sqliteStorage", "new": "store.storageReport" }
   ]
 }

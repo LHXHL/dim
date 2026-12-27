@@ -538,6 +538,7 @@ pub(crate) struct Gateway {
     incoming: mpsc::Sender<Incoming>,
     tasks: TaskTracker,
     stop: CancellationToken,
+    work_stop: CancellationToken,
     agent_id: Option<String>,
     version: String,
     initialized: bool,
@@ -668,6 +669,7 @@ impl Gateway {
         incoming: mpsc::Sender<Incoming>,
         tasks: TaskTracker,
         stop: CancellationToken,
+        work_stop: CancellationToken,
         agent_id: Option<String>,
         version: String,
         login: Option<crate::auth::Login>,
@@ -680,6 +682,7 @@ impl Gateway {
             incoming,
             tasks,
             stop,
+            work_stop,
             agent_id,
             version,
             initialized: false,
@@ -717,7 +720,7 @@ impl Gateway {
         future: impl Future<Output = Work> + Send + 'static,
     ) {
         let incoming = self.incoming.clone();
-        let stop = self.stop.clone();
+        let stop = self.work_stop.clone();
         self.tasks.spawn(async move {
             tokio::select! {
                 () = stop.cancelled() => {},
@@ -741,7 +744,7 @@ impl Gateway {
         if let Some((_, error)) = self.refused.get(&key) {
             approval.retry = Some(error.clone());
         }
-        let token = self.stop.child_token();
+        let token = self.work_stop.child_token();
         let member = (approval.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW)
             .then(|| {
                 approval
@@ -1131,7 +1134,7 @@ impl Gateway {
                     .clone()
                     .expect("advertised agent login has a host");
                 let cancel = reply.cancellation();
-                let stop = self.stop.clone();
+                let stop = self.work_stop.clone();
                 let incoming = self.incoming.clone();
                 let generation = self.rpc.generation();
                 self.tasks.spawn(async move {
@@ -3871,7 +3874,7 @@ impl Gateway {
             if self.interactions.contains_key(&key) {
                 continue;
             }
-            let token = self.stop.child_token();
+            let token = self.work_stop.child_token();
             self.interactions.insert(
                 key.clone(),
                 Interaction {
@@ -3991,30 +3994,48 @@ impl Gateway {
         mut incoming: mpsc::Receiver<Incoming>,
         mut native: mpsc::Receiver<Native>,
     ) -> Result<(), Error> {
-        loop {
-            tokio::select! {
-                () = self.cx.incoming_closed() => return Ok(()),
-                () = self.stop.cancelled() => return Ok(()),
-                message = incoming.recv() => match message {
-                    Some(Incoming::Request(request, reply)) => self.request(request, *reply)?,
-                    Some(Incoming::Notification(notification)) => self.cancel(notification)?,
-                    Some(Incoming::Work(generation,work)) => {
-                        for _ in 0..native.len() {
-                            let Ok(message) = native.try_recv() else { break };
-                            if self.handle_native(Some(message)).await? {
-                                return Ok(());
+        let cx = self.cx.clone();
+        let stop = self.stop.clone();
+        let work_stop = self.work_stop.clone();
+        let outbox = self.outbox.clone();
+        let run = async {
+            loop {
+                tokio::select! {
+                    message = incoming.recv() => match message {
+                        Some(Incoming::Request(request, reply)) => self.request(request, *reply)?,
+                        Some(Incoming::Notification(notification)) => self.cancel(notification)?,
+                        Some(Incoming::Work(generation, work)) => {
+                            for _ in 0..native.len() {
+                                let Ok(message) = native.try_recv() else { break };
+                                if self.handle_native(Some(message)).await? {
+                                    return Ok(());
+                                }
                             }
+                            self.work(generation, *work).await?;
                         }
-                        self.work(generation,*work).await?;
-                    }
-                    None => return Ok(()),
-                },
-                message = native.recv() => {
-                    if self.handle_native(message).await? {
-                        return Ok(());
-                    }
-                },
+                        None => return Ok(()),
+                    },
+                    message = native.recv() => {
+                        if self.handle_native(message).await? {
+                            return Ok(());
+                        }
+                    },
+                }
             }
+        };
+        tokio::select! {
+            biased;
+            () = cx.incoming_closed() => {
+                outbox.close_inflight();
+                work_stop.cancel();
+                Ok(())
+            }
+            () = stop.cancelled() => {
+                outbox.close_inflight();
+                work_stop.cancel();
+                Ok(())
+            }
+            result = run => result,
         }
     }
 

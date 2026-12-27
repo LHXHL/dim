@@ -28,6 +28,7 @@ mod exec_shell_settings;
 #[cfg(unix)]
 mod isolation;
 pub(crate) mod output;
+pub(crate) mod path;
 mod sandbox_policy;
 mod task;
 mod temp_scope;
@@ -37,6 +38,7 @@ pub mod testing;
 mod windows_sandbox;
 
 pub use output::{Decoder, OutputPage, OutputPageError, truncate_preview};
+pub use path::{FileToolBoundary, canonical_prefix};
 pub(crate) use task::{OutputRecord, TaskKind, TaskRecord, TaskStatus, Terminal};
 
 #[cfg(feature = "testing")]
@@ -2510,10 +2512,8 @@ impl HostPlatform {
         &self,
         request: OutputFileRequest,
     ) -> Result<OutputPageReply, HostPlatformError> {
-        let limit = request
-            .limit
-            .unwrap_or(crate::workspace_tools::background::OUTPUT_PAGE_BYTES);
-        if limit == 0 || limit > crate::workspace_tools::background::OUTPUT_PAGE_BYTES_MAX {
+        let limit = request.limit.unwrap_or(output::OUTPUT_PAGE_BYTES);
+        if limit == 0 || limit > output::OUTPUT_PAGE_BYTES_MAX {
             return Err(HostPlatformError::Invalid(
                 "outputFile limit must be between 1 and 4 MiB".into(),
             ));
@@ -2738,7 +2738,7 @@ impl HostPlatform {
 }
 
 fn overlaps_protected_homes<'a>(homes: impl IntoIterator<Item = &'a Path>, path: &Path) -> bool {
-    let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
+    let canonical = canonical_prefix(path.to_path_buf()).ok();
     homes.into_iter().any(|home| {
         path.starts_with(home)
             || home.starts_with(path)
@@ -2779,7 +2779,7 @@ pub(crate) fn protected_product_homes(platform: &HostPlatform) -> Vec<PathBuf> {
         if !homes.contains(&path) {
             homes.push(path.clone());
         }
-        if let Ok(canonical) = crate::workspace_tools::files::canonical_prefix(path)
+        if let Ok(canonical) = canonical_prefix(path)
             && !homes.contains(&canonical)
         {
             homes.push(canonical);
@@ -2810,7 +2810,7 @@ pub(crate) fn protected_files(platform: &HostPlatform) -> Vec<PathBuf> {
         if !files.contains(&path) {
             files.push(path.clone());
         }
-        if let Ok(canonical) = crate::workspace_tools::files::canonical_prefix(path)
+        if let Ok(canonical) = canonical_prefix(path)
             && !files.contains(&canonical)
         {
             files.push(canonical);
@@ -2823,7 +2823,7 @@ pub(crate) fn protected_files(platform: &HostPlatform) -> Vec<PathBuf> {
 }
 
 pub(crate) fn is_protected_product_home_path(platform: &HostPlatform, path: &Path) -> bool {
-    let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
+    let canonical = canonical_prefix(path.to_path_buf()).ok();
     protected_product_homes(platform)
         .into_iter()
         .chain(protected_files(platform))
@@ -2847,7 +2847,7 @@ pub(crate) fn is_platform_protected_product_home_grant_write(
 }
 
 pub(crate) fn is_managed_worktree_path(platform: &HostPlatform, path: &Path) -> bool {
-    let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
+    let canonical = canonical_prefix(path.to_path_buf()).ok();
     protected_product_homes(platform).iter().any(|home| {
         let root = home.join("worktrees");
         let under = |candidate: &Path| {
