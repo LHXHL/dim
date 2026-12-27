@@ -34,26 +34,13 @@ export interface ManagedWorktreeView {
 }
 
 /** Process owner for the managed worktree root and its Git operations.
- * `create` builds the worktree and calls `start` with it before releasing the
- * path. `start` creates the Session and answers `{result, discard?}`; `discard`
- * is the callback's own cleanup, awaited before a dropped caller's rollback.
+ * `create(request, start, discard)` builds the worktree and calls `start` with
+ * it before releasing the path. `start` creates the Session and returns its
+ * result directly; `discard` is the separate required third argument invoked
+ * before a dropped caller's rollback.
  * A rejected `start` must delete its Session itself. The owner never deletes a
  * Session, so a disconnected callback leaves its Session and the worktree. */
-export interface ManagedWorktrees {
-  create(
-    request: { source: string; base?: string | null; branch?: string | null },
-    start: (worktree: WorktreeReply) => Promise<{
-      result: unknown;
-      discard?: () => Promise<void>;
-    }>,
-  ): Promise<{ worktree: WorktreeReply; result: unknown }>;
-  list(request: {}): Promise<{ worktrees: ManagedWorktreeView[] }>;
-  pruneSelection(request: { olderThanMs?: number | null; keep?: number | null; force: boolean }): Promise<{
-    candidates: ManagedWorktreeView[];
-    kept: { worktree: ManagedWorktreeView; reason: string }[];
-  }>;
-  remove(request: { taskId: string; force: boolean }): Promise<{ removed: boolean }>;
-}
+export type ManagedWorktrees = import('./branch-services.js').ManagedWorktreesService;
 export interface ModelId { providerId: string; modelId: string }
 export interface ProviderUsage {
   promptTokens: number; completionTokens: number; totalTokens: number;
@@ -214,6 +201,7 @@ export type {
   PluginFiles, PluginFileError, PluginFileErrorThrown,
   SessionFiles, StoredSessionFile, SessionFileFailure, SessionFileFailureThrown,
   StoreService, StoreError, StoreErrorThrown,
+  ManagedWorktreesService, WorktreeServiceError, WorktreeServiceErrorThrown,
   DimAccount, AccountError, AccountErrorThrown,
   ProviderService, ModelPortError, ModelPortErrorThrown,
   EventHub, EventHubError, EventHubErrorThrown,

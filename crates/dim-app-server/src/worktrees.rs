@@ -8,9 +8,6 @@ use dim_agent_capabilities::methods::{
 use dim_agent_runtime::{AgentError, Names};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reference, Value as BridgeValue, host_key,
-};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -1928,244 +1925,219 @@ impl CreatedWorktree {
     }
 }
 
-struct FaceOutcome {
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum WorktreeServiceError {
+    #[error("{message}")]
+    WorktreeUnavailable { message: String },
+    #[error("{message}")]
+    WorktreeInvalid { message: String },
+    #[error("{message}")]
+    WorktreeBranchExists { message: String },
+    #[error("{message}")]
+    WorktreeNotFound { message: String },
+    #[error("{message}")]
+    WorktreeInUse { message: String },
+    #[error("{message}")]
+    WorktreeGitFailed { message: String },
+    #[error("{message}")]
+    WorktreeStoreFailed { message: String },
+    #[error("{message}")]
+    WorktreeInterrupted { message: String },
+    #[error("{message}")]
+    StartFailed { message: String },
+}
+
+impl From<WorktreeError> for WorktreeServiceError {
+    fn from(error: WorktreeError) -> Self {
+        match error {
+            WorktreeError::Unavailable(message) => Self::WorktreeUnavailable { message },
+            WorktreeError::Invalid(message) => Self::WorktreeInvalid { message },
+            WorktreeError::BranchExists(message) => Self::WorktreeBranchExists { message },
+            WorktreeError::NotFound(message) => Self::WorktreeNotFound { message },
+            WorktreeError::InUse(message) => Self::WorktreeInUse { message },
+            WorktreeError::Git(message) => Self::WorktreeGitFailed { message },
+            WorktreeError::Store(message) => Self::WorktreeStoreFailed { message },
+            WorktreeError::Interrupted(message) => Self::WorktreeInterrupted { message },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateWorktreeRequest {
+    pub source: String,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorktreeReply {
+    pub worktree: CreatedWorktreeReply,
+    pub result: serde_json::Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeListReply {
+    pub worktrees: Vec<WorktreeView>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneSelectionRequest {
+    #[serde(default)]
+    pub older_than_ms: Option<u64>,
+    #[serde(default)]
+    pub keep: Option<usize>,
+    pub force: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoveWorktreeRequest {
+    pub task_id: String,
+    pub force: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveWorktreeReply {
+    pub removed: bool,
+}
+
+struct ServiceOutcome {
     reply: CreatedWorktreeReply,
     result: serde_json::Value,
-    discard: Option<Reference>,
+    discard: Box<dyn FnOnce() -> BoxFuture<'static, dim_agent_runtime::Result<()>> + Send>,
 }
 
-impl CreationOutcome for FaceOutcome {
+impl CreationOutcome for ServiceOutcome {
     fn discard(self) -> BoxFuture<'static, ()> {
-        let Some(discard) = self.discard else {
-            return Box::pin(async {});
-        };
+        let discard = self.discard;
         Box::pin(async move {
-            match discard.call_async(BridgeValue::List(Vec::new())).await {
-                Ok(BridgeValue::Reference(reference)) if reference.is_future() => {
-                    if let Err(error) = reference.wait_async().await {
-                        tracing::warn!(%error, "the create callback's discard failed");
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "the create callback's discard could not start");
-                }
+            if let Err(error) = discard().await {
+                tracing::warn!(%error, "the create callback's discard failed");
             }
         })
     }
 }
 
-async fn start_result(
-    value: BridgeValue,
-) -> Result<(serde_json::Value, Option<Reference>), BridgeError> {
-    async fn settle(value: BridgeValue) -> Result<serde_json::Value, BridgeError> {
-        let value = match value {
-            BridgeValue::Reference(reference) if reference.is_future() => {
-                reference.wait_async().await?
-            }
-            value => value,
-        };
-        value.json()
-    }
-    let value = match value {
-        BridgeValue::List(mut values) if values.len() == 1 => values.remove(0),
-        value => value,
-    };
-    match value {
-        BridgeValue::Record(mut fields) => {
-            let discard = fields
-                .remove("discard")
-                .map(BridgeValue::reference)
-                .transpose()?;
-            let result = fields
-                .remove("result")
-                .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
-            Ok((settle(result).await?, discard))
-        }
-        BridgeValue::Data(serde_json::Value::Object(mut fields)) => {
-            let result = fields
-                .remove("result")
-                .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
-            Ok((result, None))
-        }
-        BridgeValue::Reference(reference) if reference.is_object() => {
-            let result = settle(reference.get("result")?).await?;
-            let discard = match reference.get("discard") {
-                Ok(BridgeValue::Reference(discard)) if discard.is_function() => Some(discard),
-                Ok(_) | Err(_) => None,
-            };
-            Ok((result, discard))
-        }
-        _ => Err(BridgeError::value(
-            "the start callback must return {result}",
-        )),
-    }
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct CancellableCreateWorktreeReply(rutis_bridge::session::Dynamic);
+
+fn worktree_service_failure(error: WorktreeServiceError) -> rutis_bridge::session::Error {
+    let message = error.to_string();
+    let data = serde_json::to_value(&error).ok();
+    let code = data
+        .as_ref()
+        .and_then(|value| value.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("WorktreeServiceError")
+        .to_owned();
+    rutis_bridge::exports::failure("WorktreeServiceError", &code, message, data)
 }
 
-struct WorktreeFace(Arc<ManagedWorktrees>);
+pub struct ManagedWorktreesService(Arc<ManagedWorktrees>);
 
-fn worktree_failure(error: WorktreeError) -> rutis_bridge::session::Error {
-    rutis_bridge::exports::failure(
-        "WorktreeError",
-        error.code(),
-        error.message().to_owned(),
-        None,
-    )
-}
-
-impl HostDispatch for WorktreeFace {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({
-            "create":"async", "list":"async",
-            "pruneSelection":"async", "remove":"async"
-        }))
-    }
-    fn invoke(&self, method: &str, args: BridgeValue) -> rutis_bridge::session::Reply {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Create {
-            source: String,
-            base: Option<String>,
-            branch: Option<String>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Empty {}
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct PruneSelection {
-            older_than_ms: Option<u64>,
-            keep: Option<usize>,
-            force: bool,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Remove {
-            task_id: String,
-            force: bool,
-        }
-        if method == "create" {
-            let mut args = args.list()?.into_iter();
-            let request = args
-                .next()
-                .ok_or_else(|| BridgeError::value("missing create request"))?
-                .json()?;
-            if !request.is_object() {
-                return Err(BridgeError::value("Expected one request object"));
-            }
-            let request: Create = serde_json::from_value(request)
-                .map_err(|error| BridgeError::value(error.to_string()))?;
-            let start = args
-                .next()
-                .ok_or_else(|| BridgeError::value("missing start callback"))?
-                .reference()?;
-            if args.next().is_some() {
-                return Err(BridgeError::value("unexpected create argument"));
-            }
-            let owner = self.0.clone();
-            let call = async move {
-                let start = move |created: CreatedWorktree| -> BoxFuture<
-                    'static,
-                    Result<FaceOutcome, BridgeError>,
-                > {
-                    Box::pin(async move {
-                        let reply = created.reply();
-                        let argument: BridgeValue = serde_json::to_value(&reply)
-                            .map_err(|error| BridgeError::value(error.to_string()))?
-                            .into();
-                        let value = start.call_async(BridgeValue::List(vec![argument])).await?;
-                        let value = match value {
-                            BridgeValue::Reference(reference) if reference.is_future() => {
-                                reference.wait_async().await?
-                            }
-                            value => value,
-                        };
-                        let (result, discard) = start_result(value).await?;
-                        Ok(FaceOutcome {
-                            reply,
-                            result,
-                            discard,
-                        })
-                    })
-                };
-                match owner
-                    .create(
-                        PathBuf::from(request.source),
-                        request.base,
-                        request.branch,
-                        start,
-                    )
-                    .await
-                {
-                    Ok(creation) => {
-                        let (_created, outcome) = creation.adopt();
-                        Ok(BridgeValue::from(serde_json::json!({
-                            "worktree": outcome.reply,
-                            "result": outcome.result,
-                        })))
-                    }
-                    Err(CreateError::Worktree(error)) => Err(worktree_failure(error)),
-                    Err(CreateError::Start(error)) => Err(error),
-                }
-            };
-            return Ok(BridgeValue::cancellable_future(call));
-        }
-        let request = args.json()?;
-        let [object] = serde_json::from_value::<[serde_json::Value; 1]>(request)
-            .map_err(|error| BridgeError::value(error.to_string()))?;
-        if !object.is_object() {
-            return Err(BridgeError::value("Expected one request object"));
-        }
+#[rutis::service(name = "managedWorktrees")]
+impl ManagedWorktreesService {
+    pub fn create(
+        &self,
+        request: CreateWorktreeRequest,
+        start: impl FnOnce(
+            CreatedWorktreeReply,
+        ) -> BoxFuture<'static, dim_agent_runtime::Result<serde_json::Value>>
+        + Send
+        + 'static,
+        discard: impl FnOnce() -> BoxFuture<'static, Result<(), AgentError>> + Send + 'static,
+    ) -> Result<CancellableCreateWorktreeReply, WorktreeServiceError> {
         let owner = self.0.clone();
-        let cancellable = method == "list" || method == "pruneSelection";
-        let method = method.to_owned();
         let call = async move {
-            let result: Result<serde_json::Value, WorktreeError> = async {
-                match method.as_str() {
-                    "list" => {
-                        let _: Empty = serde_json::from_value(object)
-                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
-                        let worktrees = owner.list(&CancellationToken::new()).await?;
-                        Ok(serde_json::json!({"worktrees":worktrees}))
-                    }
-                    "pruneSelection" => {
-                        let p: PruneSelection = serde_json::from_value(object)
-                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
-                        if p.older_than_ms.is_some() == p.keep.is_some() {
-                            return Err(WorktreeError::Invalid(
-                                "exactly one of olderThanMs or keep is required".into(),
-                            ));
-                        }
-                        let selection = owner
-                            .prune_selection(
-                                p.older_than_ms.map(Duration::from_millis),
-                                p.keep,
-                                p.force,
-                                &CancellationToken::new(),
-                            )
-                            .await?;
-                        Ok(serde_json::to_value(selection)
-                            .map_err(|error| WorktreeError::Store(error.to_string()))?)
-                    }
-                    "remove" => {
-                        let p: Remove = serde_json::from_value(object)
-                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
-                        let removed = owner
-                            .remove(&p.task_id, p.force, &CancellationToken::new())
-                            .await?;
-                        Ok(serde_json::json!({"removed":removed}))
-                    }
-                    other => Err(WorktreeError::Invalid(format!("unknown method {other}"))),
+            let start = move |created: CreatedWorktree| -> BoxFuture<
+                'static,
+                Result<ServiceOutcome, AgentError>,
+            > {
+                Box::pin(async move {
+                    let reply = created.reply();
+                    let result = start(reply.clone()).await?;
+                    Ok(ServiceOutcome {
+                        reply,
+                        result,
+                        discard: Box::new(discard),
+                    })
+                })
+            };
+            match owner
+                .create(
+                    PathBuf::from(request.source),
+                    request.base,
+                    request.branch,
+                    start,
+                )
+                .await
+            {
+                Ok(creation) => {
+                    let (_created, outcome) = creation.adopt();
+                    rutis_bridge::session::arg(&CreateWorktreeReply {
+                        worktree: outcome.reply,
+                        result: outcome.result,
+                    })
                 }
+                Err(CreateError::Worktree(error)) => Err(worktree_service_failure(error.into())),
+                Err(CreateError::Start(error)) => Err(worktree_service_failure(
+                    WorktreeServiceError::StartFailed {
+                        message: error.to_string(),
+                    },
+                )),
             }
-            .await;
-            result.map(BridgeValue::from).map_err(worktree_failure)
         };
-        Ok(if cancellable {
-            BridgeValue::cancellable_future(call)
-        } else {
-            BridgeValue::future(call)
-        })
+        Ok(CancellableCreateWorktreeReply(
+            rutis_bridge::session::Dynamic(rutis_bridge::session::Value::cancellable_future(call)),
+        ))
+    }
+
+    pub async fn list(
+        &self,
+        _request: crate::protocol::Empty,
+    ) -> Result<WorktreeListReply, WorktreeServiceError> {
+        let worktrees = self.0.list(&CancellationToken::new()).await?;
+        Ok(WorktreeListReply { worktrees })
+    }
+
+    pub async fn prune_selection(
+        &self,
+        request: PruneSelectionRequest,
+    ) -> Result<PruneSelection, WorktreeServiceError> {
+        if request.older_than_ms.is_some() == request.keep.is_some() {
+            return Err(WorktreeServiceError::WorktreeInvalid {
+                message: "exactly one of olderThanMs or keep is required".into(),
+            });
+        }
+        self.0
+            .prune_selection(
+                request.older_than_ms.map(Duration::from_millis),
+                request.keep,
+                request.force,
+                &CancellationToken::new(),
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn remove(
+        &self,
+        request: RemoveWorktreeRequest,
+    ) -> Result<RemoveWorktreeReply, WorktreeServiceError> {
+        let removed = self
+            .0
+            .remove(&request.task_id, request.force, &CancellationToken::new())
+            .await?;
+        Ok(RemoveWorktreeReply { removed })
     }
 }
 
@@ -2212,10 +2184,9 @@ impl DynPlugin for ManagedWorktreesPlugin {
                 probe.hold_provider().await;
             }
             ctx.provide_as::<ManagedWorktrees>(managed.clone())?;
-            ctx.provide_at(
-                host_key("managedWorktrees"),
-                Arc::new(WorktreeFace(managed.clone())) as Arc<dyn HostDispatch>,
-            )?;
+            ctx.provide_as::<ManagedWorktreesService>(Arc::new(ManagedWorktreesService(
+                managed.clone(),
+            )))?;
             ManagementMethods::register_handler(
                 &methods,
                 ctx,

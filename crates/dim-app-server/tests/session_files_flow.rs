@@ -123,8 +123,7 @@ impl Store {
         name: &str,
         content: &[u8],
     ) -> Result<StoredSessionFile, SessionFileErrorCode> {
-        self.files
-            .0
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*self.files)
             .put(
                 session.into(),
                 name.into(),
@@ -135,8 +134,7 @@ impl Store {
             .map_err(|error| error.code)
     }
     async fn owns(&self, session: &str, path: &std::path::Path) -> bool {
-        self.files
-            .0
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*self.files)
             .owns(session.into(), path.to_path_buf())
             .await
             .unwrap()
@@ -238,9 +236,7 @@ async fn a_put_stores_an_immutable_file_its_session_owns() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert_eq!(
-        store
-            .files
-            .0
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
             .put("s1".into(), "paste.txt".into(), b"x".to_vec(), cancel)
             .await
             .map_err(|error| error.code),
@@ -473,21 +469,18 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
     let source = home.0.join("source.bin");
     let bytes = vec![0x5a; 16 * 1024 * 1024];
     std::fs::write(&source, &bytes).unwrap();
-    let stored = store
-        .files
-        .0
-        .import(
-            "owner".into(),
-            "file.bin".into(),
-            source.to_string_lossy().into_owned(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let stored =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
+            .import(
+                "owner".into(),
+                "file.bin".into(),
+                source.to_string_lossy().into_owned(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     assert_eq!(
-        store
-            .files
-            .0
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
             .size(
                 "owner".into(),
                 stored.file_id.clone(),
@@ -497,33 +490,31 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
             .unwrap(),
         stored.bytes
     );
-    let first = store
-        .files
-        .0
-        .read(
-            "owner".into(),
-            stored.file_id.clone(),
-            0,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let first =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
+            .read(
+                "owner".into(),
+                stored.file_id.clone(),
+                0,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     assert_eq!(first, bytes[..64 * 1024]);
     assert_eq!(stored.bytes, bytes.len() as u64);
     std::fs::write(&source, b"changed source").unwrap();
     let mut received = Vec::new();
     loop {
-        let block = store
-            .files
-            .0
-            .read(
-                "owner".into(),
-                stored.file_id.clone(),
-                received.len() as u64,
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let block =
+            AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
+                .read(
+                    "owner".into(),
+                    stored.file_id.clone(),
+                    received.len() as u64,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
         assert!(
             block.len() <= 64 * 1024,
             "Each file read must fit the data-face budget"
@@ -538,9 +529,7 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
         "Import preserves its accepted bytes after the source changes"
     );
     assert!(
-        store
-            .files
-            .0
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
             .read(
                 "other".into(),
                 stored.file_id.clone(),
@@ -551,17 +540,16 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
             .is_err()
     );
     std::fs::write(&source, vec![0; bytes.len() + 1]).unwrap();
-    let failure = store
-        .files
-        .0
-        .import(
-            "owner".into(),
-            "large.bin".into(),
-            source.to_str().unwrap().into(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
+    let failure =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
+            .import(
+                "owner".into(),
+                "large.bin".into(),
+                source.to_str().unwrap().into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
     assert_eq!(failure.code, SessionFileErrorCode::TooLarge);
     assert_eq!(home.entries(), vec![stored.file_id]);
     store.consumer.shutdown().await.unwrap();
@@ -576,17 +564,16 @@ async fn model_materializes_user_and_tool_images_without_mutating_history() {
     let store = Store::mount(&home, true).await;
     store.session("owner").await;
     let bytes = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg==").unwrap();
-    let stored = store
-        .files
-        .0
-        .put(
-            "owner".into(),
-            "image.png".into(),
-            bytes.clone(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let stored =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
+            .put(
+                "owner".into(),
+                "image.png".into(),
+                bytes.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     let source = ImageSource {
         source_type: ImageSourceType::File,
         media_type: "image/png".into(),
@@ -838,9 +825,7 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
         }
         identity = Some(file.clone());
         assert_eq!(
-            store
-                .files
-                .0
+            AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
                 .read(session.into(), file, 0, CancellationToken::new())
                 .await
                 .unwrap(),
@@ -923,17 +908,16 @@ async fn materialize_leaves_a_lost_historical_image_as_placeholder_text() {
     let home = Home::new();
     let store = Store::mount(&home, true).await;
     store.session("owner").await;
-    let stored = store
-        .files
-        .0
-        .put(
-            "owner".into(),
-            "image.png".into(),
-            b"stored bytes".to_vec(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let stored =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
+            .put(
+                "owner".into(),
+                "image.png".into(),
+                b"stored bytes".to_vec(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     let source = ImageSource {
         source_type: ImageSourceType::File,
         media_type: "image/png".into(),
@@ -1027,17 +1011,16 @@ async fn materialize_fails_a_lost_current_input_image_naming_the_attachment() {
     let home = Home::new();
     let store = Store::mount(&home, true).await;
     store.session("owner").await;
-    let stored = store
-        .files
-        .0
-        .put(
-            "owner".into(),
-            "image.png".into(),
-            b"stored bytes".to_vec(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let stored =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
+            .put(
+                "owner".into(),
+                "image.png".into(),
+                b"stored bytes".to_vec(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     let mut request = ModelRequest::new(
         "provider",
         "model",
@@ -1238,17 +1221,16 @@ async fn restore_upgrades_pre_upgrade_v65_backup_with_history_and_owned_files() 
         i64::from(STORE_FORMAT),
         "opening a restored v65 archive must upgrade the store marker in place"
     );
-    let read_file = restored
-        .files
-        .0
-        .read(
-            "legacy-backup".into(),
-            stored.file_id.clone(),
-            0,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let read_file =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*restored.files)
+            .read(
+                "legacy-backup".into(),
+                stored.file_id.clone(),
+                0,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     assert_eq!(read_file, payload);
     restored.consumer.shutdown().await.unwrap();
     restored.root.shutdown().await.unwrap();
@@ -1495,17 +1477,16 @@ async fn restore_upgrades_main_v66_backup_keeping_grants_denial_reason_and_indep
         })
         .unwrap();
     assert_eq!(upgraded_marker, i64::from(STORE_FORMAT));
-    let read_file = restored
-        .files
-        .0
-        .read(
-            "v66-backup".into(),
-            stored.file_id.clone(),
-            0,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let read_file =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*restored.files)
+            .read(
+                "v66-backup".into(),
+                stored.file_id.clone(),
+                0,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     assert_eq!(read_file, payload);
     restored.consumer.shutdown().await.unwrap();
     restored.root.shutdown().await.unwrap();
@@ -1964,17 +1945,16 @@ async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
         })
         .unwrap();
     assert_eq!(upgraded_marker, i64::from(STORE_FORMAT));
-    let read_file = restored
-        .files
-        .0
-        .read(
-            "v67-backup".into(),
-            stored.file_id.clone(),
-            0,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let read_file =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*restored.files)
+            .read(
+                "v67-backup".into(),
+                stored.file_id.clone(),
+                0,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     assert_eq!(read_file, payload);
     restored.consumer.shutdown().await.unwrap();
     restored.root.shutdown().await.unwrap();
@@ -2058,17 +2038,16 @@ async fn materialize_turns_a_historical_image_lost_after_ownership_into_placehol
     let home = Home::new();
     let store = Store::mount(&home, true).await;
     store.session("owner").await;
-    let stored = store
-        .files
-        .0
-        .put(
-            "owner".into(),
-            "image.png".into(),
-            b"stored bytes".to_vec(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let stored =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
+            .put(
+                "owner".into(),
+                "image.png".into(),
+                b"stored bytes".to_vec(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     let source = ImageSource {
         source_type: ImageSourceType::File,
         media_type: "image/png".into(),
@@ -2158,17 +2137,16 @@ async fn materialize_fails_a_current_image_lost_after_ownership_naming_it() {
     let home = Home::new();
     let store = Store::mount(&home, true).await;
     store.session("owner").await;
-    let stored = store
-        .files
-        .0
-        .put(
-            "owner".into(),
-            "image.png".into(),
-            b"stored bytes".to_vec(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let stored =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*store.files)
+            .put(
+                "owner".into(),
+                "image.png".into(),
+                b"stored bytes".to_vec(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
     let mut request = ModelRequest::new(
         "provider",
         "model",

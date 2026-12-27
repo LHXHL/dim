@@ -1339,15 +1339,15 @@ async fn s3_backed_server_survives_local_home_wipe_and_cleans_up_on_delete() {
 
     mock.remove_raw(&format!("e2e/session-files/{image_file_id}"));
     let files_service = server_2.service::<SessionFiles>().unwrap();
-    let missing_err = files_service
-        .0
-        .size(
-            fork_id.clone(),
-            image_file_id.clone(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
+    let missing_err =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files_service)
+            .size(
+                fork_id.clone(),
+                image_file_id.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
     assert_eq!(missing_err.code, SessionFileErrorCode::Missing);
 
     let degraded = client_2
@@ -1704,8 +1704,7 @@ async fn s3_spill_failure_close_cancellation_read_offload_and_ref_validation() {
         .to_owned();
     let files_service = server.service::<SessionFiles>().unwrap();
     assert!(
-        files_service
-            .0
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files_service)
             .owns(
                 sid.clone(),
                 PathBuf::from(format!("blob:session-files/{file_id}"))
@@ -1714,8 +1713,7 @@ async fn s3_spill_failure_close_cancellation_read_offload_and_ref_validation() {
             .unwrap()
     );
     assert!(
-        files_service
-            .0
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files_service)
             .owns(
                 sid.clone(),
                 PathBuf::from(format!("blob:session-files/{file_id}/notes.txt"))
@@ -1729,11 +1727,12 @@ async fn s3_spill_failure_close_cancellation_read_offload_and_ref_validation() {
         format!("blob:session-files/{file_id}/.."),
     ] {
         assert!(
-            !files_service
-                .0
-                .owns(sid.clone(), PathBuf::from(&invalid))
-                .await
-                .unwrap(),
+            !AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(
+                &*files_service
+            )
+            .owns(sid.clone(), PathBuf::from(&invalid))
+            .await
+            .unwrap(),
             "invalid session-file blob ref must be rejected: {invalid}"
         );
     }
@@ -1771,8 +1770,7 @@ async fn s3_spill_failure_close_cancellation_read_offload_and_ref_validation() {
         "read offload path is local: {read_output_path}"
     );
     assert!(
-        files_service
-            .0
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files_service)
             .owns(sid.clone(), PathBuf::from(&read_output_path))
             .await
             .unwrap(),

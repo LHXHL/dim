@@ -1,7 +1,7 @@
 mod sources;
 
 use dim_agent_capabilities::{
-    host::{SessionFileError, SessionFileErrorCode, SessionFiles},
+    host::{SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService},
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
     timeline_tree::TimelineTree,
 };
@@ -209,8 +209,7 @@ impl DynPlugin for AttachmentsPlugin {
                             if input.session_id != session_id {
                                 return Err(RpcError::invalid("Session identity mismatch"));
                             }
-                            let bytes = files
-                                .0
+                            let bytes = AsRef::<dyn SessionFilesService>::as_ref(&*files)
                                 .read(session_id, input.file_id, input.offset, cancel)
                                 .await
                                 .map_err(put_error)?;
@@ -245,8 +244,7 @@ impl DynPlugin for AttachmentsPlugin {
                                 .as_ref()
                                 .map(|(file, _)| file.path().to_string_lossy().into_owned())
                                 .unwrap_or(input.path);
-                            let stored = files
-                                .0
+                            let stored = AsRef::<dyn SessionFilesService>::as_ref(&*files)
                                 .import(session_id.clone(), name, path, cancel.clone())
                                 .await
                                 .map_err(put_error)?;
@@ -282,8 +280,7 @@ impl DynPlugin for AttachmentsPlugin {
                                 "Attachment text exceeds 10 MiB",
                             ));
                         }
-                        let stored = files
-                            .0
+                        let stored = AsRef::<dyn SessionFilesService>::as_ref(&*files)
                             .put(
                                 session_id,
                                 name.unwrap_or_else(|| "paste.txt".into()),

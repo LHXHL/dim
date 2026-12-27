@@ -1233,8 +1233,9 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     assert_eq!(imported.bytes, bytes.len() as u64);
     assert_eq!(std::fs::read(&imported.path).unwrap(), bytes);
     let files = server.service::<SessionFiles>().unwrap();
-    let chunk = files
-        .0
+    let files_service =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files);
+    let chunk = files_service
         .read(
             owner.into(),
             imported.file_id.clone(),
@@ -1251,12 +1252,16 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     assert_eq!(reply["end"], json!({"data":"","eof":true}));
     assert_eq!(reply["size"], reply["imported"]["bytes"]);
     assert_eq!(reply["owned"], json!({"owned":true}));
-    assert!(files.0.owns(owner.into(), output.clone()).await.unwrap());
-    let native_paths = files.0.owned_paths(owner.into()).await.unwrap();
+    assert!(
+        files_service
+            .owns(owner.into(), output.clone())
+            .await
+            .unwrap()
+    );
+    let native_paths = files_service.owned_paths(owner.into()).await.unwrap();
     assert_eq!(reply["paths"], json!({"paths":native_paths}));
     assert_eq!(reply["foreignError"], "not_found");
-    let denied = files
-        .0
+    let denied = files_service
         .read(other.into(), imported.file_id, 0, CancellationToken::new())
         .await
         .unwrap_err();

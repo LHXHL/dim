@@ -155,9 +155,7 @@ impl ReadFileAccessFacts for Facts {
                 .to_str()
                 .is_some_and(|raw| raw.starts_with(crate::host::BLOB_REF_PREFIX))
             {
-                let owned = self
-                    .files
-                    .0
+                let owned = AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*self.files)
                     .owns(session_id, path)
                     .await
                     .map_err(|error| HostError::failed(error.to_string()))?;
@@ -184,9 +182,7 @@ impl ReadFileAccessFacts for Facts {
             )
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
-            let owned = self
-                .files
-                .0
+            let owned = AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*self.files)
                 .owns(session_id, path.clone())
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
