@@ -630,6 +630,27 @@ pub fn write(out: &Path, graphs: &BTreeMap<&'static str, Value>) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn plugin_label(value: &Value) -> Option<String> {
+        let name = value.get("name")?.as_str()?;
+        match value.get("id").and_then(Value::as_u64) {
+            Some(id) => Some(format!("{name}#{id}")),
+            None => Some(name.to_owned()),
+        }
+    }
+
+    fn array_index_segment(path: &str, index: usize, left: &Value, right: &Value) -> String {
+        if path.ends_with(".plugins") {
+            match (plugin_label(left), plugin_label(right)) {
+                (Some(left), Some(right)) if left == right => format!("[{index} {left}]"),
+                (Some(left), Some(right)) => format!("[{index} {left} vs {right}]"),
+                (Some(label), None) | (None, Some(label)) => format!("[{index} {label}]"),
+                (None, None) => format!("[{index}]"),
+            }
+        } else {
+            format!("[{index}]")
+        }
+    }
+
     fn first_json_difference(left: &Value, right: &Value, path: &str) -> Option<String> {
         match (left, right) {
             (Value::Object(left), Value::Object(right)) => {
@@ -655,16 +676,19 @@ mod tests {
             (Value::Array(left), Value::Array(right)) => {
                 if left.len() != right.len() {
                     return Some(format!(
-                        "{path}: {} entries vs {} entries",
+                        "{path}: {} entries vs {} entries ({} vs {})",
                         left.len(),
-                        right.len()
+                        right.len(),
+                        Value::Array(left.clone()),
+                        Value::Array(right.clone()),
                     ));
                 }
                 left.iter()
                     .zip(right)
                     .enumerate()
                     .find_map(|(index, (left, right))| {
-                        first_json_difference(left, right, &format!("{path}[{index}]"))
+                        let segment = array_index_segment(path, index, left, right);
+                        first_json_difference(left, right, &format!("{path}{segment}"))
                     })
             }
             (left, right) if left != right => Some(format!("{path}: {left} vs {right}")),
@@ -768,6 +792,13 @@ mod tests {
                     mermaid_a.contains(&format!("    p{id}[\"{}\"]\n", name.replace('"', "'"))),
                     "mermaid must declare node p{id} ({name})"
                 );
+                for read in plugin["reads"].as_array().unwrap() {
+                    assert_ne!(
+                        read["provider"].as_u64(),
+                        Some(id),
+                        "plugin {name}#{id} in {layer} must not record self-reads in graph output: {read}"
+                    );
+                }
             }
         }
 

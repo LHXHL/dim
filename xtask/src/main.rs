@@ -146,6 +146,7 @@ fn diagnostics(mut d: RuntimeDiagnostics, scopes: &[(rutis::host::InstanceId, &s
             .sort_by_key(|i| (describe(&i.key), i.scope.clone()));
         p.resolved_dependencies
             .sort_by_key(|i| (describe(&i.key), i.scope.clone(), i.provider));
+        p.accesses.retain(|access| access.provider != Some(p.id));
         p.accesses
             .sort_by_key(|i| (describe(&i.key), i.scope.clone(), i.provider));
     }
