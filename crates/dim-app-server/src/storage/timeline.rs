@@ -1704,9 +1704,7 @@ fn utf8_path(path: &Path) -> Result<String> {
         .ok_or_else(|| AgentError::InvalidInput("path must be valid UTF-8".into()))
 }
 
-#[rutis::service(name = "store")]
 impl SessionStore {
-    #[rutis::service(skip)]
     pub fn new(db: Arc<SqliteStorage>, ctx: Ctx, files_root: usize) -> Self {
         let timeline = SqliteTimelineStore::new(db.clone());
         let files = files::Files::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
@@ -1778,19 +1776,29 @@ impl SessionStore {
     pub fn grants_revision(&self) -> u64 {
         self.grants_revision.load(Ordering::Acquire)
     }
-    #[rutis::service(skip)]
+    pub async fn session_config(&self, session_id: &str) -> Result<Option<SessionConfig>> {
+        self.timeline_store().session_config(session_id).await
+    }
+    pub async fn query(
+        &self,
+        scope: &dim_agent_runtime::TimelineReadScope,
+        query: &dim_agent_runtime::QuerySpec,
+        page: Option<dim_agent_runtime::QueryPage>,
+    ) -> Result<dim_agent_runtime::QueryResult> {
+        self.timeline_store()
+            .query(scope, query, page.as_ref())
+            .await
+    }
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
         self.binding.clone()
     }
 
     #[cfg(feature = "testing")]
-    #[rutis::service(skip)]
     pub fn file_writer_generation(&self) -> &str {
         self.files.generation()
     }
 
     #[cfg(feature = "testing")]
-    #[rutis::service(skip)]
     pub fn timeline_diagnostics(&self) -> &SqliteTimelineStore {
         match &self.backend {
             SessionBackend::Sqlite(timeline) => timeline,
@@ -2009,7 +2017,6 @@ impl SessionStore {
         }
         Ok(merged.into_values().collect())
     }
-    #[rutis::service(skip)]
     pub async fn set_session_tool_mode(
         &self,
         session_id: &str,
@@ -2235,21 +2242,18 @@ impl SessionStore {
             })
             .await
     }
-    #[rutis::service(skip)]
     pub async fn register(&self, session_id: &str, path: PathBuf) -> Result<()> {
         self.files
             .register(session_id.to_owned(), path)
             .await
             .map_err(error)
     }
-    #[rutis::service(skip)]
     pub async fn owns(&self, session_id: &str, path: PathBuf) -> Result<bool> {
         self.files
             .owns(session_id.to_owned(), path)
             .await
             .map_err(error)
     }
-    #[rutis::service(skip)]
     pub async fn owned_paths(&self, session_id: &str) -> Result<Vec<PathBuf>> {
         self.files
             .owned_paths(session_id.to_owned())
@@ -3161,6 +3165,7 @@ impl DynPlugin for SessionStorePlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let db = ctx.require_at(&self.db)?;
+            let db_for_face = db.clone();
             let store = Arc::new(match &self.postgres {
                 Some(pg) => {
                     pg.set_output_root(db.output_root.clone())?;
@@ -3196,6 +3201,10 @@ impl DynPlugin for SessionStorePlugin {
             })?;
             files.start();
             ctx.provide_as::<SessionStore>(store.clone())?;
+            ctx.provide_as::<super::StoreService>(Arc::new(super::StoreService::new(
+                store.clone(),
+                db_for_face,
+            )))?;
             let associations = store.clone();
             ctx.provide_as::<WorktreeAssociations>(Arc::new(WorktreeAssociations::new(Arc::new(
                 move |request: WorktreeAssociation| {

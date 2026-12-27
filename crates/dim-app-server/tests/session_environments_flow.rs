@@ -5837,7 +5837,6 @@ async fn a_create_without_envs_clears_inherited_default_environments() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_store_writes_keep_listed_marks_and_drop_removed_ones() {
-    use rutis_bridge::session::call_service;
     let home = Home::new();
     let (model, _) = CapturingScriptedModel::new(vec![]);
     let server = launch_server(&home, model, false).await;
@@ -5868,100 +5867,82 @@ async fn legacy_store_writes_keep_listed_marks_and_drop_removed_ones() {
         "defaultEnv": "worker-b"
     });
 
-    let kept = call_service::<()>(
-        server.root(),
-        "store",
-        "setSessionEnvironments",
-        (id.as_str(), &listed),
-    )
-    .await;
+    let store = server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap();
+    let parse_envs = |value: &Value| {
+        serde_json::from_value::<dim_agent_runtime::SessionEnvironmentsConfig>(value.clone())
+            .unwrap()
+    };
+
+    let kept = store
+        .set_session_environments(&id, Some(parse_envs(&listed)), None)
+        .await;
     assert!(kept.is_ok(), "{kept:?}");
     assert_eq!(
         stored_session_config(&store_path, &id)["onDemandEnvs"],
         json!(["worker-a"])
     );
 
-    let dropped = call_service::<()>(
-        server.root(),
-        "store",
-        "setSessionEnvironments",
-        (id.as_str(), &reduced),
-    )
-    .await;
+    let dropped = store
+        .set_session_environments(&id, Some(parse_envs(&reduced)), None)
+        .await;
     assert!(dropped.is_ok(), "{dropped:?}");
     let stored = stored_session_config(&store_path, &id);
     assert!(stored.get("onDemandEnvs").is_none(), "{stored}");
 
-    let explicit = call_service::<()>(
-        server.root(),
-        "store",
-        "setSessionEnvironments",
-        (id.as_str(), &listed, vec!["worker-b".to_owned()]),
-    )
-    .await;
+    let explicit = store
+        .set_session_environments(
+            &id,
+            Some(parse_envs(&listed)),
+            Some(["worker-b".to_owned()].into_iter().collect()),
+        )
+        .await;
     assert!(explicit.is_ok(), "{explicit:?}");
     assert_eq!(
         stored_session_config(&store_path, &id)["onDemandEnvs"],
         json!(["worker-b"])
     );
 
-    let cleared = call_service::<()>(
-        server.root(),
-        "store",
-        "setSessionEnvironments",
-        (id.as_str(),),
-    )
-    .await;
+    let cleared = store.set_session_environments(&id, None, None).await;
     assert!(cleared.is_ok(), "{cleared:?}");
     let stored = stored_session_config(&store_path, &id);
     assert!(stored.get("environments").is_none(), "{stored}");
     assert!(stored.get("onDemandEnvs").is_none(), "{stored}");
 
-    call_service::<()>(
-        server.root(),
-        "store",
-        "setSessionEnvironments",
-        (id.as_str(), &reduced, vec!["worker-a".to_owned()]),
-    )
-    .await
-    .unwrap();
-    call_service::<()>(
-        server.root(),
-        "store",
-        "setSessionEnvironments",
-        (id.as_str(), &listed),
-    )
-    .await
-    .unwrap();
+    store
+        .set_session_environments(
+            &id,
+            Some(parse_envs(&reduced)),
+            Some(["worker-a".to_owned()].into_iter().collect()),
+        )
+        .await
+        .unwrap();
+    store
+        .set_session_environments(&id, Some(parse_envs(&listed)), None)
+        .await
+        .unwrap();
     let stored = stored_session_config(&store_path, &id);
     assert!(
         stored.get("onDemandEnvs").is_none(),
         "a mark for a target that was not listed before must not come back: {stored}"
     );
 
-    call_service::<()>(
-        server.root(),
-        "store",
-        "setSessionEnvironments",
-        (
-            id.as_str(),
-            Option::<Value>::None,
-            vec!["worker-a".to_owned()],
-        ),
-    )
-    .await
-    .unwrap();
+    store
+        .set_session_environments(
+            &id,
+            None,
+            Some(["worker-a".to_owned()].into_iter().collect()),
+        )
+        .await
+        .unwrap();
     let stored = stored_session_config(&store_path, &id);
     assert!(stored.get("environments").is_none(), "{stored}");
     assert!(stored.get("onDemandEnvs").is_none(), "{stored}");
-    call_service::<()>(
-        server.root(),
-        "store",
-        "setSessionEnvironments",
-        (id.as_str(), &listed),
-    )
-    .await
-    .unwrap();
+    store
+        .set_session_environments(&id, Some(parse_envs(&listed)), None)
+        .await
+        .unwrap();
     let stored = stored_session_config(&store_path, &id);
     assert!(
         stored.get("onDemandEnvs").is_none(),
@@ -5975,7 +5956,6 @@ async fn legacy_store_writes_keep_listed_marks_and_drop_removed_ones() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_writes_of_an_unusable_mark_never_take_effect() {
     use dim_agent_runtime::TimelineStore;
-    use rutis_bridge::session::call_service;
     let home = Home::new();
     let (model, requests) = CapturingScriptedModel::new(vec![vec![], vec![]]);
     let server = launch_server(&home, model.clone(), false).await;
@@ -6021,14 +6001,10 @@ async fn public_writes_of_an_unusable_mark_never_take_effect() {
         serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
     config["onDemandEnvs"] = json!(["local"]);
     let dest = uuid::Uuid::new_v4().to_string();
-    call_service::<()>(
-        server.root(),
-        "store",
-        "forkSession",
-        (id.as_str(), &dest, at, config.to_string()),
-    )
-    .await
-    .unwrap();
+    store
+        .fork_session(&id, &dest, at, &config.to_string())
+        .await
+        .unwrap();
     let timeline = store.timeline_store();
     let forked = timeline
         .session_config(&dest)
@@ -6673,7 +6649,6 @@ async fn approval_time_mark_cleared_through_detach_changes_the_disconnect_text()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_cleared_mark_survives_default_switch_detach_and_attach() {
-    use rutis_bridge::session::call_service;
     let home = Home::new();
     let (model, _requests) = CapturingScriptedModel::new(vec![]);
     let server = launch_server(&home, model.clone(), false).await;
@@ -6704,14 +6679,15 @@ async fn a_store_cleared_mark_survives_default_switch_detach_and_attach() {
         stored_session_config(&store_path, &id)["onDemandEnvs"],
         json!(["worker-a"])
     );
-    call_service::<()>(
-        server.root(),
-        "store",
-        "setSessionEnvironments",
-        (id.as_str(), &environments, Vec::<String>::new()),
-    )
-    .await
-    .unwrap();
+    let environments =
+        serde_json::from_value::<dim_agent_runtime::SessionEnvironmentsConfig>(environments)
+            .unwrap();
+    server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap()
+        .set_session_environments(&id, Some(environments), Some(Default::default()))
+        .await
+        .unwrap();
     assert!(
         stored_session_config(&store_path, &id)
             .get("onDemandEnvs")
