@@ -79,7 +79,6 @@ pub(crate) enum Work {
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::Snapshot, Error>),
-    SwitchPage(String, u64, String, Result<resume::CatchUp, Error>),
     Response {
         reply: Responder,
         result: Result<Value, Error>,
@@ -250,6 +249,7 @@ pub(crate) struct Prepared {
     delegations: Vec<dim_agent_types::PendingDelegation>,
     inputs: Vec<dim_agent_types::PendingInput>,
     turn: Option<String>,
+    ended: Option<dim_client::wire::TurnBoundary>,
     output: Option<dim_agent_types::ActiveOutput>,
     model_through: u64,
     agent_id: Option<String>,
@@ -2713,16 +2713,13 @@ impl Gateway {
                 }
             }
             Work::Switched(id, token, result) => return self.switched(id, token, result).await,
-            Work::SwitchPage(id, token, branch, result) => {
-                return self.switch_page(id, token, branch, result).await;
-            }
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,
             Work::PromptV2(id, action) => {
                 if let Some(pending) = self.resumes.get_mut(&id)
                     && matches!(
                         action,
-                        prompts::Action::Command(..) | prompts::Action::Checked(..)
+                        prompts::Action::Command(..) | prompts::Action::Delivered(..)
                     )
                 {
                     pending.actions.push(action);
@@ -3727,20 +3724,35 @@ impl Gateway {
                                 ))?,
                             )?;
                         }
-                        if v2
-                            && let Some(read) = &prompt_turn
-                            && let Some(turn) = &read.turn
-                            && let Some(outcome) = &turn.outcome
-                            && let Some(update) = session.end_v2(&turn.turn_id, outcome)
-                        {
-                            self.outbox.notify(
-                                &self.cx,
-                                "session/update",
-                                encode_native(v2::UpdateSessionNotification::new(
-                                    id.clone(),
-                                    update,
-                                ))?,
-                            )?;
+                        if v2 && !moved {
+                            let latest = prepared.ended.filter(|t| {
+                                t.sequence > previous_through
+                                    && !child
+                                        .events
+                                        .iter()
+                                        .any(|event| event.sequence == t.sequence)
+                            });
+                            for turn in prompt_turn
+                                .as_ref()
+                                .and_then(|r| r.turn.as_ref())
+                                .into_iter()
+                                .chain(latest.as_ref())
+                            {
+                                if let Some(outcome) = &turn.outcome {
+                                    for update in
+                                        session.end_v2(turn.sequence, &turn.turn_id, outcome)
+                                    {
+                                        self.outbox.notify(
+                                            &self.cx,
+                                            "session/update",
+                                            encode_native(v2::UpdateSessionNotification::new(
+                                                id.clone(),
+                                                update,
+                                            ))?,
+                                        )?;
+                                    }
+                                }
+                            }
                         }
                         if let Some(prompt) = &mut session.prompt
                             && let Some(read) = prompt_turn
@@ -4099,9 +4111,7 @@ impl Gateway {
                 buffered.push((method, params));
                 return Ok(());
             }
-            if let Some(switch) = &mut session.v2.switching
-                && switch.hold(&method, &params)?
-            {
+            if session.v2.hold_switch(&method, &params)? {
                 return Ok(());
             }
         }
@@ -4482,7 +4492,10 @@ impl Gateway {
                     } else {
                         HashSet::new()
                     };
-                    let missing_turn = v2 && turn_id.is_some() && turn_id != prepared.turn
+                    let missing_turn = v2
+                        && turn_id.is_some()
+                        && turn_id != prepared.turn
+                        && prepared.ended.as_ref().map(|t| &t.turn_id) != turn_id.as_ref()
                         && !prepared.history.last().is_some_and(|segment| {
                             segment.events.iter().any(|event| {
                                 matches!(
@@ -4557,6 +4570,14 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) else {
             return Ok(());
         };
+        if session.v2.switching.is_some()
+            && matches!(
+                notice.event.content,
+                EventContent::ToolCall(_) | EventContent::ToolResult(_)
+            )
+        {
+            return Ok(());
+        }
         if self.protocol == ProtocolVersion::V2
             && notice.branch_id == ROOT_BRANCH_ID
             && let EventContent::BranchDefault(change) = &notice.event.content
@@ -5742,10 +5763,10 @@ async fn read_history(
         )
         .await?;
     let output = turn.output;
-    let turn = turn
-        .turn
-        .filter(|turn| !turn.ended)
-        .map(|turn| turn.turn_id);
+    let (turn, ended) = match turn.turn {
+        Some(t) if !t.ended => (Some(t.turn_id), None),
+        end => (None, end),
+    };
     let goal = if goals && config.methods.contains("session.goal.get") {
         read_goal(rpc, id, &conversation, through).await.ok()
     } else {
@@ -5769,6 +5790,7 @@ async fn read_history(
         delegations,
         inputs,
         turn,
+        ended,
         output,
         model_through,
         agent_id: attached.agent_id,

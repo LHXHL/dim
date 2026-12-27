@@ -494,9 +494,6 @@ async fn a_stalled_resume_cleanup_allows_another_session_to_prompt_and_cancel() 
                     }),
                 )
                 .await;
-                let lookup = c.call("session.branches").await;
-                assert_eq!(lookup["params"]["sessionId"], "other");
-                c.reject(&lookup, "lookup_failed");
             }
             prompt_and_cancel(&mut h, &mut c).await;
         })
@@ -512,6 +509,9 @@ async fn a_stalled_resume_cleanup_allows_another_session_to_prompt_and_cancel() 
             let running = h.frame().await;
             assert_eq!(running["params"]["sessionId"], "other");
             assert_eq!(running["params"]["update"]["state"], "running");
+            let lookup = c.call("session.branches").await;
+            assert_eq!(lookup["params"]["sessionId"], "other");
+            c.reject(&lookup, "lookup_failed");
             let action = h.frame().await;
             assert_eq!(action["id"], 8);
             assert_eq!(action["error"]["data"]["nativeAppError"], "lookup_failed");
@@ -737,13 +737,58 @@ async fn shared_close_ignores_earlier_inputs_and_filters_closed_sessions() {
     h.finish().await;
 }
 
+#[tokio::test]
+async fn shared_close_does_not_claim_an_existing_input() {
+    for returned_by_submit in [false, true] {
+        let (mut h, mut c) = open(true).await;
+        h.prompt(3, "existing").await;
+        if returned_by_submit {
+            c.unseen("main").await;
+            let submit = c.call("session.submit").await;
+            c.ok(&submit, json!({"event":input(&submit,"old",2)}));
+        }
+        c.directory("main").await;
+        let lookup = c.call("session.input_lookup").await;
+        c.ok(
+            &lookup,
+            json!({"status":"accepted","event":input(&lookup,"old",2)}),
+        );
+        c.answer(
+            "session.history",
+            page(8, json!([terminal("old", 3, "applied")])),
+        )
+        .await;
+        assert_eq!(h.answer(3).await["result"]["messageId"], "old");
+        c.event("main", turn("other", 9, None));
+        c.event("main", terminal("old", 10, "consumed"));
+        h.state("running").await;
+        h.request(4, "session/close", json!({"sessionId":"session"}))
+            .await;
+        c.answer(
+            "session.list",
+            json!([{"sessionId":"session","attachedClients":2}]),
+        )
+        .await;
+        timeout_at(c.deadline, async {
+            tokio::select! {
+                method=c.methods.recv()=>assert_eq!(method.as_deref(),Some("session.detach")),
+                call=c.native.recv()=>panic!("unexpected ownership check {call:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(h.frame().await["result"], json!({}));
+        h.finish().await;
+    }
+}
+
 fn changed(branch: &str, seq: u64) -> Value {
     json!({"id":format!("change-{seq}"),"sequence":seq,"create_at":1,"type":"branch","name":"default",
         "data":{"branch":branch,"source":{"kind":"user","operation_id":"op"}}})
 }
 
 #[tokio::test]
-async fn overflowing_a_live_switch_catches_up_once_without_stalling_another_session() {
+async fn overflowing_a_live_switch_refreshes_state_and_rechecks_queued_inputs() {
     let (mut h, mut c) = open(false).await;
     h.request(
         3,
@@ -758,14 +803,27 @@ async fn overflowing_a_live_switch_catches_up_once_without_stalling_another_sess
     assert!(h.answer(3).await["result"].is_object());
 
     let frames = c.frames.clone();
-    let notice = |branch: &str, event: &Value| {
+    let notice = |branch: &str, event: Value| {
         frames
             .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
                 "sessionId":"other","branchId":branch,"event":event
             }}))
             .unwrap();
     };
-    notice("main", &changed("child", 9));
+    let mut queued = Vec::new();
+    for (id, mid) in [(4, "released"), (5, "withdrawn")] {
+        h.request(
+            id,
+            "session/prompt",
+            json!({"sessionId":"other","prompt":[{"type":"text","text":mid}]}),
+        )
+        .await;
+        let submit = c.call("session.submit").await;
+        let event = input(&submit, mid, id + 5);
+        notice("main", event.clone());
+        queued.push((submit, event));
+    }
+    notice("main", changed("child", 11));
     let read = c.call("session.turn.get").await;
     assert_eq!(read["params"]["branchId"], "child");
     c.ok(
@@ -773,18 +831,22 @@ async fn overflowing_a_live_switch_catches_up_once_without_stalling_another_sess
         json!({"branchId":"child","through":8,"turn":{"sequence":8,"turnId":"old","ended":true}}),
     );
     let stalled = c.call("session.branches").await;
-    let mut events = vec![turn("live", 9, None)];
-    for n in 0..2050 {
-        let id = format!("message-{n}");
-        events.push(message(&id, 10 + n * 2));
-        events.push(terminal(&id, 11 + n * 2, "applied"));
+    for (submit, event) in &queued {
+        c.ok(submit, json!({"event":event}));
     }
-    for (i, chunk) in events.chunks(64).enumerate() {
-        for event in chunk {
-            notice("child", event);
+    let released = terminal("released", 12, "applied");
+    let withdrawn = terminal("withdrawn", 13, "deleted");
+    notice("main", released.clone());
+    notice("main", withdrawn.clone());
+    for i in 0..64 {
+        for n in 0..32 {
+            let seq = 9 + i * 64 + n * 2;
+            let mid = format!("past-{seq}");
+            notice("child", message(&mid, seq));
+            notice("child", terminal(&mid, seq + 1, "applied"));
         }
         let title = format!("title-{i}");
-        let session = if i < 64 { "session" } else { "other" };
+        let session = if i == 63 { "other" } else { "session" };
         c.frames
             .send(json!({"jsonrpc":"2.0","method":"session.notice","params":{
                 "sessionId":session,"source":"SessionStore","kind":"title",
@@ -794,97 +856,89 @@ async fn overflowing_a_live_switch_catches_up_once_without_stalling_another_sess
         assert_eq!(update(&mut h, "session_info_update").await["title"], title);
     }
     prompt_and_cancel(&mut h, &mut c).await;
-    c.ok(&stalled, json!({"defaultBranchId":"child","branches":[{"branchId":"child","head":4109,"state":"open"}]}));
-    let mut received = 0;
-    for (i, chunk) in events.chunks(256).enumerate() {
-        let mut page = c.call("session.history").await;
-        let after = 8 + 256 * i;
-        if i == 1 {
-            c.reject(&page, "read_failed");
-            let retry = c.call("session.history").await;
-            assert_eq!(retry["params"], page["params"]);
-            page = retry;
-        }
+    c.ok(&stalled, json!({"defaultBranchId":"child","branches":[]}));
+    let mut current = json!({"branchId":"child","through":4105,"turn":{"sequence":4105,"turnId":"live","ended":false}});
+    let read = c.call("session.turn.get").await;
+    assert_eq!(read["params"]["branchId"], "child");
+    c.ok(&read, current.clone());
+    let verify = c.call("session.branches").await;
+    notice("child", message("live", 4106));
+    notice("child", terminal("live", 4107, "applied"));
+    c.ok(&verify, json!({"defaultBranchId":"child","branches":[]}));
+    let running = update(&mut h, "state_update").await;
+    assert_eq!(running["state"], "running");
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "live");
+    for (id, (_, event)) in (4..=5).zip(queued) {
+        c.answer(
+            "session.branches",
+            json!({"defaultBranchId":"child","branches":[
+            {"branchId":"main","head":13,"state":"open"},
+            {"branchId":"child","head":4107,"state":"open"}]}),
+        )
+        .await;
+        let check = c.call("session.input_lookup").await;
         assert_eq!(
-            page["params"],
-            json!({"sessionId":"other","branchId":"child","after":after})
+            check["params"]["submissionId"],
+            event["data"]["submission_id"]
         );
-        let end = after + chunk.len();
-        if end == 4109 {
-            notice("child", &turn("live", 4110, Some("done")));
-        }
-        c.ok(
-            &page,
-            json!({"through":4109,"events":chunk,"nextAfter":end,"done":end==4109}),
-        );
-        if i == 0 {
-            assert_eq!(update(&mut h, "state_update").await["state"], "running");
-        }
-        for event in chunk.iter().filter(|e| e["name"] == "applied") {
-            let u = update(&mut h, "user_message").await;
-            assert_eq!(u["messageId"], format!("message-{received}"));
-            assert_eq!(u["messageId"], event["data"]["input_id"]);
-            received += 1;
+        c.ok(&check, json!({"status":"accepted","event":event}));
+        c.answer("session.history", page(13, json!([released, withdrawn])))
+            .await;
+        let answer = h.frame().await;
+        assert_eq!(answer["id"], id, "{answer}");
+        if id == 4 {
+            assert_eq!(answer["result"]["messageId"], "released");
+        } else {
+            assert_eq!(answer["error"]["code"], -32800);
         }
     }
-    assert_eq!(received, 2050);
-    let tail = c.call("session.history").await;
-    assert_eq!(tail["params"]["after"], 4109);
-    c.ok(&tail, page(4110, json!([turn("live", 4110, Some("done"))])));
-    assert_eq!(
-        update(&mut h, "state_update").await["stopReason"],
-        "end_turn"
-    );
-    h.request(7, "session/list", json!({})).await;
-    c.answer("session.list", json!([])).await;
+    h.request(
+        7,
+        "session/resume",
+        json!({"sessionId":"other","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":4107})).await;
+    c.directory("child").await;
+    current["through"] = json!(4107);
+    c.answer("session.turn.get", current).await;
+    c.answer(
+        "session.history",
+        page(
+            4107,
+            json!([message("live", 4106), terminal("live", 4107, "applied")]),
+        ),
+    )
+    .await;
+    c.directory("child").await;
+    assert_eq!(update(&mut h, "state_update").await, running);
     assert_eq!(h.frame().await["id"], 7);
     h.finish().await;
 }
 
 #[tokio::test]
-async fn a_late_switch_snapshot_does_not_hide_messages_that_exceeded_the_byte_budget() {
+async fn a_switch_over_the_byte_budget_uses_the_fresh_snapshot_cutoff() {
     let (mut h, mut c) = open(false).await;
     c.event("main", changed("child", 9));
     let read = c.call("session.turn.get").await;
-    let events = [
-        message("before", 1),
-        terminal("before", 2, "applied"),
-        message("waiting", 3),
-        terminal("waiting", 4, "applied"),
-        message("new", 5),
-        terminal("new", 6, "applied"),
-        turn("child", 7, None),
-    ];
-    for mut event in events[3..].iter().cloned() {
-        if event["sequence"] == 4 || event["sequence"] == 5 {
-            event["padding"] = json!("x".repeat(4 * 1024 * 1024));
-        }
+    for mut event in [message("before", 1), terminal("before", 2, "applied")] {
+        event["padding"] = json!("x".repeat(4 * 1024 * 1024));
         c.event("child", event);
     }
-    c.ok(&read,json!({"branchId":"child","through":7,"turn":{"sequence":7,"turnId":"child","ended":false}}));
+    c.ok(&read, json!({"branchId":"child","through":0,"turn":null}));
     c.directory("child").await;
-    let prefix = c.call("session.history").await;
-    assert_eq!(prefix["params"]["through"], 7);
-    c.ok(
-        &prefix,
-        json!({"through":7,"events":&events[..2],"nextAfter":2,"done":false}),
-    );
-    let overlapping = c.call("session.history").await;
-    assert_eq!(overlapping["params"]["after"], 2);
-    c.ok(&overlapping, page(7, json!(&events[2..])));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":3,"turn":{"sequence":3,"turnId":"new","ended":false}}),
+    )
+    .await;
     c.directory("child").await;
-    let gap = c.call("session.history").await;
-    assert_eq!(gap["params"]["after"], 2);
-    c.ok(&gap, page(7, json!(&events[2..])));
-    for id in ["waiting", "new"] {
-        assert_eq!(update(&mut h, "user_message").await["messageId"], id);
-    }
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
     h.cancel().await;
     let stop = c.call("session.stop").await;
     assert_eq!(stop["params"]["branchId"], "child");
     c.ok(&stop, json!({}));
-    c.event("child", turn("child", 8, Some("cancelled")));
+    c.event("child", turn("new", 4, Some("cancelled")));
     assert_eq!(
         update(&mut h, "state_update").await["stopReason"],
         "cancelled"

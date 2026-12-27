@@ -12,7 +12,7 @@ pub(in crate::gateway) struct Activity {
     background: BTreeSet<String>,
     model: LastModel,
     deferred: Option<Reason>,
-    pub(super) recovered_ends: HashSet<String>,
+    ended_through: u64,
 }
 
 fn text(value: String) -> Block {
@@ -137,20 +137,29 @@ impl Session {
         }
     }
 
-    pub(in crate::gateway) fn end_v2(&mut self, id: &str, outcome: &TurnOutcome) -> Option<Update> {
-        if self.projection.turn.as_deref() != Some(id) {
-            return None;
+    pub(in crate::gateway) fn end_v2(
+        &mut self,
+        sequence: u64,
+        id: &str,
+        outcome: &TurnOutcome,
+    ) -> Vec<Update> {
+        if sequence <= self.v2.activity.ended_through
+            || self
+                .projection
+                .turn
+                .as_deref()
+                .is_some_and(|active| active != id)
+        {
+            return Vec::new();
+        }
+        self.v2.activity.ended_through = sequence;
+        let mut updates = Vec::new();
+        if !self.active_v2() {
+            self.projection.turn = Some(id.into());
+            updates.push(self.snapshot(None));
         }
         self.projection.turn = None;
-        if self.v2.pending.iter().any(|p| p.recovering()) {
-            self.v2.activity.recovered_ends.insert(id.to_owned());
-        }
-        let reason = self.turn_reason(id, outcome);
-        self.settle_v2(reason)
-    }
-
-    fn turn_reason(&self, id: &str, outcome: &TurnOutcome) -> Reason {
-        match outcome {
+        let reason = match outcome {
             TurnOutcome::Completed { reason } if reason == "output_limit" => Reason::MaxTokens,
             TurnOutcome::Completed { .. } => Reason::EndTurn,
             TurnOutcome::Cancelled { .. } => Reason::Cancelled,
@@ -159,36 +168,9 @@ impl Session {
                 error,
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
             ),
-        }
-    }
-
-    pub(super) fn recovered_turn(&mut self, read: Result<Box<TurnRead>, Error>) -> Option<Update> {
-        let Ok(read) = read else {
-            return self.settle_v2(failure(
-                "Could not recover the accepted input's turn.",
-                false,
-            ));
         };
-        let turn = read.turn?;
-        let id = turn.turn_id;
-        if self.v2.activity.recovered_ends.contains(&id) {
-            return None;
-        }
-        if let Some(outcome) = turn.outcome {
-            if self.projection.turn.as_ref() == Some(&id) {
-                return self.end_v2(&id, &outcome);
-            }
-            self.v2.activity.recovered_ends.insert(id.clone());
-            let reason = self.turn_reason(&id, &outcome);
-            return self.settle_v2(reason);
-        }
-        if !turn.ended && self.projection.turn.is_none() && read.through >= self.projection.through
-        {
-            let active = self.active_v2();
-            self.projection.turn = Some(id);
-            return (!active).then(|| self.snapshot(None));
-        }
-        None
+        updates.extend(self.settle_v2(reason));
+        updates
     }
 
     pub(in crate::gateway) fn pending_compactions(&self) -> (u64, HashSet<u64>) {
@@ -348,7 +330,7 @@ impl Session {
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
             EventContent::TurnStart(d) => projection.turn = Some(d.turn_id.clone()),
             EventContent::TurnEnd(d) => {
-                return self.end_v2(&d.turn_id, &d.outcome).into_iter().collect();
+                return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
             EventContent::CompactionStart(_) => {
                 activity.compacting.insert(event.sequence);

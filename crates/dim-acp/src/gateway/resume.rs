@@ -81,17 +81,15 @@ impl Held {
 pub(super) struct Switch {
     token: u64,
     held: Held,
-    gaps: HashMap<String, Gap>,
+    stale: bool,
+    refresh: bool,
 }
 
-struct Gap {
-    first: u64,
-    last: u64,
-    after: u64,
-}
-
-impl Switch {
-    pub(super) fn hold(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
+impl prompts::State {
+    pub(super) fn hold_switch(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
+        let Some(switch) = &mut self.switching else {
+            return Ok(false);
+        };
         if !matches!(
             method,
             "session.event" | "session.display" | "session.model.progress"
@@ -99,39 +97,35 @@ impl Switch {
         {
             return Ok(false);
         }
-        if self.gaps.is_empty() && self.held.push(method, params)? {
-            return Ok(true);
+        let event = notice_event(method, params);
+        match (event["type"].as_str(), event["name"].as_str()) {
+            (Some("context"), Some("configured")) | (Some("permission"), Some("changed")) => {
+                switch.stale = true;
+                return Ok(true);
+            }
+            (Some("step"), Some("tool-call" | "tool-result")) => {
+                switch.stale = true;
+                return Ok(false);
+            }
+            _ => {}
         }
-        for (_, notice) in std::mem::take(&mut self.held).notices {
-            self.record(&notice)?;
+        if !switch.held.push(method, params)? {
+            switch.held = Held::default();
+            switch.stale = true;
+            self.recheck();
         }
-        self.record(params)?;
+        if event["type"] == "input"
+            && event["name"] == "message"
+            && let (Some(branch), Some(input), Some(sid)) = (
+                params["branchId"].as_str(),
+                event["id"].as_str(),
+                event["data"]["submission_id"].as_str(),
+            )
+        {
+            self.observe_input(branch, input, sid);
+        }
         Ok(true)
     }
-
-    fn record(&mut self, params: &Value) -> Result<(), Error> {
-        let Some(event) = params.get("event").or_else(|| params.get("item")) else {
-            return Ok(());
-        };
-        let branch = params["branchId"]
-            .as_str()
-            .ok_or_else(Error::internal_error)?;
-        let sequence = event["sequence"]
-            .as_u64()
-            .ok_or_else(Error::internal_error)?;
-        let gap = self.gaps.entry(branch.into()).or_insert(Gap {
-            first: sequence,
-            last: sequence,
-            after: 0,
-        });
-        gap.last = gap.last.max(sequence);
-        Ok(())
-    }
-}
-
-pub(crate) struct CatchUp {
-    events: Vec<Event>,
-    cursor: u64,
 }
 
 pub(crate) struct Ready {
@@ -145,58 +139,16 @@ pub(crate) struct Snapshot {
     default: Option<String>,
 }
 
-impl Snapshot {
-    async fn before_gap(mut self, rpc: &Rpc, id: &str, first: u64) -> Result<Self, Error> {
-        let s = &mut self.session;
-        let branch = s.projection.branch.clone();
-        let through = s.projection.through;
-        s.projection = Projection::new(&branch, s.cwd.clone(), false);
-        s.v2.activity = Default::default();
-        let mut tools = std::collections::BTreeMap::new();
-        'pages: loop {
-            let (page, next) = step(forward(
-                rpc,
-                id,
-                &branch,
-                s.projection.through,
-                Some(through),
-            ))
-            .await?;
-            for raw in page.events {
-                let event: Event = decode_native(raw)?;
-                if event.sequence == first {
-                    break 'pages;
-                }
-                let updates = s.project_v2(&event);
-                match event.content {
-                    EventContent::ExecStarted(task) => {
-                        tools.insert(task.task_id, updates);
-                    }
-                    EventContent::ExecEnded(task) => {
-                        tools.remove(&task.task_id);
-                    }
-                    _ => {}
-                }
-            }
-            s.projection.through = next
-                .ok_or_else(|| cursor_error("Missing first event during branch switch".into()))?;
-        }
-        self.updates = tools
-            .into_values()
-            .flatten()
-            .filter(|u| matches!(u, Update::ToolCallUpdate(_)))
-            .collect();
-        self.default = directory(rpc, id).await?.default_branch_id;
-        Ok(self)
+fn notice_event<'a>(method: &str, params: &'a Value) -> &'a Value {
+    match method {
+        "session.event" => &params["event"],
+        "session.display" => &params["item"],
+        _ => &Value::Null,
     }
 }
 
 fn default_changed(method: &str, params: &Value) -> bool {
-    let event = match method {
-        "session.event" => &params["event"],
-        "session.display" => &params["item"],
-        _ => return false,
-    };
+    let event = notice_event(method, params);
     params["branchId"] == ROOT_BRANCH_ID && event["type"] == "branch" && event["name"] == "default"
 }
 
@@ -207,8 +159,10 @@ impl Session {
         self.projection = session.projection;
         self.config = session.config;
         self.model_through = session.model_through;
-        self.question_through = session.question_through;
-        self.questions = session.questions;
+        if self.config.methods.contains("session.question.pending") {
+            self.question_through = session.question_through;
+            self.questions = session.questions;
+        }
     }
 }
 
@@ -746,7 +700,9 @@ impl Gateway {
         };
         self.next_preparation += 1;
         let token = self.next_preparation;
-        s.v2.switching.get_or_insert_default().token = token;
+        let switch = s.v2.switching.get_or_insert_default();
+        switch.token = token;
+        switch.refresh |= std::mem::take(&mut switch.stale);
         let cwd = s.cwd.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
@@ -781,12 +737,9 @@ impl Gateway {
         let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
             return Ok(());
         };
-        if s.removing
-            && !switch.gaps.is_empty()
-            && let Err(error) = &result
-        {
-            self.finish_close(&id, Err(error.clone()))?;
-            self.begin_switch(id, None);
+        if switch.stale {
+            let branch = result.as_ref().ok().and_then(|s| s.default.clone());
+            self.begin_switch(id, branch);
             return Ok(());
         }
         if let Ok(snapshot) = result {
@@ -797,26 +750,14 @@ impl Gateway {
                 self.begin_switch(id, Some(branch.clone()));
                 return Ok(());
             }
-            let projection = &snapshot.session.projection;
-            if s.projection.branch != projection.branch {
-                if let Some(gap) = switch.gaps.get_mut(&projection.branch) {
-                    if gap.first <= projection.through {
-                        let first = gap.first;
-                        let rpc = self.rpc.clone();
-                        self.spawn(async move {
-                            let result = snapshot.before_gap(&rpc, &id, first).await;
-                            Work::Switched(id, token, result)
-                        });
-                        return Ok(());
-                    }
-                    gap.after = projection.through;
-                }
+            let moved = s.projection.branch != snapshot.session.projection.branch;
+            if moved || switch.refresh {
                 let Snapshot {
                     session, updates, ..
                 } = snapshot;
                 let configured = s.config.v2_options() != session.config.v2_options();
                 let before = s.snapshot(None);
-                let old = s.switch_v2();
+                let old = if moved { s.switch_v2() } else { None };
                 s.adopt(*session);
                 let current = s.snapshot(None);
                 let current = if old.is_some() {
@@ -835,50 +776,12 @@ impl Gateway {
             self.begin_switch(id, None);
             return Ok(());
         }
-        self.drain_switch(id, token, false).await
-    }
-
-    async fn drain_switch(&mut self, id: String, token: u64, retry: bool) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
         let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
             return Ok(());
         };
-        if let Some((branch, gap)) = switch.gaps.iter().next() {
-            let branch = branch.clone();
-            let after = gap.after;
-            let last = gap.last;
-            let rpc = self.rpc.clone();
-            let outbox = self.outbox.clone();
-            self.spawn(async move {
-                if retry {
-                    tokio::time::sleep(RETRY).await;
-                }
-                let result = async {
-                    let (page, next) = step(forward(&rpc, &id, &branch, after, None)).await?;
-                    let cursor = next.unwrap_or(page.through);
-                    if cursor <= after {
-                        return Err(cursor_error("History did not advance".into()));
-                    }
-                    let events = page
-                        .events
-                        .into_iter()
-                        .map(decode_native)
-                        .collect::<Result<Vec<Event>, _>>()?;
-                    if cursor >= last && !events.iter().any(|event| event.sequence == last) {
-                        return Err(cursor_error(
-                            "Missing last event during branch switch".into(),
-                        ));
-                    }
-                    outbox.drained().await?;
-                    Ok(CatchUp { events, cursor })
-                }
-                .await;
-                Work::SwitchPage(id, token, branch, result)
-            });
-            return Ok(());
-        }
         for (method, params) in std::mem::take(&mut switch.held).notices {
             self.dispatch_notice(method, params).await?;
         }
@@ -892,49 +795,6 @@ impl Gateway {
         }
         self.questions(&id);
         self.drive_v2(id)
-    }
-
-    pub(super) async fn switch_page(
-        &mut self,
-        id: String,
-        token: u64,
-        branch: String,
-        result: Result<CatchUp, Error>,
-    ) -> Result<(), Error> {
-        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
-            return Ok(());
-        };
-        let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
-            return Ok(());
-        };
-        let page = match result {
-            Ok(page) => page,
-            Err(error) => {
-                if s.removing {
-                    self.finish_close(&id, Err(error))?;
-                }
-                return self.drain_switch(id, token, true).await;
-            }
-        };
-        let gap = switch.gaps.get_mut(&branch).unwrap();
-        let range = gap.first..=gap.last;
-        if page.cursor >= gap.last {
-            switch.gaps.remove(&branch);
-        } else {
-            gap.after = page.cursor;
-            gap.first = gap.first.max(page.cursor + 1);
-        }
-        for event in page.events {
-            if range.contains(&event.sequence) {
-                self.event_notice(EventNotice {
-                    session_id: id.clone(),
-                    branch_id: branch.clone(),
-                    event,
-                })
-                .await?;
-            }
-        }
-        self.drain_switch(id, token, false).await
     }
 
     pub(super) fn resume_v2(
