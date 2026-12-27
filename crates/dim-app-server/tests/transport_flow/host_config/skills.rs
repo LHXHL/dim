@@ -3061,10 +3061,27 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
         .iter()
         .find(|messages| messages.contains("keep-this"))
         .expect("the rejected promotion left its input in the queue");
+    let delivered_messages: Vec<Value> = serde_json::from_str(delivered).unwrap();
+    let delivered_input = delivered_messages
+        .iter()
+        .find(|message| {
+            serde_json::to_string(message)
+                .unwrap()
+                .contains("keep-this")
+        })
+        .expect("the queued input as a model message");
+    let delivered_input_text = serde_json::to_string(delivered_input).unwrap();
     assert!(
-        delivered.contains("keep-this") && delivered.contains("literal sample"),
-        "the rejected promotion did not reach the model with its own blocks: {delivered}"
+        delivered_input_text.contains("literal sample"),
+        "the queued input lost the operator's first block in the request: {delivered_input_text}"
     );
+    for body in ["Follow release-ops.", "R&D-BODY", "Follow docs-style."] {
+        assert_eq!(
+            delivered_input_text.matches(body).count(),
+            1,
+            "the request lost or repeated a Skill body: {delivered_input_text}"
+        );
+    }
     let steered = requests
         .iter()
         .find(|messages| messages.contains("keep-literal"))
@@ -3587,6 +3604,15 @@ async fn a_promotion_without_a_selection_still_expands_a_newly_enabled_skill() {
         "the queue expanded a disabled Skill"
     );
 
+    promotions.hook.arm();
+    let promotion = promote(
+        &promotions.server,
+        &promotions.id,
+        &queued_id,
+        queued_sequence,
+    )
+    .await;
+    promotions.hook.holds().await;
     assert_ok(
         &client
             .rpc(
@@ -3608,16 +3634,8 @@ async fn a_promotion_without_a_selection_still_expands_a_newly_enabled_skill() {
         }
     })
     .await;
-
-    let promoted = promote(
-        &promotions.server,
-        &promotions.id,
-        &queued_id,
-        queued_sequence,
-    )
-    .await
-    .await
-    .unwrap();
+    promotions.hook.open();
+    let promoted = promotion.await.unwrap();
     assert_ok(&promoted);
     assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
     let steer_id = promoted["result"]["steer"]["inputId"]
@@ -4044,7 +4062,7 @@ async fn a_promotion_during_a_skills_reload_keeps_the_pinned_selection() {
         .expect("the promoted steer");
     assert!(
         !steer_text.contains("Follow release-ops."),
-        "the promotion restored a Skill the running turn no longer offers: {steer_text}"
+        "the promotion added a Skill the narrowed selection never gave the queued input: {steer_text}"
     );
 
     replacing.release();

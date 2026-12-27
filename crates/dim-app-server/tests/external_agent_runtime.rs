@@ -18,12 +18,13 @@ use dim_agent_capabilities::external_agent::{
     SERVICE_EXTERNAL_TURN_SINK, SessionCloseReply, SessionCloseRequest, TurnOutcome, TurnRunReply,
     TurnRunRequest,
 };
-use dim_agent_runtime::{AgentBuilder, AgentConfig};
+use dim_agent_capabilities::input_queue::{SubmitCheckReply, SubmitChecks, SubmitEntry};
+use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, Names};
 use dim_agent_types::{ApprovalCallData, ROOT_BRANCH_ID, ToolCall, ToolContent, ToolResult, Usage};
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use futures_util::{SinkExt, StreamExt};
 use rutis::Ctx;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis_bridge::session::{
     HostDispatch, Reference as BridgeRef, Reply as BridgeReply, Value as BridgeValue, call_service,
     host_key, settle,
@@ -31,7 +32,7 @@ use rutis_bridge::session::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
     tungstenite::{Message, client::IntoClientRequest},
@@ -4596,7 +4597,69 @@ async fn delayed_loading_driver_registers_when_provider_becomes_active() {
     server.join().await.expect("server shutdown");
 }
 
+#[derive(Clone)]
+struct HookProbe {
+    entered: watch::Sender<bool>,
+    release: watch::Sender<bool>,
+}
+impl HookProbe {
+    fn new() -> Self {
+        Self {
+            entered: watch::Sender::new(false),
+            release: watch::Sender::new(false),
+        }
+    }
+    async fn holds(&self) {
+        let mut entered = self.entered.subscribe();
+        let _ = entered.wait_for(|seen| *seen).await;
+    }
+    fn open(&self) {
+        self.release.send_replace(true);
+    }
+}
+
+struct HookProbePart {
+    checks: Key<SubmitChecks>,
+    probe: HookProbe,
+}
+impl DynPlugin for HookProbePart {
+    fn name(&self) -> &str {
+        "HookProbe"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.checks.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let checks = ctx.require_at(&self.checks)?;
+            let probe = self.probe.clone();
+            checks.register(ctx, "a_hook_probe".to_owned(), move |request, _| {
+                let probe = probe.clone();
+                Box::pin(async move {
+                    if request.entry == SubmitEntry::Steer {
+                        probe.entered.send_replace(true);
+                        let mut release = probe.release.subscribe();
+                        let _ = release.wait_for(|open| *open).await;
+                    }
+                    Ok(SubmitCheckReply::Proceed {
+                        blocks: Vec::new(),
+                        warnings: Vec::new(),
+                    })
+                })
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 async fn start_instruction_server(home: &std::path::Path) -> RunningServer {
+    start_instruction_server_with(home, None).await
+}
+
+async fn start_instruction_server_with(
+    home: &std::path::Path,
+    probe: Option<HookProbe>,
+) -> RunningServer {
     let native = home.join("native");
     let user = home.join("user");
     let work = home.join("work");
@@ -4622,6 +4685,17 @@ async fn start_instruction_server(home: &std::path::Path) -> RunningServer {
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
+    if let Some(probe) = probe {
+        builder.require_feature(Feature::new("HookProbe").session(
+            "HookProbe",
+            move |names: &Names<'_>| {
+                Ok(Box::new(HookProbePart {
+                    checks: names.key()?,
+                    probe: probe.clone(),
+                }))
+            },
+        ));
+    }
     let mut config = ServerConfig {
         product_home: Some(home.to_path_buf()),
         platform_home: Some(user),
@@ -5389,6 +5463,262 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
         "{third}"
     );
     assert!(third.contains("cleared=\"true\""), "{third}");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+async fn session_skill_names(client: &mut RpcClient, session: &str) -> Vec<String> {
+    let listed = client
+        .rpc(
+            "session.skills",
+            json!({"sessionId": session, "branchId": ROOT_BRANCH_ID}),
+        )
+        .await;
+    assert_ok(&listed);
+    listed["result"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn wait_session_skill(client: &mut RpcClient, session: &str, name: &str, present: bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if session_skill_names(client, session)
+            .await
+            .iter()
+            .any(|offered| offered == name)
+            == present
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the Session list never {}\"{name}\"",
+            if present { "offered " } else { "dropped " }
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn history_user_text(client: &mut RpcClient, session: &str, input: &str) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let history = client
+            .rpc(
+                "session.history",
+                json!({"sessionId": session, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await;
+        assert_ok(&history);
+        if let Some(event) = history["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["type"] == "input" && event["name"] == "message" && event["id"] == input
+            })
+        {
+            return serde_json::to_string(&event["data"]["user"]).unwrap();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the input \"{input}\" never reached the history"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_first_selection_drops_a_promotion_expansion_after_a_hook() {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-skills-first-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set private permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-skills-first-")
+        .tempdir()
+        .expect("temp dir");
+    let root = dir.path().canonicalize().expect("canonical root");
+    let work = root.join("work");
+    let user = root.join("user");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    for (name, description) in [
+        ("docs-style", "Writes product documentation"),
+        ("release-ops", "Ships releases"),
+    ] {
+        let skill = work.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\nFollow {name}.\n"),
+        )
+        .unwrap();
+    }
+
+    let probe = HookProbe::new();
+    let server = start_instruction_server_with(&root, Some(probe.clone())).await;
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "skills-first-selection",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: turn_started.clone(),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@skills-first-selection".into(),
+        state: state.clone(),
+    });
+    let mut client =
+        RpcClient::connect_local_with_features(&server, &["session.host_config.update.skills"])
+            .await;
+    wait_for_agent(&mut client, "external:skills-first-selection", true).await;
+    let session_id =
+        create_attached_session(&mut client, &work, Some("external:skills-first-selection")).await;
+
+    let cwd = work.to_string_lossy().to_string();
+    let catalog = client.rpc("skills.catalog", json!({"cwd":cwd})).await;
+    assert_ok(&catalog);
+    let skill_id = catalog["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "release-ops")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "skills.set_enabled",
+                json!({"cwd":cwd,"id":skill_id,"enabled":false}),
+            )
+            .await,
+    );
+    wait_session_skill(&mut client, &session_id, "release-ops", false).await;
+
+    let started = turn_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session_id,"branchId":ROOT_BRANCH_ID,"text":"turn 1"}),
+            )
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .expect("the first turn opened");
+
+    let queued = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId":session_id,
+                "branchId":ROOT_BRANCH_ID,
+                "mode":"queue",
+                "text":"$skill: release-ops late-narrowed"
+            }),
+        )
+        .await;
+    assert_ok(&queued);
+    let queued_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let queued_sequence = queued["result"]["event"]["sequence"].as_u64().unwrap();
+    let queued_text = history_user_text(&mut client, &session_id, &queued_id).await;
+    assert!(
+        !queued_text.contains("Follow release-ops."),
+        "the queue expanded a disabled Skill: {queued_text}"
+    );
+
+    let mut promoter = RpcClient::connect_local(&server).await;
+    let session = session_id.clone();
+    let input = queued_id.clone();
+    let withdraw = tokio::spawn(async move {
+        promoter
+            .rpc(
+                "session.input.withdraw",
+                json!({
+                    "sessionId":session,
+                    "branchId":ROOT_BRANCH_ID,
+                    "inputId":input,
+                    "steerSequence":queued_sequence
+                }),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), probe.holds())
+        .await
+        .expect("the promotion reached the hook");
+
+    let narrowed = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId":session_id,"expectedVersion":0,"skills":["docs-style"]}),
+        )
+        .await;
+    assert_ok(&narrowed);
+    assert_eq!(narrowed["result"]["skills"], json!(["docs-style"]));
+    assert_ok(
+        &client
+            .rpc(
+                "skills.set_enabled",
+                json!({"cwd":cwd,"id":skill_id,"enabled":true}),
+            )
+            .await,
+    );
+    wait_session_skill(&mut client, &session_id, "release-ops", true).await;
+    probe.open();
+    let promoted = withdraw.await.unwrap();
+    assert_ok(&promoted);
+    assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
+    let steer_id = promoted["result"]["steer"]["inputId"]
+        .as_str()
+        .expect("the promoted steer")
+        .to_owned();
+    let steer_text = history_user_text(&mut client, &session_id, &steer_id).await;
+    assert!(
+        !steer_text.contains("Follow release-ops."),
+        "the replacement carried a Skill the first selection took away: {steer_text}"
+    );
+
+    *state.behavior.lock().unwrap() = MockTurnBehavior::SimpleText {
+        text: "ok".into(),
+        resume_token: Some("resume-skills-first-selection".into()),
+    };
+    release_turn.notify_waiters();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":session_id,"branchId":ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
+    let turns = wait_for_recorded_turns(&state, 2).await;
+    let second = turn_input_text(&turns[1]);
+    assert!(second.contains("late-narrowed"), "{second}");
+    assert!(
+        !second.contains("Follow release-ops."),
+        "the next driven turn received a Skill the first selection took away: {second}"
+    );
 
     server.shutdown();
     server.join().await.expect("server shutdown");
