@@ -3,6 +3,7 @@ pub(crate) mod name_inputs;
 mod tokens;
 
 use self::id::{Lookup, variants};
+use dim_agent_types::ModelProtocol;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -79,11 +80,8 @@ impl ModelEntry {
             .as_u64()
     }
 
-    pub(crate) fn resolve_service_tier(
-        &mut self,
-        protocol: Option<dim_agent_types::ModelProtocol>,
-    ) {
-        let adoptable = protocol.is_some_and(crate::provider::expresses_service_tier)
+    pub(crate) fn resolve_service_tier(&mut self, protocol: Option<ModelProtocol>) {
+        let adoptable = protocol.is_some_and(expresses_service_tier)
             && self.capabilities.missing_limits().is_empty();
         let Some(metadata) = self.metadata.as_mut() else {
             return;
@@ -108,6 +106,15 @@ impl ModelEntry {
     }
 }
 
+fn expresses_service_tier(protocol: ModelProtocol) -> bool {
+    matches!(
+        protocol,
+        ModelProtocol::OpenaiChat
+            | ModelProtocol::OpenaiResponses
+            | ModelProtocol::OpenaiCompatible
+    )
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelEdit {
@@ -119,9 +126,9 @@ pub struct ModelEdit {
     pub vision: Option<bool>,
     pub reasoning: Option<ReasoningEdit>,
     pub modality_capabilities: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
+    #[serde(default, deserialize_with = "dim_agent_types::optional_non_null")]
     pub endpoint: Option<FieldUpdate<NewApiEndpoint>>,
-    #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
+    #[serde(default, deserialize_with = "dim_agent_types::optional_non_null")]
     pub alias: Option<FieldUpdate<String>>,
 }
 
