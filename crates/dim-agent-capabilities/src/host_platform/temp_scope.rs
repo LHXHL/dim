@@ -173,7 +173,86 @@ fn create_stubs_dir(parent: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-pub(crate) fn sweep_stale_in_root(root: &Path) {
+struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn root_lock_path(root: &Path) -> Option<PathBuf> {
+    let parent = root.parent()?;
+    let mut name = root.file_name()?.to_os_string();
+    name.push(".lock");
+    Some(parent.join(name))
+}
+
+fn lock_root(root: &Path) -> io::Result<FileLock> {
+    let lock_path = root_lock_path(root).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sandbox temp root has no parent: {}", root.display()),
+        )
+    })?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "sandbox temp root lock is not a regular file: {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let file = options.open(&lock_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "sandbox temp root lock is not a regular file: {}",
+                lock_path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != current_euid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "sandbox temp root lock is owned by another user: {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    file.lock()?;
+    Ok(FileLock(file))
+}
+
+fn sweep_stale_locked(root: &Path, remove_empty_root: bool) {
     if validate_owned_dir(root).is_err() {
         return;
     }
@@ -202,15 +281,16 @@ pub(crate) fn sweep_stale_in_root(root: &Path) {
         if file.try_lock().is_err() {
             continue;
         }
+        let locked = FileLock(file);
         remove_tree(&root.join(&id));
         #[cfg(unix)]
         {
             let _ = fs::remove_file(&lock_path);
-            drop(file);
+            drop(locked);
         }
         #[cfg(not(unix))]
         {
-            drop(file);
+            drop(locked);
             let _ = fs::remove_file(&lock_path);
         }
     }
@@ -219,7 +299,19 @@ pub(crate) fn sweep_stale_in_root(root: &Path) {
             remove_tree(&dir_path);
         }
     }
-    let _ = fs::remove_dir(root);
+    if remove_empty_root {
+        let _ = fs::remove_dir(root);
+    }
+}
+
+pub(crate) fn sweep_stale_in_root(root: &Path) {
+    if fs::symlink_metadata(root).is_err() {
+        return;
+    }
+    let Ok(_root_lock) = lock_root(root) else {
+        return;
+    };
+    sweep_stale_locked(root, true);
 }
 
 pub(crate) fn sweep_stale_session_temps() {
@@ -228,11 +320,37 @@ pub(crate) fn sweep_stale_session_temps() {
     }
 }
 
+fn cleanup_instance(root: PathBuf, dir: PathBuf, lock_path: PathBuf, lock_file: Option<FileLock>) {
+    if !dir.as_os_str().is_empty() {
+        remove_tree(&dir);
+    }
+    let _root_lock = (!root.as_os_str().is_empty())
+        .then(|| lock_root(&root).ok())
+        .flatten();
+    #[cfg(unix)]
+    {
+        if !lock_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&lock_path);
+        }
+        drop(lock_file);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(lock_file);
+        if !lock_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+    if !root.as_os_str().is_empty() {
+        let _ = fs::remove_dir(&root);
+    }
+}
+
 struct InstanceLease {
     root: PathBuf,
     dir: PathBuf,
     lock_path: PathBuf,
-    lock_file: Option<File>,
+    lock_file: Option<FileLock>,
     #[cfg(all(unix, not(target_os = "macos")))]
     stubs: PathBuf,
 }
@@ -240,10 +358,13 @@ struct InstanceLease {
 impl InstanceLease {
     fn create() -> io::Result<Self> {
         let base = canonical_temp_base()?;
-        let root = base.join(session_temp_root_name());
+        Self::create_in_root(base.join(session_temp_root_name()))
+    }
+
+    fn create_in_root(root: PathBuf) -> io::Result<Self> {
+        let _root_lock = lock_root(&root)?;
         ensure_root_dir(&root)?;
-        sweep_stale_in_root(&root);
-        ensure_root_dir(&root)?;
+        sweep_stale_locked(&root, false);
         let (id, lock_path, lock_file) = create_instance_lock(&root)?;
         let dir = root.join(&id);
         if let Err(error) = create_private_dir(&dir) {
@@ -284,26 +405,7 @@ impl InstanceLease {
         let lock_path = std::mem::take(&mut self.lock_path);
         let root = std::mem::take(&mut self.root);
         let lock_file = self.lock_file.take();
-        if !dir.as_os_str().is_empty() {
-            remove_tree(&dir);
-        }
-        #[cfg(unix)]
-        {
-            if !lock_path.as_os_str().is_empty() {
-                let _ = fs::remove_file(&lock_path);
-            }
-            drop(lock_file);
-        }
-        #[cfg(not(unix))]
-        {
-            drop(lock_file);
-            if !lock_path.as_os_str().is_empty() {
-                let _ = fs::remove_file(&lock_path);
-            }
-        }
-        if !root.as_os_str().is_empty() {
-            let _ = fs::remove_dir(&root);
-        }
+        cleanup_instance(root, dir, lock_path, lock_file);
     }
 }
 
@@ -316,28 +418,7 @@ impl Drop for InstanceLease {
         let lock_path = std::mem::take(&mut self.lock_path);
         let root = std::mem::take(&mut self.root);
         let lock_file = self.lock_file.take();
-        let cleanup = move || {
-            if !dir.as_os_str().is_empty() {
-                remove_tree(&dir);
-            }
-            #[cfg(unix)]
-            {
-                if !lock_path.as_os_str().is_empty() {
-                    let _ = fs::remove_file(&lock_path);
-                }
-                drop(lock_file);
-            }
-            #[cfg(not(unix))]
-            {
-                drop(lock_file);
-                if !lock_path.as_os_str().is_empty() {
-                    let _ = fs::remove_file(&lock_path);
-                }
-            }
-            if !root.as_os_str().is_empty() {
-                let _ = fs::remove_dir(&root);
-            }
-        };
+        let cleanup = move || cleanup_instance(root, dir, lock_path, lock_file);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(cleanup)),
             Err(_) => cleanup(),
@@ -345,7 +426,7 @@ impl Drop for InstanceLease {
     }
 }
 
-fn create_instance_lock(root: &Path) -> io::Result<(String, PathBuf, File)> {
+fn create_instance_lock(root: &Path) -> io::Result<(String, PathBuf, FileLock)> {
     for _ in 0..16 {
         let id = short_random_hex();
         let lock_path = root.join(format!("{id}.lock"));
@@ -362,7 +443,7 @@ fn create_instance_lock(root: &Path) -> io::Result<(String, PathBuf, File)> {
                     let _ = fs::remove_file(&lock_path);
                     io::Error::other(format!("failed locking sandbox temp instance: {error}"))
                 })?;
-                return Ok((id, lock_path, file));
+                return Ok((id, lock_path, FileLock(file)));
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -602,6 +683,153 @@ mod tests {
         assert!(!live_dir.exists(), "released instance must be swept");
         assert!(!live_lock_path.exists(), "released lock file must be swept");
         assert!(!root.exists(), "empty root must be removed");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn root_lock_serializes_sweep_against_starting_instance_lock_window() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let base = normalize_path(fs::canonicalize(std::env::temp_dir()).unwrap())
+            .join(format!("dim-sweep-race-{}", short_random_hex()));
+        let root = base.join(session_temp_root_name());
+        create_private_dir(&base).unwrap();
+        ensure_root_dir(&root).unwrap();
+
+        let root_guard = lock_root(&root).unwrap();
+        let id = short_random_hex();
+        let lock_path = root.join(format!("{id}.lock"));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let instance_lock = options.open(&lock_path).unwrap();
+
+        let sweep_finished = Arc::new(AtomicBool::new(false));
+        let sweep_done = sweep_finished.clone();
+        let sweep_root = root.clone();
+        let sweeper = std::thread::spawn(move || {
+            sweep_stale_in_root(&sweep_root);
+            sweep_done.store(true, Ordering::SeqCst);
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !sweep_finished.load(Ordering::SeqCst),
+            "sweep must wait for root lock before inspecting newly created lock files"
+        );
+        assert!(
+            lock_path.is_file(),
+            "sweep must not unlink an unlocked file while starter holds root lock"
+        );
+
+        instance_lock.try_lock().unwrap();
+        let instance_lock = FileLock(instance_lock);
+        let instance_dir = root.join(&id);
+        create_private_dir(&instance_dir).unwrap();
+        let marker = instance_dir.join("marker.txt");
+        fs::write(&marker, "live").unwrap();
+        drop(root_guard);
+
+        sweeper.join().unwrap();
+        assert!(sweep_finished.load(Ordering::SeqCst));
+        assert!(
+            lock_path.is_file(),
+            "locked instance file must survive sweep"
+        );
+        assert!(
+            instance_dir.is_dir(),
+            "live instance directory must survive sweep"
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "live");
+
+        sweep_stale_in_root(&root);
+        assert!(
+            instance_dir.is_dir(),
+            "subsequent sweep must spare live instance directory"
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "live");
+
+        drop(instance_lock);
+        sweep_stale_in_root(&root);
+        assert!(!instance_dir.exists());
+        assert!(!root.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn concurrent_starters_and_sweepers_never_reap_live_instances() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let base = normalize_path(fs::canonicalize(std::env::temp_dir()).unwrap())
+            .join(format!("dim-sweep-stress-{}", short_random_hex()));
+        let root = base.join(session_temp_root_name());
+        create_private_dir(&base).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(5));
+        let mut sweepers = Vec::new();
+        for _ in 0..2 {
+            let root = root.clone();
+            let stop = stop.clone();
+            let barrier = barrier.clone();
+            sweepers.push(std::thread::spawn(move || {
+                barrier.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    sweep_stale_in_root(&root);
+                }
+            }));
+        }
+
+        let mut starters = Vec::new();
+        for worker in 0..3 {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            starters.push(std::thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..20 {
+                    let mut lease = InstanceLease::create_in_root(root.clone()).unwrap();
+                    let session_dir = lease.dir.join(format!("s-{worker}-{iter}"));
+                    create_private_dir(&session_dir).unwrap();
+                    let marker = session_dir.join("ok.txt");
+                    fs::write(&marker, format!("{worker}-{iter}")).unwrap();
+                    assert!(
+                        lease.lock_path.is_file(),
+                        "live lease lock file disappeared during concurrent sweep"
+                    );
+                    assert!(
+                        session_dir.is_dir(),
+                        "live session dir disappeared during concurrent sweep"
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&marker).unwrap(),
+                        format!("{worker}-{iter}")
+                    );
+                    lease.cleanup_now();
+                }
+            }));
+        }
+
+        for starter in starters {
+            starter.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for sweeper in sweepers {
+            sweeper.join().unwrap();
+        }
+
+        sweep_stale_in_root(&root);
+        assert!(
+            !root.exists(),
+            "empty root must be removed after stress test"
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 }

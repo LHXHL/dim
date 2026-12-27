@@ -1458,7 +1458,7 @@ async fn exec_reads_background_markers_by_shell_syntax() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sandboxed_background_commands_keep_distinct_temporary_directories_until_exit() {
+async fn sandboxed_background_commands_share_session_temporary_directory_until_session_close() {
     use dim_agent_capabilities::host_platform::SandboxBackend;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1519,7 +1519,48 @@ test "$(cat "$file")" = {id}"#
             "{result:?}"
         );
     }
+    let resolve_host_dir = |sandbox_file: &Path| -> PathBuf {
+        let parent = sandbox_file.parent().unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            parent.to_path_buf()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let session_dir = parent
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("dim-s-")
+                .unwrap();
+            let file_name = sandbox_file.file_name().unwrap();
+            let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            std::fs::read_dir(&base)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("dim-s-"))
+                })
+                .filter_map(|root| std::fs::read_dir(root.path()).ok())
+                .flatten()
+                .flatten()
+                .map(|instance| instance.path().join(session_dir))
+                .find(|candidate| candidate.join(file_name).is_file())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "could not locate host session temp dir for {}",
+                        sandbox_file.display()
+                    )
+                })
+        }
+    };
+    let mut sandbox_dirs = Vec::new();
     let mut directories = Vec::new();
+    let mut file_names = Vec::new();
     for id in [1, 2] {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !harness.cwd.join(format!("{id}.ready")).exists() {
@@ -1530,31 +1571,47 @@ test "$(cat "$file")" = {id}"#
         .unwrap();
         let path = std::fs::read_to_string(harness.cwd.join(format!("{id}.path"))).unwrap();
         let file = Path::new(path.trim());
-        let directory = std::env::temp_dir().join(file.parent().unwrap().file_name().unwrap());
+        let file_name = file.file_name().unwrap().to_os_string();
+        let directory = resolve_host_dir(file);
         assert_eq!(
             directory.metadata().unwrap().permissions().mode() & 0o777,
             0o700
         );
         assert_eq!(
-            std::fs::read_to_string(directory.join(file.file_name().unwrap())).unwrap(),
+            std::fs::read_to_string(directory.join(&file_name)).unwrap(),
             format!("{id}\n")
         );
+        sandbox_dirs.push(file.parent().unwrap().to_path_buf());
         directories.push(directory);
+        file_names.push(file_name);
     }
-    assert_ne!(directories[0], directories[1]);
+    assert_eq!(sandbox_dirs[0], sandbox_dirs[1]);
+    assert_eq!(directories[0], directories[1]);
+    assert_ne!(file_names[0], file_names[1]);
     std::fs::write(harness.cwd.join("release"), "").unwrap();
     let events = until(&session, "both exits", |events| ended(events).len() == 2).await;
     for (_, end) in ended(&events) {
         assert_eq!(end.status, ExecStatus::Completed);
     }
+    let shared_dir = &directories[0];
+    assert!(
+        shared_dir.is_dir(),
+        "session TMPDIR must persist after background commands exit while Session stays open"
+    );
+    for (id, file_name) in [1, 2].into_iter().zip(&file_names) {
+        assert_eq!(
+            std::fs::read_to_string(shared_dir.join(file_name)).unwrap(),
+            format!("{id}\n")
+        );
+    }
+    session.close().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while directories.iter().any(|dir| dir.exists()) {
+        while shared_dir.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    session.close().await.unwrap();
     harness.shutdown().await;
 }
 

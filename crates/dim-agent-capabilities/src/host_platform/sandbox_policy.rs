@@ -348,6 +348,7 @@ pub(super) async fn compact_sensitive_denylist(
 ) -> SensitiveDenylist {
     let homes = collect_candidate_homes(platform, env);
     let mut candidate_dirs: Vec<PathBuf> = product_homes.to_vec();
+    let mut candidate_files = Vec::new();
     let session_temp_roots = super::temp_scope::session_temp_root_paths();
     for root in &session_temp_roots {
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -355,8 +356,10 @@ pub(super) async fn compact_sensitive_denylist(
             continue;
         }
         candidate_dirs.push(root.clone());
+        if let Some(lock_path) = super::temp_scope::root_lock_path(root) {
+            candidate_files.push(lock_path);
+        }
     }
-    let mut candidate_files = Vec::new();
 
     let xdg_config = super::env_var(env, "XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())

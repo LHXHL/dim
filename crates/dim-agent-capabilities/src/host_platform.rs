@@ -3853,22 +3853,20 @@ impl DynPlugin for SessionTempScopePlugin {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            let session_id = identity.session_id().clone();
-            let platform_key = self.platform.clone();
-            let cleanup_ctx = ctx.clone();
-            ctx.effect(move || async move {
-                use futures_util::FutureExt;
-                if lifecycle.closing().now_or_never().is_some()
-                    && let Some(platform) = cleanup_ctx.get_at(&platform_key)
-                {
-                    let _ = platform
-                        .release_temp_scope(TempScopeRequest {
-                            temp_scope: session_id,
-                        })
-                        .await;
-                }
-                Ok(())
-            })?;
+            if let Some(platform) = ctx.get_at(&self.platform) {
+                let session_id = identity.session_id().clone();
+                ctx.effect(move || async move {
+                    use futures_util::FutureExt;
+                    if lifecycle.closing().now_or_never().is_some() {
+                        let _ = platform
+                            .release_temp_scope(TempScopeRequest {
+                                temp_scope: session_id,
+                            })
+                            .await;
+                    }
+                    Ok(())
+                })?;
+            }
             Ok(Effect::Done)
         })
     }
