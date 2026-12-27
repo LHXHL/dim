@@ -454,10 +454,17 @@ fn own_extensions(request: &ModelRequest) -> Option<&JsonObject> {
         .filter(|fields| !fields.is_empty())
 }
 
-pub(super) fn counting_extensions(request: &ModelRequest) -> JsonObject {
-    let mut fields = own_extensions(request).cloned().unwrap_or_default();
-    fields.remove("requestId");
-    fields
+pub(super) fn counting_extensions(
+    request: &ModelRequest,
+) -> impl Iterator<Item = (&String, &serde_json::Value)> {
+    own_extensions(request)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.as_str() != "requestId")
+}
+
+fn ordered_extensions(request: &ModelRequest) -> impl Iterator<Item = (&String, String)> {
+    counting_extensions(request).map(|(name, value)| (name, value.to_string()))
 }
 
 fn control_identity(
@@ -977,7 +984,7 @@ impl ContextUsage {
             return Ok(None);
         };
         if active_count != request_value.messages.len() as u64
-            || counting_extensions(request_value) != counting_extensions(&source.request)
+            || ordered_extensions(request_value).ne(ordered_extensions(&source.request))
         {
             return Ok(None);
         }

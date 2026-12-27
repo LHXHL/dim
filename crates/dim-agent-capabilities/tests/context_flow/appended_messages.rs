@@ -222,6 +222,7 @@ enum Edit {
     PlainRoute {
         fixed: bool,
     },
+    Reordered,
     SampledRecording,
     SameWithExtension,
     ImagesOnce,
@@ -360,6 +361,11 @@ impl PrepareContext for Editing {
                     .extensions
                     .insert("requestId".into(), format!("call-{call}").into());
             }
+            Edit::Reordered => {
+                request.system = Some(Arc::new(SystemPrompt::Text("s".repeat(15_200))));
+                request.metadata.get_or_insert_default().extensions =
+                    serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap();
+            }
             Edit::SampledRecording => {
                 let fields = &mut request.metadata.get_or_insert_default().extensions;
                 fields.clear();
@@ -371,10 +377,8 @@ impl PrepareContext for Editing {
                 } {
                     let value = match *key {
                         "requestId" => format!("sample-{call}").into(),
-                        "project" if call.is_multiple_of(2) => {
-                            serde_json::json!({"name": "p", "id": 7})
-                        }
-                        "project" => serde_json::json!({"id": 7, "name": "p"}),
+                        "project" if call % 4 == 3 => serde_json::json!({"id": 7, "name": "p"}),
+                        "project" => serde_json::json!({"name": "p", "id": 7}),
                         _ => "mode".into(),
                     };
                     fields.insert((*key).into(), value);
@@ -1393,7 +1397,59 @@ async fn restore_after_a_mismatched_counter_initializes_on_the_first_matching_re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sampled_recording_and_reordered_extensions_keep_the_baseline() {
+async fn reordering_ordinary_extensions_cannot_force_recovery() {
+    let builder = session_builder(
+        Edit::Reordered,
+        Arc::new(ProductContextModel),
+        10_000,
+        2_000,
+        None,
+        Some(serde_json::from_str(r#"{"a":1,"b":2}"#).unwrap()),
+    );
+    let driver = Arc::new(Corrections {
+        next: AtomicUsize::new(0),
+        amounts: [4_130., 0., 0.],
+    });
+    let (agent, session) = start(builder, driver).await;
+    let mut fed = Fed::new(session);
+    for _ in 0..3 {
+        fed.feed("aa".into()).await;
+    }
+    printed(&fed.turns);
+    assert_eq!(fed.turns[0].usage, Some(7_994.));
+    for (turn, estimate) in fed.turns.iter().zip([3_864., 3_878.5, 3_893.]) {
+        assert_eq!(turn.estimate(), estimate);
+        assert_eq!(turn.source(), BaselineSource::FullEstimate);
+        assert_eq!(turn.start, None);
+        assert_eq!(turn.ended, Some("completed"));
+    }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_provider_search_discards_the_appended_baseline() {
+    let driver = Arc::new(Corrections {
+        next: AtomicUsize::new(0),
+        amounts: [1_000., 100., 0.],
+    });
+    let (agent, session) = session_with(Edit::Same, driver, 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    let mut input = InputMessageData::text("a".repeat(160_000), Some(InputMode::Queue));
+    input.web_search = Some(true);
+    let first = fed.feed_input(input).await;
+    assert_eq!(first.usage, Some(first.local.unwrap() + 1_000.));
+    let second = fed.feed("b".repeat(136_000)).await;
+    assert_eq!(second.estimate(), 75_269.25);
+    assert_eq!(second.source(), BaselineSource::FullEstimate);
+    assert_eq!(second.start, None);
+    assert_eq!(second.ended, Some("completed"));
+    fed.feed("again".into()).await;
+    assert_provider_delta(&fed.turns, 2);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sampled_recording_preserves_the_baseline_across_extension_reordering() {
     for metadata in [
         Some(serde_json::from_str(r#"{"project":{"name":"p","id":7},"mode":"mode"}"#).unwrap()),
         Some(
@@ -1415,10 +1471,13 @@ async fn sampled_recording_and_reordered_extensions_keep_the_baseline() {
         let mut fed = Fed::new(session);
         for index in 0..5 {
             fed.feed(text(index)).await;
-            if index > 0 {
-                assert_provider_delta(&fed.turns, index);
-            }
         }
+        assert_provider_delta(&fed.turns, 1);
+        for turn in &fed.turns[2..4] {
+            assert_eq!(turn.source(), BaselineSource::FullEstimate);
+            assert_eq!(turn.estimate(), turn.local.unwrap());
+        }
+        assert_provider_delta_from(&fed.turns[1], &fed.turns[4], 4);
         agent.close().await.unwrap();
     }
 }

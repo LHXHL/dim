@@ -246,6 +246,7 @@ struct AppendedKey {
     capability_snapshot: Option<ModelCapabilitySnapshot>,
     config: Option<ModelConfig>,
     startup: Option<ModelStartup>,
+    web_search: bool,
     extensions: JsonObject,
     system: Option<Arc<SystemPrompt>>,
     tools: Option<Arc<Vec<ToolDefinition>>>,
@@ -1199,13 +1200,17 @@ impl ContextPolicy {
             let mut automatic = estimate.clone();
             let basis = usage.is_none().then(|| {
                 let request = &view.prepared;
+                let metadata = request.metadata.as_ref();
                 let key = AppendedKey {
                     provider_id: request.provider_id.clone(),
                     model_id: request.model_id.clone(),
                     capability_snapshot: request.capability_snapshot.clone(),
                     config: request.config.clone(),
-                    startup: request.metadata.as_ref().and_then(|m| m.startup.clone()),
-                    extensions: super::usage::counting_extensions(request),
+                    startup: metadata.and_then(|m| m.startup.clone()),
+                    web_search: metadata.and_then(|m| m.web_search).unwrap_or(false),
+                    extensions: super::usage::counting_extensions(request)
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
                     system: request.system.clone(),
                     tools: request.tools.clone(),
                     compaction: prepared_compaction
