@@ -34,11 +34,11 @@ export const part = definePlugin({
         }
         const reply = call.method.endsWith('.read')
           ? await envelope(async () => {
-            const metadata = await store.metadata(sessionId)
+            const metadata = await store.metadata({ sessionId })
             return { revision: Number(metadata.revision), title: metadata.title ?? null }
           })
           : await envelope(async () => ({
-            revision: Number(await store.setTitle(sessionId, expectedRevision ?? 0, title ?? null)),
+            revision: Number(await store.setTitle({ sessionId, expectedRevision: expectedRevision ?? 0, title: title ?? null })),
           }))
         return { kind: 'value', value: reply }
       },

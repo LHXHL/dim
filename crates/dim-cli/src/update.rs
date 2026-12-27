@@ -406,7 +406,7 @@ pub(crate) async fn recover_startup(
             .join("bin")
             .join(entry_point(&package));
         installation.recovery = Some(Recovery { skipped });
-        let mut signals = crate::plugins::Signals::listen()?;
+        let mut signals = crate::client::Signals::listen()?;
         run_install(installation, tag, invocation, &mut signals).await?;
         eprintln!("Restarting {}...", entry_point(&package));
         let error = std::process::Command::new(&launcher)
@@ -473,7 +473,7 @@ async fn stop_daemon_for_update(
     locale: crate::locale::Locale,
     drain_timeout: Duration,
     target_version: Option<&str>,
-    signals: &mut crate::plugins::Signals,
+    signals: &mut crate::client::Signals,
 ) -> Result<DaemonStop, (bool, OrchestratedOutcome)> {
     if options.endpoint.is_some() {
         return Ok(DaemonStop::NotStopped);
@@ -500,7 +500,7 @@ pub async fn run_orchestrated(
     locale: crate::locale::Locale,
     drain_timeout: Duration,
     invocation: &str,
-    signals: &mut crate::plugins::Signals,
+    signals: &mut crate::client::Signals,
 ) -> Orchestrated {
     let package = match package() {
         Ok(package) => package,
@@ -764,7 +764,7 @@ async fn run_with_progress<T, Fut>(
     package: &str,
     tag: &str,
     announce: bool,
-    signals: &mut crate::plugins::Signals,
+    signals: &mut crate::client::Signals,
     work: impl FnOnce(CancellationToken) -> Fut,
 ) -> Result<T, ProgressError>
 where
@@ -851,7 +851,7 @@ async fn run_install(
     installation: Install,
     tag: &str,
     invocation: &str,
-    signals: &mut crate::plugins::Signals,
+    signals: &mut crate::client::Signals,
 ) -> crate::Result<()> {
     let package = installation.package.clone();
     let invocation = invocation.to_owned();

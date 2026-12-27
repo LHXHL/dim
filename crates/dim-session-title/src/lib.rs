@@ -123,7 +123,7 @@ impl TitleStore {
     ) -> Result<dim_agent_capabilities::SessionMetadata, MetadataError> {
         let reply = self
             .0
-            .invoke("metadata", json!([session_id]).into())
+            .invoke("metadata", json!([{ "sessionId": session_id }]).into())
             .map_err(map_metadata_error)?;
         let value = settle(reply).await.map_err(map_metadata_error)?;
         decode_value(value).map_err(map_metadata_error)
@@ -139,7 +139,12 @@ impl TitleStore {
             .0
             .invoke(
                 "setTitle",
-                json!([session_id, expected_revision, title]).into(),
+                json!([{
+                    "sessionId": session_id,
+                    "expectedRevision": expected_revision,
+                    "title": title,
+                }])
+                .into(),
             )
             .map_err(map_metadata_error)?;
         let value = settle(reply).await.map_err(map_metadata_error)?;

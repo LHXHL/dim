@@ -125,7 +125,7 @@ pub struct ServerConfig {
     pub provider_adoption: provider::CatalogAdoption,
     pub user_agent: Option<String>,
     pub file_roots: Vec<PathBuf>,
-    pub workspace_boundary: Option<dim_agent_capabilities::workspace_tools::FileToolBoundary>,
+    pub workspace_boundary: Option<dim_agent_capabilities::host_platform::FileToolBoundary>,
     pub session_defaults: SessionConfig,
     pub hello_timeout: Duration,
     pub write_timeout: Duration,
@@ -137,6 +137,7 @@ pub struct ServerConfig {
     pub plugin_files: Option<PathBuf>,
     pub plugin_tools: bool,
     pub mcp_disable_local_stdio: bool,
+    pub code_mode: Option<dim_codemode::CodeModeConfig>,
     pub peer_id: Option<String>,
     pub expose_env: Option<String>,
     pub go_plugin_dirs: Vec<PathBuf>,
@@ -197,6 +198,7 @@ impl Default for ServerConfig {
             plugin_files: None,
             plugin_tools: true,
             mcp_disable_local_stdio: false,
+            code_mode: None,
             peer_id: None,
             expose_env: None,
             go_plugin_dirs: Vec::new(),
@@ -312,6 +314,13 @@ pub struct BranchesHold {
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct AttachCheckHold {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+
+#[cfg(feature = "testing")]
+#[derive(Default)]
+pub struct AttachRegistrationHold {
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
 }
@@ -576,6 +585,12 @@ impl RunningServer {
         self.root
             .get::<ConnectionHub>()
             .map(|hub| hub.hold_next_attach_check())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_attach_registration(&self) -> Option<Arc<AttachRegistrationHold>> {
+        self.root
+            .get::<ConnectionHub>()
+            .map(|hub| hub.hold_next_attach_registration())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_attach_publish(&self) -> Option<Arc<AttachPublishHold>> {
@@ -880,6 +895,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             "the idle unload grace period must be positive".into(),
         ));
     }
+    if let Some(code_mode) = &config.code_mode {
+        code_mode
+            .validate()
+            .map_err(|error| ServerError::Configuration(error.to_string()))?;
+    }
     let expose_target = config
         .expose_env
         .as_deref()
@@ -1146,7 +1166,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let (Some(store), Some(boundary)) = (&secret_store, &config.workspace_boundary) {
         for protected in store.protected_paths() {
             let canonical_protected =
-                dim_agent_capabilities::workspace_tools::files::canonical_prefix(protected.clone())
+                dim_agent_capabilities::host_platform::canonical_prefix(protected.clone())
                     .unwrap_or(protected);
             if boundary
                 .write_space()
@@ -1218,6 +1238,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     root.provide(methods::reserved_for_sessions())
         .map_err(|error| ServerError::Runtime(error.into()))?;
     let mut builtins = Modules::new();
+    if let Some(code_mode) = config.code_mode.clone() {
+        dim_codemode::install_with_config(&mut builder, code_mode);
+    }
     dim_agent_capabilities::register_names(&mut builder);
     register_names(builder.catalog_mut());
     crate::plugin_manager::session_typescript::share_names(builder.catalog_mut());
@@ -2215,7 +2238,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     use dim_agent_runtime::{SESSION_GROUP, names::register};
     register::<storage::SqliteStorage>(catalog, None);
-    catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
     catalog.register_shared("store");
     register::<worktrees::ManagedWorktrees>(catalog, None);
@@ -2302,6 +2324,10 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     ] {
         builder.internal_name(name, reason);
     }
+    builder.internal_name(
+        &dim_agent_runtime::names::name_of::<storage::SqliteStorage>(),
+        "owner-api",
+    );
 }
 
 pub fn catalog() -> dim_agent_runtime::names::ServiceCatalog {

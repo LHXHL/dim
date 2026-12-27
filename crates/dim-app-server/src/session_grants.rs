@@ -313,8 +313,8 @@ pub(crate) async fn cleanup_revoked_write_grant(
 }
 
 fn canonical_write_root_key(path: PathBuf) -> String {
-    let resolved = dim_agent_capabilities::workspace_tools::files::canonical_prefix(path.clone())
-        .unwrap_or(path);
+    let resolved =
+        dim_agent_capabilities::host_platform::canonical_prefix(path.clone()).unwrap_or(path);
     normalize_write_root_key(&resolved)
 }
 
@@ -351,8 +351,7 @@ fn normalize_write_root_key(path: &Path) -> String {
 
 async fn canonical_workspace_root(path: PathBuf) -> PathBuf {
     tokio::task::spawn_blocking(move || {
-        dim_agent_capabilities::workspace_tools::files::canonical_prefix(path.clone())
-            .unwrap_or(path)
+        dim_agent_capabilities::host_platform::canonical_prefix(path.clone()).unwrap_or(path)
     })
     .await
     .unwrap_or_default()
@@ -363,8 +362,7 @@ fn failed(error: dim_agent_runtime::AgentError) -> RpcError {
 }
 
 fn is_modality_task_dir(protected_homes: &[String], path: &std::path::Path) -> bool {
-    let Ok(canonical) =
-        dim_agent_capabilities::workspace_tools::files::canonical_prefix(path.to_path_buf())
+    let Ok(canonical) = dim_agent_capabilities::host_platform::canonical_prefix(path.to_path_buf())
     else {
         return false;
     };

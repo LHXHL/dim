@@ -3858,9 +3858,37 @@ export interface McpSession {
   call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
 }
 
+export type CatalogRequest = {
+  request: import('./plugin.js').StoreCatalogRequest
+  agent?: string | null
+  version: number
+  hosts: string[]
+  closed?: string[]
+}
+
 export type CatalogResult = {
   sessions: import('./plugin.js').StoreSessionSummary[]
   nextCursor?: string | null
+}
+
+export type StoreError =
+  | { code: "invalid_input"; message: string }
+  | { code: "in_use"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "not_found"; message: string }
+  | { code: "conflict"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "storage"; message: string }
+  | { code: "storage_unavailable"; message: string }
+
+export type SessionIdRequest = {
+  sessionId: string
+}
+
+export type TimelineQueryRequest = {
+  scope: TimelineReadScope
+  query: QuerySpec
+  page?: QueryPage | null
 }
 
 export type TitleSource = "auto" | "manual"
@@ -3875,111 +3903,34 @@ export type SessionMetadata = {
   title?: Title | null
 }
 
-export type MetadataError = "conflict" | "not_found" | { storage: string }
-
-export type WorkspaceGrant = {
-  workspaceRoot: string
-  path: string
-  kind: GrantKind
-  mode: GrantMode
-}
-
-export type SessionGrant = {
-  path: string
-  kind: GrantKind
-  mode: GrantMode
-}
-
-export type SessionOrigin = "client" | "acp" | "internal" | "unknown" | "automation"
-
-export type WorktreeDirectory = {
-  repository: string
-  root: string
-}
-
-export type PreparedWorktree = {
-  directory: WorktreeDirectory
-  subtree: string
-  source: string
-}
-
-export type WorktreeDirectoryRecord = {
-  directory: WorktreeDirectory
-  lastUsedAtMs?: number | bigint | null
-}
-
-export type WorktreeUsage = {
+export type SetTitleRequest = {
   sessionId: string
-  subtree: string
+  expectedRevision: number | bigint
+  title?: Title | null
 }
 
-export type WorktreeOrigin = {
-  sessionId: string
-  repository: string
-  root: string
-  source: string
+export type EmptyRequest = {
 }
 
-export interface SessionStore {
-  /** @throws {AgentErrorThrown} */
-  catalog(request: import('./plugin.js').StoreCatalogRequest, agent: string | null, version: number, hosts: string[], closed: string[], cancelled: () => void | Promise<void>): Promise<CatalogResult>
-  /** @throws {AgentErrorThrown} */
-  sessionConfig(sessionId: string): Promise<import('./plugin.js').SessionConfig | null>
-  /** @throws {AgentErrorThrown} */
-  query(scope: TimelineReadScope, query: QuerySpec, page?: QueryPage | null): Promise<QueryResult>
-  /** @throws {MetadataErrorThrown} */
-  metadata(sessionId: string): Promise<SessionMetadata>
-  /** @throws {MetadataErrorThrown} */
-  setTitle(sessionId: string, expectedRevision: number | bigint, title?: Title | null): Promise<number | bigint>
-  grantsRevision(): Promise<number | bigint>
-  /** @throws {AgentErrorThrown} */
-  addGrant(sessionId: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
-  /** @throws {AgentErrorThrown} */
-  removeGrant(sessionId: string, path: string): Promise<void>
-  /** @throws {AgentErrorThrown} */
-  addWorkspaceGrant(workspaceRoot: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
-  /** @throws {AgentErrorThrown} */
-  removeWorkspaceGrant(workspaceRoot: string, path: string): Promise<void>
-  /** @throws {AgentErrorThrown} */
-  workspaceGrants(workspaceRoot?: string | null): Promise<WorkspaceGrant[]>
-  /** @throws {AgentErrorThrown} */
-  effectiveGrants(sessionId: string, workspaceRoot: string): Promise<SessionGrant[]>
-  /** @throws {AgentErrorThrown} */
-  setSessionLanguage(sessionId: string, language?: ReplyLanguage | null): Promise<void>
-  /** @throws {AgentErrorThrown} */
-  setSessionEnvironments(sessionId: string, environments?: SessionEnvironmentsConfig | null, onDemandEnvs?: string[] | null): Promise<void>
-  /** @throws {AgentErrorThrown} */
-  grants(sessionId: string): Promise<SessionGrant[]>
-  /** @throws {AgentErrorThrown} */
-  creationRecord(sessionId: string): Promise<[SessionOrigin, string | null]>
-  /** @throws {AgentErrorThrown} */
-  owner(id: string): Promise<string | null>
-  /** @throws {AgentErrorThrown} */
-  hasRecords(id: string): Promise<boolean>
-  /** @throws {AgentErrorThrown} */
-  deleteSession(id: string): Promise<boolean>
-  /** @throws {AgentErrorThrown} */
-  forkSession(source: string, fork: string, at: number | bigint, config: string): Promise<void>
-  /** @throws {AgentErrorThrown} */
-  sessionConfigText(sessionId: string): Promise<string | null>
-  /** @throws {AgentErrorThrown} */
-  createOwnedSession(sessionId: string, config: import('./plugin.js').SessionConfig, agentId: string, protocolVersion: number, leader: string | null, origin: SessionOrigin, worktree?: PreparedWorktree | null): Promise<void>
-  /** @throws {AgentErrorThrown} */
-  associateWorktree(sessionId: string, directory: WorktreeDirectory, subtree: string): Promise<void>
-  /** @throws {AgentErrorThrown} */
-  worktreeDirectories(): Promise<WorktreeDirectoryRecord[]>
-  /** @throws {AgentErrorThrown} */
-  sessionsUnderWorkspace(root: string): Promise<string[]>
-  /** @throws {AgentErrorThrown} */
-  removeWorktreeDirectory(directory: WorktreeDirectory): Promise<boolean>
-  /** @throws {AgentErrorThrown} */
-  removeWorktree(directory: WorktreeDirectory, remove: (arg0: string) => void | Promise<void>): Promise<boolean>
-  /** @throws {AgentErrorThrown} */
-  removeUnregisteredDirectory(path: string, remove: (arg0: string) => void | Promise<void>): Promise<boolean>
-  /** @throws {AgentErrorThrown} */
-  worktreeUsages(directory: WorktreeDirectory): Promise<WorktreeUsage[]>
-  /** @throws {AgentErrorThrown} */
-  worktreeOrigins(sessions: string[], cancelled: () => void | Promise<void>): Promise<WorktreeOrigin[]>
+export type StorageReport = {
+  databaseBytes: number | bigint
+  walBytes: number | bigint
+  reclaimableBytes: number | bigint
+}
+
+export interface StoreService {
+  /** @throws {StoreErrorThrown} */
+  catalog(request: CatalogRequest, cancelled: () => void | Promise<void>): Promise<CatalogResult>
+  /** @throws {StoreErrorThrown} */
+  sessionConfig(request: SessionIdRequest): Promise<import('./plugin.js').SessionConfig | null>
+  /** @throws {StoreErrorThrown} */
+  query(request: TimelineQueryRequest): Promise<QueryResult>
+  /** @throws {StoreErrorThrown} */
+  metadata(request: SessionIdRequest): Promise<SessionMetadata>
+  /** @throws {StoreErrorThrown} */
+  setTitle(request: SetTitleRequest): Promise<number | bigint>
+  /** @throws {StoreErrorThrown} */
+  storageReport(request: EmptyRequest): Promise<StorageReport>
 }
 
 export type BoundAddresses = {
@@ -4693,9 +4644,6 @@ export type MemberErrorThrown = RustError<"MemberError", "agent_not_found" | "me
 /** What a method returning `Err(MemberRegistrationError)` throws. */
 export type MemberRegistrationErrorThrown = RustError<"MemberRegistrationError", "invalid" | "duplicate" | "closed", MemberRegistrationError>
 
-/** What a method returning `Err(MetadataError)` throws. */
-export type MetadataErrorThrown = RustError<"MetadataError", "conflict" | "not_found" | "storage", MetadataError>
-
 /** What a method returning `Err(MethodRegistrationError)` throws. */
 export type MethodRegistrationErrorThrown = RustError<"MethodRegistrationError", "invalid" | "reserved" | "duplicate" | "closed", MethodRegistrationError>
 
@@ -4773,6 +4721,9 @@ export type ShutdownErrorThrown = RustError<"ShutdownError", "conflict", Shutdow
 
 /** What a method returning `Err(SkillsFaceError)` throws. */
 export type SkillsFaceErrorThrown = RustError<"SkillsFaceError", "closed" | "skills_unavailable" | "skills_write_failed" | "skills_conflict" | "skills_sync_failed", SkillsFaceError>
+
+/** What a method returning `Err(StoreError)` throws. */
+export type StoreErrorThrown = RustError<"StoreError", "invalid_input" | "in_use" | "closed" | "not_found" | "conflict" | "cancelled" | "storage" | "storage_unavailable", StoreError>
 
 /** What a method returning `Err(StoreFault)` throws. */
 export type StoreFaultThrown = RustError<"StoreFault", "invalid" | "closed" | "cancelled" | "storage", StoreFault>
@@ -4877,7 +4828,7 @@ export interface Services {
   hooksService: HooksService
   mcpService: McpService
   mcpSession: McpSession
-  store: SessionStore
+  store: StoreService
   listenAddresses: ListenAddresses
   uiExtensions: UiExtensions
   uiResources: UiResources

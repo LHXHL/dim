@@ -375,7 +375,7 @@ fn summary_record(
             origin: None,
             parent_session_id: None,
             archived_at: None,
-            title: Some(crate::storage::TitleFields::default()),
+            title: Some(TitleFields::default()),
         },
         cutoff,
     ))
@@ -1028,6 +1028,7 @@ impl Connection {
                                             features.push(HOST_INSTRUCTIONS_UPDATE_FEATURE);
                                             features.push(HOST_INSTRUCTIONS_REENABLE_FEATURE);
                                             features.push(HOST_SKILLS_FEATURE);
+                                            features.push(HOST_SKILLS_UPDATE_FEATURE);
                                         }
                                         if local {
                                             if params.protocol_version == PROTOCOL_VERSION
@@ -2223,7 +2224,7 @@ impl Connection {
                     self.offers(HOST_INSTRUCTIONS_FEATURE)
                         || self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE)
                         || self.offers(HOST_INSTRUCTIONS_REENABLE_FEATURE),
-                    self.offers(HOST_SKILLS_FEATURE),
+                    self.offers(HOST_SKILLS_FEATURE) || self.offers(HOST_SKILLS_UPDATE_FEATURE),
                 )
                 .await?,
             ),
@@ -2234,6 +2235,7 @@ impl Connection {
                     p,
                     self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE)
                         || self.offers(HOST_INSTRUCTIONS_REENABLE_FEATURE),
+                    self.offers(HOST_SKILLS_UPDATE_FEATURE),
                 )
                 .await?,
             ),
@@ -3945,6 +3947,8 @@ pub(crate) struct ConnectionHub {
     #[cfg(feature = "testing")]
     attach_check_hold: Mutex<Option<Arc<crate::AttachCheckHold>>>,
     #[cfg(feature = "testing")]
+    attach_registration_hold: Mutex<Option<Arc<crate::AttachRegistrationHold>>>,
+    #[cfg(feature = "testing")]
     attach_publish_hold: Mutex<Option<Arc<crate::AttachPublishHold>>>,
     #[cfg(feature = "testing")]
     fail_attach_before_registration: std::sync::atomic::AtomicBool,
@@ -4070,6 +4074,8 @@ impl ConnectionHub {
             branches_hold: Mutex::new(None),
             #[cfg(feature = "testing")]
             attach_check_hold: Mutex::new(None),
+            #[cfg(feature = "testing")]
+            attach_registration_hold: Mutex::new(None),
             #[cfg(feature = "testing")]
             attach_publish_hold: Mutex::new(None),
             #[cfg(feature = "testing")]
@@ -4365,6 +4371,24 @@ impl ConnectionHub {
         self.attach_check_hold
             .lock()
             .expect("attach check hold")
+            .take()
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_attach_registration(&self) -> Arc<crate::AttachRegistrationHold> {
+        let hold = Arc::new(crate::AttachRegistrationHold::default());
+        *self
+            .attach_registration_hold
+            .lock()
+            .expect("attach registration hold") = Some(hold.clone());
+        hold
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn take_attach_registration_hold(
+        &self,
+    ) -> Option<Arc<crate::AttachRegistrationHold>> {
+        self.attach_registration_hold
+            .lock()
+            .expect("attach registration hold")
             .take()
     }
     #[cfg(feature = "testing")]

@@ -1,10 +1,8 @@
 use dim_agent_capabilities::{
+    host_platform::{FileToolBoundary, canonical_prefix},
     images,
     methods::RpcError,
-    workspace_tools::{
-        FileToolBoundary, files,
-        mentions::{self, MentionIndex},
-    },
+    workspace_tools::mentions::{self, MentionIndex},
 };
 use dim_agent_types::native_files::{Complete, Completions, FileCandidate};
 use std::io::ErrorKind;
@@ -54,7 +52,7 @@ pub(super) fn complete(
             root.join(prefix)
         };
         if let Some(boundary) = boundary {
-            let resolved = files::canonical_prefix(dir.clone()).map_err(RpcError::invalid)?;
+            let resolved = canonical_prefix(dir.clone()).map_err(RpcError::invalid)?;
             super::check_boundary(Some(boundary), &resolved)?;
         }
         let mut entries = Vec::new();
@@ -79,13 +77,11 @@ pub(super) fn complete(
                 continue;
             }
             if let Some(boundary) = boundary
-                && files::canonical_prefix(entry.path())
-                    .ok()
-                    .is_none_or(|resolved| {
-                        !boundary
-                            .write_space()
-                            .any(|root| resolved.starts_with(root))
-                    })
+                && canonical_prefix(entry.path()).ok().is_none_or(|resolved| {
+                    !boundary
+                        .write_space()
+                        .any(|root| resolved.starts_with(root))
+                })
             {
                 continue;
             }

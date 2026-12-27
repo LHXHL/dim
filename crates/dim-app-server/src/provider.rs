@@ -2,13 +2,12 @@ mod drivers;
 mod editing;
 mod face;
 mod legacy;
-pub(crate) mod management;
+mod management;
 mod models;
 pub(crate) mod naming;
 mod new_api;
 pub(crate) mod persistence;
 mod preferences;
-pub(crate) use preferences::expresses_service_tier;
 mod query;
 #[cfg(feature = "testing")]
 pub mod read_work;

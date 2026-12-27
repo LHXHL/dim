@@ -213,7 +213,7 @@ export type {
   ToolConcurrency, ToolMode, ToolError, ToolErrorThrown,
   PluginFiles, PluginFileError, PluginFileErrorThrown,
   SessionFiles, StoredSessionFile, SessionFileFailure, SessionFileFailureThrown,
-  SessionStore,
+  StoreService, StoreError, StoreErrorThrown,
   DimAccount, AccountError, AccountErrorThrown,
   ProviderService, ModelPortError, ModelPortErrorThrown,
   EventHub, EventHubError, EventHubErrorThrown,
@@ -444,16 +444,8 @@ export type AgentProfile = import('./branch-services.js').MemberProfile & {
   skills?: string[];
 };
 export type StoredProviderSelection = { provider_id: string; model_id: string; version: number };
-export interface SqliteStorage {
-  storageReport(request: Record<string, never>): Promise<{ databaseBytes: number; walBytes: number; reclaimableBytes: number }>;
-}
 
-/** Process repository operations for trusted plugins, generated from SessionStore's
- * methods: Rust callers and other languages call the same operations. Ids are not
- * scoped to the caller. Create/fork admit only lowercase ASCII ids — one to
- * sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name;
- * delete applies only the single normal path component check. */
-export type Store = import('./branch-services.js').SessionStore;
+export type Store = import('./branch-services.js').StoreService;
 
 /** `store.catalog`'s request (`protocol::Catalog`). Declared by hand because the
  * generator cannot read its decoding: the optional fields may be omitted but not
@@ -484,7 +476,7 @@ export type StoreSessionInfo = {
   sequence: number | bigint;
   attachedClients: number | bigint;
   agentId?: string;
-  origin?: import('./branch-services.js').SessionOrigin;
+  origin?: 'client' | 'acp' | 'internal' | 'unknown' | 'automation';
   parentSessionId?: string;
   archivedAt?: number | bigint;
 } & Partial<{

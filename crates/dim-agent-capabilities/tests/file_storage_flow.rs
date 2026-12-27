@@ -5,8 +5,9 @@ use dim_agent_capabilities::file_storage::{
     WorkspaceResolveRequest, WorkspaceResolveRootInput, WorkspaceToolRequest,
     WorkspaceWriteRequest, WriteRequest,
 };
+use dim_agent_capabilities::host_platform::FileToolBoundary;
 use dim_agent_capabilities::workspace_tools::file_reads::TextFileBinding;
-use dim_agent_capabilities::workspace_tools::files::{FileToolBoundary, WriteBindingInput};
+use dim_agent_capabilities::workspace_tools::files::WriteBindingInput;
 use rutis::host::{BoxFuture, CtxHost, FiberState, FiberView};
 use rutis::{Ctx, Plugin};
 use serde_json::json;

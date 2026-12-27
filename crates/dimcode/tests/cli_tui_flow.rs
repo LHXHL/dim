@@ -6720,9 +6720,11 @@ fn tui_compaction_row_runs_then_shows_the_summary_it_recorded() {
                                         {"part":"pinnedInputs","tokens":1100.0}]}}}}}));
         wire.no_context();
         wait_fail.recv().unwrap();
+        let reason = "Context recovery failed. Largest estimated parts: messages 6400 tokens, systemPrompt 1100 tokens";
+        let error = "Context recovery could not fit the request. Largest estimated parts: messages 6400 tokens, systemPrompt 1100 tokens";
         wire.event(18, "model-output-end", json!({"turn_id":"turn","request_id":"recovery",
-            "status":"failed","error":"Context recovery could not fit the request.","budget":budget}));
-        wire.end(json!({"turn_id":"turn","status":"failed","error":"Context recovery could not fit the request."}));
+            "status":"failed","error":error,"failure":{"kind":"context_too_long","reason":reason,"attempts":0,"waitedMs":0}}));
+        wire.end(json!({"turn_id":"turn","status":"failed","error":error}));
         wire.no_context();
         let mut line = String::new();
         while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
@@ -6754,12 +6756,26 @@ fn tui_compaction_row_runs_then_shows_the_summary_it_recorded() {
     terminal.until("The cache lock moved into a RwLock.");
     terminal.until("insufficient space: summary 3.2K, pinned inputs 1.1K");
     fail.send(()).unwrap();
-    terminal.until("turn failed: Context recovery could not fit the request.");
+    terminal.until("1100 tokens");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
+    assert_eq!(
+        terminal
+            .transcript
+            .matches("Context recovery failed")
+            .count(),
+        1,
+        "{}",
+        terminal.transcript
+    );
     assert!(
-        !terminal.transcript.contains("model failed:"),
+        terminal.transcript.contains("messages 6400"),
+        "{}",
+        terminal.transcript
+    );
+    assert!(
+        !terminal.transcript.contains("turn failed:"),
         "{}",
         terminal.transcript
     );

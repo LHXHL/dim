@@ -580,6 +580,34 @@ pub enum ManagementAction {
     },
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Entry {
+    pub id: String,
+    pub source: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub file_path: String,
+    pub enabled: bool,
+    pub shadowed_by: Option<String>,
+    #[serde(default = "invocable")]
+    pub user_invocable: bool,
+}
+
+fn invocable() -> bool {
+    true
+}
+
+impl Entry {
+    pub fn can_use(&self) -> bool {
+        self.enabled
+            && self.shadowed_by.is_none()
+            && self.user_invocable
+            && dim_agent_types::skill_token::names_a_token(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManagementRequest {
     pub area: Area,
@@ -802,6 +830,15 @@ pub struct RuntimeItem {
     pub version: Option<String>,
     pub status: String,
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChatGptProfile {
+    pub id: String,
+    pub label: String,
+    pub active: bool,
+    pub signed_in: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1129,6 +1166,8 @@ pub enum RenameReply {
     Failed(String),
 }
 
+pub(crate) const DELETE_UNSUPPORTED: &str = "This daemon does not support deleting Sessions";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteReply {
     pub session_id: String,
@@ -1283,7 +1322,7 @@ pub enum Update {
         kind: SwitchKind,
         cwd: Option<String>,
     },
-    Skills(Vec<crate::management::skills::Entry>),
+    Skills(Vec<Entry>),
     Sessions {
         id: String,
         paged: bool,
@@ -1378,7 +1417,7 @@ pub enum Update {
         attempt: u64,
         event: OauthEvent,
     },
-    ChatGptProfiles(Result<Vec<crate::login::ChatGptProfile>, String>),
+    ChatGptProfiles(Result<Vec<ChatGptProfile>, String>),
     ShellProgress {
         run_id: String,
         text: String,

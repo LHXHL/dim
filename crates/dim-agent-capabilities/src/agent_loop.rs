@@ -591,7 +591,10 @@ impl NativeAgentLoop {
         Ok(Some(interrupt.sequence))
     }
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
-        if slot.is_some() || self.compaction.lock().unwrap().running() {
+        if slot.is_some()
+            || self.lifecycle.is_cancelled()
+            || self.compaction.lock().unwrap().running()
+        {
             return Ok(());
         }
         if !self.driven() {
@@ -2215,9 +2218,19 @@ impl NativeAgentLoop {
                                 .as_ref()
                                 .is_some_and(|s| s.recovery.is_none())
                         {
-                            let mut source = request.source.clone().expect("checked source");
-                            source.recovery = budget.clone();
-                            self.next_model(turn, Some(source), None, event.sequence)?;
+                            if self.driven() {
+                                self.binding.release(&request.id);
+                                self.next_model(turn, None, None, event.sequence)?;
+                            } else {
+                                let mut source = request.source.clone().expect("checked source");
+                                source.recovery = budget.clone();
+                                if failure.as_deref().is_some_and(|facts| {
+                                    facts.kind == ModelFailureKind::ContextTooLong
+                                }) {
+                                    source.failure_chain = chain;
+                                }
+                                self.next_model(turn, Some(source), None, event.sequence)?;
+                            }
                         } else if continues
                             && !request.started.is_empty()
                             && !turn.continued

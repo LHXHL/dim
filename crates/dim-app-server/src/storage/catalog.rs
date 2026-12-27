@@ -333,9 +333,7 @@ pub(crate) async fn thread_reference_targets(
         .await
 }
 
-#[rutis::service(name = "store")]
 impl SessionStore {
-    #[rutis::service(skip)]
     pub async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
         let timeline = match &self.backend {
             SessionBackend::Sqlite(timeline) => timeline,
@@ -556,7 +554,6 @@ impl SessionStore {
         .await
     }
 
-    #[rutis::service(skip)]
     pub async fn workspace_summaries(
         &self,
         request: WorkspaceSummaries,

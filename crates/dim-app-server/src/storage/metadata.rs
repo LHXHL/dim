@@ -1,4 +1,5 @@
 use super::{SessionStore, timeline::SessionBackend};
+use crate::protocol::TitleFields;
 use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 pub use dim_agent_capabilities::{MetadataError, SessionMetadata, Title, TitleSource};
 use rusqlite::{
@@ -7,7 +8,6 @@ use rusqlite::{
 };
 use rutis::Ctx;
 use rutis::host::CtxHost;
-use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use tokio_util::task::TaskTracker;
 
@@ -22,27 +22,6 @@ impl FromSql for StoredTitleSource {
         TitleSource::from_stored(value.as_str()?)
             .map(StoredTitleSource)
             .ok_or(FromSqlError::InvalidType)
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TitleFields {
-    pub title: Option<String>,
-    pub title_source: Option<TitleSource>,
-    pub title_revision: u64,
-}
-impl From<SessionMetadata> for TitleFields {
-    fn from(metadata: SessionMetadata) -> Self {
-        let (title, title_source) = match metadata.title {
-            Some(Title { text, source }) => (Some(text), Some(source)),
-            None => (None, None),
-        };
-        Self {
-            title,
-            title_source,
-            title_revision: metadata.revision,
-        }
     }
 }
 
@@ -117,7 +96,6 @@ impl TitleWriter {
     }
 }
 
-#[rutis::service(name = "store")]
 impl SessionStore {
     pub async fn metadata(&self, session_id: &str) -> Result<SessionMetadata, MetadataError> {
         match &self.backend {

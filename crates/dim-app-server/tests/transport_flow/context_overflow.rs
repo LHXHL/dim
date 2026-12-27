@@ -1,0 +1,391 @@
+use super::*;
+use axum::{
+    Json, Router, body::Body, extract::State, http::StatusCode, response::Response, routing::post,
+};
+use std::process::Stdio;
+
+const SUMMARIZER: &str = "You summarize a coding session";
+
+#[derive(Clone, Debug)]
+struct Recorded {
+    tokens: f64,
+    summarizer: bool,
+    tag: String,
+}
+
+struct Provider {
+    requests: std::sync::Mutex<Vec<Recorded>>,
+    cap: f64,
+}
+impl Provider {
+    fn new(cap: f64) -> Arc<Self> {
+        Arc::new(Self {
+            requests: std::sync::Mutex::new(Vec::new()),
+            cap,
+        })
+    }
+    fn records(&self) -> Vec<Recorded> {
+        self.requests.lock().unwrap().clone()
+    }
+    fn tagged(&self, tag: &str) -> Vec<Recorded> {
+        self.records()
+            .into_iter()
+            .filter(|record| record.tag == tag && !record.summarizer)
+            .collect()
+    }
+    fn summaries(&self) -> Vec<Recorded> {
+        self.records()
+            .into_iter()
+            .filter(|record| record.summarizer)
+            .collect()
+    }
+}
+
+fn last_text(body: &Value) -> String {
+    body["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|last| last["content"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn completion(State(provider): State<Arc<Provider>>, Json(body): Json<Value>) -> Response {
+    let tokens = serde_json::to_vec(&body).unwrap().len() as f64 / 4.;
+    let text = last_text(&body);
+    let summarizer = body.to_string().contains(SUMMARIZER);
+    let tag = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    provider.requests.lock().unwrap().push(Recorded {
+        tokens,
+        summarizer,
+        tag,
+    });
+    if tokens > provider.cap {
+        let error = json!({"error":{
+            "message":"This model's maximum context length is 30000 tokens",
+            "type":"invalid_request_error",
+            "code":"context_length_exceeded"
+        }});
+        return Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header("content-type", "application/json")
+            .body(Body::from(error.to_string()))
+            .unwrap();
+    }
+    let reply = if summarizer {
+        "the earlier turns said ok"
+    } else {
+        "ok"
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .body(Body::from(format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"id":"fixture","choices":[{"index":0,"delta":{"content":reply},"finish_reason":"stop"}]})
+        )))
+        .unwrap()
+}
+
+struct Server {
+    child: tokio::process::Child,
+}
+
+async fn launch(directory: &std::path::Path) -> Server {
+    let socket = directory.join("ipc/server.sock");
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"));
+    command.args([
+        "--product-home",
+        directory.join("home").to_str().unwrap(),
+        "--unix",
+        socket.to_str().unwrap(),
+        "--no-ws",
+        "--home",
+        directory.join("state").to_str().unwrap(),
+    ]);
+    let mut child = command
+        .env("HOME", directory)
+        .current_dir(directory)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let errors = child.stderr.take().unwrap();
+    let captured = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = captured.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(errors).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut sink = sink.lock().unwrap();
+            sink.push_str(&line);
+            sink.push('\n');
+        }
+    });
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).await.unwrap();
+    tokio::task::yield_now().await;
+    assert!(
+        !line.is_empty(),
+        "server startup failed: {}",
+        captured.lock().unwrap()
+    );
+    Server { child }
+}
+
+fn directory(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+async fn connect(socket: &std::path::Path) -> Client {
+    let mut client = Client {
+        transport: Transport::Unix(BufReader::new(UnixStream::connect(socket).await.unwrap())),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    let result = client
+        .rpc("hello", json!({"protocolVersion":3,"clientKind":"other"}))
+        .await;
+    assert_eq!(result["result"]["protocolVersion"], 3);
+    client
+}
+
+fn startup(endpoint: std::net::SocketAddr) -> Value {
+    json!({
+        "connection": {
+            "baseUrl": format!("http://{endpoint}/v1"),
+            "apiFormat": "openai-compatible",
+            "apiKey": "startup-credential"
+        },
+        "contextWindow": 1_000_000u64,
+        "maxOutputTokens": 8000u64,
+        "autoCompactWindow": 100_000u64
+    })
+}
+
+async fn create(
+    client: &mut Client,
+    directory: &std::path::Path,
+    endpoint: std::net::SocketAddr,
+) -> String {
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":directory,"model":{"modelId":"startup-fixture"},"startup":startup(endpoint)}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    sid
+}
+
+async fn turn(client: &mut Client, sid: &str, text: &str) {
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":sid,"branchId":"main","text":text}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))
+            .await,
+    );
+}
+
+async fn history(client: &mut Client, sid: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = client
+            .rpc(
+                "session.history",
+                json!({"sessionId":sid,"branchId":"main","after":after,"limit":1000}),
+            )
+            .await;
+        assert_ok(&page);
+        events.extend(page["result"]["events"].as_array().unwrap().iter().cloned());
+        after = page["result"]["nextAfter"].as_u64().unwrap();
+        if page["result"]["done"] == true {
+            return events;
+        }
+    }
+}
+
+fn is(event: &Value, kind: &str) -> bool {
+    format!(
+        "{}/{}",
+        event["type"].as_str().unwrap(),
+        event["name"].as_str().unwrap()
+    ) == kind
+}
+
+fn big(index: usize, tokens: f64) -> String {
+    format!("turn-{index} {}", "x".repeat((tokens * 4.) as usize))
+}
+
+fn last_turn_end(events: &[Value]) -> Value {
+    events
+        .iter()
+        .rfind(|event| is(event, "turn/end"))
+        .cloned()
+        .expect("the turn ends")
+}
+
+fn failed_outputs(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|event| is(event, "step/model-output-end"))
+        .filter(|event| event["data"]["status"] == "failed")
+        .cloned()
+        .collect()
+}
+
+fn compaction_starts(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|event| is(event, "context/compaction-start"))
+        .cloned()
+        .collect()
+}
+
+fn completed_compactions(events: &[Value]) -> usize {
+    events
+        .iter()
+        .filter(|event| is(event, "context/compaction"))
+        .filter(|event| event["data"]["status"] == "completed")
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_overflow_compacts_once_and_the_turn_continues() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let provider = Provider::new(30_000.);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(completion))
+            .with_state(provider.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let temp = directory("dim-overflow-recovery-");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = temp.path().to_owned();
+        let mut server = launch(&directory).await;
+        let socket = directory.join("ipc/server.sock");
+        let mut client = connect(&socket).await;
+        let sid = create(&mut client, &directory, endpoint).await;
+
+        turn(&mut client, &sid, &big(0, 8_000.)).await;
+        turn(&mut client, &sid, &big(1, 8_000.)).await;
+        turn(&mut client, &sid, &big(2, 8_000.)).await;
+        let events = history(&mut client, &sid).await;
+        let end = last_turn_end(&events);
+        assert_eq!(
+            end["data"]["status"], "completed",
+            "the overflowing turn continues after one compaction: {end}"
+        );
+        let starts = compaction_starts(&events);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert_eq!(
+            starts[0]["data"]["trigger"], "provider_output_budget_exhausted",
+            "{starts:?}"
+        );
+        assert_eq!(completed_compactions(&events), 1);
+        let failures = failed_outputs(&events);
+        assert_eq!(failures.len(), 1, "one rejected request: {failures:?}");
+        assert_eq!(
+            failures[0]["data"]["failure"]["kind"], "context_too_long",
+            "{failures:?}"
+        );
+        assert!(
+            !failures[0]["data"]["budget"].is_null(),
+            "the rejected request asks for the single recovery: {failures:?}"
+        );
+        let overflow = provider.tagged("turn-2");
+        assert_eq!(
+            overflow.len(),
+            1,
+            "the overflowing request is sent once: {overflow:?}"
+        );
+        assert!(
+            overflow[0].tokens > 30_000.,
+            "the first request passes the provider limit: {overflow:?}"
+        );
+        let records = provider.records();
+        let rejected = records
+            .iter()
+            .position(|record| record.tag == "turn-2" && !record.summarizer)
+            .expect("the rejected request");
+        let retry = records[rejected + 1..]
+            .iter()
+            .find(|record| !record.summarizer)
+            .expect("the recovered request");
+        assert!(
+            retry.tokens <= 30_000.,
+            "the recovered request fits: {records:?}"
+        );
+        let summaries = provider.summaries();
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert!(
+            summaries[0].tokens <= 30_000.,
+            "the summary request fits too: {summaries:?}"
+        );
+
+        turn(&mut client, &sid, "still-there").await;
+        let events = history(&mut client, &sid).await;
+        assert_eq!(
+            last_turn_end(&events)["data"]["status"],
+            "completed",
+            "a short message continues the session"
+        );
+        assert_eq!(compaction_starts(&events).len(), 1);
+        let short = provider.records();
+        assert!(
+            short.last().unwrap().tokens <= 30_000. && !short.last().unwrap().summarizer,
+            "the short message fits: {short:?}"
+        );
+
+        turn(&mut client, &sid, &big(3, 8_000.)).await;
+        let events = history(&mut client, &sid).await;
+        assert_eq!(
+            last_turn_end(&events)["data"]["status"],
+            "completed",
+            "the next large message still fits the recovered context"
+        );
+        assert_eq!(compaction_starts(&events).len(), 1);
+        assert_eq!(failed_outputs(&events).len(), 1);
+        let all = provider.records();
+        assert!(
+            all.iter()
+                .rev()
+                .find(|record| !record.summarizer)
+                .is_some_and(|record| record.tokens <= 30_000.),
+            "the last accepted request fits: {all:?}"
+        );
+        println!(
+            "recovered requests: {:?}",
+            all.iter()
+                .map(|record| (record.tag.clone(), record.summarizer, record.tokens.round()))
+                .collect::<Vec<_>>()
+        );
+        server.child.kill().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

@@ -1627,6 +1627,7 @@ export default definePlugin({{
         &mut builder,
         dim_codemode::CodeModeConfig {
             max_programs: 1,
+            max_programs_per_session: 1,
             ..Default::default()
         },
     );

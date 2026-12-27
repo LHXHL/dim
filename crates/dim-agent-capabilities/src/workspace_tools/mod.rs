@@ -44,20 +44,17 @@ pub const TOOL_NAMES: [&str; 8] = [
 ];
 const OUTPUT_METHOD: &str = "session.exec.output";
 const PAGE_OUTPUT_METHOD: &str = "session.exec.output.page";
-const OUTPUT_PAGE_BYTES: u64 = background::OUTPUT_PAGE_BYTES;
 const FILES_NAMESPACE: &str = "session.files";
 const SEARCH_METHOD: &str = "session.files.search";
 const CHANGES_METHOD: &str = "session.files.changes";
 
-pub(crate) struct ConfiguredToolBoundary(pub(crate) Option<files::FileToolBoundary>);
+pub(crate) struct ConfiguredToolBoundary(pub(crate) Option<crate::host_platform::FileToolBoundary>);
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceToolsConfig {
     pub output_root: PathBuf,
-    pub boundary: Option<files::FileToolBoundary>,
+    pub boundary: Option<crate::host_platform::FileToolBoundary>,
 }
-
-pub use files::FileToolBoundary;
 
 pub fn install(builder: &mut AgentBuilder, config: WorkspaceToolsConfig) {
     builder.plugin(move |names| {
@@ -796,7 +793,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                     "sessionId, branchId and taskId must not be empty",
                                 ));
                             }
-                            let limit = limit.unwrap_or(OUTPUT_PAGE_BYTES);
+                            let limit =
+                                limit.unwrap_or(crate::host_platform::output::OUTPUT_PAGE_BYTES);
                             let page = line_owner::<background::BackgroundExec>(
                                 &identity,
                                 &branch_id,

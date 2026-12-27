@@ -24,10 +24,16 @@ pub(crate) struct Status {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct LinkRoute {
+    pub address: String,
+    pub interface: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct LinkStatus {
     pub id: String,
     pub state: String,
-    pub routes: Vec<String>,
+    pub routes: Vec<LinkRoute>,
     pub error: Option<String>,
 }
 
@@ -122,7 +128,7 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
                 let ips = link
                     .routes
                     .iter()
-                    .filter_map(|r| display_ip(r))
+                    .filter_map(|r| display_ip(&r.address))
                     .collect::<Vec<_>>()
                     .join(", ");
                 writeln!(

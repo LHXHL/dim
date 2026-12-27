@@ -121,6 +121,10 @@ pub(crate) enum Work {
         id: String,
         result: Result<Value, Error>,
     },
+    RateLimits {
+        reply: Option<Responder>,
+        result: Result<crate::lody::Snapshot, Error>,
+    },
     Command {
         id: String,
         command_id: uuid::Uuid,
@@ -495,6 +499,11 @@ struct Command {
     compact: bool,
     cancelled: CancellationToken,
 }
+#[derive(Default)]
+struct RateLimits {
+    scheduled: bool,
+    again: bool,
+}
 struct Session {
     cwd: String,
     grantable: bool,
@@ -529,6 +538,7 @@ pub(crate) struct Gateway {
     incoming: mpsc::Sender<Incoming>,
     tasks: TaskTracker,
     stop: CancellationToken,
+    work_stop: CancellationToken,
     agent_id: Option<String>,
     version: String,
     initialized: bool,
@@ -544,11 +554,10 @@ pub(crate) struct Gateway {
     login: Option<crate::auth::Login>,
     auth_methods: Vec<crate::auth::Method>,
     authenticating: std::collections::HashSet<String>,
-    lody_extensions: bool,
-    subagent_events: bool,
-    lody_elicitation: bool,
+    declarations: crate::lody::Declarations,
     compaction_updates: bool,
-    history_version_two: bool,
+    rate_limits: RateLimits,
+    rate_limits_read: Arc<tokio::sync::Mutex<()>>,
     recovering: bool,
     recovering_sessions: usize,
     outbox: Outbox,
@@ -600,13 +609,32 @@ fn establishment(cwd: &Path, roots: usize) -> Result<(), Error> {
     Ok(())
 }
 
+fn provider_changed(before: Option<&str>, after: &Config) -> bool {
+    before != after.model.as_ref().map(|model| model.provider_id.as_str())
+}
+
+fn replace_config(session: &mut Session, config: Config) -> bool {
+    let before = session
+        .config
+        .model
+        .as_ref()
+        .map(|model| model.provider_id.clone());
+    session.config = config;
+    provider_changed(before.as_deref(), &session.config)
+}
+
 impl Gateway {
     fn capabilities(&self, session_title: bool) -> acp::AgentCapabilities {
         let fork = self.rpc.supports("session.fork") && self.rpc.supports("session.turn.get");
         let mut lody = acp::Meta::new();
         lody.insert(
             "lody".into(),
-            crate::lody::capabilities(fork, self.history_version_two, session_title),
+            crate::lody::capabilities(
+                fork,
+                self.declarations.history,
+                session_title,
+                self.rate_limits_supported(),
+            ),
         );
         acp::AgentCapabilities::new()
             .load_session(true)
@@ -646,6 +674,7 @@ impl Gateway {
         incoming: mpsc::Sender<Incoming>,
         tasks: TaskTracker,
         stop: CancellationToken,
+        work_stop: CancellationToken,
         agent_id: Option<String>,
         version: String,
         login: Option<crate::auth::Login>,
@@ -658,6 +687,7 @@ impl Gateway {
             incoming,
             tasks,
             stop,
+            work_stop,
             agent_id,
             version,
             initialized: false,
@@ -673,11 +703,10 @@ impl Gateway {
             login,
             auth_methods: Vec::new(),
             authenticating: std::collections::HashSet::new(),
-            lody_extensions: false,
-            subagent_events: false,
-            lody_elicitation: false,
+            declarations: crate::lody::Declarations::default(),
             compaction_updates: false,
-            history_version_two: false,
+            rate_limits: RateLimits::default(),
+            rate_limits_read: Arc::new(tokio::sync::Mutex::new(())),
             recovering: false,
             recovering_sessions: 0,
             outbox,
@@ -696,7 +725,7 @@ impl Gateway {
         future: impl Future<Output = Work> + Send + 'static,
     ) {
         let incoming = self.incoming.clone();
-        let stop = self.stop.clone();
+        let stop = self.work_stop.clone();
         self.tasks.spawn(async move {
             tokio::select! {
                 () = stop.cancelled() => {},
@@ -720,7 +749,7 @@ impl Gateway {
         if let Some((_, error)) = self.refused.get(&key) {
             approval.retry = Some(error.clone());
         }
-        let token = self.stop.child_token();
+        let token = self.work_stop.child_token();
         let member = (approval.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW)
             .then(|| {
                 approval
@@ -982,30 +1011,12 @@ impl Gateway {
             if self.initialized || self.initializing {
                 return reply.respond_with_error(Error::invalid_request());
             }
-            self.lody_extensions = request
-                .params
-                .pointer("/clientCapabilities/_meta/lody")
-                .is_some_and(Value::is_object);
-            self.subagent_events = request
-                .params
-                .pointer("/clientCapabilities/_meta/lody/subagentEvents/version")
-                == Some(&json!(1));
-            self.history_version_two = request
-                .params
-                .pointer("/clientCapabilities/_meta/lody/sessionHistory/version")
-                == Some(&json!(2));
-            self.lody_elicitation = request
-                .params
-                .pointer("/clientCapabilities/_meta/lody/elicitation/version")
-                == Some(&json!(1))
-                || request
-                    .params
-                    .pointer("/clientCapabilities/_meta/ai.lody~1elicitation/version")
-                    == Some(&json!(1));
             let initialize: acp::InitializeRequest = match params(request.params) {
                 Ok(value) => value,
                 Err(error) => return reply.respond_with_error(error),
             };
+            self.declarations =
+                crate::lody::Declarations::read(initialize.client_capabilities.meta.as_ref());
             self.form = initialize
                 .client_capabilities
                 .elicitation
@@ -1036,7 +1047,7 @@ impl Gateway {
             self.initializing = true;
             let rpc = self.rpc.clone();
             let login = self.login.clone();
-            let declared = self.lody_extensions;
+            let declared = self.declarations.lody;
             self.spawn(async move {
                 let (session_title, result) = tokio::join!(
                     crate::lody::announces_session_title(&rpc, declared),
@@ -1067,6 +1078,9 @@ impl Gateway {
             Ok(controls) => controls,
             Err(error) => return reply.respond_with_error(error),
         };
+        if request.method.starts_with("_lody/") {
+            return self.extension(&request.method, request.params, reply);
+        }
         let rpc = self.rpc.clone();
         match request.method.as_str() {
             "providers/list" | "providers/set" | "providers/disable"
@@ -1131,7 +1145,7 @@ impl Gateway {
                     .clone()
                     .expect("advertised agent login has a host");
                 let cancel = reply.cancellation();
-                let stop = self.stop.clone();
+                let stop = self.work_stop.clone();
                 let incoming = self.incoming.clone();
                 let generation = self.rpc.generation();
                 self.tasks.spawn(async move {
@@ -1351,7 +1365,8 @@ impl Gateway {
                         {
                             let response = session.config.response();
                             let meta = self
-                                .lody_extensions
+                                .declarations
+                                .lody
                                 .then(|| {
                                     crate::lody::model_capabilities(
                                         &session.config,
@@ -1398,125 +1413,6 @@ impl Gateway {
                             None,
                         );
                     }
-                }
-            }
-            "_lody/session/history/read" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct Request {
-                    session_id: String,
-                    version: Option<u32>,
-                    before: Option<u64>,
-                    through: Option<u64>,
-                    limit: Option<u64>,
-                }
-                let args: Request = match params(request.params) {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
-                };
-                if args.version != Some(2) {
-                    return reply.respond_with_error(
-                        Error::new(-32602, "History requires paged version 2")
-                            .data(json!({"code":"unsupported_history_version","version":2})),
-                    );
-                }
-                let mode = DisplayMode::negotiate(|feature| self.rpc.supports(feature));
-                let default_limit = if mode == DisplayMode::Entries {
-                    if args.before.is_none() {
-                        INITIAL_ENTRIES_LIMIT as u64
-                    } else {
-                        EARLIER_ENTRIES_LIMIT as u64
-                    }
-                } else {
-                    64
-                };
-                let limit = args.limit.unwrap_or(default_limit);
-                if !(1..=256).contains(&limit) || args.before.is_some() && args.through.is_none() {
-                    return reply.respond_with_error(Error::invalid_params());
-                }
-                let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply.respond_with_error(
-                        acp::Error::resource_not_found(Some(args.session_id)).into(),
-                    );
-                };
-                if session.prompt.is_some()
-                    || session.configuring
-                    || session.removing
-                    || session.stopping
-                {
-                    return reply.respond_with_error(busy());
-                }
-                let conversation = session.projection.branch.clone();
-                let rpc = self.rpc.clone();
-                if conversation == ROOT_BRANCH_ID {
-                    self.spawn(async move {
-                        let query = mode.page_params(
-                            &args.session_id,
-                            &conversation,
-                            args.before,
-                            args.through,
-                            limit as usize,
-                        );
-                        let result = if rpc.supports("session.history.display")
-                            && rpc.supports("session.history.detail")
-                        {
-                            rpc.typed::<DisplayPage>("session.history.display", query)
-                                .await
-                                .map(Into::into)
-                        } else {
-                            rpc.typed("session.history", query).await
-                        };
-                        Work::History {
-                            id: args.session_id,
-                            reply,
-                            before: args.before,
-                            through: args.through,
-                            result: result.map(HistoryOutcome::Page),
-                        }
-                    });
-                } else {
-                    if args.before.is_some_and(|before| before <= 1) {
-                        return reply.respond_with_error(invalid_cursor());
-                    }
-                    let Some(chain) = session.chain.clone() else {
-                        return reply.respond_with_error(busy());
-                    };
-                    let cwd = session.cwd.clone();
-                    let compaction_updates = self.compaction_updates;
-                    let display = rpc.supports("session.history.display")
-                        && rpc.supports("session.history.detail");
-                    let cancellation = reply.cancellation();
-                    self.spawn(async move {
-                        let context = PageContext {
-                            rpc: &rpc,
-                            session: &args.session_id,
-                            mode,
-                            display,
-                        };
-                        let result = tokio::select! {
-                            _ = cancellation.cancelled() => Err(Error::request_cancelled()),
-                            page = read_chain_page(
-                                &context,
-                                &chain,
-                                cwd,
-                                compaction_updates,
-                                args.before,
-                                args.through,
-                                limit as usize,
-                            ) => page.map(|page| HistoryOutcome::Inherited {
-                                conversation,
-                                chain,
-                                page,
-                            }),
-                        };
-                        Work::History {
-                            id: args.session_id,
-                            reply,
-                            before: args.before,
-                            through: args.through,
-                            result,
-                        }
-                    });
                 }
             }
             "session/fork" if self.rpc.supports("session.fork") => {
@@ -1967,6 +1863,190 @@ impl Gateway {
         Ok(())
     }
 
+    fn extension(&mut self, method: &str, value: Value, reply: Responder) -> Result<(), Error> {
+        match method {
+            "_lody/session/history/read" => self.history_read(value, reply),
+            "_lody/rate_limits/get" => self.rate_limits_get(value, reply),
+            _ => reply.respond_with_error(Error::method_not_found()),
+        }
+    }
+
+    fn history_read(&mut self, value: Value, reply: Responder) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            session_id: String,
+            version: Option<u32>,
+            before: Option<u64>,
+            through: Option<u64>,
+            limit: Option<u64>,
+        }
+        let args: Request = match params(value) {
+            Ok(args) => args,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        if args.version != Some(2) {
+            return reply.respond_with_error(
+                Error::new(-32602, "History requires paged version 2")
+                    .data(json!({"code":"unsupported_history_version","version":2})),
+            );
+        }
+        let mode = DisplayMode::negotiate(|feature| self.rpc.supports(feature));
+        let default_limit = if mode == DisplayMode::Entries {
+            if args.before.is_none() {
+                INITIAL_ENTRIES_LIMIT as u64
+            } else {
+                EARLIER_ENTRIES_LIMIT as u64
+            }
+        } else {
+            64
+        };
+        let limit = args.limit.unwrap_or(default_limit);
+        if !(1..=256).contains(&limit) || args.before.is_some() && args.through.is_none() {
+            return reply.respond_with_error(Error::invalid_params());
+        }
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
+            return reply
+                .respond_with_error(acp::Error::resource_not_found(Some(args.session_id)).into());
+        };
+        if session.prompt.is_some() || session.configuring || session.removing || session.stopping {
+            return reply.respond_with_error(busy());
+        }
+        let conversation = session.projection.branch.clone();
+        let rpc = self.rpc.clone();
+        if conversation == ROOT_BRANCH_ID {
+            self.spawn(async move {
+                let query = mode.page_params(
+                    &args.session_id,
+                    &conversation,
+                    args.before,
+                    args.through,
+                    limit as usize,
+                );
+                let result = if rpc.supports("session.history.display")
+                    && rpc.supports("session.history.detail")
+                {
+                    rpc.typed::<DisplayPage>("session.history.display", query)
+                        .await
+                        .map(Into::into)
+                } else {
+                    rpc.typed("session.history", query).await
+                };
+                Work::History {
+                    id: args.session_id,
+                    reply,
+                    before: args.before,
+                    through: args.through,
+                    result: result.map(HistoryOutcome::Page),
+                }
+            });
+        } else {
+            if args.before.is_some_and(|before| before <= 1) {
+                return reply.respond_with_error(invalid_cursor());
+            }
+            let Some(chain) = session.chain.clone() else {
+                return reply.respond_with_error(busy());
+            };
+            let cwd = session.cwd.clone();
+            let compaction_updates = self.compaction_updates;
+            let display =
+                rpc.supports("session.history.display") && rpc.supports("session.history.detail");
+            let cancellation = reply.cancellation();
+            self.spawn(async move {
+                let context = PageContext {
+                    rpc: &rpc,
+                    session: &args.session_id,
+                    mode,
+                    display,
+                };
+                let result = tokio::select! {
+                    _ = cancellation.cancelled() => Err(Error::request_cancelled()),
+                    page = read_chain_page(
+                        &context,
+                        &chain,
+                        cwd,
+                        compaction_updates,
+                        args.before,
+                        args.through,
+                        limit as usize,
+                    ) => page.map(|page| HistoryOutcome::Inherited {
+                        conversation,
+                        chain,
+                        page,
+                    }),
+                };
+                Work::History {
+                    id: args.session_id,
+                    reply,
+                    before: args.before,
+                    through: args.through,
+                    result,
+                }
+            });
+        }
+
+        Ok(())
+    }
+
+    fn rate_limits_get(&mut self, value: Value, reply: Responder) -> Result<(), Error> {
+        let value = if value.is_null() { json!({}) } else { value };
+        if !self.rate_limits_supported() {
+            return reply.respond_with_error(Error::method_not_found());
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            session_id: Option<String>,
+            account_id: Option<String>,
+            model_id: Option<String>,
+        }
+        let args: Request = match params(value) {
+            Ok(args) => args,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        if args.account_id.is_some() {
+            return reply.respond_with_error(crate::lody::unsupported("accountId"));
+        }
+        if args.model_id.is_some() {
+            return reply.respond_with_error(crate::lody::unsupported("modelId"));
+        }
+        let provider = match args.session_id {
+            Some(id) => match self.sessions.get(&id) {
+                Some(Slot::Ready(session)) => match &session.config.model {
+                    Some(model) => Some(model.provider_id.clone()),
+                    None => return reply.respond(crate::lody::Snapshot::default()),
+                },
+                _ => {
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
+                }
+            },
+            None => None,
+        };
+        let rpc = self.rpc.clone();
+        let reading = Arc::clone(&self.rate_limits_read);
+        let cancelled = reply.cancellation();
+        self.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => Err(Error::request_cancelled()),
+                guard = reading.lock() => {
+                    let _guard = guard;
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => Err(Error::request_cancelled()),
+                        result = crate::lody::rate_limits(&rpc, provider.as_deref()) => result,
+                    }
+                }
+            };
+            Work::RateLimits {
+                reply: Some(reply),
+                result,
+            }
+        });
+        Ok(())
+    }
+
     fn cancel(&mut self, notification: UntypedMessage) -> Result<(), Error> {
         if notification.method != "session/cancel" {
             return Ok(());
@@ -2072,7 +2152,10 @@ impl Gateway {
                 | Work::Listed { reply, .. }
                 | Work::History { reply, .. }
                 | Work::Removed { reply, .. }
-                | Work::Configured { reply, .. } => {
+                | Work::Configured { reply, .. }
+                | Work::RateLimits {
+                    reply: Some(reply), ..
+                } => {
                     return reply.respond_with_error(rpc::unavailable());
                 }
                 _ => return Ok(()),
@@ -2253,6 +2336,9 @@ impl Gateway {
                             matches!(waiter.kind, Preparation::Load)
                                 && !waiter.reply.cancellation().is_cancelled()
                         });
+                        let provider_moved = loading.previous.as_mut().is_some_and(|previous| {
+                            replace_config(previous, prepared.config.clone())
+                        });
                         let branch = prepared.branch.clone();
                         let before = delivered(loading.previous.as_deref(), &prepared, replay);
                         let complete = before.is_none() && prepared.chain.reaches_root;
@@ -2313,7 +2399,7 @@ impl Gateway {
                                 let updates = session.projection.event(&event);
                                 let snapshots =
                                     session.subagents.event(&id, &segment.branch, &event);
-                                if self.subagent_events {
+                                if self.declarations.subagents {
                                     for snapshot in snapshots {
                                         self.replay_notify("_lody/subagents/event", snapshot)
                                             .await?;
@@ -2346,7 +2432,7 @@ impl Gateway {
                         }
                         for request in prepared.delegations {
                             let snapshot = session.subagents.pending(&id, &branch, &request);
-                            if self.subagent_events {
+                            if self.declarations.subagents {
                                 self.replay_notify("_lody/subagents/event", snapshot)
                                     .await?;
                             }
@@ -2377,7 +2463,8 @@ impl Gateway {
                         session.projection.through = prepared.through;
                         let state = session.config.response();
                         let lody = self
-                            .lody_extensions
+                            .declarations
+                            .lody
                             .then(|| {
                                 crate::lody::model_capabilities(
                                     &session.config,
@@ -2387,6 +2474,9 @@ impl Gateway {
                             .flatten();
                         self.sessions
                             .insert(id.clone(), Slot::Ready(Box::new(session)));
+                        if provider_moved {
+                            self.rate_limits_refresh(&id);
+                        }
                         self.commands(&id)?;
                         if prepared.title_revision > 0 {
                             self.title(
@@ -2692,7 +2782,7 @@ impl Gateway {
                             }
                             None => {}
                         }
-                        session.config = config;
+                        let provider_moved = replace_config(session, config);
                         let options = session.config.options();
                         let current_mode = session
                             .config
@@ -2716,6 +2806,9 @@ impl Gateway {
                             )
                             .await?;
                         }
+                        if provider_moved {
+                            self.rate_limits_refresh(&id);
+                        }
                     }
                     Err(error) => {
                         if let Some(refreshed) = refreshed
@@ -2737,10 +2830,13 @@ impl Gateway {
                             } else {
                                 config.model.clone_from(&session.config.model);
                             }
-                            session.config = config;
+                            let provider_moved = replace_config(session, config);
                             let options = session.config.options();
                             reply.respond_with_error(error)?;
                             self.update_configured(&id, options).await?;
+                            if provider_moved {
+                                self.rate_limits_refresh(&id);
+                            }
                         } else {
                             reply.respond_with_error(error)?;
                         }
@@ -2869,6 +2965,24 @@ impl Gateway {
                     }
                 }
             }
+            Work::RateLimits { reply, result } => match reply {
+                Some(reply) => reply.respond_with_result(result)?,
+                None => {
+                    self.rate_limits.scheduled = false;
+                    if let Ok(snapshot) = &result
+                        && !snapshot.rate_limits.is_empty()
+                    {
+                        self.outbox.notify(
+                            &self.cx,
+                            "_lody/rate_limits/update",
+                            serde_json::to_value(snapshot).map_err(|_| Error::internal_error())?,
+                        )?;
+                    }
+                    if std::mem::take(&mut self.rate_limits.again) {
+                        self.start_rate_limits_read();
+                    }
+                }
+            },
             Work::Recovered { id, result } => {
                 if let Err(error) = &*result
                     && error
@@ -2913,7 +3027,7 @@ impl Gateway {
                         let title = prepared.title;
                         let title_revision = prepared.title_revision;
                         let title_source = prepared.title_source;
-                        session.config = prepared.config;
+                        let provider_moved = replace_config(session, prepared.config);
                         session.model_through = prepared.model_through;
                         let child = prepared
                             .history
@@ -3001,7 +3115,7 @@ impl Gateway {
                         for request in prepared.delegations {
                             snapshots.push(session.subagents.pending(&id, &branch, &request));
                         }
-                        if self.subagent_events {
+                        if self.declarations.subagents {
                             for snapshot in snapshots {
                                 self.outbox
                                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
@@ -3080,6 +3194,9 @@ impl Gateway {
                                 ),
                             )
                             .await?;
+                        }
+                        if provider_moved {
+                            self.rate_limits_refresh(&id);
                         }
                     }
                     Err(error) => {
@@ -3332,7 +3449,7 @@ impl Gateway {
                         command.reply.respond_with_error(rpc::unavailable())?;
                     }
                     for snapshot in session.subagents.disconnected(id) {
-                        if self.subagent_events {
+                        if self.declarations.subagents {
                             self.outbox
                                 .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                         }
@@ -3367,7 +3484,7 @@ impl Gateway {
         revision: u64,
         source: Option<String>,
     ) -> Result<(), Error> {
-        let source = if self.lody_extensions {
+        let source = if self.declarations.lody {
             crate::lody::title_source(source.as_deref())
         } else {
             None
@@ -3403,6 +3520,7 @@ impl Gateway {
     fn lost(&mut self) -> Result<(), Error> {
         self.recovering = true;
         self.recovering_sessions = 0;
+        self.rate_limits = RateLimits::default();
         for token in self
             .interactions
             .drain()
@@ -3445,7 +3563,7 @@ impl Gateway {
             session.usage_pending = false;
             session.recovery = Some(Vec::new());
             for snapshot in session.subagents.disconnected(&id) {
-                if self.subagent_events {
+                if self.declarations.subagents {
                     self.outbox
                         .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                 }
@@ -3598,13 +3716,23 @@ impl Gateway {
         if notice.branch_id != session.projection.branch {
             return Ok(());
         }
+        let provider = session
+            .config
+            .model
+            .as_ref()
+            .map(|model| model.provider_id.clone());
         if matches!(notice.event.content, EventContent::Configuration(_))
             && notice.event.sequence > session.model_through
         {
             session.config.event(&notice.event);
             session.model_through = notice.event.sequence;
         }
+        let provider_changed = matches!(notice.event.content, EventContent::Configuration(_))
+            && provider_changed(provider.as_deref(), &session.config);
         if notice.event.sequence <= session.projection.through {
+            if provider_changed {
+                self.rate_limits_refresh(&notice.session_id);
+            }
             return Ok(());
         }
         let mut finish = None;
@@ -3689,7 +3817,7 @@ impl Gateway {
         for update in updates {
             self.update(&notice.session_id, update).await?;
         }
-        if self.subagent_events {
+        if self.declarations.subagents {
             for snapshot in snapshots {
                 self.outbox
                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
@@ -3716,6 +3844,9 @@ impl Gateway {
             EventContent::TurnEnd(_) | EventContent::Configuration(_)
         ) {
             self.usage(&notice.session_id);
+        }
+        if matches!(&notice.event.content, EventContent::TurnEnd(_)) || provider_changed {
+            self.rate_limits_refresh(&notice.session_id);
         }
         Ok(())
     }
@@ -3761,7 +3892,7 @@ impl Gateway {
             if self.interactions.contains_key(&key) {
                 continue;
             }
-            let token = self.stop.child_token();
+            let token = self.work_stop.child_token();
             self.interactions.insert(
                 key.clone(),
                 Interaction {
@@ -3774,7 +3905,7 @@ impl Gateway {
             let cx = self.cx.clone();
             let outbox = self.outbox.clone();
             let id = id.to_owned();
-            let lody_elicitation = self.lody_elicitation;
+            let lody_elicitation = self.declarations.elicitation;
             self.spawn(async move {
                 Work::Answer {
                     key,
@@ -3809,6 +3940,49 @@ impl Gateway {
         Ok(())
     }
 
+    fn rate_limits_supported(&self) -> bool {
+        self.rpc.supports("account.providers")
+            && self.rpc.supports("account.status")
+            && self.rpc.supports("account.usage")
+    }
+
+    fn rate_limits_eligible(&self, id: &str) -> bool {
+        if !self.declarations.lody || !self.rate_limits_supported() {
+            return false;
+        }
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return false;
+        };
+        let Some(model) = session.config.model.as_ref() else {
+            return false;
+        };
+        session.config.usage_providers.contains(&model.provider_id)
+    }
+
+    fn rate_limits_refresh(&mut self, id: &str) {
+        if !self.rate_limits_eligible(id) {
+            return;
+        }
+        if self.rate_limits.scheduled {
+            self.rate_limits.again = true;
+            return;
+        }
+        self.start_rate_limits_read();
+    }
+
+    fn start_rate_limits_read(&mut self) {
+        self.rate_limits.scheduled = true;
+        let rpc = self.rpc.clone();
+        let reading = Arc::clone(&self.rate_limits_read);
+        self.spawn(async move {
+            let _reading = reading.lock().await;
+            Work::RateLimits {
+                reply: None,
+                result: crate::lody::rate_limits(&rpc, None).await,
+            }
+        });
+    }
+
     fn usage(&mut self, id: &str) {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return;
@@ -3838,30 +4012,48 @@ impl Gateway {
         mut incoming: mpsc::Receiver<Incoming>,
         mut native: mpsc::Receiver<Native>,
     ) -> Result<(), Error> {
-        loop {
-            tokio::select! {
-                () = self.cx.incoming_closed() => return Ok(()),
-                () = self.stop.cancelled() => return Ok(()),
-                message = incoming.recv() => match message {
-                    Some(Incoming::Request(request, reply)) => self.request(request, *reply)?,
-                    Some(Incoming::Notification(notification)) => self.cancel(notification)?,
-                    Some(Incoming::Work(generation,work)) => {
-                        for _ in 0..native.len() {
-                            let Ok(message) = native.try_recv() else { break };
-                            if self.handle_native(Some(message)).await? {
-                                return Ok(());
+        let cx = self.cx.clone();
+        let stop = self.stop.clone();
+        let work_stop = self.work_stop.clone();
+        let outbox = self.outbox.clone();
+        let run = async {
+            loop {
+                tokio::select! {
+                    message = incoming.recv() => match message {
+                        Some(Incoming::Request(request, reply)) => self.request(request, *reply)?,
+                        Some(Incoming::Notification(notification)) => self.cancel(notification)?,
+                        Some(Incoming::Work(generation, work)) => {
+                            for _ in 0..native.len() {
+                                let Ok(message) = native.try_recv() else { break };
+                                if self.handle_native(Some(message)).await? {
+                                    return Ok(());
+                                }
                             }
+                            self.work(generation, *work).await?;
                         }
-                        self.work(generation,*work).await?;
-                    }
-                    None => return Ok(()),
-                },
-                message = native.recv() => {
-                    if self.handle_native(message).await? {
-                        return Ok(());
-                    }
-                },
+                        None => return Ok(()),
+                    },
+                    message = native.recv() => {
+                        if self.handle_native(message).await? {
+                            return Ok(());
+                        }
+                    },
+                }
             }
+        };
+        tokio::select! {
+            biased;
+            () = cx.incoming_closed() => {
+                outbox.close_inflight();
+                work_stop.cancel();
+                Ok(())
+            }
+            () = stop.cancelled() => {
+                outbox.close_inflight();
+                work_stop.cancel();
+                Ok(())
+            }
+            result = run => result,
         }
     }
 

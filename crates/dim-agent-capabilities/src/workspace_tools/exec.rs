@@ -1936,9 +1936,9 @@ pub(super) async fn execute(
     };
     if let Some(boundary) = &boundary {
         for candidate in [&session_cwd, &cwd] {
-            let canonical = std::fs::canonicalize(candidate).ok().or_else(|| {
-                crate::workspace_tools::files::canonical_prefix(candidate.clone()).ok()
-            });
+            let canonical = std::fs::canonicalize(candidate)
+                .ok()
+                .or_else(|| crate::host_platform::canonical_prefix(candidate.clone()).ok());
             if !canonical.is_some_and(|resolved| {
                 boundary
                     .write_space()
@@ -1998,7 +1998,7 @@ pub(super) async fn execute(
         roots.retain(|root| {
             let canonical = std::fs::canonicalize(root)
                 .ok()
-                .or_else(|| crate::workspace_tools::files::canonical_prefix(root.clone()).ok());
+                .or_else(|| crate::host_platform::canonical_prefix(root.clone()).ok());
             canonical.is_some_and(|resolved| {
                 boundary
                     .write_space()

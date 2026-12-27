@@ -334,11 +334,11 @@ async fn loops(
 }
 
 #[derive(Deserialize)]
-struct Usage {
+pub(crate) struct Usage {
     plan: Option<Plan>,
     credits: Option<Credits>,
     #[serde(default)]
-    windows: Vec<Window>,
+    pub(crate) windows: Vec<Window>,
     #[serde(default)]
     features: Vec<Feature>,
 }
@@ -358,11 +358,11 @@ struct Credits {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Window {
-    duration_hours: u64,
-    token_used: u64,
-    token_cap: u64,
-    expires_at: Option<String>,
+pub(crate) struct Window {
+    pub(crate) duration_hours: u64,
+    pub(crate) token_used: u64,
+    pub(crate) token_cap: u64,
+    pub(crate) expires_at: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -410,7 +410,11 @@ fn meter(
     parts.join(" · ")
 }
 
-async fn usage(rpc: &Rpc, provider: &str, cancelled: &CancellationToken) -> Result<String, Error> {
+pub(crate) async fn usage_report(
+    rpc: &Rpc,
+    provider: &str,
+    cancelled: Option<&CancellationToken>,
+) -> Result<Option<Usage>, Error> {
     #[derive(Deserialize)]
     struct Status {
         account: Option<Value>,
@@ -419,14 +423,21 @@ async fn usage(rpc: &Rpc, provider: &str, cancelled: &CancellationToken) -> Resu
         .typed("account.status", json!({"providerId":provider}))
         .await?;
     if status.account.is_none() {
-        return Ok(format!("Sign in to {provider} to view subscription usage."));
+        return Ok(None);
     }
-    if cancelled.is_cancelled() {
+    if cancelled.is_some_and(CancellationToken::is_cancelled) {
         return Err(Error::request_cancelled());
     }
-    let report: Usage = rpc
-        .typed("account.usage", json!({"providerId":provider}))
-        .await?;
+    Ok(Some(
+        rpc.typed("account.usage", json!({"providerId":provider}))
+            .await?,
+    ))
+}
+
+async fn usage(rpc: &Rpc, provider: &str, cancelled: &CancellationToken) -> Result<String, Error> {
+    let Some(report) = usage_report(rpc, provider, Some(cancelled)).await? else {
+        return Ok(format!("Sign in to {provider} to view subscription usage."));
+    };
     let mut lines = Vec::new();
     if let Some(plan) = report.plan {
         let fields: Vec<_> = [plan.name, plan.status].into_iter().flatten().collect();

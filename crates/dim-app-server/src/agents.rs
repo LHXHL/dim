@@ -365,6 +365,34 @@ pub enum AgentOpError {
     #[error("agent unload failed: {0}")]
     Unload(Arc<ErrorKind>),
 }
+impl From<AgentOpError> for RpcError {
+    fn from(error: AgentOpError) -> Self {
+        match error {
+            AgentOpError::Unknown(_) => crate::protocol::agent_unknown(),
+            AgentOpError::Default => Self::app(
+                -32000,
+                "agent_default",
+                "The default Agent cannot be modified or deleted",
+            ),
+            AgentOpError::DriverManaged => Self::app(
+                -32000,
+                "agent_driver_managed",
+                "External driver agents are managed by their plugin",
+            ),
+            AgentOpError::InUse(_) => Self::app(
+                -32000,
+                "agent_in_use",
+                "Agent is still referenced by one or more sessions",
+            ),
+            AgentOpError::InvalidProfile(message) => Self::invalid(message),
+            AgentOpError::Build(_) => {
+                Self::app(-32000, "agent_build_failed", "Agent initialization failed")
+            }
+            AgentOpError::Unload(_) => Self::wire(-32000, "Agent unload failed"),
+            AgentOpError::Settle(_) => Self::wire(-32000, "Agent settlement failed"),
+        }
+    }
+}
 
 #[derive(Default)]
 struct SessionSlot {
@@ -2551,19 +2579,28 @@ impl AgentIndex {
             .await
     }
 
+    pub(crate) async fn session_title(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::protocol::TitleFields> {
+        self.session_store
+            .as_ref()?
+            .metadata(session_id)
+            .await
+            .ok()
+            .map(Into::into)
+    }
+
     pub(crate) async fn session_record(
         &self,
         host: &AgentHost,
         session: &Session,
         version: u32,
     ) -> dim_agent_runtime::Result<crate::protocol::SessionRecord> {
-        let title = match (&self.session_store, version >= 3) {
-            (_, false) => None,
-            (Some(store), true) => Some(match store.metadata(session.id()).await {
-                Ok(metadata) => metadata.into(),
-                Err(_) => crate::storage::TitleFields::default(),
-            }),
-            (None, true) => Some(crate::storage::TitleFields::default()),
+        let title = if version >= 3 {
+            Some(self.session_title(session.id()).await.unwrap_or_default())
+        } else {
+            None
         };
         let (origin, parent_session_id) = match (&self.session_store, version >= 3) {
             (Some(store), true) => match store.creation_record(session.id()).await {

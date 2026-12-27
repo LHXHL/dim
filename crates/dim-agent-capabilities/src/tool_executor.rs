@@ -7,6 +7,8 @@ use crate::{
         SessionEnvError, SessionEnvironments,
     },
     host::*,
+    mcp_names::LegacyAlias,
+    permission::AdmittedTarget,
     tool_binding::ToolBinding,
     tool_registry::{
         AdoptionId, ReleaseClaims, ResolveWrite, RunCall, ToolCallPublication, ToolConcurrency,
@@ -612,8 +614,15 @@ impl DynPlugin for ToolExecutorPlugin {
                                                             ),
                                                             "interrupted",
                                                         )
-                                                    } else if let Some(failed) =
-                                                        admitted.check(&executor_ctx, &mut how)
+                                                    } else if let Some(failed) = admitted
+                                                        .check(
+                                                            &executor_ctx,
+                                                            &approval,
+                                                            segment > 0,
+                                                            &cancel,
+                                                            &mut how,
+                                                        )
+                                                        .await
                                                     {
                                                         failed
                                                     } else {
@@ -897,30 +906,65 @@ impl BoundEnv {
     }
 }
 
+struct BoundTarget {
+    call: ApprovalCallData,
+    risk: Option<String>,
+    pinned_legacy: LegacyAlias,
+    target: AdmittedTarget,
+}
+
 struct Admitted {
     adoption: AdoptionId,
     call: ToolCall,
     bound_env: Option<BoundEnv>,
+    bound_target: Option<BoundTarget>,
 }
 
 impl Admitted {
-    fn check(
+    async fn check(
         &self,
         ctx: &Ctx,
+        approval: &Approval,
+        recheck_target: bool,
+        cancel: &CancellationToken,
         how: &mut Option<SettlementDisposition>,
     ) -> Option<(ToolResult, &'static str)> {
-        let bound = self.bound_env.as_ref()?;
-        match bound.verify(ctx) {
-            Ok(()) => None,
-            Err(AdmissionFailure::Rejected(result)) => Some((*result, "failure")),
-            Err(AdmissionFailure::Failed(error)) => {
-                Some((ToolResult::error(error.to_string()), "failure"))
-            }
-            Err(AdmissionFailure::Unoffered(message)) => {
-                *how = Some(SettlementDisposition::Unoffered);
-                Some((ToolResult::error(message), "failure"))
-            }
+        if let Some(bound) = self.bound_env.as_ref()
+            && let Err(error) = bound.verify(ctx)
+        {
+            return Some(match error {
+                AdmissionFailure::Rejected(result) => (*result, "failure"),
+                AdmissionFailure::Failed(error) => {
+                    (ToolResult::error(error.to_string()), "failure")
+                }
+                AdmissionFailure::Unoffered(message) => {
+                    *how = Some(SettlementDisposition::Unoffered);
+                    (ToolResult::error(message), "failure")
+                }
+            });
         }
+        if recheck_target
+            && let Some(bound) = self.bound_target.as_ref()
+            && let Err(error) = approval
+                .verify_target(
+                    &bound.call,
+                    bound.risk.as_deref(),
+                    &bound.target,
+                    &bound.pinned_legacy,
+                    cancel,
+                )
+                .await
+        {
+            return Some(match error {
+                AdmitError::Denied { reason } => (ToolResult::error(reason), "failure"),
+                AdmitError::Cancelled { reason } => (ToolResult::error(reason), "interrupted"),
+                AdmitError::Closed => {
+                    *how = Some(SettlementDisposition::Reload);
+                    (reload_cancelled(), "interrupted")
+                }
+            });
+        }
+        None
     }
 }
 
@@ -1120,13 +1164,14 @@ async fn admit(
         call
     };
     let pinned_legacy = binding.legacy_alias(&context.request_id, &call.name);
-    approval
+    let approval_call = ApprovalCallData {
+        name: call.name.clone(),
+        input: call.input.clone(),
+    };
+    let admitted_target = approval
         .admit_pinned(
             AdmitRequest::new(
-                ApprovalCallData {
-                    name: call.name.clone(),
-                    input: call.input.clone(),
-                },
+                approval_call.clone(),
                 BranchSource::Tool {
                     turn_id: context.turn_id.clone(),
                     request_id: context.request_id.clone(),
@@ -1137,7 +1182,7 @@ async fn admit(
             .with_env(resolved_env),
             info.mcp_origin,
             info.mcp_owner,
-            pinned_legacy,
+            pinned_legacy.clone(),
             &cancel,
         )
         .await
@@ -1151,10 +1196,17 @@ async fn admit(
     if let Some(bound) = &bound_env {
         bound.verify(ctx)?;
     }
+    let bound_target = admitted_target.map(|target| BoundTarget {
+        call: approval_call,
+        risk: info.risk,
+        pinned_legacy,
+        target,
+    });
     Ok(Admitted {
         adoption,
         call,
         bound_env,
+        bound_target,
     })
 }
 

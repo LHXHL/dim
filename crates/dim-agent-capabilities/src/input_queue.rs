@@ -8,15 +8,15 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentError, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result, SessionScope,
-    StateCell, Timeline, line_owner,
+    AgentError, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result, SESSION_GROUP,
+    SessionScope, StateCell, Timeline, line_owner,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
@@ -106,9 +106,31 @@ struct QueueState {
     entries: Vec<Entry>,
     queued: usize,
     turn: TurnSlot,
+    compactions: HashSet<u64>,
     ending: bool,
 }
 impl QueueState {
+    fn can_release_queue(&self) -> bool {
+        self.turn.is_idle() && self.compactions.is_empty()
+    }
+    fn release_next_queue(&mut self) -> Vec<Decision> {
+        if !self.can_release_queue() {
+            return Vec::new();
+        }
+        let Some(next) = self.entries.iter().find(|entry| {
+            matches!(
+                entry.kind,
+                EntryKind::Input {
+                    mode: InputMode::Queue,
+                    released: false
+                }
+            )
+        }) else {
+            return Vec::new();
+        };
+        let next = next.id.clone();
+        self.release(&next)
+    }
     fn step(&mut self, event: &AgentEvent) -> Vec<Decision> {
         match &event.kind {
             EventKind::InputMessage(data) => {
@@ -136,6 +158,19 @@ impl QueueState {
                     self.turn = TurnSlot::Idle;
                 }
                 self.settle()
+            }
+            EventKind::ContextCompact(_) => {
+                self.compactions.insert(event.sequence);
+                Vec::new()
+            }
+            EventKind::ContextCompaction(data) => {
+                if let Some(command) = data.command
+                    && self.compactions.remove(&command)
+                    && !self.ending
+                {
+                    return self.release_next_queue();
+                }
+                Vec::new()
             }
             EventKind::TurnEnd(data) => {
                 let mut decisions = self.end_turn(&data.turn_id);
@@ -202,7 +237,7 @@ impl QueueState {
             ) && entry.id != id
         });
         match mode {
-            InputMode::Queue if !self.turn.is_idle() || held_queue => Vec::new(),
+            InputMode::Queue if !self.can_release_queue() || held_queue => Vec::new(),
             _ => self.release(id),
         }
     }
@@ -226,18 +261,7 @@ impl QueueState {
             }
             !ended
         });
-        if let Some(next) = self.entries.iter().find(|entry| {
-            matches!(
-                entry.kind,
-                EntryKind::Input {
-                    mode: InputMode::Queue,
-                    released: false
-                }
-            )
-        }) {
-            let next = next.id.clone();
-            decisions.extend(self.release(&next));
-        }
+        decisions.extend(self.release_next_queue());
         decisions
     }
     fn withdraw(&mut self, id: &str, steer: Option<InputMessageData>) -> Vec<Decision> {
@@ -325,6 +349,11 @@ pub struct InputQueue {
     update_gate: tokio::sync::Mutex<()>,
     lifecycle: CancellationToken,
     checks: Arc<SubmitChecks>,
+    ctx: Ctx,
+    skills_branch: Key<crate::skills::SkillsBranch>,
+    skills_config: Key<crate::skills::SkillsConfig>,
+    prompt: Key<crate::prompt::Prompt>,
+    registry: Key<crate::tool_registry::ToolRegistry>,
 }
 
 struct WithdrawalWaiter<'a> {
@@ -427,6 +456,27 @@ impl InputQueue {
         Ok(PendingReply { pending })
     }
 
+    async fn promotion_allowed(&self, id: &str, steer: Option<&InputMessageData>) -> Result<bool> {
+        let refused = steer
+            .and_then(|steer| steer.user.as_ref())
+            .and_then(|user| {
+                crate::skills::reject_promoted_skills(&self.ctx, &self.skills_branch, user).err()
+            });
+        if refused.is_some() {
+            self.wait_dispatched(self.timeline.sequence()).await?;
+        }
+        let state = self.state.lock().unwrap();
+        let held = !state.ending
+            && state
+                .entries
+                .iter()
+                .any(|e| e.id == id && !matches!(e.kind, EntryKind::Input { released: true, .. }));
+        if !held {
+            return Ok(false);
+        }
+        refused.map_or(Ok(true), Err)
+    }
+
     async fn wait_dispatched(&self, through: u64) -> Result<()> {
         let short = || {
             self.dispatcher
@@ -465,7 +515,19 @@ impl InputQueue {
         };
         let answer = self
             .checks
-            .check_with_references(check, resolve_references, cancelled_on(&self.lifecycle))
+            .check_with_references(
+                check,
+                resolve_references,
+                || {
+                    resolve_references
+                        || self.ctx.get_at(&self.skills_config).is_none()
+                        || crate::skills::expands_promoted_skills(
+                            self.ctx.get_at(&self.prompt).as_deref(),
+                            self.ctx.get_at(&self.registry).as_deref(),
+                        )
+                },
+                cancelled_on(&self.lifecycle),
+            )
             .await
             .map_err(|error| match error {
                 SubmitCheckError::Blocked { message } => AgentError::InputBlocked(message),
@@ -666,6 +728,7 @@ impl InputQueue {
         origin: SteerOrigin,
     ) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
+        let mut verify_skills = false;
         if let Some(steer) = request.steer.as_mut() {
             if origin == SteerOrigin::Client
                 && steer
@@ -680,6 +743,20 @@ impl InputQueue {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+            verify_skills =
+                origin == SteerOrigin::Promoted && self.ctx.get_at(&self.skills_config).is_some();
+            if verify_skills
+                && crate::skills::carries_promoted_skill(steer.user.as_ref())
+                && !self
+                    .promotion_allowed(&request.input_id, Some(steer))
+                    .await?
+            {
+                return Ok(WithdrawalOutcome {
+                    withdrawal: Withdrawal::NotHeld,
+                    replacement: None,
+                    warnings: Vec::new(),
+                });
+            }
             warnings = self
                 .run_submit_checks(
                     SubmitEntry::Steer,
@@ -689,8 +766,9 @@ impl InputQueue {
                     origin == SteerOrigin::Client,
                 )
                 .await?;
+            verify_skills &= crate::skills::carries_promoted_skill(steer.user.as_ref());
         }
-        let (withdrawal, replacement) = self.withdraw_commit(request).await?;
+        let (withdrawal, replacement) = self.withdraw_commit(request, verify_skills).await?;
         let warnings = if replacement.is_some() {
             warnings
         } else {
@@ -702,18 +780,35 @@ impl InputQueue {
             warnings,
         })
     }
-    async fn withdraw_commit(&self, command: InputWithdrawData) -> Result<WithdrawalAnswer> {
+    async fn withdraw_commit(
+        &self,
+        command: InputWithdrawData,
+        verify_skills: bool,
+    ) -> Result<WithdrawalAnswer> {
         command
             .validate_external()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-        let drafts = vec![EventKind::InputWithdraw(command).into()];
-        let sequence = {
-            // The answer slot is added under the lock the dispatch handler
-            // takes, so the handler finds it once the withdrawal publishes.
+        let sequence = loop {
+            let through = verify_skills.then(|| self.timeline.committed());
+            if let Some(through) = through {
+                self.wait_dispatched(through).await?;
+                if !self
+                    .promotion_allowed(&command.input_id, command.steer.as_ref())
+                    .await?
+                {
+                    return Ok((Withdrawal::NotHeld, None));
+                }
+            }
             let mut answers = self.answers.lock().unwrap();
-            let events = self.timeline.append_batch(drafts)?;
+            let drafts = vec![EventKind::InputWithdraw(command.clone()).into()];
+            let Some(events) = (match through {
+                Some(through) => self.timeline.append_at(through, drafts)?,
+                None => Some(self.timeline.append_batch(drafts)?),
+            }) else {
+                continue;
+            };
             answers.insert(events[0].sequence, None);
-            events[0].sequence
+            break events[0].sequence;
         };
         let _waiter = WithdrawalWaiter {
             queue: self,
@@ -774,6 +869,10 @@ pub struct InputQueuePlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     checks: Key<SubmitChecks>,
+    skills_branch: Key<crate::skills::SkillsBranch>,
+    skills_config: Key<crate::skills::SkillsConfig>,
+    prompt: Key<crate::prompt::Prompt>,
+    registry: Key<crate::tool_registry::ToolRegistry>,
 }
 impl InputQueuePlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -783,6 +882,10 @@ impl InputQueuePlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             checks: names.key()?,
+            skills_branch: Key::of().instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
+            skills_config: crate::skills::config_key(names.instance(SESSION_GROUP)?),
+            prompt: names.key()?,
+            registry: names.key()?,
         })
     }
 }
@@ -813,6 +916,11 @@ impl DynPlugin for InputQueuePlugin {
                 answered: tokio::sync::Notify::new(),
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
+                ctx: ctx.clone(),
+                skills_branch: self.skills_branch.clone(),
+                skills_config: self.skills_config.clone(),
+                prompt: self.prompt.clone(),
+                registry: self.registry.clone(),
             });
             let owner = queue.clone();
             let read = queue.clone();
@@ -829,6 +937,8 @@ impl DynPlugin for InputQueuePlugin {
                         "turn/end",
                         "branch/end",
                         "stop/interrupt",
+                        "context/compact",
+                        "context/compaction",
                         "input/applied",
                         "input/deleted",
                     ]
@@ -1077,6 +1187,7 @@ impl SubmitChecks {
         &self,
         request: SubmitCheckRequest,
         resolve_references: bool,
+        keep_skills: impl Fn() -> bool,
         cancelled: CancelledFn,
     ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
         if self.closed.is_cancelled() {
@@ -1119,6 +1230,9 @@ impl SubmitChecks {
                         blocks: added,
                         warnings: raised,
                     }) => {
+                        if registration.name == crate::skills::SUBMIT_CHECK && !keep_skills() {
+                            continue;
+                        }
                         for block in added {
                             if !markup::runtime_context(1, &block)
                                 || markup::runtime_element(1, &block) == Some("dim-thread")
@@ -1306,7 +1420,8 @@ impl SubmitChecks {
         request: SubmitCheckRequest,
         cancelled: CancelledFn,
     ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
-        self.check_with_references(request, true, cancelled).await
+        self.check_with_references(request, true, || true, cancelled)
+            .await
     }
 }
 
