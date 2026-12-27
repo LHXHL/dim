@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "dim-acp"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "agent-client-protocol",
  "base64 0.22.1",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-aimux"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "aimux-core",
  "aimux-provider",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-attachments"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-capabilities"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "base64 0.23.1",
  "dim-agent-capabilities",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-integration-tests"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-questions"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1254,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-runtime"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-runtime",
  "dim-agent-types",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-scheduler"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "base64 0.22.1",
  "croner",
@@ -1309,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "dim-app-server"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "async-trait",
  "axum",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "dim-cli"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anstyle",
  "base64 0.22.1",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "dim-client"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-types",
  "libc",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "dim-codemode"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-questions",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "dim-endpoint"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-capabilities",
  "libc",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "dim-event-hub"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "dim-goal"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-aimux",
  "dim-agent-capabilities",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "dim-image-understanding"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "dim-migration"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "base64 0.23.1",
  "crossterm",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "dim-modality"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "dim-modality-aimux"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "aimux-core",
  "aimux-provider",
@@ -1635,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "dim-ocr"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "libc",
  "objc2",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "dim-report"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "dim-session-title"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "axum",
  "dim-agent-aimux",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "dim-terminal-transport"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "base64 0.22.1",
  "dim-client",
@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "dim-workflow"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1749,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "dimcode"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "agent-client-protocol-schema",
  "base64 0.22.1",
@@ -5487,7 +5487,7 @@ dependencies = [
 
 [[package]]
 name = "test-extension-a"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-runtime",
  "rutis",
@@ -5495,7 +5495,7 @@ dependencies = [
 
 [[package]]
 name = "test-extension-b"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "dim-agent-runtime",
  "rutis",
@@ -6872,7 +6872,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "axum",
  "dim-agent-aimux",
@@ -6907,7 +6907,7 @@ dependencies = [
 
 [[package]]
 name = "xtask-check"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "proc-macro2",
  "ra-ap-rustc_lexer",
