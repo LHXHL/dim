@@ -1,5 +1,5 @@
 use super::{
-    McpConnection, McpError, McpServerEntry, McpSource,
+    ConnectionRetirement, McpConnection, McpError, McpServerEntry, McpSource,
     config::McpServerSettings,
     server::{
         APP_MEDIA_TYPE, McpServerError, McpServerState, McpStdioPolicy, McpTool,
@@ -869,7 +869,14 @@ async fn discover(
                                 return Err(McpError::Unavailable);
                             }
                             if matches!(error, McpServerError::Cancelled) {
-                                return Ok(());
+                                return if cancel.is_cancelled() {
+                                    Ok(())
+                                } else {
+                                    Err(McpError::Unavailable)
+                                };
+                            }
+                            if connection.retirement().is_some() {
+                                return Err(McpError::Unavailable);
                             }
                             let message = connection.failure().unwrap_or_else(|| error.to_string());
                             let set = published.clone().map(|set| (set, connection.clone()));
@@ -912,7 +919,9 @@ async fn discover(
                             }
                         }
                     };
-                    if matches!(connection.state(), McpServerState::Closed) {
+                    if matches!(connection.state(), McpServerState::Closed)
+                        || connection.retirement().is_some()
+                    {
                         return Err(McpError::Unavailable);
                     }
                     let current = connection.generation();
@@ -959,6 +968,9 @@ async fn discover(
                         generation = current;
                     }
                     loop {
+                        if connection.retirement().is_some() {
+                            return Err(McpError::Unavailable);
+                        }
                         let current = *state.borrow_and_update();
                         match current {
                             McpServerState::Closed => return Err(McpError::Unavailable),
@@ -1041,17 +1053,25 @@ async fn discover(
         }
     }
     .await;
-    let withdrawn = held.take().is_some_and(|held| held.withdrawn());
+    let retirement = held.take().and_then(|held| held.retirement());
     if result.is_err() && !cancel.is_cancelled() {
         lease.release();
     }
-    match result {
-        Ok(()) => {}
-        Err(error) if withdrawn || matches!(error, McpError::Disabled) => {
+    match (result, retirement) {
+        (Ok(()), _) => {}
+        (Err(_), Some(ConnectionRetirement::Withdrawn)) | (Err(McpError::Disabled), _) => {
             owner.publish(&id, None, McpSourceState::Disabled, &cancel);
             cancel.cancel();
         }
-        Err(error) => owner.publish(
+        (Err(_), Some(ConnectionRetirement::TargetChanged)) => {
+            owner.publish(&id, None, McpSourceState::Connecting, &cancel);
+            cancel.cancel();
+        }
+        (Err(_), Some(ConnectionRetirement::TargetUnavailable(message))) => {
+            owner.publish(&id, None, McpSourceState::Failed { message }, &cancel);
+            cancel.cancel();
+        }
+        (Err(error), None) => owner.publish(
             &id,
             None,
             McpSourceState::Failed {

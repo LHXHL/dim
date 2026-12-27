@@ -26,8 +26,8 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::ModelRequest;
 use dim_app_server::environment::ExecutionEnvironments;
 use dim_app_server::mcp::{
-    McpError, McpOperations, McpOwner, McpService, McpSession, RegisterMcpPlugin,
-    server::McpServerError,
+    McpError, McpOperations, McpOwner, McpService, McpSession, McpSourceState, McpStateChanged,
+    RegisterMcpPlugin, server::McpServerError, session_state_changes,
 };
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_endpoint::{EndpointConfig, serve_channel};
@@ -2788,6 +2788,220 @@ async fn terminate_failed_on_remote_wait_skips_settle_and_reports_cleanup_error(
     for pid in spawned_pids {
         wait_process_dead(pid).await;
     }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_target_retirement_preserves_reason_without_unavailable_transient() {
+    let ws = TempWorkspace::new("target-retirement-reason");
+    let script = write_stdio_fixture_script(ws.root());
+    let marker_a = ws.worker_a().join("worker-a.json");
+    let marker_default = ws.root().join("session-default.json");
+
+    std::fs::write(
+        ws.home().join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "on-worker-a": {
+                    "type": "stdio",
+                    "command": "node",
+                    "args": [&script],
+                    "target": "worker-a",
+                    "env": {
+                        "MCP_MARKER_FILE": &marker_a,
+                        "MCP_LABEL": "worker-a"
+                    }
+                },
+                "on-session-default": {
+                    "type": "stdio",
+                    "command": "node",
+                    "args": [&script],
+                    "target": "session_default",
+                    "env": {
+                        "MCP_MARKER_FILE": &marker_default,
+                        "MCP_LABEL": "session-default"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let server = start_server(&ws, true).await;
+    let (ep_a, task_a) = mount_remote_endpoint(&server, "worker-a", &ws.worker_a()).await;
+    let (ep_b, task_b) = mount_remote_endpoint(&server, "worker-b", &ws.worker_b()).await;
+
+    let mut client = RpcClient::connect(&server).await;
+    let session = client
+        .ok(
+            "session.create",
+            json!({
+                "envs": [
+                    { "target": "worker-a", "cwd": ws.worker_a().to_string_lossy() }
+                ],
+                "defaultEnv": "worker-a"
+            }),
+        )
+        .await;
+    let session_id = session["sessionId"].as_str().unwrap().to_owned();
+
+    let _ = client
+        .wait_mcp_state(&session_id, "on-worker-a", "ready")
+        .await;
+    let _ = client
+        .wait_mcp_state(&session_id, "on-session-default", "ready")
+        .await;
+    let pid_a = serde_json::from_str::<Value>(&std::fs::read_to_string(&marker_a).unwrap()).unwrap()
+        ["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    let pid_default_a = serde_json::from_str::<Value>(
+        &std::fs::read_to_string(&marker_default).unwrap(),
+    )
+    .unwrap()["pid"]
+        .as_i64()
+        .unwrap() as i32;
+
+    let live_session = server
+        .agent()
+        .expect("agent")
+        .get_session(&session_id)
+        .expect("live session");
+    let mcp_session = live_session
+        .session_service::<McpSession>()
+        .expect("McpSession");
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<(String, McpSourceState)>::new()));
+    let recorded = observed.clone();
+    let watched_session = mcp_session.clone();
+    let listener = server
+        .root()
+        .listen::<McpStateChanged>()
+        .name(session_state_changes(&session_id))
+        .on(move |_, _| {
+            let state = watched_session.state();
+            let mut log = recorded.lock().unwrap();
+            for (id, status) in state.servers {
+                log.push((id, status));
+            }
+            async { Ok(None) }
+        })
+        .unwrap();
+
+    let _ = client
+        .ok(
+            "session.env.attach",
+            json!({
+                "sessionId": session_id,
+                "target": "worker-b",
+                "cwd": ws.worker_b().to_string_lossy(),
+                "makeDefault": true
+            }),
+        )
+        .await;
+    wait_process_dead(pid_default_a).await;
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    let pid_default_b = loop {
+        if let Ok(raw) = std::fs::read_to_string(&marker_default)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && val["cwd"].as_str() == Some(ws.worker_b().to_str().unwrap())
+        {
+            break val["pid"].as_i64().unwrap() as i32;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session_default did not move to worker-b"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let _ = client
+        .wait_mcp_state(&session_id, "on-session-default", "ready")
+        .await;
+    {
+        let states = std::mem::take(&mut *observed.lock().unwrap());
+        for (id, state) in &states {
+            if id == "on-session-default" {
+                assert!(
+                    !matches!(state, McpSourceState::Failed { .. }),
+                    "live default target switch must not emit Failed state: {states:?}"
+                );
+            }
+        }
+    }
+
+    let _ = client
+        .ok(
+            "session.env.detach",
+            json!({
+                "sessionId": session_id,
+                "target": "worker-a"
+            }),
+        )
+        .await;
+    wait_process_dead(pid_a).await;
+    let detached = client
+        .wait_mcp_state(&session_id, "on-worker-a", "failed")
+        .await;
+    assert!(
+        detached["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not allowed"),
+        "{detached}"
+    );
+    {
+        let states = std::mem::take(&mut *observed.lock().unwrap());
+        for (id, state) in &states {
+            if id == "on-worker-a"
+                && let McpSourceState::Failed { message } = state
+            {
+                assert!(
+                    message.contains("not allowed"),
+                    "unexpected Failed message on detach: {message} (all: {states:?})"
+                );
+            }
+        }
+    }
+
+    let mcp_ops = server
+        .root()
+        .get_at::<McpOperations>(&dim_app_server::mcp::management_key())
+        .expect("McpOperations");
+    ep_b.dispose().await.unwrap();
+    mcp_ops.refresh();
+    task_b.await.unwrap();
+    wait_process_dead(pid_default_b).await;
+    let offline = client
+        .wait_mcp_state(&session_id, "on-session-default", "failed")
+        .await;
+    assert!(
+        offline["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("offline"),
+        "{offline}"
+    );
+    {
+        let states = std::mem::take(&mut *observed.lock().unwrap());
+        for (id, state) in &states {
+            if id == "on-session-default"
+                && let McpSourceState::Failed { message } = state
+            {
+                assert!(
+                    message.contains("offline"),
+                    "unexpected Failed message on remote disconnect: {message} (all: {states:?})"
+                );
+            }
+        }
+    }
+
+    let _ = listener.dispose().await;
+    let _ = client
+        .ok("session.close", json!({"sessionId": session_id}))
+        .await;
+    ep_a.dispose().await.unwrap();
+    task_a.await.unwrap();
     server.shutdown();
     server.join().await.unwrap();
 }

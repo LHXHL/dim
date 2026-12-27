@@ -43,10 +43,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -273,10 +270,17 @@ pub enum McpChange {
     SetEnabled(bool),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ConnectionRetirement {
+    Withdrawn,
+    TargetUnavailable(String),
+    TargetChanged,
+}
+
 pub struct McpConnection {
     service: Arc<McpServer>,
     released: Option<tokio::sync::watch::Sender<()>>,
-    withdrawn: Arc<AtomicBool>,
+    retirement: Arc<Mutex<Option<ConnectionRetirement>>>,
     source: Option<McpSource>,
 }
 impl McpConnection {
@@ -284,7 +288,7 @@ impl McpConnection {
         Self {
             service,
             released: None,
-            withdrawn: Default::default(),
+            retirement: Default::default(),
             source: None,
         }
     }
@@ -304,7 +308,10 @@ impl McpConnection {
         self.service.discovered()
     }
     pub fn withdrawn(&self) -> bool {
-        self.withdrawn.load(Ordering::SeqCst)
+        matches!(self.retirement(), Some(ConnectionRetirement::Withdrawn))
+    }
+    pub(super) fn retirement(&self) -> Option<ConnectionRetirement> {
+        self.retirement.lock().unwrap().clone()
     }
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<server::McpServerState> {
         self.service.subscribe()
