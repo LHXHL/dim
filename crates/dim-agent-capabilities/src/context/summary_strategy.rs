@@ -630,6 +630,9 @@ async fn collect(mut stream: ModelStream, stats: &mut Stats) -> Result<(String, 
     let mut text = String::new();
     let mut stop = None;
     while let Some(chunk) = stream.next().await {
+        if matches!(&chunk, Err(error) if error.is_context_window_stop()) {
+            return Ok((text, false));
+        }
         match chunk? {
             ModelChunk::Text(delta) => text.push_str(&delta),
             ModelChunk::MessageStop { reason, .. } => stop = Some(reason),

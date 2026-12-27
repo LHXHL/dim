@@ -59,6 +59,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Details unavailable; collapse and expand to retry" => {
             "Details nicht verfügbar; zum Wiederholen schließen und öffnen"
         }
+        "The context window is full." => "Das Kontextfenster ist voll.",
         "The response above is incomplete." => "Die obige Antwort ist unvollständig.",
         "Could not reach the provider, or the connection dropped" => {
             "Der Anbieter ist nicht erreichbar, oder die Verbindung wurde getrennt"

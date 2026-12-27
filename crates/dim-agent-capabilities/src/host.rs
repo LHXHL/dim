@@ -96,6 +96,11 @@ pub enum HostErrorKind {
     FileMissing,
 }
 impl HostError {
+    pub(crate) fn is_context_window_stop(&self) -> bool {
+        matches!(self, Self::Failed { model: Some(facts), .. }
+            if facts.kind == ModelFailureKind::OutputLimit
+                && facts.provider_code.as_deref() == Some("model_context_window_exceeded"))
+    }
     pub fn failed(message: impl Into<String>) -> Self {
         Self::Failed {
             message: message.into(),

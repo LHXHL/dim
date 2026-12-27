@@ -394,6 +394,7 @@ async fn a_provider_overflow_compacts_once_and_the_turn_continues() {
 const CHAT: &str = "openai-compatible";
 const RESPONSES: &str = "openai-responses";
 const MESSAGES: &str = "anthropic";
+const FULL: &str = "model_context_window_exceeded";
 
 fn stream(frames: &[Value]) -> Response {
     let mut body = String::new();
@@ -505,4 +506,67 @@ async fn responses_stream_overflow_recovers_once() {
         frame["response"]["error"] = json!({"code":"invalid_prompt","message":"rejected"});
         assert_recovery(RESPONSES, stream(&[frame])).await;
     }
+}
+
+#[tokio::test]
+async fn a_full_window_without_output_or_usage_recovers_once() {
+    assert_recovery(
+        CHAT,
+        stream(&[json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":FULL}]})]),
+    )
+    .await;
+}
+
+async fn assert_window_stop(format: &str, frames: &[Value], text: &str) {
+    let (events, requests) = overflow_turn(format, stream(frames)).await;
+    let end = last_turn_end(&events);
+    assert_eq!(end["data"]["status"], "completed", "{end}");
+    assert_eq!(end["data"]["reason"], "output_limit", "{end}");
+    assert_eq!(requests, 3);
+    assert!(compaction_starts(&events).is_empty());
+    let failures = failed_outputs(&events);
+    assert_eq!(failures.len(), 1);
+    let data = &failures[0]["data"];
+    assert_eq!(data["failure"]["kind"], "output_limit");
+    assert_eq!(
+        data["error"],
+        "The context window is full. Compact the conversation or start a new session."
+    );
+    assert_eq!(data["failure"]["providerCode"], FULL);
+    assert!(data["presentation"].is_null());
+    assert!(data["budget"].is_null());
+    if text.is_empty() {
+        assert!(
+            events.iter().any(|event| is(event, "model/usage")
+                && event["data"]["request_id"] == data["request_id"])
+        );
+    }
+    let reply: String = events
+        .iter()
+        .filter(|event| is(event, "step/text") && event["data"]["request_id"] == data["request_id"])
+        .map(|event| event["data"]["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(reply, text);
+}
+
+#[tokio::test]
+async fn zhipu_keeps_the_reply_when_the_window_fills() {
+    assert_window_stop(CHAT, &[json!({"id":"x","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":FULL}]})], "partial").await;
+}
+
+#[tokio::test]
+async fn usage_alone_prevents_replaying_a_full_window() {
+    assert_window_stop(CHAT, &[json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":FULL}],"usage":{"prompt_tokens":7,"completion_tokens":0,"total_tokens":7}})], "").await;
+}
+
+#[tokio::test]
+async fn anthropic_keeps_the_reply_when_the_window_fills() {
+    assert_window_stop(MESSAGES, &[
+        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"fixture","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":FULL,"stop_sequence":null},"usage":{"output_tokens":3}}),
+        json!({"type":"message_stop"}),
+    ], "partial").await;
 }

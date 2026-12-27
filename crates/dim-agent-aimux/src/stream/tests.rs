@@ -925,6 +925,40 @@ async fn a_cut_tool_call_takes_a_content_filter_queued_behind_it() {
 }
 
 #[tokio::test]
+async fn a_full_window_explains_a_cut_tool_call_without_running_it() {
+    let (stream, _, abort, dropped) = fixture_ending(vec![
+        Ok(start()),
+        Ok(tool_start()),
+        Ok(tool(r#"{"query":"#)),
+        Ok(StreamPart::Finish {
+            finish_reason: FinishReason {
+                unified: FinishReasonUnified::Length,
+                raw: Some("model_context_window_exceeded".into()),
+            },
+            usage: NativeUsage::default(),
+            provider_metadata: None,
+        }),
+    ]);
+    let chunks = stream.collect::<Vec<_>>().await;
+    assert!(
+        matches!(
+            chunks.last(),
+            Some(Err(HostError::Failed { model: Some(facts), .. }))
+                if facts.kind == ModelFailureKind::OutputLimit
+                    && facts.provider_code.as_deref() == Some("model_context_window_exceeded")
+        ),
+        "{chunks:?}"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, Ok(ModelChunk::ToolUse(_))))
+    );
+    assert!(abort.is_aborted());
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn a_stalled_stream_after_a_cut_tool_call_keeps_its_parse_failure() {
     let (mut stream, _, abort, dropped) = fixture(vec![
         Ok(start()),

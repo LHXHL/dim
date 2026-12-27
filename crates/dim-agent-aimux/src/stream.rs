@@ -125,6 +125,27 @@ pub(crate) fn convert_on_route(
                 break unfinished_call.take().map(Err);
             };
             let part = match next {
+                Ok(StreamPart::Finish { finish_reason, usage, .. })
+                    if finish_reason.raw.as_deref() == Some("model_context_window_exceeded") =>
+                {
+                    if let Some(usage) = usage_chunk(usage) {
+                        yield Ok(ModelChunk::Usage(usage));
+                    }
+                    break Some(Err(HostError::Failed {
+                        message: format!(
+                            "The context window is full. {}",
+                            ModelFailureKind::ContextTooLong.action()
+                        ),
+                        budget: None,
+                        kind: HostErrorKind::Other,
+                        model: Some(Box::new(ModelFailureFacts {
+                            kind: ModelFailureKind::OutputLimit,
+                            provider_code: finish_reason.raw,
+                            ..ModelFailureFacts::unknown(None)
+                        })),
+                        presentation: None,
+                    }));
+                }
                 Ok(part) => part,
                 Err(failure) => {
                     break Some(Err(match unfinished_call.take() {
