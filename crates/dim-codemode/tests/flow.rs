@@ -20,7 +20,7 @@ use dim_agent_runtime::{
 use dim_agent_types::*;
 use dim_codemode::{
     CodeModeConfig, CodeModeConfigError, CodeModeError, CodeModeLine, CodeModeSlots,
-    CodeModeSlotsError, RunProgram,
+    CodeModeSlotsError, MAX_CONCURRENCY_PERMITS, MAX_RUNTIME_MS, RunProgram,
 };
 use rutis::host::{CtxHost, Key};
 use rutis_bridge::session::{
@@ -5439,6 +5439,68 @@ async fn code_mode_config_validation_rejects_zero_and_inconsistent_limits() {
         })
     );
 
+    let runtime_exceeds = CodeModeConfig {
+        max_runtime_ms: MAX_RUNTIME_MS + 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        runtime_exceeds.validate(),
+        Err(CodeModeConfigError::LimitExceedsMax {
+            field: "max_runtime_ms",
+            value: MAX_RUNTIME_MS + 1,
+            max: MAX_RUNTIME_MS,
+        })
+    );
+
+    let parallel_exceeds = CodeModeConfig {
+        max_parallel_calls: MAX_CONCURRENCY_PERMITS + 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        parallel_exceeds.validate(),
+        Err(CodeModeConfigError::LimitExceedsMax {
+            field: "max_parallel_calls",
+            value: (MAX_CONCURRENCY_PERMITS + 1) as u64,
+            max: MAX_CONCURRENCY_PERMITS as u64,
+        })
+    );
+
+    let programs_exceeds = CodeModeConfig {
+        max_programs: MAX_CONCURRENCY_PERMITS + 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        programs_exceeds.validate(),
+        Err(CodeModeConfigError::LimitExceedsMax {
+            field: "max_programs",
+            value: (MAX_CONCURRENCY_PERMITS + 1) as u64,
+            max: MAX_CONCURRENCY_PERMITS as u64,
+        })
+    );
+
+    let per_session_permits_exceeds = CodeModeConfig {
+        max_programs: MAX_CONCURRENCY_PERMITS,
+        max_programs_per_session: MAX_CONCURRENCY_PERMITS + 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        per_session_permits_exceeds.validate(),
+        Err(CodeModeConfigError::LimitExceedsMax {
+            field: "max_programs_per_session",
+            value: (MAX_CONCURRENCY_PERMITS + 1) as u64,
+            max: MAX_CONCURRENCY_PERMITS as u64,
+        })
+    );
+
+    let max_boundary_valid = CodeModeConfig {
+        max_runtime_ms: MAX_RUNTIME_MS,
+        max_parallel_calls: MAX_CONCURRENCY_PERMITS,
+        max_programs: MAX_CONCURRENCY_PERMITS,
+        max_programs_per_session: MAX_CONCURRENCY_PERMITS,
+        ..Default::default()
+    };
+    assert_eq!(max_boundary_valid.validate(), Ok(()));
+
     for invalid in [
         CodeModeConfig {
             max_memory_bytes: 0,
@@ -5446,6 +5508,10 @@ async fn code_mode_config_validation_rejects_zero_and_inconsistent_limits() {
         },
         per_session_exceeds,
         per_program_memory_exceeds,
+        runtime_exceeds,
+        parallel_exceeds,
+        programs_exceeds,
+        per_session_permits_exceeds,
     ] {
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(

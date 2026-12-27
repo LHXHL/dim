@@ -116,7 +116,11 @@ pub(crate) async fn run_program(
     debug_assert!(config.validate().is_ok());
     let timeout = Duration::from_millis(config.max_runtime_ms);
     let max_calls = config.max_calls;
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| CodeModeError::Runtime {
+            message: "Code Mode deadline overflowed system clock".into(),
+        })?;
 
     let definitions = match executor.definitions(&context.request_id) {
         Ok(definitions) => definitions

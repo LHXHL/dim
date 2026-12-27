@@ -915,6 +915,20 @@ async fn cli_codemode_flags_validate_and_enforce_live_runtime_limits() {
     let base = root.path().canonicalize().unwrap();
     let unused_product = base.join("unused-product");
     let unused_socket = base.join("unused.sock");
+    let over_permits = (dim_codemode::MAX_CONCURRENCY_PERMITS + 1).to_string();
+    let over_runtime = (dim_codemode::MAX_RUNTIME_MS + 1).to_string();
+    let expected_over_programs = format!(
+        "max_programs ({over_permits}) must not exceed {}",
+        dim_codemode::MAX_CONCURRENCY_PERMITS
+    );
+    let expected_over_parallel = format!(
+        "max_parallel_calls ({over_permits}) must not exceed {}",
+        dim_codemode::MAX_CONCURRENCY_PERMITS
+    );
+    let expected_over_runtime = format!(
+        "max_runtime_ms ({over_runtime}) must not exceed {}",
+        dim_codemode::MAX_RUNTIME_MS
+    );
     let invalid_cases: Vec<(Vec<&str>, &str)> = vec![
         (
             vec![
@@ -927,6 +941,42 @@ async fn cli_codemode_flags_validate_and_enforce_live_runtime_limits() {
                 "0",
             ],
             "max_programs must be greater than 0",
+        ),
+        (
+            vec![
+                "--product-home",
+                unused_product.to_str().unwrap(),
+                "--unix",
+                unused_socket.to_str().unwrap(),
+                "--no-ws",
+                "--codemode-max-programs",
+                &over_permits,
+            ],
+            &expected_over_programs,
+        ),
+        (
+            vec![
+                "--product-home",
+                unused_product.to_str().unwrap(),
+                "--unix",
+                unused_socket.to_str().unwrap(),
+                "--no-ws",
+                "--codemode-max-parallel-calls",
+                &over_permits,
+            ],
+            &expected_over_parallel,
+        ),
+        (
+            vec![
+                "--product-home",
+                unused_product.to_str().unwrap(),
+                "--unix",
+                unused_socket.to_str().unwrap(),
+                "--no-ws",
+                "--codemode-max-runtime-ms",
+                &over_runtime,
+            ],
+            &expected_over_runtime,
         ),
         (
             vec![
@@ -988,6 +1038,10 @@ async fn cli_codemode_flags_validate_and_enforce_live_runtime_limits() {
         ),
         (
             vec!["--mock-model", "--codemode-max-programs", "4"],
+            "Code Mode flags require --product-home or --model-config",
+        ),
+        (
+            vec!["--mock-model", "--codemode-max-programs", "0"],
             "Code Mode flags require --product-home or --model-config",
         ),
     ];
@@ -1278,6 +1332,14 @@ async fn cli_codemode_flags_validate_and_enforce_live_runtime_limits() {
 
     let memory_result = result_for(&constrained, "c_memory");
     assert_eq!(memory_result["result"]["isError"], true, "{memory_result}");
+    let memory_message = memory_result["result"]["content"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        memory_message.contains("out of memory"),
+        "expected memory exhaustion error, got {memory_result}"
+    );
 
     let defaults_events = run_programs_against(
         "defaults",

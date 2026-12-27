@@ -664,10 +664,10 @@ pub fn run_with(
         force_path_style: blob_s3_path_style,
         credentials_file: blob_s3_credentials_file,
     })?;
-    code_mode.validate()?;
     if code_mode_overridden && mock_model {
         return Err("Code Mode flags require --product-home or --model-config".into());
     }
+    code_mode.validate()?;
     if config.product_home.is_none() && config.plugin_files.is_none() {
         config.plugin_files = config.target_home.clone();
     }

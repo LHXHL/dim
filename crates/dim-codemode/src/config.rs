@@ -1,3 +1,6 @@
+pub const MAX_RUNTIME_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+pub const MAX_CONCURRENCY_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeModeConfig {
     pub max_code_bytes: usize,
@@ -18,6 +21,12 @@ pub struct CodeModeConfig {
 pub enum CodeModeConfigError {
     #[error("{field} must be greater than 0")]
     ZeroLimit { field: &'static str },
+    #[error("{field} ({value}) must not exceed {max}")]
+    LimitExceedsMax {
+        field: &'static str,
+        value: u64,
+        max: u64,
+    },
     #[error(
         "max_programs_per_session ({max_programs_per_session}) must not exceed max_programs ({max_programs})"
     )]
@@ -92,6 +101,34 @@ impl CodeModeConfig {
         if self.max_discovery_page_bytes == 0 {
             return Err(CodeModeConfigError::ZeroLimit {
                 field: "max_discovery_page_bytes",
+            });
+        }
+        if self.max_runtime_ms > MAX_RUNTIME_MS {
+            return Err(CodeModeConfigError::LimitExceedsMax {
+                field: "max_runtime_ms",
+                value: self.max_runtime_ms,
+                max: MAX_RUNTIME_MS,
+            });
+        }
+        if self.max_parallel_calls > MAX_CONCURRENCY_PERMITS {
+            return Err(CodeModeConfigError::LimitExceedsMax {
+                field: "max_parallel_calls",
+                value: self.max_parallel_calls as u64,
+                max: MAX_CONCURRENCY_PERMITS as u64,
+            });
+        }
+        if self.max_programs > MAX_CONCURRENCY_PERMITS {
+            return Err(CodeModeConfigError::LimitExceedsMax {
+                field: "max_programs",
+                value: self.max_programs as u64,
+                max: MAX_CONCURRENCY_PERMITS as u64,
+            });
+        }
+        if self.max_programs_per_session > MAX_CONCURRENCY_PERMITS {
+            return Err(CodeModeConfigError::LimitExceedsMax {
+                field: "max_programs_per_session",
+                value: self.max_programs_per_session as u64,
+                max: MAX_CONCURRENCY_PERMITS as u64,
             });
         }
         if self.max_programs_per_session > self.max_programs {
