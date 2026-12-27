@@ -1,6 +1,6 @@
 use super::{CredentialAuthority, ProviderService, ProviderSummary, StaticAuth, startup};
 use dim_agent_capabilities::methods::{Caller, RpcError};
-use dim_agent_capabilities::provider_service::StartupConnectionInput;
+use dim_agent_capabilities::model_provider::service::StartupConnectionInput;
 use dim_agent_types::{ModelProtocol, ModelSelection, RequestMetadata, StartupConnectionSource};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};

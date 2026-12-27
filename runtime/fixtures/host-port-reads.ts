@@ -12,11 +12,11 @@ type Model = { providerId: string; modelId: string }
 export default definePlugin({
   name: 'HostPortReadsFixture',
   provides: {},
-  inject: ['managementMethods', 'executionSettings', 'toolchainSourceHost',
+  inject: ['managementMethods', 'executionSettings', 'toolchains',
     'promptSuggestionSettings', 'providerService'],
   async apply(ctx) {
     const execution = ctx.use<ExecutionSettings>('executionSettings')
-    const toolchains = ctx.use<{ list(request: {}): Promise<BridgeJsonValue> }>('toolchainSourceHost')
+    const toolchains = ctx.use<{ list(request: {}): Promise<BridgeJsonValue> }>('toolchains')
     const suggestions = ctx.use<PromptSuggestionSettings>('promptSuggestionSettings')
     const provider = ctx.use<ProviderService>('providerService')
     const methods = ctx.use<ManagementMethods>('managementMethods')

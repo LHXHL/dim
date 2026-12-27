@@ -3,7 +3,7 @@ use super::config::{
     McpStdioTarget,
 };
 use super::{
-    McpAuth, McpConnection, McpError, McpSource, Result, daemon_environment,
+    ConnectionRetirement, McpAuth, McpConnection, McpError, McpSource, Result, daemon_environment,
     server::{
         McpRuntime, McpServer, McpServerError, McpServerPlugin, McpServerState, McpStdioPolicy,
         ResolvedStdioTarget, SessionEnvLookup, resolve_stdio_target,
@@ -12,7 +12,7 @@ use super::{
 };
 use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::environment::MountTarget;
-use dim_agent_capabilities::host::CredentialVariablesHost;
+use dim_agent_capabilities::host::CredentialVariables;
 use dim_agent_runtime::{
     Modules, Names, SessionInstance, SessionInstanceDefinition, SessionInstanceError,
     SessionLoader, SessionPhase, SessionScope, StateCell, names::ServiceCatalog, register_part,
@@ -24,10 +24,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -326,7 +323,7 @@ impl Publication {
 
 pub struct McpPublication {
     settings: Key<Settings>,
-    credentials: Key<CredentialVariablesHost>,
+    credentials: Key<CredentialVariables>,
     policy: McpStdioPolicy,
 }
 struct Worker {
@@ -334,7 +331,7 @@ struct Worker {
     commands: mpsc::Receiver<Command>,
     released: watch::Receiver<()>,
     settings_changed: watch::Receiver<()>,
-    credentials: Arc<CredentialVariablesHost>,
+    credentials: Arc<CredentialVariables>,
 }
 impl McpPublication {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -511,11 +508,11 @@ struct Generation {
     instance: SessionInstance,
     service: Arc<McpServer>,
     lease: Weak<McpConnection>,
-    withdrawn: Arc<AtomicBool>,
+    retirement: Arc<Mutex<Option<ConnectionRetirement>>>,
 }
 struct Projection {
     port: Arc<Publication>,
-    credentials: Arc<CredentialVariablesHost>,
+    credentials: Arc<CredentialVariables>,
     sources: BTreeMap<McpSource, Source>,
     generations: BTreeMap<String, Generation>,
     disconnected: BTreeMap<(McpSource, String), String>,
@@ -720,22 +717,30 @@ impl Projection {
             .filter(|(_, g)| {
                 let withdrawn = self.withdrawn(g, &projects, &enablement);
                 if withdrawn {
-                    g.withdrawn.store(true, Ordering::SeqCst);
+                    *g.retirement.lock().unwrap() = Some(ConnectionRetirement::Withdrawn);
+                    return true;
                 }
-                let target_revoked = g.configuration.stdio_target().is_some_and(|target| {
-                    resolve_stdio_target(
+                let target_retirement = g.configuration.stdio_target().and_then(|target| {
+                    match resolve_stdio_target(
                         &g.owner.ctx,
                         self.port.policy,
                         g.owner.environments.as_ref(),
                         target,
-                    )
-                    .ok()
-                        != g.resolved_target
+                    ) {
+                        Ok(resolved) if g.resolved_target.as_ref() != Some(&resolved) => {
+                            Some(ConnectionRetirement::TargetChanged)
+                        }
+                        Ok(_) => None,
+                        Err(error) => {
+                            Some(ConnectionRetirement::TargetUnavailable(error.to_string()))
+                        }
+                    }
                 });
-                g.owner.closed.is_cancelled()
-                    || g.lease.strong_count() == 0
-                    || withdrawn
-                    || target_revoked
+                if let Some(reason) = target_retirement {
+                    *g.retirement.lock().unwrap() = Some(reason);
+                    return true;
+                }
+                g.owner.closed.is_cancelled() || g.lease.strong_count() == 0
             })
             .map(|(reference, _)| reference.clone())
             .collect();
@@ -958,7 +963,7 @@ impl Projection {
             instance,
             service: service.unwrap(),
             lease: Weak::new(),
-            withdrawn: Default::default(),
+            retirement: Default::default(),
         };
         let lease = connection(&self.port, &generation);
         generation.lease = Arc::downgrade(&lease);
@@ -1003,7 +1008,7 @@ fn connection(port: &Publication, generation: &Generation) -> Arc<McpConnection>
     Arc::new(McpConnection {
         service: generation.service.clone(),
         released: Some(port.released.clone()),
-        withdrawn: generation.withdrawn.clone(),
+        retirement: generation.retirement.clone(),
         source: Some(generation.source),
     })
 }
@@ -1098,10 +1103,8 @@ mod tests {
             )
             .unwrap();
             let root = Ctx::root().unwrap();
-            root.provide(CredentialVariablesHost::new(Arc::new(
-                BTreeSet::<String>::new,
-            )))
-            .unwrap();
+            root.provide(CredentialVariables::new(Arc::new(BTreeSet::<String>::new)))
+                .unwrap();
             let faults = Arc::new(Faults::default());
             let catalog = crate::catalog();
             let mut builtins = Modules::new();

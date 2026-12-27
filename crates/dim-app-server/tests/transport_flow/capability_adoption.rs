@@ -6,7 +6,7 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
     model_provider::ModelProviderPlugin,
-    prompt_state::PromptSnapshot,
+    prompt::state::PromptSnapshot,
     timeline_tree::BranchToolConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
@@ -413,7 +413,7 @@ async fn launch_configured(native: &Path, models: Arc<AimuxModels>) -> RunningSe
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::install_compaction(
         &mut builder,
         models.clone(),

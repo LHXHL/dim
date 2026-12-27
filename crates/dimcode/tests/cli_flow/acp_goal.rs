@@ -645,7 +645,7 @@ fn an_edit_between_turns_keeps_the_prompt_until_pause_or_clear() {
 }
 
 #[test]
-fn cancellation_between_turns_stops_and_settles_even_if_the_read_fails() {
+fn cancellation_between_turns_settles_even_if_the_read_fails() {
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         start(wire);
@@ -656,8 +656,6 @@ fn cancellation_between_turns_stops_and_settles_even_if_the_read_fails() {
         read(wire, 12, goal);
         change(wire, "session.goal.pause", 13);
         marker(wire, 13, "append");
-        read(wire, 13, view("user"));
-        change(wire, "session.stop", 13);
         reject_read(wire);
         detached_eof(wire);
     });
@@ -863,11 +861,10 @@ fn cancel_before_set_returns_pauses_then_withdraws_and_stops_if_already_released
         ready.recv_timeout(PATIENCE).unwrap();
         wire.reply(&set, json!({"sequence":9}));
         change(wire, "session.goal.pause", 10);
+        marker(wire, 10, "append");
         let withdraw = wire.read("session.input.withdraw");
         assert_eq!(withdraw["params"]["inputId"], "goal-9");
-        wire.reply(&withdraw, json!({"status":"applied","sequence":11}));
-        read(wire, 11, view("user"));
-        marker(wire, 10, "append");
+        wire.reply(&withdraw, json!({"status":"notHeld"}));
         notify(
             wire,
             event(
@@ -1085,38 +1082,53 @@ fn wrong_branch_and_short_reads_each_fail_after_one_retry() {
 
 #[test]
 fn failed_refresh_cannot_republish_null_on_fast_resume() {
-    let home = Home::new();
-    let (signal, wait) = mpsc::sync_channel(0);
-    let daemon = home.daemon(move |wire| {
-        begin(wire, "clear");
-        marker(wire, 9, "append");
-        let first = wire.read("session.goal.get");
-        marker(wire, 10, "append");
-        wire.send(
-            json!({"jsonrpc":"2.0","id":first["id"],"error":{"code":-32000,"message":"Failed"}}),
+    for changed in [false, true] {
+        let home = Home::new();
+        let cwd = fs::canonicalize(&home.0).unwrap();
+        let (signal, wait) = mpsc::sync_channel(0);
+        let daemon = home.daemon(move |wire| {
+            begin(wire, "clear");
+            marker(wire, 9, "append");
+            let first = wire.read("session.goal.get");
+            if changed {
+                marker(wire, 10, "append");
+            }
+            wire.send(json!({
+                "jsonrpc":"2.0","id":first["id"],
+                "error":{"code":-32000,"message":"Failed"}
+            }));
+            if changed {
+                reject_read(wire);
+            }
+            signal.send(()).unwrap();
+            listed(wire);
+            read(wire, 10, view("active"));
+            detached_eof(wire);
+        });
+        let mut peer = mock(&home);
+        assert!(latest(&peer).is_null());
+        wait.recv_timeout(PATIENCE).unwrap();
+        barrier(&mut peer, 3);
+        let from = peer.updates.len();
+        peer.send(
+            4,
+            "session/resume",
+            json!({"sessionId":"session","cwd":cwd,"mcpServers":[]}),
         );
-        reject_read(wire);
-        signal.send(()).unwrap();
-        listed(wire);
-        read(wire, 10, view("active"));
-        detached_eof(wire);
-    });
-    let mut peer = mock(&home);
-    assert!(latest(&peer).is_null());
-    wait.recv_timeout(PATIENCE).unwrap();
-    barrier(&mut peer, 3);
-    let from = peer.updates.len();
-    peer.send(
-        4,
-        "session/resume",
-        json!({"sessionId":"session","cwd":home.0,"mcpServers":[]}),
-    );
-    assert!(peer.response(4)["error"].is_null());
-    wait_status(&mut peer, from, "active");
-    let seen: Vec<_> = peer.updates[from..].iter().filter_map(snapshot).collect();
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    close(peer);
-    daemon.join().unwrap();
+        assert!(peer.response(4)["error"].is_null());
+        assert!(
+            peer.updates[from..]
+                .iter()
+                .filter_map(snapshot)
+                .all(|goal| !goal.is_null()),
+            "fast resume published the invalidated null snapshot"
+        );
+        wait_status(&mut peer, from, "active");
+        let seen: Vec<_> = peer.updates[from..].iter().filter_map(snapshot).collect();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        close(peer);
+        daemon.join().unwrap();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1124,6 +1136,10 @@ enum RecoveryCase {
     ShortBranch,
     OtherTurn,
     OwnedTurn,
+    MissingStart,
+    MissingTurn,
+    Buffered,
+    ConsumedBeforeLoss,
     Unconfirmed,
 }
 
@@ -1144,6 +1160,47 @@ fn recovering_goal(case: RecoveryCase) {
             change(&mut wire, "session.goal.set", 9);
         }
         read(&mut wire, 9, view("active"));
+        if matches!(
+            case,
+            RecoveryCase::OwnedTurn
+                | RecoveryCase::Buffered
+                | RecoveryCase::MissingStart
+                | RecoveryCase::MissingTurn
+                | RecoveryCase::ConsumedBeforeLoss
+        ) {
+            marker(&mut wire, 9, "queue");
+        }
+        if matches!(
+            case,
+            RecoveryCase::ConsumedBeforeLoss
+                | RecoveryCase::MissingStart
+                | RecoveryCase::MissingTurn
+        ) {
+            notify(
+                &mut wire,
+                event(
+                    10,
+                    "open",
+                    "turn",
+                    "start",
+                    json!({"turn_id":"active-turn"}),
+                ),
+            );
+            if case == RecoveryCase::ConsumedBeforeLoss {
+                notify(
+                    &mut wire,
+                    event(
+                        11,
+                        "consumed",
+                        "input",
+                        "consumed",
+                        json!({"input_id":"goal-9"}),
+                    ),
+                );
+            }
+            marker(&mut wire, 12, "append");
+            read(&mut wire, 12, view("active"));
+        }
         ready.recv_timeout(PATIENCE).unwrap();
         drop(wire);
         let mut wire = accept_native(&listener);
@@ -1154,7 +1211,10 @@ fn recovering_goal(case: RecoveryCase) {
         let (branch, through) = match case {
             RecoveryCase::ShortBranch => ("other", 3),
             RecoveryCase::OtherTurn => ("other", 16),
-            RecoveryCase::OwnedTurn => ("main", 12),
+            RecoveryCase::OwnedTurn | RecoveryCase::Buffered | RecoveryCase::ConsumedBeforeLoss => {
+                ("main", 12)
+            }
+            RecoveryCase::MissingStart | RecoveryCase::MissingTurn => ("main", 13),
             RecoveryCase::Unconfirmed => ("main", 9),
         };
         wire.reply(
@@ -1171,7 +1231,7 @@ fn recovering_goal(case: RecoveryCase) {
             json!({"turn_id":"active-turn"}),
         );
         let events = match case {
-            RecoveryCase::OwnedTurn => vec![
+            RecoveryCase::OwnedTurn | RecoveryCase::Buffered => vec![
                 event(
                     9,
                     "goal-9",
@@ -1201,6 +1261,13 @@ fn recovering_goal(case: RecoveryCase) {
                     json!({"turn_id":"active-turn","request_id":"request"}),
                 ),
             ],
+            RecoveryCase::MissingStart | RecoveryCase::MissingTurn => vec![event(
+                13,
+                "used",
+                "input",
+                "consumed",
+                json!({"input_id":"goal-9"}),
+            )],
             RecoveryCase::OtherTurn => vec![turn],
             _ => vec![],
         };
@@ -1210,7 +1277,14 @@ fn recovering_goal(case: RecoveryCase) {
         );
         command_methods(&mut wire, GOALS);
         let current = wire.read("session.turn.get");
-        let running = matches!(case, RecoveryCase::OtherTurn | RecoveryCase::OwnedTurn);
+        let running = matches!(
+            case,
+            RecoveryCase::OtherTurn
+                | RecoveryCase::OwnedTurn
+                | RecoveryCase::MissingStart
+                | RecoveryCase::Buffered
+                | RecoveryCase::ConsumedBeforeLoss
+        );
         let active =
             running.then(|| json!({"turnId":"active-turn","sequence":through,"ended":false}));
         wire.reply(
@@ -1219,24 +1293,65 @@ fn recovering_goal(case: RecoveryCase) {
         );
         let get = wire.read("session.goal.get");
         assert_eq!(get["params"]["branchId"], branch);
+        if case == RecoveryCase::Buffered {
+            notify(
+                &mut wire,
+                event(
+                    13,
+                    "ordinary",
+                    "input",
+                    "message",
+                    json!({"mode":"queue","user":{"content":[{"type":"text","text":"Later"}]}}),
+                ),
+            );
+            notify(&mut wire, ended(14, "active-turn"));
+            notify(
+                &mut wire,
+                event(15, "other", "turn", "start", json!({"turn_id":"other"})),
+            );
+            notify(
+                &mut wire,
+                event(
+                    16,
+                    "used",
+                    "input",
+                    "consumed",
+                    json!({"input_id":"ordinary"}),
+                ),
+            );
+        }
+        let through = if case == RecoveryCase::Buffered {
+            16
+        } else {
+            through
+        };
         let goal = view(if branch == "main" { "active" } else { "clear" });
         wire.reply(
             &get,
             json!({"branchId":branch,"through":through,"goal":goal}),
         );
-        if case == RecoveryCase::OwnedTurn {
-            change(&mut wire, "session.stop", 13);
+        if case == RecoveryCase::Buffered {
+            change(&mut wire, "session.goal.pause", 17);
+            marker(&mut wire, 17, "append");
+            read(&mut wire, 17, view("user"));
+        } else if case == RecoveryCase::MissingTurn {
+            change(&mut wire, "session.goal.pause", 14);
+        } else if matches!(
+            case,
+            RecoveryCase::OwnedTurn | RecoveryCase::ConsumedBeforeLoss | RecoveryCase::MissingStart
+        ) {
+            change(&mut wire, "session.stop", through + 1);
             notify(
                 &mut wire,
                 event(
-                    13,
+                    through + 1,
                     "end",
                     "turn",
                     "end",
                     json!({"turn_id":"active-turn","status":"cancelled","reason":"stopped"}),
                 ),
             );
-            read(&mut wire, 13, view("interrupted"));
+            read(&mut wire, through + 1, view("interrupted"));
         }
         listed(&mut wire);
         detached_eof(&mut wire);
@@ -1251,7 +1366,15 @@ fn recovering_goal(case: RecoveryCase) {
     }
     release.send(()).unwrap();
     wait.recv_timeout(PATIENCE).unwrap();
-    if matches!(case, RecoveryCase::OtherTurn | RecoveryCase::OwnedTurn) {
+    if matches!(
+        case,
+        RecoveryCase::OtherTurn
+            | RecoveryCase::OwnedTurn
+            | RecoveryCase::MissingStart
+            | RecoveryCase::MissingTurn
+            | RecoveryCase::Buffered
+            | RecoveryCase::ConsumedBeforeLoss
+    ) {
         cancel(&mut peer, "session");
         peer.send(5, "session/list", json!({}));
         assert_eq!(
@@ -1266,11 +1389,17 @@ fn recovering_goal(case: RecoveryCase) {
     } else {
         assert_eq!(reply["result"]["stopReason"], "cancelled");
         let native = &reply["result"]["_meta"]["dim"]["nativeCancellation"];
-        if case == RecoveryCase::OwnedTurn {
+        if matches!(
+            case,
+            RecoveryCase::OwnedTurn | RecoveryCase::MissingStart | RecoveryCase::ConsumedBeforeLoss
+        ) {
             assert!(native.is_null(), "{reply}");
         } else {
             assert_eq!(native, "unconfirmed", "{reply}");
         }
+    }
+    if case == RecoveryCase::Buffered {
+        wait_status(&mut peer, 0, "paused");
     }
     barrier(&mut peer, 6);
     if matches!(case, RecoveryCase::ShortBranch | RecoveryCase::OtherTurn) {
@@ -1278,6 +1407,12 @@ fn recovering_goal(case: RecoveryCase) {
     }
     close(peer);
     daemon.join().unwrap();
+}
+
+#[test]
+fn replayed_consumption_identifies_the_running_turn_without_its_start() {
+    recovering_goal(RecoveryCase::MissingStart);
+    recovering_goal(RecoveryCase::MissingTurn);
 }
 
 #[test]
@@ -1292,6 +1427,7 @@ fn recovery_detaches_cancelled_goal_before_replaying_another_branch() {
 
 #[test]
 fn recovery_stops_the_consuming_turn_only_once() {
+    recovering_goal(RecoveryCase::ConsumedBeforeLoss);
     recovering_goal(RecoveryCase::OwnedTurn);
 }
 
@@ -1303,19 +1439,22 @@ fn cancellation_of_a_sent_goal_with_lost_reply_is_unconfirmed() {
 #[test]
 fn cancellation_checks_the_turn_at_the_read_position_after_a_missed_withdrawal() {
     let home = Home::new();
-    let daemon = home.daemon(|wire| {
+    let (miss, wait) = mpsc::sync_channel(0);
+    let (resume, ready) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
         begin(wire, "clear");
         let set = wire.read("session.goal.set");
         marker(wire, 9, "queue");
         read(wire, 9, view("active"));
         wire.reply(&set, json!({"sequence":9}));
         change(wire, "session.goal.pause", 10);
+        marker(wire, 10, "append");
         let withdraw = wire.read("session.input.withdraw");
         assert_eq!(withdraw["params"]["inputId"], "goal-9");
         wire.reply(&withdraw, json!({"status":"notHeld"}));
-        read(wire, 12, view("user"));
+        miss.send(()).unwrap();
         listed(wire);
-        marker(wire, 10, "append");
+        ready.recv_timeout(PATIENCE).unwrap();
         notify(
             wire,
             event(
@@ -1330,15 +1469,965 @@ fn cancellation_checks_the_turn_at_the_read_position_after_a_missed_withdrawal()
             wire,
             event(12, "other", "turn", "start", json!({"turn_id":"other"})),
         );
+        read(wire, 12, view("user"));
         detached_eof(wire);
     });
     let mut peer = mock(&home);
     prompt(&mut peer, 3, "session", "set");
     wait_status(&mut peer, 0, "active");
     cancel(&mut peer, "session");
-    wait_status(&mut peer, 0, "paused");
+    wait.recv_timeout(PATIENCE).unwrap();
     barrier(&mut peer, 4);
+    resume.send(()).unwrap();
     expect_stop(&mut peer, 3, "cancelled");
+    wait_status(&mut peer, 0, "paused");
     close(peer);
     daemon.join().unwrap();
+}
+
+fn observer(home: &Home, model: &Model, id: &str) -> dim_client::Client {
+    model._runtime.block_on(async {
+        let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+            endpoint: home.0.join("rust/daemon.sock"),
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-acp-goal-test",
+            protocol_version: 3,
+        })
+        .await
+        .unwrap();
+        let _: Value = client
+            .typed("session.attach", json!({"sessionId":id}))
+            .await
+            .unwrap();
+        client
+    })
+}
+
+fn native(
+    model: &Model,
+    client: &mut dim_client::Client,
+    method: &str,
+    id: &str,
+    mut params: Value,
+) -> Value {
+    params["sessionId"] = json!(id);
+    params["branchId"] = json!("main");
+    model
+        ._runtime
+        .block_on(client.typed(method, params))
+        .unwrap_or_else(|e| panic!("{method}: {e}"))
+}
+
+#[test]
+fn revision_cancel_only_withdraws_the_original_goal() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut a = real(&home, false);
+    let id = open(&mut a, &home);
+    a.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Other client"}]}),
+    );
+    let held = model.next("Other client");
+    let mut b = real(&home, true);
+    b.send(
+        2,
+        "session/load",
+        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(b.response(2)["error"].is_null());
+    let mut c = observer(&home, &model, &id);
+    prompt(&mut b, 3, &id, "set");
+    wait_status(&mut b, 0, "active");
+    let queue = |c: &mut dim_client::Client| {
+        native(&model, c, "session.input.pending", &id, json!({}))["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["mode"] == "queue")
+            .map(|v| v["inputId"].clone())
+            .collect::<Vec<_>>()
+    };
+    let original = queue(&mut c);
+    assert_eq!(original.len(), 1);
+    native(
+        &model,
+        &mut c,
+        "session.goal.set",
+        &id,
+        json!({"objective":"Reach Pluto"}),
+    );
+    b.wait_update("Pluto", &|f| {
+        snapshot(f).is_some_and(|g| g["objective"] == "Reach Pluto")
+    });
+    let both = queue(&mut c);
+    assert_eq!(both.len(), 2);
+    assert_eq!(original, both[..1]);
+    cancel(&mut b, &id);
+    expect_stop(&mut b, 3, "cancelled");
+    assert_eq!(
+        queue(&mut c),
+        both[1..],
+        "the newer goal must remain queued"
+    );
+    native(
+        &model,
+        &mut c,
+        "session.input.withdraw",
+        &id,
+        json!({"inputId":both[1]}),
+    );
+    answer(held, "Other reply");
+    expect_stop(&mut a, 3, "end_turn");
+    close(b);
+    close(a);
+}
+
+fn listen(home: &Home) -> UnixListener {
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    listener
+}
+
+fn bridge(stream: UnixStream, endpoint: &std::path::Path) {
+    let mut server = UnixStream::connect(endpoint).unwrap();
+    let mut client = stream.try_clone().unwrap();
+    let mut replies = server.try_clone().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = std::io::copy(&mut replies, &mut client);
+            let _ = client.shutdown(Shutdown::Both);
+        });
+        let _ = std::io::copy(&mut &stream, &mut server);
+        let _ = server.shutdown(Shutdown::Both);
+    });
+}
+
+fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
+    let mut b = Peer::spawn(
+        proxy
+            .command()
+            .arg("--model-config")
+            .arg(home.0.join("model.json"))
+            .arg("acp"),
+    );
+    initialize(&mut b, true, true);
+    b.send(
+        2,
+        "session/load",
+        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+    );
+    let loaded = b.response(2);
+    assert!(loaded["error"].is_null(), "{loaded}");
+    b
+}
+
+#[test]
+fn recovered_goal_waits_for_a_buffered_continuation() {
+    recover_with_newer_snapshot(false);
+}
+
+#[test]
+fn recovered_goal_waits_for_a_buffered_resume_after_idle() {
+    recover_with_newer_snapshot(true);
+}
+
+fn recover_with_newer_snapshot(resume: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, false);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let listener = listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (reading, held) = mpsc::sync_channel(0);
+    let (release, ready) = mpsc::sync_channel(0);
+    let (forwarded, events) = mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        tx.send(stream.try_clone().unwrap()).unwrap();
+        bridge(stream, &endpoint);
+        let stream = listener.accept().unwrap().0;
+        let mut server = UnixStream::connect(endpoint).unwrap();
+        let mut client = stream.try_clone().unwrap();
+        let replies = server.try_clone().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for line in BufReader::new(replies).lines().map_while(Result::ok) {
+                    if writeln!(client, "{line}").is_err() {
+                        break;
+                    }
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let params = &msg["params"];
+                    if let Some(seq) = params["event"]["sequence"]
+                        .as_u64()
+                        .or_else(|| params["item"]["sequence"].as_u64())
+                    {
+                        let _ = forwarded.send(seq);
+                    }
+                }
+                let _ = client.shutdown(Shutdown::Both);
+            });
+            let mut requests = BufReader::new(stream);
+            for line in requests.by_ref().lines().map_while(Result::ok) {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["method"] == "session.goal.get" {
+                    reading.send(()).unwrap();
+                    ready.recv_timeout(PATIENCE).unwrap();
+                    writeln!(server, "{line}").unwrap();
+                    break;
+                }
+                writeln!(server, "{line}").unwrap();
+            }
+            let _ = std::io::copy(&mut requests, &mut server);
+            let _ = server.shutdown(Shutdown::Both);
+        });
+    });
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    let first = model.next("Reach Venus");
+    wait_status(&mut b, 0, "active");
+    rx.recv_timeout(PATIENCE)
+        .unwrap()
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    held.recv_timeout(PATIENCE).unwrap();
+    if resume {
+        native(&model, &mut c, "session.goal.pause", &id, json!({}));
+    }
+    answer(first, "First orbit");
+    if resume {
+        native(&model, &mut c, "session.idle", &id, json!({}));
+        let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(turn["turn"]["ended"], true, "{turn}");
+        native(&model, &mut c, "session.goal.resume", &id, json!({}));
+    }
+    let second = model.next(if resume {
+        "Reach Venus"
+    } else {
+        "continuation"
+    });
+    let pause = native(&model, &mut c, "session.goal.pause", &id, json!({}));
+    let through = pause["sequence"].as_u64().unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while events
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap()
+        < through
+    {}
+    release.send(()).unwrap();
+    wait_status(&mut b, 0, "paused");
+    barrier(&mut b, 4);
+    let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(turn["turn"]["ended"], false, "{turn}");
+    answer(second, "Second orbit");
+    b.wait_update("second turn text before prompt reply", &|f| {
+        f["params"]["update"]["content"]["text"] == "Second orbit"
+    });
+    expect_stop(&mut b, 3, "end_turn");
+    close(b);
+    daemon.join().unwrap();
+    close(host);
+}
+
+#[test]
+fn revision_recovery_gap_does_not_claim_the_continuation_stopped() {
+    recovery_gap(false);
+}
+
+#[test]
+fn recovery_cannot_claim_a_replacement_goals_continuation() {
+    recovery_gap(true);
+}
+
+fn recovery_gap(replaced: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, false);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let listener = listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (go, ready) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        tx.send(stream.try_clone().unwrap()).unwrap();
+        bridge(stream, &endpoint);
+        let stream = listener.accept().unwrap().0;
+        ready.recv_timeout(PATIENCE).unwrap();
+        bridge(stream, &endpoint);
+    });
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    let first = model.next("Reach Venus");
+    wait_status(&mut b, 0, "active");
+    if replaced {
+        native(
+            &model,
+            &mut c,
+            "session.goal.edit",
+            &id,
+            json!({"objective":"Venus in progress"}),
+        );
+        b.wait_update("first turn", &|f| {
+            snapshot(f).is_some_and(|g| g["objective"] == "Venus in progress")
+        });
+    }
+    rx.recv_timeout(PATIENCE)
+        .unwrap()
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    let mut request = first;
+    if replaced {
+        native(
+            &model,
+            &mut c,
+            "session.goal.set",
+            &id,
+            json!({"objective":"Reach Pluto"}),
+        );
+    } else {
+        answer(request, "First orbit");
+        request = model.next("continuation");
+    }
+    for i in 0..10 {
+        native(
+            &model,
+            &mut c,
+            "session.goal.edit",
+            &id,
+            json!({"objective":format!("Orbit {i}")}),
+        );
+    }
+    native(
+        &model,
+        &mut c,
+        "session.submit",
+        &id,
+        json!({"text":"Later","mode":"queue"}),
+    );
+    let before = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(before["turn"]["ended"], false, "{before}");
+    go.send(()).unwrap();
+    b.wait_update("recovered objective", &|f| {
+        snapshot(f).is_some_and(|g| g["objective"] == "Orbit 9")
+    });
+    let before = if replaced {
+        let recovered = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(recovered["turn"]["turnId"], before["turn"]["turnId"]);
+        answer(request, "First orbit");
+        answer(model.next("Reach Pluto"), "Pluto");
+        answer(model.next("Later"), "Later reply");
+        request = model.next("continuation");
+        native(
+            &model,
+            &mut c,
+            "session.goal.edit",
+            &id,
+            json!({"objective":"Running Pluto"}),
+        );
+        b.wait_update("replacement turn", &|f| {
+            snapshot(f).is_some_and(|g| g["objective"] == "Running Pluto")
+        });
+        let running = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_ne!(running["turn"]["turnId"], before["turn"]["turnId"]);
+        assert_eq!(running["turn"]["ended"], false);
+        running
+    } else {
+        before
+    };
+    cancel(&mut b, &id);
+    let result = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
+    let after = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(after["turn"]["turnId"], before["turn"]["turnId"]);
+    assert_eq!(after["turn"]["ended"], false);
+    assert_eq!(
+        result["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+        "{result}"
+    );
+    if replaced {
+        let paused = native(&model, &mut c, "session.goal.get", &id, json!({}));
+        assert_eq!(paused["goal"]["status"]["reason"], "user", "{paused}");
+        cancel(&mut b, &id);
+        native(&model, &mut c, "session.idle", &id, json!({}));
+        let stopped = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(stopped["turn"]["turnId"], before["turn"]["turnId"]);
+        assert_eq!(stopped["turn"]["ended"], true);
+    }
+    drop(request);
+    close(b);
+    daemon.join().unwrap();
+    close(host);
+}
+
+fn ended(n: u64, turn: &str) -> Value {
+    event(
+        n,
+        "end",
+        "turn",
+        "end",
+        json!({"turn_id":turn,"status":"cancelled","reason":"stopped"}),
+    )
+}
+
+#[test]
+fn revision_cancel_after_release_checks_consumption_at_turn_end() {
+    let home = Home::new();
+    let (started, wait) = mpsc::sync_channel(0);
+    let (resume, ready) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        begin(wire, "clear");
+        let set = wire.read("session.goal.set");
+        marker(wire, 9, "queue");
+        read(wire, 9, view("active"));
+        wire.reply(&set, json!({"sequence":9}));
+        let pause = wire.read("session.goal.pause");
+        marker(wire, 10, "append");
+        notify(
+            wire,
+            event(
+                11,
+                "apply",
+                "input",
+                "applied",
+                json!({"input_id":"goal-9","mode":"queue"}),
+            ),
+        );
+        notify(
+            wire,
+            event(
+                12,
+                "stop",
+                "stop",
+                "interrupt",
+                json!({"reason":"stopped elsewhere","scope":"turn"}),
+            ),
+        );
+        notify(
+            wire,
+            event(13, "start", "turn", "start", json!({"turn_id":"T"})),
+        );
+        started.send(()).unwrap();
+        listed(wire);
+        ready.recv_timeout(PATIENCE).unwrap();
+        wire.reply(&pause, json!({"sequence":10}));
+        change(wire, "session.stop", 14);
+        notify(wire, ended(14, "T"));
+        read(wire, 14, view("user"));
+        let submit = wire.read("session.submit");
+        let input = event(
+            15,
+            "new",
+            "input",
+            "message",
+            json!({
+                "submission_id":submit["params"]["submissionId"],
+                "user":submit["params"]["user"],"mode":"queue"
+            }),
+        );
+        wire.reply(&submit, json!({"event":input}));
+        notify(wire, input);
+        notify(
+            wire,
+            event(16, "start", "turn", "start", json!({"turn_id":"next"})),
+        );
+        for (n, id) in [(17, "goal-9"), (18, "new")] {
+            notify(
+                wire,
+                event(n, id, "input", "consumed", json!({"input_id":id})),
+            );
+        }
+        notify(
+            wire,
+            event(
+                19,
+                "done",
+                "turn",
+                "end",
+                json!({
+                    "turn_id":"next","status":"completed","reason":"end_turn"
+                }),
+            ),
+        );
+        detached_eof(wire);
+    });
+    let mut b = mock(&home);
+    prompt(&mut b, 3, "session", "set");
+    wait_status(&mut b, 0, "active");
+    cancel(&mut b, "session");
+    wait.recv_timeout(PATIENCE).unwrap();
+    barrier(&mut b, 4);
+    resume.send(()).unwrap();
+    let reply = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    assert_eq!(
+        reply["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+        "the released input survived T: {reply}"
+    );
+    wait_status(&mut b, 0, "paused");
+    b.send(
+        5,
+        "session/prompt",
+        json!({
+            "sessionId":"session","prompt":[{"type":"text","text":"Next"}]
+        }),
+    );
+    expect_stop(&mut b, 5, "end_turn");
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn revision_approval_does_not_block_cancel_after_withdrawal() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        begin(wire, "clear");
+        notify(
+            wire,
+            event(9, "start", "turn", "start", json!({"turn_id":"A"})),
+        );
+        let set = wire.read("session.goal.set");
+        marker(wire, 10, "queue");
+        read(wire, 10, view("active"));
+        wire.reply(&set, json!({"sequence":10}));
+        change(wire, "session.goal.pause", 11);
+        marker(wire, 11, "append");
+        let withdraw = wire.read("session.input.withdraw");
+        assert_eq!(withdraw["params"]["inputId"], "goal-10");
+        notify(
+            wire,
+            event(
+                12,
+                "deleted",
+                "input",
+                "deleted",
+                json!({"input_id":"goal-10"}),
+            ),
+        );
+        wire.reply(&withdraw, json!({"status":"notHeld"}));
+        wire.notice(
+            "approval.request",
+            json!({
+                "sessionId":"session","branchId":"main","requestId":"approval",
+                "call":{"name":"exec","input":{"command":"echo test"}},"reason":"Run command?"
+            }),
+        );
+        read(wire, 13, view("user"));
+        detached_eof(wire);
+    });
+    let mut b = mock(&home);
+    prompt(&mut b, 3, "session", "set");
+    wait_status(&mut b, 0, "active");
+    cancel(&mut b, "session");
+    let mut approval = false;
+    let mut replied = false;
+    let deadline = Instant::now() + PATIENCE;
+    while !approval || !replied {
+        let frame = b
+            .frame_before(deadline)
+            .expect("cancellation must not wait for the approval sequence");
+        if frame["method"] == "session/request_permission" {
+            approval = true;
+        } else if frame["id"] == 3 {
+            assert!(!replied);
+            assert_eq!(frame["result"]["stopReason"], "cancelled");
+            assert!(frame["result"]["_meta"]["dim"]["nativeCancellation"].is_null());
+            replied = true;
+        } else {
+            b.updates.push(frame);
+        }
+    }
+    wait_status(&mut b, 0, "paused");
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn revision_replay_includes_buffered_events_before_cancelling() {
+    recovering_goal(RecoveryCase::Buffered);
+}
+
+fn restore_reads(wire: &mut Wire, count: usize, through: u64) -> Vec<Value> {
+    let mut reads = Vec::new();
+    while reads.len() < count {
+        let request = wire.frame();
+        match request["method"].as_str().unwrap() {
+            "session.attach" => wire.reply(
+                &request,
+                json!({
+                    "defaultBranch":{"branchId":"main","sequence":through}
+                }),
+            ),
+            "session.history" => wire.reply(
+                &request,
+                json!({
+                    "events":[],"through":through,"nextAfter":through,"done":true
+                }),
+            ),
+            "session.methods" => {
+                let methods = GOALS
+                    .iter()
+                    .map(|name| json!({"name":name,"mutating":!name.ends_with(".get")}))
+                    .collect::<Vec<_>>();
+                wire.reply(&request, json!({"methods":methods}));
+            }
+            "session.goal.get" => reads.push(request),
+            _ => assert!(wire.empty_state(&request), "{request}"),
+        }
+    }
+    reads
+}
+
+#[test]
+fn revision_closing_last_recovering_session_preserves_other_cancellation() {
+    let home = Home::new();
+    let listener = listen(&home);
+    let (go, ready) = mpsc::sync_channel(0);
+    let (restored, wait) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let mut w = accept_native(&listener);
+        start(&mut w);
+        marker(&mut w, 9, "append");
+        command_session(&mut w, GOALS);
+        read(&mut w, 8, view("clear"));
+        ready.recv_timeout(PATIENCE).unwrap();
+        drop(w);
+        let mut w = accept_native(&listener);
+        hello(&mut w);
+        let requests = restore_reads(&mut w, 2, 9);
+        let a = requests
+            .iter()
+            .find(|r| r["params"]["sessionId"] == "session")
+            .unwrap();
+        let b = requests
+            .iter()
+            .find(|r| r["params"]["sessionId"] == "second")
+            .unwrap();
+        restored.send(()).unwrap();
+        ready.recv_timeout(PATIENCE).unwrap();
+        let mut goal = view("active");
+        goal["objective"] = json!("Recovered");
+        w.reply(a, json!({"branchId":"main","through":9,"goal":goal}));
+        ready.recv_timeout(PATIENCE).unwrap();
+        w.notice("session.closed", json!({"sessionId":"second"}));
+        w.reply(b, json!({"branchId":"main","through":9,"goal":null}));
+        change(&mut w, "session.goal.pause", 10);
+        marker(&mut w, 10, "append");
+        read(&mut w, 10, view("user"));
+        detached_eof(&mut w);
+    });
+    let mut b = mock(&home);
+    prompt(&mut b, 3, "session", "set");
+    wait_status(&mut b, 0, "active");
+    b.send(
+        4,
+        "session/load",
+        json!({"sessionId":"second","cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(b.response(4)["error"].is_null());
+    go.send(()).unwrap();
+    wait.recv_timeout(PATIENCE).unwrap();
+    cancel(&mut b, "session");
+    b.send(5, "session/list", json!({}));
+    assert_eq!(b.response(5)["error"]["data"]["code"], "daemon_unavailable");
+    go.send(()).unwrap();
+    b.wait_update("first restored", &|f| {
+        snapshot(f).is_some_and(|g| g["objective"] == "Recovered")
+    });
+    go.send(()).unwrap();
+    expect_stop(&mut b, 3, "cancelled");
+    wait_status(&mut b, 0, "paused");
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn revision_previous_owner_cannot_complete_a_recovered_read() {
+    let home = Home::new();
+    let listener = listen(&home);
+    let (go, ready) = mpsc::sync_channel(0);
+    let (resumed, wait) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let mut w = accept_native(&listener);
+        begin(&mut w, "clear");
+        ready.recv_timeout(PATIENCE).unwrap();
+        drop(w);
+        let mut w = accept_native(&listener);
+        hello(&mut w);
+        let first = restore_reads(&mut w, 1, 8);
+        w.reply(
+            &first[0],
+            json!({"branchId":"main","through":8,"goal":view("active")}),
+        );
+        let attach = w.read("session.attach");
+        w.reply(&attach, json!({}));
+        let history = w.read("session.history");
+        let images = ["one", "two"].map(|id| {
+            json!({
+                "type":"image","source":{"type":"file","mediaType":"image/png","fileId":id}
+            })
+        });
+        w.reply(
+            &history,
+            json!({"events":[
+            event(1,"media","input","message",json!({"user":{"content":images},"mode":"queue"})),
+            event(2,"start","turn","start",json!({"turn_id":"old"})),
+            event(3,"used","input","consumed",json!({"input_id":"media"})),
+            ended(4,"old")
+        ],"through":8,"nextAfter":8,"done":true}),
+        );
+        command_methods(&mut w, GOALS);
+        read(&mut w, 8, view("clear"));
+        for _ in 0..2 {
+            let read = w.read("attachment.read");
+            w.reply(&read, json!({"data":"A".repeat(7*1024*1024),"eof":false}));
+            let read = w.read("attachment.read");
+            w.reply(&read, json!({"data":"","eof":true}));
+        }
+        marker(&mut w, 9, "append");
+        drop(w);
+        let mut w = accept_native(&listener);
+        hello(&mut w);
+        resumed.send(()).unwrap();
+        let mut reads = restore_reads(&mut w, 3, 9);
+        let old = reads.remove(0);
+        assert_eq!(old["params"]["sessionId"], "session");
+        for r in reads {
+            w.reply(
+                &r,
+                json!({"branchId":"main","through":9,"goal":view("user")}),
+            );
+        }
+        listed(&mut w);
+        w.reply(
+            &old,
+            json!({"branchId":"main","through":9,"goal":view("active")}),
+        );
+        listed(&mut w);
+        marker(&mut w, 10, "append");
+        read(&mut w, 10, view("completed"));
+        detached_eof(&mut w);
+    });
+    let mut b = mock(&home);
+    go.send(()).unwrap();
+    wait_status(&mut b, 0, "active");
+    b.send(
+        3,
+        "session/load",
+        json!({"sessionId":"second","cwd":home.0,"mcpServers":[]}),
+    );
+    wait.recv_timeout(PATIENCE).unwrap();
+    assert!(b.response(3)["error"].is_null());
+    for id in ["session", "second"] {
+        b.wait_update("restored", &|f| {
+            f["params"]["sessionId"] == id && snapshot(f).is_some_and(|g| g["status"] == "paused")
+        });
+    }
+    barrier(&mut b, 4);
+    b.updates.clear();
+    let from = b.updates.len();
+    barrier(&mut b, 5);
+    wait_status(&mut b, from, "complete");
+    assert!(
+        b.updates[from..]
+            .iter()
+            .filter_map(snapshot)
+            .all(|g| g["status"] != "active")
+    );
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn revision_late_clear_cannot_restore_a_snapshot_invalidated_by_failure() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let (resume, ready) = mpsc::sync_channel(0);
+    let (sent, wait) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        begin(wire, "active");
+        change(wire, "session.goal.clear", 9);
+        let control = wire.read("session.goal.get");
+        marker(wire, 9, "append");
+        read(wire, 9, Value::Null);
+        marker(wire, 10, "append");
+        reject_read(wire);
+        sent.send(()).unwrap();
+        listed(wire);
+        ready.recv_timeout(PATIENCE).unwrap();
+        wire.reply(&control, json!({"branchId":"main","through":9,"goal":null}));
+        read(wire, 10, view("active"));
+        detached_eof(wire);
+    });
+    let mut b = mock(&home);
+    b.send(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId":"session","action":"clear"}),
+    );
+    wait.recv_timeout(PATIENCE).unwrap();
+    barrier(&mut b, 4);
+    resume.send(()).unwrap();
+    assert_eq!(b.response(3)["result"].get("goal"), Some(&Value::Null));
+    let from = b.updates.len();
+    b.send(
+        5,
+        "session/resume",
+        json!({"sessionId":"session","cwd":cwd,"mcpServers":[]}),
+    );
+    assert!(b.response(5)["error"].is_null());
+    assert!(
+        !b.updates[from..]
+            .iter()
+            .filter_map(snapshot)
+            .any(Value::is_null),
+        "late clear restored an invalidated snapshot"
+    );
+    wait_status(&mut b, from, "active");
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn background_errors_cannot_finish_a_resume_before_submission() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        begin(wire, "user");
+        let preread = wire.read("session.goal.get");
+        marker(wire, 9, "append");
+        let first = wire.read("session.goal.get");
+        marker(wire, 10, "append");
+        wire.send(json!({
+            "jsonrpc":"2.0","id":first["id"],
+            "error":{"code":-32000,"message":"Goal read failed"}
+        }));
+        reject_read(wire);
+        wire.reply(
+            &preread,
+            json!({"branchId":"main","through":10,"goal":view("user")}),
+        );
+        change(wire, "session.goal.resume", 11);
+        read(wire, 11, view("completed"));
+        detached_eof(wire);
+    });
+    let mut b = mock(&home);
+    prompt(&mut b, 3, "session", "resume");
+    expect_stop(&mut b, 3, "end_turn");
+    assert_eq!(latest(&b)["status"], "complete");
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn cancel_during_resume_preread_prevents_the_write() {
+    let home = Home::new();
+    let (tx, rx) = mpsc::sync_channel(0);
+    let (go, ready) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        begin(wire, "user");
+        let preread = wire.read("session.goal.get");
+        tx.send(()).unwrap();
+        ready.recv_timeout(PATIENCE).unwrap();
+        wire.reply(
+            &preread,
+            json!({"branchId":"main","through":8,"goal":view("user")}),
+        );
+        detached_eof(wire);
+    });
+    let mut b = mock(&home);
+    prompt(&mut b, 3, "session", "resume");
+    rx.recv_timeout(PATIENCE).unwrap();
+    cancel(&mut b, "session");
+    prompt(&mut b, 4, "session", "set");
+    assert_eq!(b.response(4)["error"]["data"]["code"], "session_busy");
+    go.send(()).unwrap();
+    let result = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
+    assert!(
+        result["result"]["_meta"]["dim"]["nativeCancellation"].is_null(),
+        "{result}"
+    );
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn interruption_after_consumption_is_an_unknown_outcome() {
+    for (code, cancelled) in [
+        ("operation_interrupted", true),
+        ("operation_interrupted", false),
+        ("publication_unknown", true),
+        ("publication_unknown", false),
+    ] {
+        let home = Home::new();
+        let (observed, wait) = mpsc::sync_channel(0);
+        let (go, ready) = mpsc::sync_channel(0);
+        let daemon = home.daemon(move |wire| {
+            begin(wire, "clear");
+            let set = wire.read("session.goal.set");
+            marker(wire, 9, "queue");
+            read(wire, 9, view("active"));
+            notify(
+                wire,
+                event(10, "open", "turn", "start", json!({"turn_id":"turn"})),
+            );
+            notify(
+                wire,
+                event(
+                    11,
+                    "used",
+                    "input",
+                    "consumed",
+                    json!({"input_id":"goal-9"}),
+                ),
+            );
+            marker(wire, 12, "append");
+            read(wire, 12, view("active"));
+            observed.send(()).unwrap();
+            ready.recv_timeout(PATIENCE).unwrap();
+            wire.send(json!({
+                "jsonrpc":"2.0","id":set["id"],
+                "error":{"code":-32000,"message":"Interrupted","data":{"appError":code}}
+            }));
+            detached_eof(wire);
+        });
+        let mut b = mock(&home);
+        prompt(&mut b, 3, "session", "set");
+        wait_status(&mut b, 0, "active");
+        wait.recv_timeout(PATIENCE).unwrap();
+        if cancelled {
+            cancel(&mut b, "session");
+            cancel(&mut b, "session");
+            prompt(&mut b, 4, "session", "set");
+            assert_eq!(b.response(4)["error"]["data"]["code"], "session_busy");
+        }
+        go.send(()).unwrap();
+        let result = response_within(&mut b, 3, PATIENCE);
+        if cancelled {
+            assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
+            assert_eq!(
+                result["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+                "{result}"
+            );
+        } else {
+            assert_eq!(
+                result["error"]["data"]["code"], "submission_unknown",
+                "{result}"
+            );
+        }
+        close(b);
+        daemon.join().unwrap();
+    }
 }

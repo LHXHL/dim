@@ -1,7 +1,7 @@
 use crate::support;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, MockTools},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, MockTools},
     host::*,
     model_provider::ModelProgress,
 };
@@ -1292,7 +1292,7 @@ async fn a_steer_during_a_terminal_failure(kind: ModelFailureKind, retry_after: 
                 outcome: ModelOutputOutcome::Cancelled { reason },
                 ..
             }) if request_id == first
-                && reason == dim_agent_capabilities::steer::REPLACED_BY_STEER
+                && reason == dim_agent_capabilities::agent_loop::steer::REPLACED_BY_STEER
         )),
         "the drain-time steer did not replace the terminal failure"
     );

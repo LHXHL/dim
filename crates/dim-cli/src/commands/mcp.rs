@@ -1,9 +1,9 @@
 use crate::{
     Result,
     client::Client,
-    input::Input,
-    management::mcp,
-    mcp::{Capture, Started, catalog_report, error, session_report},
+    client::mcp::{Capture, Started, catalog_report, error, session_report},
+    commands::management::mcp,
+    line_client::input::Input,
     sanitize::safe,
 };
 use serde::Deserialize;
@@ -134,7 +134,7 @@ pub(crate) async fn sign_in(
     }
     println!("Open: {}", safe(&started.authorization_url));
     if local_browser {
-        crate::browser::open(&started.authorization_url);
+        crate::commands::browser::open(&started.authorization_url);
     }
     loop {
         let echo = input.hide_echo()?;
@@ -282,7 +282,7 @@ pub(crate) async fn command(
     const USAGE: &str = "Usage: /mcp [list|login [--no-browser] [--client-secret] ID|logout ID|disconnect ID|enable ID|disable ID] [--source SOURCE]";
     let (action, rest) = rest.split_once(char::is_whitespace).ok_or(USAGE)?;
     let words: Vec<&str> = rest.split_whitespace().collect();
-    let (source, words) = crate::mcp::take_source(&words)?;
+    let (source, words) = crate::client::mcp::take_source(&words)?;
     let id = words.join(" ");
     match action {
         "login" => {
@@ -320,9 +320,14 @@ pub(crate) async fn command(
         "enable" | "disable"
             if !id.is_empty() && !id.split_whitespace().any(|word| word.starts_with("--")) =>
         {
-            let state =
-                crate::management::mcp::set_enabled(client, cwd, &id, source, action == "enable")
-                    .await?;
+            let state = crate::commands::management::mcp::set_enabled(
+                client,
+                cwd,
+                &id,
+                source,
+                action == "enable",
+            )
+            .await?;
             print_report(vec![state.sentence()], state.notes);
             Ok(())
         }

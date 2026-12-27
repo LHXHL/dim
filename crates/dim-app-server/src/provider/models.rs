@@ -1,5 +1,5 @@
 use super::*;
-use crate::model_catalog::FieldUpdate;
+use crate::provider::model_catalog::FieldUpdate;
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -962,7 +962,7 @@ impl ProviderService {
                                     .ok_or(ProviderError::NotFound)?;
                                 validate_effort_options(
                                     edit.as_ref(),
-                                    (provider_id == crate::managed_provider::chatgpt::ID)
+                                    (provider_id == crate::provider::managed_provider::chatgpt::ID)
                                         .then_some(&default.entry),
                                 )?;
                                 if let Some(alias) = alias {

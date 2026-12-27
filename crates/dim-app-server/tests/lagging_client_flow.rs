@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
 use dim_agent_capabilities::{
-    adapters::MockTools,
     defaults,
+    defaults::adapters::MockTools,
     host::{HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream},
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig};

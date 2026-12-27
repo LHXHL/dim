@@ -14,6 +14,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Authorize and enable" => "授权并开启",
         "Enable a connection method first." => "请先开启一种连接方式。",
         "No authorized devices" => "暂无已授权设备",
+        "Lists Dim-account authorizations only; LAN and Tailscale pairings stay under their own method." => {
+            "仅列出 Dim 账号授权；局域网和 Tailscale 的配对留在各自方式下。"
+        }
         "Revoke access" => "撤销授权",
         "Device authorization" => "设备授权",
         "Revoke access?" => "撤销授权？",

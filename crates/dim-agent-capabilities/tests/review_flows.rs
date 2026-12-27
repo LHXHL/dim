@@ -1,7 +1,7 @@
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin, approval::DecideRequest, defaults, host::*,
-    tool_registry::definition,
+    defaults, defaults::adapters::DefaultPrepareModelPlugin, host::*,
+    permission::approval::DecideRequest, tool_registry::definition,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
@@ -227,7 +227,7 @@ async fn a_branch_failing_after_its_root_is_built_rolls_it_back_before_releasing
         )
         .require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
             Ok(Box::new(
-                dim_agent_capabilities::prompt_guide::PromptGuidePlugin::new(names)?,
+                dim_agent_capabilities::prompt::guide::PromptGuidePlugin::new(names)?,
             ))
         }))
         .require_feature(Feature::new("review.extension-controls").branch(
@@ -338,7 +338,7 @@ impl ModelDriver for BatchModel {
         _: dim_agent_capabilities::host::ModelConnection,
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let batch = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
+        let batch = dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request)
             .is_some_and(|message| message.role == Role::User);
         let names = if batch { self.0.to_vec() } else { Vec::new() };
         Box::pin(async move {
@@ -478,7 +478,7 @@ async fn both_calls_of_one_batch_ask_before_either_is_answered() {
         .unwrap();
     let approval = session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap();
     soon(async {
         loop {
@@ -538,7 +538,7 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
         .unwrap();
     let approval = session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap();
     let second = soon(async {
         loop {
@@ -693,7 +693,7 @@ async fn a_denied_step_settles_first_without_starting_the_steps_after_it() {
     soon(tools.entered.notified()).await;
     let approval = session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap();
     let denied = soon(async {
         loop {

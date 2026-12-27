@@ -173,7 +173,7 @@ func localStatus(dir string, s settings, wait bool) (status, error) {
 		}
 		for _, id := range slices.Sorted(maps.Keys(sharingMethods)) {
 			if s.methodEnabled(id) {
-				st.Types = append(st.Types, linkTypeStatus{ID: id, State: state, Routes: []string{}, Error: st.Error, Config: json.RawMessage("{}")})
+				st.Types = append(st.Types, linkTypeStatus{ID: id, State: state, Routes: []routeStatus{}, Error: st.Error, Config: json.RawMessage("{}")})
 			}
 		}
 	}

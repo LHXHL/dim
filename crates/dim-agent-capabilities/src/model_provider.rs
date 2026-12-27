@@ -1,5 +1,8 @@
+pub mod auxiliary;
 mod images;
+pub(crate) mod output;
 mod recovery;
+pub mod service;
 pub use recovery::{
     Consume, MAX_ATTEMPTS, RecoveryContext, RetryObserver, RetryWaiting, WAIT_BUDGET,
     invoke as invoke_with_recovery,
@@ -8,7 +11,7 @@ pub use recovery::{
 use crate::{
     context::preparation::ContextPreparation,
     host::*,
-    output::{Output, StartedCall, closure, consume_output},
+    model_provider::output::{Output, StartedCall, closure, consume_output},
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
@@ -37,7 +40,7 @@ struct ModelState {
     closed: bool,
 }
 
-fn model_failure(
+pub(crate) fn model_failure(
     facts: ModelFailureFacts,
     retried: bool,
     shown_thinking_part_id: Option<String>,
@@ -49,7 +52,7 @@ fn model_failure(
         request_id: facts.request_id,
         reason: facts.reason,
         cause: facts.cause,
-        attempts: facts.attempts.max(1),
+        attempts: facts.attempts,
         waited_ms: u64::try_from(facts.waited.as_millis()).unwrap_or(u64::MAX),
         retry_after_ms: facts
             .retry_after_stop
@@ -64,6 +67,14 @@ struct Terminal<'a> {
     started: &'a [StartedCall],
     retried: bool,
     shown_thinking_part_id: Option<String>,
+}
+
+fn append_note(text: &str, note: &str) -> String {
+    if text.ends_with('.') {
+        format!("{text} {note}")
+    } else {
+        format!("{text}. {note}")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,7 +136,7 @@ struct NativeModelProvider {
     state: Mutex<ModelState>,
     tasks: TaskTracker,
     errors: Mutex<Vec<AgentError>>,
-    binding: Arc<crate::tool_binding::ToolBinding>,
+    binding: Arc<crate::workspace_tools::tool_binding::ToolBinding>,
     context: Arc<ContextPreparation>,
     host: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
@@ -201,6 +212,40 @@ impl NativeModelProvider {
         Ok(Some(prepared.clone()))
     }
 
+    fn classify_overflow(&self, call: &ModelCallData, error: &mut HostError, committed: bool) {
+        let HostError::Failed {
+            message,
+            budget,
+            model,
+            ..
+        } = error
+        else {
+            return;
+        };
+        let too_long = model
+            .as_deref()
+            .filter(|facts| facts.kind == ModelFailureKind::ContextTooLong);
+        if too_long.is_none() && budget.is_none() {
+            return;
+        }
+        let supplied = budget.take();
+        if let Some(estimate) = self.context.recovery_budget(&call.request_id) {
+            if !committed
+                && model
+                    .as_deref()
+                    .is_none_or(|facts| facts.attempts < MAX_ATTEMPTS && facts.waited < WAIT_BUDGET)
+            {
+                *budget = Some(supplied.unwrap_or(estimate));
+            }
+        } else if let Some(note) = self.context.overflow_note(call) {
+            *message = append_note(message, &note);
+            let facts = model.get_or_insert_with(|| Box::new(ModelFailureFacts::unknown(None)));
+            facts.reason = Some(match facts.reason.take() {
+                Some(reason) => append_note(&reason, &note),
+                None => note,
+            });
+        }
+    }
     fn complete(
         &self,
         turn_id: &str,
@@ -697,6 +742,10 @@ impl NativeModelProvider {
                 }
             }
         };
+        let mut result = result;
+        if let Err(error) = &mut result {
+            self.classify_overflow(&call, error, attempt.output.committed());
+        }
         let mut output = attempt.output;
         let (outcome, submitted) = {
             let mut state = self.state.lock().unwrap();
@@ -792,7 +841,7 @@ pub struct ModelProviderPlugin {
     service: Key<ModelProvider>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    binding: Key<crate::tool_binding::ToolBinding>,
+    binding: Key<crate::workspace_tools::tool_binding::ToolBinding>,
     context: Key<ContextPreparation>,
     host: Key<ModelHost>,
     resolver: Option<Key<ProviderConnectionResolver>>,

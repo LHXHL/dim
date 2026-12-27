@@ -12,7 +12,7 @@
       "skillsCatalog",
       "mcpService",
       "hooksService",
-      "toolchainSourceHost"
+      "toolchains"
     ]
   }
 }

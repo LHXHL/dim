@@ -1,6 +1,6 @@
 use super::*;
+use crate::agents::session_tree::lines;
 use crate::protocol::{AttentionCursor, AttentionList, AttentionPage, BranchAttention};
-use crate::session_tree::lines;
 use dim_agent_types::PendingRequestSummary;
 
 impl SessionAttention {

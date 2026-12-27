@@ -167,7 +167,8 @@ impl Matcher {
         match self {
             Self::All => true,
             Self::Names(names) => names.iter().any(|candidate| {
-                (candidate == name && !crate::mcp_names::is_legacy_spelling(candidate))
+                (candidate == name
+                    && !crate::tool_registry::mcp_names::is_legacy_spelling(candidate))
                     || aliased(candidate)
             }),
             Self::Pattern(pattern) => {

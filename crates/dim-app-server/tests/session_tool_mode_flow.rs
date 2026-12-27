@@ -1,7 +1,7 @@
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    adapters::MockTools,
     defaults,
+    defaults::adapters::MockTools,
     history::HistoryRenderer,
     host::{HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream},
 };
@@ -321,8 +321,7 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
                 assert_eq!(child.result.content, outer.result.content);
             }
         }
-        let bytes = files
-            .0
+        let bytes = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files)
             .read(
                 session.id().into(),
                 source.file_id.clone().unwrap(),
@@ -543,7 +542,7 @@ async fn a_mixed_batch_settles_valid_calls_and_unoffered_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_to_the_former_minted_name_recovers_as_unoffered() {
-    let legacy = dim_agent_capabilities::mcp_names::legacy("docs", "lookup/item");
+    let legacy = dim_agent_capabilities::tool_registry::mcp_names::legacy("docs", "lookup/item");
     let scripted = |rounds: &[&str]| ScriptedModel {
         scripts: rounds
             .iter()

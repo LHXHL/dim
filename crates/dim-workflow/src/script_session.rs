@@ -1,6 +1,6 @@
 use crate::script_owner::{Caller, RunRequest, WorkflowError, WorkflowRuns};
 use dim_agent_capabilities::host::{HostFuture, ToolExecutionContext};
-use dim_agent_capabilities::prompt_guide::{GuideEntries, GuideEntry, GuideScope};
+use dim_agent_capabilities::prompt::guide::{GuideEntries, GuideEntry, GuideScope};
 use dim_agent_capabilities::tool_registry::{
     ToolContribution, ToolHandler, ToolRegistry, definition,
 };

@@ -3,7 +3,7 @@ use crate::{
     source::Source,
 };
 use dim_app_server::{
-    model_catalog::BundledCatalog,
+    provider::model_catalog::BundledCatalog,
     provider::{
         LEGACY_METADATA_FIELDS, LEGACY_PROVIDER_FIELDS, LegacyRow, StaticProviderRecord,
         convert_legacy_provider, convert_legacy_selection, legacy_omitted_fields,

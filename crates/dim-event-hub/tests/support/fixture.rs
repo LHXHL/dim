@@ -820,7 +820,7 @@ impl LoaderFixture {
             )))
             .map_err(dim_agent_runtime::AgentError::from)?;
             if let Some(session_files) = session_files {
-                root.provide_as::<SessionFiles>(Arc::new(SessionFiles(session_files)))
+                root.provide_as::<SessionFiles>(Arc::new(SessionFiles::new(session_files)))
                     .map_err(dim_agent_runtime::AgentError::from)?;
             }
             Ok(())

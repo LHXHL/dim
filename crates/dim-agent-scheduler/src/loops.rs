@@ -9,8 +9,8 @@ use dim_agent_capabilities::{
     file_storage::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange},
 };
 use dim_agent_capabilities::{
-    input_queue::{PendingReply, PendingRequest},
-    session_broadcast::{SessionNotice, notify},
+    agent_loop::input_queue::{PendingReply, PendingRequest},
+    host::session_broadcast::{SessionNotice, notify},
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, InputBlock, InputMessageData, InputMode, UserInput, markup::escaped,

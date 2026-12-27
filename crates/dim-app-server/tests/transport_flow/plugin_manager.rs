@@ -2514,7 +2514,7 @@ pub(super) fn product_builder() -> AgentBuilder {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     builder
 }
@@ -2928,7 +2928,7 @@ async fn plugin_content_follows_the_record_over_restarts() {
 
 fn hooks_builder(_home: &Path) -> AgentBuilder {
     let mut builder = product_builder();
-    dim_app_server::hooks_settings::install(&mut builder);
+    dim_app_server::plugin_manager::hooks_settings::install(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     builder
 }
@@ -4728,12 +4728,12 @@ async fn a_failed_prompt_hook_proceeds_and_the_reply_names_it() {
 async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose() {
     use dim_agent_capabilities::{
         Empty,
+        host_platform::toolchain::{RegisterToolchainRequest, Toolchains},
         skills::{PluginRoot, SetSkillEnabled, SkillRoot, SkillsCatalog},
-        toolchain::{RegisterToolchainRequest, ToolchainSourceHost},
     };
     use dim_app_server::{
-        hooks_settings::{HooksService, RegisterHooksPlugin},
         mcp::{McpService, RegisterMcpPlugin},
+        plugin_manager::hooks_settings::{HooksService, RegisterHooksPlugin},
     };
     use rutis::Plugin;
 
@@ -4760,13 +4760,13 @@ async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose(
     let skills = server.service::<SkillsCatalog>().unwrap();
     let mcp = server.service::<McpService>().unwrap();
     let hooks = server.service::<HooksService>().unwrap();
-    let toolchains = server.service::<ToolchainSourceHost>().unwrap();
+    let toolchains = server.service::<Toolchains>().unwrap();
 
     struct RuntimeContributor {
         skills: Arc<SkillsCatalog>,
         mcp: Arc<McpService>,
         hooks: Arc<HooksService>,
-        toolchains: Arc<ToolchainSourceHost>,
+        toolchains: Arc<Toolchains>,
         bundle: PathBuf,
     }
     impl Plugin for RuntimeContributor {
@@ -4963,7 +4963,7 @@ async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_isolated_plugin_crash_recovery_and_compat_plugins_flow() {
-    use dim_agent_capabilities::{Empty, toolchain::ToolchainSourceHost};
+    use dim_agent_capabilities::{Empty, host_platform::toolchain::Toolchains};
 
     let home = home();
     let platform_home = home.join("user-home");
@@ -5072,7 +5072,7 @@ export default Object.freeze({
             "code": {
                 "entry": "index.mts",
                 "isolated": true,
-                "inject": ["managementMethods", "skillsCatalog", "toolchainSourceHost"]
+                "inject": ["managementMethods", "skillsCatalog", "toolchains"]
             }
         })
         .to_string(),
@@ -5088,7 +5088,7 @@ export default Object.freeze({
 export default Object.freeze({{
   name: 'IsoProbe',
   provides: {{}},
-  inject: ['managementMethods', 'skillsCatalog', 'toolchainSourceHost'],
+  inject: ['managementMethods', 'skillsCatalog', 'toolchains'],
   optional: [],
   announces: true,
   api: 3,
@@ -5096,7 +5096,7 @@ export default Object.freeze({{
   [Symbol.for('rutis.plugin-file')]: import.meta.url,
   async apply(ctx) {{
     await ctx.use('skillsCatalog').registerRuntime({{ plugin: 'iso-probe-rt', root: {skills:?} }})
-    await ctx.use('toolchainSourceHost').registerRuntime({{ plugin: 'iso-probe-rt', bin: {bin:?}, root: {root:?} }})
+    await ctx.use('toolchains').registerRuntime({{ plugin: 'iso-probe-rt', bin: {bin:?}, root: {root:?} }})
     await ctx.use('managementMethods').register(
       'iso_probe',
       [{{ name: 'iso_probe.pid', mutating: false, interruption: 'report', progress: false }}],
@@ -5168,7 +5168,7 @@ export default Object.freeze({{
         "discovered shared bundles must remain inactive until explicitly enabled: {shared_entry}"
     );
 
-    let toolchains = server.service::<ToolchainSourceHost>().unwrap();
+    let toolchains = server.service::<Toolchains>().unwrap();
     let shared_bin_real = std::fs::canonicalize(shared_kit.join("bin"))
         .unwrap()
         .to_string_lossy()

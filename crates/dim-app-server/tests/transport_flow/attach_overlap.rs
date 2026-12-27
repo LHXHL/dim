@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_capabilities::session_broadcast::{
+use dim_agent_capabilities::host::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, SessionNotice, session_channel,
 };
 use dim_agent_runtime::testing::chain_events;
@@ -151,7 +151,7 @@ impl rutis::host::DynPlugin for OverlapProbeSessionPlugin {
                         probe.copies.lock().unwrap().push(event.sequence);
                         probe.copy_observed.notify_one();
                         if window_copy {
-                            dim_agent_capabilities::session_broadcast::notify(
+                            dim_agent_capabilities::host::session_broadcast::notify(
                                 &emitter,
                                 &session_id,
                                 SessionNotice {

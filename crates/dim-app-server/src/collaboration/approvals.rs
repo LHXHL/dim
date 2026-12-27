@@ -1,8 +1,8 @@
 use super::*;
 use dim_agent_capabilities::{
-    approval::DecideRequest,
+    host::session_broadcast::{SessionNotice, notify},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    session_broadcast::{SessionNotice, notify},
+    permission::approval::DecideRequest,
 };
 use dim_agent_runtime::LineCall;
 use sha2::{Digest, Sha256};

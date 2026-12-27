@@ -1,5 +1,5 @@
 use crate::model::session::{PromptField, PromptSetting};
-use crate::{Result, args::Options, client::Client, management::editor};
+use crate::{Result, args::Options, client::Client, commands::management::editor};
 use serde_json::{Map, Value, json};
 use std::io::{IsTerminal, Read};
 

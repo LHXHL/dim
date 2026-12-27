@@ -116,7 +116,7 @@ async fn agent_get_reads_the_adopted_profile_by_branch_and_after_a_restart() {
     assert_eq!(
         session
             .line("main")
-            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration
@@ -240,7 +240,7 @@ async fn a_preference_update_and_a_model_selection_keep_the_profile() {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
         builder,

@@ -241,7 +241,9 @@ pub(crate) struct Compacted {
 
 pub(crate) struct PreparedRequest {
     pub request: Arc<ModelRequest>,
-    pub estimate: Option<crate::context::usage::PreparedEstimate>,
+    pub estimate: Estimate,
+    pub model: Arc<dyn ContextModel>,
+    pub recovered: bool,
 }
 
 struct Composed {
@@ -1037,7 +1039,8 @@ impl ContextPolicy {
             let model = self
                 .resolver
                 .resolve(request.clone(), cancel.clone())
-                .await?;
+                .await
+                .map_err(super::preparation::without_model_failure)?;
             check_cancel(&cancel)?;
             let evidence = usage
                 .reference(source, source.through, &request, None, cancel.clone())
@@ -1068,10 +1071,9 @@ impl ContextPolicy {
                     self.record_budget(source, boundary, &estimate, model.as_ref())?;
                     return Ok(PreparedRequest {
                         request,
-                        estimate: Some(crate::context::usage::PreparedEstimate::new(
-                            estimate,
-                            model.as_ref(),
-                        )),
+                        estimate,
+                        model,
+                        recovered: false,
                     });
                 }
             }
@@ -1110,7 +1112,8 @@ impl ContextPolicy {
                     let model = self
                         .resolver
                         .resolve(view.prepared.clone(), cancel.clone())
-                        .await?;
+                        .await
+                        .map_err(super::preparation::without_model_failure)?;
                     check_cancel(&cancel)?;
                     let evidence = match usage {
                         Some(usage) => {
@@ -1173,10 +1176,9 @@ impl ContextPolicy {
             if !recovery && estimate.input < model.threshold_tokens() {
                 return Ok(PreparedRequest {
                     request: view.prepared.clone(),
-                    estimate: Some(crate::context::usage::PreparedEstimate::new(
-                        estimate,
-                        model.as_ref(),
-                    )),
+                    estimate,
+                    model,
+                    recovered: false,
                 });
             }
             if !recovery
@@ -1187,10 +1189,9 @@ impl ContextPolicy {
             {
                 return Ok(PreparedRequest {
                     request: view.prepared.clone(),
-                    estimate: Some(crate::context::usage::PreparedEstimate::new(
-                        estimate,
-                        model.as_ref(),
-                    )),
+                    estimate,
+                    model,
+                    recovered: false,
                 });
             }
             let step = CompactionStep {
@@ -1221,38 +1222,55 @@ impl ContextPolicy {
             };
             match (&data.outcome, compacted.request) {
                 (_, Some(request)) => {
-                    let (request, input) = request?;
+                    let (request, input) = match request {
+                        Ok(value) => value,
+                        Err(error) if recovery => {
+                            return Err(recovery_failure(
+                                &error.to_string(),
+                                &view.prepared,
+                                model.as_ref(),
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     if recovery && input > input_budget(model.as_ref()) {
-                        return Err(recovery_overflow(&data.outcome, model.as_ref(), &view));
+                        return Err(recovery_overflow(
+                            &data.outcome,
+                            model.as_ref(),
+                            &view,
+                            &request,
+                        ));
                     }
                     Ok(PreparedRequest {
                         request,
-                        estimate: Some(crate::context::usage::PreparedEstimate::new(
-                            Estimate {
-                                input,
-                                source: BaselineSource::FullEstimate,
-                                baseline: None,
-                                delta: None,
-                            },
-                            model.as_ref(),
-                        )),
+                        estimate: Estimate {
+                            input,
+                            source: BaselineSource::FullEstimate,
+                            baseline: None,
+                            delta: None,
+                        },
+                        model,
+                        recovered: recovery,
                     })
                 }
                 (ContextCompactionResult::Cancelled { reason }, _) => {
                     Err(HostError::Cancelled(reason.clone()))
                 }
                 (ContextCompactionResult::Failed { error, .. }, _) if recovery => {
-                    Err(HostError::failed(error.clone()))
+                    Err(recovery_failure(error, &view.prepared, model.as_ref()))
                 }
-                (ContextCompactionResult::Skipped { reason, .. }, _) if recovery => Err(
-                    HostError::failed(format!("Context recovery could not compact: {reason}")),
-                ),
+                (ContextCompactionResult::Skipped { reason, .. }, _) if recovery => {
+                    Err(recovery_failure(
+                        &format!("Context recovery could not compact: {reason}"),
+                        &view.prepared,
+                        model.as_ref(),
+                    ))
+                }
                 _ => Ok(PreparedRequest {
                     request: view.prepared.clone(),
-                    estimate: Some(crate::context::usage::PreparedEstimate::new(
-                        estimate,
-                        model.as_ref(),
-                    )),
+                    estimate,
+                    model,
+                    recovered: false,
                 }),
             }
         }
@@ -1289,6 +1307,7 @@ impl ContextPolicy {
             step.trigger,
             step.provider_budget.as_ref(),
             model.as_ref(),
+            &view.prepared,
         );
         let rule = Retention::new(view, model.as_ref(), turn, manual, &order);
         let replacement_size = self.strategy.replacement_size(model.as_ref(), budget);
@@ -1315,6 +1334,7 @@ impl ContextPolicy {
                 .into(),
             )
             .map_err(|e| HostError::failed(e.to_string()))?;
+        let replan_chunk_tokens = Arc::default();
         let input = |history: Vec<HistoryEntry>,
                      checkpoint: Option<CompactionCheckpoint>,
                      retain_limit: Option<String>,
@@ -1333,6 +1353,7 @@ impl ContextPolicy {
             delta_tokens: estimate.delta,
             provider_budget: step.provider_budget.clone(),
             prior,
+            replan_chunk_tokens: Arc::clone(&replan_chunk_tokens),
         };
         let first_input = input(
             view.history.clone(),
@@ -2497,6 +2518,7 @@ fn recovery_overflow(
     outcome: &ContextCompactionResult,
     model: &dyn ContextModel,
     view: &View,
+    request: &ModelRequest,
 ) -> HostError {
     let message = match outcome {
         ContextCompactionResult::Completed {
@@ -2529,7 +2551,68 @@ fn recovery_overflow(
         }
         _ => "Context recovery could not fit the request.".into(),
     };
-    HostError::failed(message)
+    recovery_failure(&message, request, model)
+}
+
+fn recovery_failure(message: &str, request: &ModelRequest, model: &dyn ContextModel) -> HostError {
+    let mut reason = "Context recovery failed.".to_owned();
+    let mut message = message.to_owned();
+    if let Some(parts) = estimated_parts(request, model) {
+        for text in [&mut reason, &mut message] {
+            text.push(' ');
+            text.push_str(&parts);
+        }
+    }
+    HostError::Failed {
+        message,
+        budget: None,
+        kind: HostErrorKind::Other,
+        model: Some(Box::new(ModelFailureFacts {
+            kind: ModelFailureKind::ContextTooLong,
+            attempts: 0,
+            ..ModelFailureFacts::unknown(Some(reason))
+        })),
+        presentation: None,
+    }
+}
+
+pub(crate) fn estimated_parts(request: &ModelRequest, model: &dyn ContextModel) -> Option<String> {
+    let count = |messages: Vec<Message>| model.count_tokens(&ModelRequest::new("", "", messages));
+    let empty = count(Vec::new());
+    let only = |system: Option<Arc<SystemPrompt>>, tools: Option<Arc<Vec<ToolDefinition>>>| {
+        let mut probe = ModelRequest::new("", "", Vec::new());
+        probe.system = system;
+        probe.tools = tools;
+        model.count_tokens(&probe) - empty
+    };
+    let mut parts = [
+        (
+            "messages",
+            count(
+                request
+                    .messages
+                    .iter()
+                    .map(|message| (**message).clone())
+                    .collect(),
+            ) - empty,
+        ),
+        ("tools", only(None, request.tools.clone())),
+        ("systemPrompt", only(request.system.clone(), None)),
+    ]
+    .into_iter()
+    .filter(|(_, tokens)| *tokens > 0.)
+    .collect::<Vec<_>>();
+    parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+    (!parts.is_empty()).then(|| {
+        format!(
+            "Largest estimated parts: {}",
+            parts
+                .iter()
+                .map(|(name, tokens)| format!("{name} {tokens:.0} tokens"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
 }
 
 fn legal_cuts(order: &CutOrder, history: &[HistoryEntry]) -> Vec<CompactionCut> {

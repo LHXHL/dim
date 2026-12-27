@@ -8,7 +8,7 @@ use crate::{
         HostPlatform, HostPlatformError, OutputFileRequest, OutputPageReply, OutputRequest,
         TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
     },
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, Dispatcher, Names, QueryComparison, QueryFilter, QueryOperand,
@@ -670,8 +670,7 @@ impl BackgroundExec {
                         .get::<crate::host::SessionFiles>()
                         .ok_or(OutputPageError::Unavailable)?;
                     let budget = limit + crate::host_platform::output::PAGE_CHAR_TRAILING_BYTES;
-                    let range = files
-                        .0
+                    let range = AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*files)
                         .read_output_range(
                             self.inner.scope.session_id(),
                             output_path,
@@ -1179,10 +1178,11 @@ impl BackgroundExec {
                 .inner
                 .ctx
                 .get::<crate::host::SessionFiles>()
-                .filter(|files| files.0.uses_blob_store())
-        {
-            match files
-                .0
+                .filter(|files| {
+                    AsRef::<dyn crate::host::SessionFilesService>::as_ref(files.as_ref())
+                        .uses_blob_store()
+                }) {
+            match AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*files)
                 .reserve_output(
                     self.inner.scope.session_id(),
                     format!("{}.log", request.task_id),
@@ -1315,8 +1315,7 @@ impl BackgroundExec {
                                 && local_path.exists()
                             {
                                 let upload_cancel = owner.lifecycle.child_token();
-                                match files
-                                    .0
+                                match AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*files)
                                     .store_output(
                                         owner.scope.session_id(),
                                         format!("{supervised}.log"),

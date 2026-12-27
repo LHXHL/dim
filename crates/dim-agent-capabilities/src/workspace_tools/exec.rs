@@ -2124,10 +2124,9 @@ async fn run_process(
         }
         Ok(reply) => reply,
         Err(HostPlatformError::Cancelled) => {
-            let uses_blob_store = tools
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.0.uses_blob_store());
+            let uses_blob_store = tools.owner.as_ref().is_some_and(|owner| {
+                AsRef::<dyn crate::host::SessionFilesService>::as_ref(&**owner).uses_blob_store()
+            });
             return cancel_foreground(platform, local_env, &host_task_id, uses_blob_store).await;
         }
         Err(error) => {
@@ -2244,16 +2243,13 @@ async fn finish_foreground(
     cancel: &CancellationToken,
 ) -> Result<(ToolResult, Option<CommandExit>), HostError> {
     let mut local_spill = None;
-    if let Some(owner) = tools
-        .owner
-        .as_ref()
-        .filter(|owner| owner.0.uses_blob_store())
-        && let Some(local_path) = reply.output_path.clone().filter(|path| !path.is_empty())
+    if let Some(owner) = tools.owner.as_ref().filter(|owner| {
+        AsRef::<dyn crate::host::SessionFilesService>::as_ref(&***owner).uses_blob_store()
+    }) && let Some(local_path) = reply.output_path.clone().filter(|path| !path.is_empty())
     {
         if reply.text.is_none() && Path::new(&local_path).exists() {
             local_spill = Some(local_path.clone());
-            match owner
-                .0
+            match AsRef::<dyn crate::host::SessionFilesService>::as_ref(&**owner)
                 .store_output(
                     tools.session_id.clone(),
                     format!("{host_task_id}.log"),

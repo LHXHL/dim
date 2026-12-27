@@ -1,16 +1,14 @@
 use crate::local_support;
 
-use dim_agent_capabilities::environment_clients::Connection;
-use dim_agent_capabilities::environment_clients::{BRANCH_PART, CLIENTS};
-use dim_agent_capabilities::environment_clients::{
+use dim_agent_capabilities::agent_loop::environment_clients::Connection;
+use dim_agent_capabilities::agent_loop::environment_clients::{BRANCH_PART, CLIENTS};
+use dim_agent_capabilities::agent_loop::environment_clients::{
     ClientChannel, ClientPresence, ClientsChanged, SessionPresences, clients_changes,
 };
-use dim_agent_capabilities::execution_settings::prompt::{
-    BRANCH_PART as SETTINGS_BRANCH_PART, SESSION_PART,
+use dim_agent_capabilities::agent_loop::execution_prompt::{
+    BRANCH_PART as SETTINGS_BRANCH_PART, SESSION_PART, SNAPSHOT_SOURCE,
 };
-use dim_agent_capabilities::execution_settings::{
-    ExecutionSettings, Switches, prompt::SNAPSHOT_SOURCE,
-};
+use dim_agent_capabilities::host_platform::execution_settings::{ExecutionSettings, Switches};
 use dim_agent_capabilities::host_platform::{HostPlatform, testing};
 use dim_agent_runtime::Session;
 use dim_agent_runtime::SessionConfig;
@@ -483,8 +481,8 @@ impl DynPlugin for OpeningPartsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let parts = ctx.require_at(&self.parts)?;
-            dim_agent_capabilities::environment_clients::register_parts(ctx, &parts)?;
-            dim_agent_capabilities::execution_settings::prompt::register_parts(ctx, &parts)?;
+            dim_agent_capabilities::agent_loop::environment_clients::register_parts(ctx, &parts)?;
+            dim_agent_capabilities::agent_loop::execution_prompt::register_parts(ctx, &parts)?;
             Ok(Effect::Done)
         })
     }
