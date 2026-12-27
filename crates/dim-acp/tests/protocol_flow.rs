@@ -21,6 +21,7 @@ const FEATURES: &[&str] = &[
     "session.detach",
     "session.submit",
     "session.history",
+    "session.history.latestTurn",
     "session.input_lookup",
     "session.stop",
     "provider.routes.list",
@@ -46,6 +47,7 @@ enum Daemon {
     },
     ReconnectStalled,
     DisconnectOnAttach,
+    DisconnectDuringHistory,
 }
 
 struct Controls {
@@ -207,10 +209,26 @@ async fn start_with(
                             method_sink.send(method.to_owned()).unwrap();
                         }
                         "provider.routes.list" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":[]})).await,
-                        "provider.routes.disable" if daemon == Daemon::DisconnectOnAttach => {
+                        "provider.routes.disable" if matches!(daemon, Daemon::DisconnectOnAttach | Daemon::DisconnectDuringHistory) => {
                             send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":true})).await;
                         }
                         "session.attach" if daemon == Daemon::DisconnectOnAttach => break,
+                        "session.attach" if daemon == Daemon::DisconnectDuringHistory => {
+                            send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
+                        }
+                        "session.turn.get" if daemon == Daemon::DisconnectDuringHistory => {
+                            send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],
+                                "result":{"branchId":frame["params"]["branchId"],"through":8,"turn":null,"output":null}})).await;
+                        }
+                        "session.history" if daemon == Daemon::DisconnectDuringHistory => {
+                            if frame["params"]["before"].is_number() {
+                                method_sink.send(method.to_owned()).unwrap();
+                                released.await.unwrap();
+                                break;
+                            }
+                            send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],
+                                "result":{"events":[],"through":8,"nextAfter":8,"done":true}})).await;
+                        }
                         method if daemon == Daemon::RecordAndReject => {
                             method_sink.send(method.to_owned()).ok();
                             send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32602,"message":"Invalid params"}})).await;
@@ -992,9 +1010,9 @@ async fn reconnect_expiry_before_the_first_packet_ends_the_gateway() {
     harness.server.await.unwrap();
 }
 
-async fn disable_provider(buffer_size: usize) -> (Harness, Controls) {
+async fn disable_provider(daemon: Daemon, buffer_size: usize) -> (Harness, Controls) {
     let (mut harness, controls) = start_with(
-        Daemon::DisconnectOnAttach,
+        daemon,
         false,
         buffer_size,
         "http://127.0.0.1:9/callback".into(),
@@ -1029,7 +1047,7 @@ async fn load_until_failure_stalls(harness: &mut Harness, id: Value) {
 }
 
 async fn blocked_failure_reply() -> Harness {
-    let (mut harness, _) = disable_provider(64).await;
+    let (mut harness, _) = disable_provider(Daemon::DisconnectOnAttach, 64).await;
     load_until_failure_stalls(&mut harness, json!(3)).await;
     assert_eq!(harness.peer.buffer().len(), 64);
     harness
@@ -1112,7 +1130,8 @@ enum Shutdown {
 
 async fn check_failure_replies(shutdown: Shutdown) {
     for buffer_size in [64, 64 * 1024] {
-        let (mut harness, mut controls) = disable_provider(buffer_size).await;
+        let (mut harness, mut controls) =
+            disable_provider(Daemon::DisconnectOnAttach, buffer_size).await;
         for (id, method, native) in [
             (10, "providers/list", "provider.routes.list"),
             (11, "session/list", "session.list"),
@@ -1195,4 +1214,55 @@ async fn failure_answers_pending_and_new_requests_on_unload() {
 #[tokio::test(start_paused = true)]
 async fn failure_answers_pending_and_new_requests_while_reading() {
     check_failure_replies(Shutdown::KeepReading).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_cancellation_during_disconnect_answers_once() {
+    let id = "h".repeat(2048);
+    for attempt in 1..=512 {
+        let (mut harness, mut controls) =
+            disable_provider(Daemon::DisconnectDuringHistory, 64 * 1024).await;
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/load",
+                "params":{"sessionId":"session","cwd":"/tmp","mcpServers":[]}}),
+        )
+        .await;
+        let loaded = harness.reply(3).await;
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","id":id,"method":"_lody/session/history/read",
+                "params":{"sessionId":"session","version":2,"before":8,"through":8}}),
+        )
+        .await;
+        assert_eq!(controls.next_method().await, "session.history");
+        send(
+            &mut harness.writer,
+            json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}}),
+        )
+        .await;
+        controls.release.take().unwrap().send(()).unwrap();
+        let mut output = String::new();
+        timeout_at(harness.deadline, harness.peer.read_to_string(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !output.is_empty(),
+            "missing history reply on connection {attempt}"
+        );
+        assert!(
+            output.ends_with('\n'),
+            "truncated history reply on connection {attempt}"
+        );
+        let reply: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(reply["id"], id);
+        assert!(reply.get("result").is_none());
+        if reply["error"]["code"] != -32800 {
+            assert_eq!(reply["error"]["code"], -32001);
+            assert_eq!(reply["error"]["data"]["code"], "daemon_unavailable");
+        }
+        assert_connection_failed(harness).await;
+    }
 }

@@ -220,10 +220,7 @@ impl Reply {
                     () = stop.cancelled()=>{},
                     () = done.cancelled()=>{},
                     () = cancellation.cancelled()=>{
-                        if let Some(responder) = responder.lock().unwrap().take() {
-                            outbox.unregister(id);
-                            let _ = send(responder, Err(Error::request_cancelled()), &outbox);
-                        }
+                        let _ = send(&responder, id, Err(Error::request_cancelled()), &outbox);
                     }
                 }
             });
@@ -252,13 +249,10 @@ impl Reply {
     ) -> Result<(), Error> {
         let result = result
             .and_then(|value| serde_json::to_value(value).map_err(|_| Error::internal_error()));
-        let Some(responder) = self.responder.lock().unwrap().take() else {
+        let Some(id) = self.id.take() else {
             return Ok(());
         };
-        if let Some(id) = self.id.take() {
-            self.outbox.unregister(id);
-        }
-        send(responder, result, &self.outbox)
+        send(&self.responder, id, result, &self.outbox)
     }
 }
 impl Drop for Reply {
@@ -269,13 +263,26 @@ impl Drop for Reply {
         }
     }
 }
-fn send(responder: Responder, result: Result<Value, Error>, outbox: &Outbox) -> Result<(), Error> {
+fn send(
+    slot: &Mutex<Option<Responder>>,
+    id: u64,
+    result: Result<Value, Error>,
+    outbox: &Outbox,
+) -> Result<(), Error> {
+    let mut slot = slot.lock().unwrap();
+    let Some(responder) = slot.take() else {
+        return Ok(());
+    };
     let frame = match &result {
         Ok(value) => json!({"jsonrpc":"2.0","id":responder.id(),"result":value}),
         Err(error) => json!({"jsonrpc":"2.0","id":responder.id(),"error":error}),
     };
-    outbox.reserve(&frame)?;
-    responder.respond_with_result(result)
+    let sent = outbox
+        .reserve(&frame)
+        .and_then(|()| responder.respond_with_result(result));
+    drop(slot);
+    outbox.unregister(id);
+    sent
 }
 fn send_closing(responder: Responder, outbox: &Outbox) -> Result<(), Error> {
     let error = outbox.failure().unwrap_or_else(closing_error);
