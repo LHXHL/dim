@@ -1514,12 +1514,18 @@ async fn restored_child(edit: Edit, cut_at_zero: bool) {
     };
     branch_turn(&session, "main", 0).await;
     let child = fork(&session, "main", cut).await;
+    let opening = dim_agent_runtime::testing::branch_events(&session, &child, ..)
+        .await
+        .unwrap();
     configure_branch(&session, &child).await;
     let first = branch_turn(&session, &child, 1).await;
     let second = branch_turn(&session, &child, 2).await;
     assert_provider_delta_from(&first, &second, 1);
     if matches!(edit, Edit::Same) {
-        assert_eq!(first.source(), BaselineSource::FullEstimate);
+        let opening = Turn::from_with(&opening, local_tokens);
+        assert_eq!(opening.source(), BaselineSource::FullEstimate);
+        assert_eq!(opening.estimate(), opening.local.unwrap());
+        assert_provider_delta_from(&opening, &first, 1);
         agent.close().await.unwrap();
         let agent = start_agent(builder(), Doubling::new()).await;
         let session = agent.restore_session(id, Default::default()).await.unwrap();
