@@ -4058,9 +4058,6 @@ impl Gateway {
             let closed: Closed = decode_native(params)?;
             if let Some(pending) = self.resumes.remove(&closed.session_id) {
                 pending.abort(self.missing(closed.session_id.clone()))?;
-                if let Some(close) = self.closing.get_mut(&closed.session_id) {
-                    close.stage = CloseStage::Acknowledged;
-                }
             }
             self.release_interactions(&closed.session_id);
             self.mcp.forget(&closed.session_id);
@@ -4090,7 +4087,7 @@ impl Gateway {
             if self
                 .closing
                 .get(&closed.session_id)
-                .is_some_and(|close| close.stage == CloseStage::Acknowledged)
+                .is_some_and(|close| close.stage != CloseStage::Sent)
             {
                 self.finish_close(&closed.session_id, Ok(()))?;
             }

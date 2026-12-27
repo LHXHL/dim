@@ -1065,3 +1065,48 @@ async fn close_rechecks_exclusivity_after_the_directory_and_before_stopping_work
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn external_close_settles_waiting_close_and_queued_resume_but_waits_for_sent_close() {
+    for sent in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        let switch = if sent {
+            None
+        } else {
+            c.event("main", changed("child", 9));
+            Some(c.call("session.turn.get").await)
+        };
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        let directory = if sent {
+            Some(c.call("session.branches").await)
+        } else {
+            None
+        };
+        h.request(4, "session/resume", replay()).await;
+        h.barrier(&mut c, 5).await;
+        c.frames
+            .send(
+                json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}),
+            )
+            .unwrap();
+        if let Some(directory) = directory {
+            c.ok(&directory, json!({"branches":[]}));
+            c.clients(2).await;
+            assert_eq!(c.next_method().await, "session.detach");
+        }
+        let close = h.frame().await;
+        assert_eq!(close["id"], 3);
+        assert_eq!(close["result"], json!({}));
+        let attach = c.call("session.attach").await;
+        c.reject(&attach, "session_closed");
+        let resume = h.frame().await;
+        assert_eq!(resume["id"], 4);
+        assert_eq!(resume["error"]["code"], -32002);
+        if let Some(switch) = switch {
+            c.reject(&switch, "session_closed");
+        }
+        h.barrier(&mut c, 6).await;
+        h.finish().await;
+    }
+}
