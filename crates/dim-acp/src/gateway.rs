@@ -79,6 +79,7 @@ pub(crate) enum Work {
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::Snapshot, Error>),
+    SwitchPage(String, u64, String, Result<resume::CatchUp, Error>),
     Response {
         reply: Responder,
         result: Result<Value, Error>,
@@ -2708,6 +2709,9 @@ impl Gateway {
                 }
             }
             Work::Switched(id, token, result) => return self.switched(id, token, result).await,
+            Work::SwitchPage(id, token, branch, result) => {
+                return self.switch_page(id, token, branch, result).await;
+            }
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,
             Work::PromptV2(id, action) => {
@@ -3610,8 +3614,11 @@ impl Gateway {
                             attached.origin.as_deref().is_some_and(|o| o != "internal")
                                 && attached.parent_session_id.is_none();
                         session.agent_id = attached.agent_id;
-                        session.recovery = Some(buffered);
+                        session.recovery = None;
                         self.begin_switch(id.clone(), Some(branch));
+                        for (method, params) in buffered {
+                            self.deliver_notice(method, params).await?;
+                        }
                         self.title(
                             &id,
                             attached.title,
@@ -4058,7 +4065,7 @@ impl Gateway {
         if let Some(id) = id
             && let Some(pending) = self.resumes.get_mut(&id)
         {
-            if pending.hold(&method, &params)? {
+            if pending.held.push(&method, &params)? {
                 return Ok(());
             }
             let token = pending.token;
@@ -4080,16 +4087,24 @@ impl Gateway {
             loading.buffered.push((method, params));
             return Ok(());
         }
-        if let Some(Slot::Ready(session)) = id.and_then(|id| self.sessions.get_mut(id))
-            && let Some(buffered) = &mut session.recovery
-            && (session.v2.switching.is_none() || !resume::default_changed(&method, &params))
-        {
-            if buffered.len() >= 256 {
-                return Err(Error::new(-32001, "Native recovery buffer overflow"));
+        if let Some(Slot::Ready(session)) = id.and_then(|id| self.sessions.get_mut(id)) {
+            if let Some(buffered) = &mut session.recovery {
+                if buffered.len() >= 256 {
+                    return Err(Error::new(-32001, "Native recovery buffer overflow"));
+                }
+                buffered.push((method, params));
+                return Ok(());
             }
-            buffered.push((method, params));
-            return Ok(());
+            if let Some(switch) = &mut session.v2.switching
+                && switch.hold(&method, &params)?
+            {
+                return Ok(());
+            }
         }
+        self.dispatch_notice(method, params).await
+    }
+
+    async fn dispatch_notice(&mut self, method: String, params: Value) -> Result<(), Error> {
         match method.as_str() {
             "session.event" => self.event_notice(decode_native(params)?).await?,
             "session.display" => {

@@ -10,9 +10,8 @@ pub(super) struct Pending {
     reply: Responder,
     phase: Phase,
     stop: CancellationToken,
-    held: Vec<(String, Value)>,
+    pub(super) held: Held,
     pub(super) actions: Vec<prompts::Action>,
-    bytes: usize,
     replay: bool,
 }
 
@@ -40,8 +39,16 @@ impl Pending {
         self.stop.cancel();
         self.reply.respond_with_error(error)
     }
+}
 
-    pub(super) fn hold(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
+#[derive(Default)]
+pub(super) struct Held {
+    notices: Vec<(String, Value)>,
+    bytes: usize,
+}
+
+impl Held {
+    pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
         let size = |value: &Value| {
             serde_json::to_vec(value)
                 .map(|v| v.len())
@@ -49,25 +56,82 @@ impl Pending {
         };
         let mut bytes = self.bytes + size(params)?;
         let replace = method == "session.model.progress"
-            && self.held.last().is_some_and(|(last, prev)| {
+            && self.notices.last().is_some_and(|(last, prev)| {
                 last == method
                     && ["branchId", "requestId", "textOffset"]
                         .iter()
                         .all(|key| prev[*key] == params[*key])
             });
         if replace {
-            bytes -= size(&self.held.last().unwrap().1)?;
+            bytes -= size(&self.notices.last().unwrap().1)?;
         }
-        if bytes > HELD_BYTES || (!replace && self.held.len() >= 4096) {
+        if bytes > HELD_BYTES || (!replace && self.notices.len() >= 4096) {
             return Ok(false);
         }
         if replace {
-            self.held.pop();
+            self.notices.pop();
         }
-        self.held.push((method.into(), params.clone()));
+        self.notices.push((method.into(), params.clone()));
         self.bytes = bytes;
         Ok(true)
     }
+}
+
+#[derive(Default)]
+pub(super) struct Switch {
+    token: u64,
+    held: Held,
+    gaps: HashMap<String, Gap>,
+}
+
+struct Gap {
+    first: u64,
+    last: u64,
+    after: u64,
+}
+
+impl Switch {
+    pub(super) fn hold(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
+        if !matches!(
+            method,
+            "session.event" | "session.display" | "session.model.progress"
+        ) || default_changed(method, params)
+        {
+            return Ok(false);
+        }
+        if self.gaps.is_empty() && self.held.push(method, params)? {
+            return Ok(true);
+        }
+        for (_, notice) in std::mem::take(&mut self.held).notices {
+            self.record(&notice)?;
+        }
+        self.record(params)?;
+        Ok(true)
+    }
+
+    fn record(&mut self, params: &Value) -> Result<(), Error> {
+        let Some(event) = params.get("event").or_else(|| params.get("item")) else {
+            return Ok(());
+        };
+        let branch = params["branchId"]
+            .as_str()
+            .ok_or_else(Error::internal_error)?;
+        let sequence = event["sequence"]
+            .as_u64()
+            .ok_or_else(Error::internal_error)?;
+        let gap = self.gaps.entry(branch.into()).or_insert(Gap {
+            first: sequence,
+            last: sequence,
+            after: 0,
+        });
+        gap.last = gap.last.max(sequence);
+        Ok(())
+    }
+}
+
+pub(crate) struct CatchUp {
+    events: Vec<Event>,
+    cursor: u64,
 }
 
 pub(crate) struct Ready {
@@ -81,7 +145,53 @@ pub(crate) struct Snapshot {
     default: Option<String>,
 }
 
-pub(super) fn default_changed(method: &str, params: &Value) -> bool {
+impl Snapshot {
+    async fn before_gap(mut self, rpc: &Rpc, id: &str, first: u64) -> Result<Self, Error> {
+        let s = &mut self.session;
+        let branch = s.projection.branch.clone();
+        let through = s.projection.through;
+        s.projection = Projection::new(&branch, s.cwd.clone(), false);
+        s.v2.activity = Default::default();
+        let mut tools = std::collections::BTreeMap::new();
+        'pages: loop {
+            let (page, next) = step(forward(
+                rpc,
+                id,
+                &branch,
+                s.projection.through,
+                Some(through),
+            ))
+            .await?;
+            for raw in page.events {
+                let event: Event = decode_native(raw)?;
+                if event.sequence == first {
+                    break 'pages;
+                }
+                let updates = s.project_v2(&event);
+                match event.content {
+                    EventContent::ExecStarted(task) => {
+                        tools.insert(task.task_id, updates);
+                    }
+                    EventContent::ExecEnded(task) => {
+                        tools.remove(&task.task_id);
+                    }
+                    _ => {}
+                }
+            }
+            s.projection.through = next
+                .ok_or_else(|| cursor_error("Missing first event during branch switch".into()))?;
+        }
+        self.updates = tools
+            .into_values()
+            .flatten()
+            .filter(|u| matches!(u, Update::ToolCallUpdate(_)))
+            .collect();
+        self.default = directory(rpc, id).await?.default_branch_id;
+        Ok(self)
+    }
+}
+
+fn default_changed(method: &str, params: &Value) -> bool {
     let event = match method {
         "session.event" => &params["event"],
         "session.display" => &params["item"],
@@ -636,8 +746,7 @@ impl Gateway {
         };
         self.next_preparation += 1;
         let token = self.next_preparation;
-        s.v2.switching = Some(token);
-        s.recovery.get_or_insert_default();
+        s.v2.switching.get_or_insert_default().token = token;
         let cwd = s.cwd.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
@@ -669,23 +778,42 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
-        if s.v2.switching != Some(token) {
+        let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
+            return Ok(());
+        };
+        if s.removing
+            && !switch.gaps.is_empty()
+            && let Err(error) = &result
+        {
+            self.finish_close(&id, Err(error.clone()))?;
+            self.begin_switch(id, None);
             return Ok(());
         }
-        if let Ok(Snapshot {
-            session,
-            updates,
-            default,
-        }) = result
-        {
-            if let Some(branch) = default
-                && branch != session.projection.branch
+        if let Ok(snapshot) = result {
+            if let Some(branch) = &snapshot.default
+                && branch != &snapshot.session.projection.branch
                 && !s.removing
             {
-                self.begin_switch(id, Some(branch));
+                self.begin_switch(id, Some(branch.clone()));
                 return Ok(());
             }
-            if s.projection.branch != session.projection.branch {
+            let projection = &snapshot.session.projection;
+            if s.projection.branch != projection.branch {
+                if let Some(gap) = switch.gaps.get_mut(&projection.branch) {
+                    if gap.first <= projection.through {
+                        let first = gap.first;
+                        let rpc = self.rpc.clone();
+                        self.spawn(async move {
+                            let result = snapshot.before_gap(&rpc, &id, first).await;
+                            Work::Switched(id, token, result)
+                        });
+                        return Ok(());
+                    }
+                    gap.after = projection.through;
+                }
+                let Snapshot {
+                    session, updates, ..
+                } = snapshot;
                 let configured = s.config.v2_options() != session.config.v2_options();
                 let before = s.snapshot(None);
                 let old = s.switch_v2();
@@ -707,20 +835,106 @@ impl Gateway {
             self.begin_switch(id, None);
             return Ok(());
         }
+        self.drain_switch(id, token, false).await
+    }
+
+    async fn drain_switch(&mut self, id: String, token: u64, retry: bool) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
-        let buffered = s.recovery.take().unwrap_or_default();
-        for (method, params) in buffered {
-            self.deliver_notice(method, params).await?;
+        let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
+            return Ok(());
+        };
+        if let Some((branch, gap)) = switch.gaps.iter().next() {
+            let branch = branch.clone();
+            let after = gap.after;
+            let last = gap.last;
+            let rpc = self.rpc.clone();
+            let outbox = self.outbox.clone();
+            self.spawn(async move {
+                if retry {
+                    tokio::time::sleep(RETRY).await;
+                }
+                let result = async {
+                    let (page, next) = step(forward(&rpc, &id, &branch, after, None)).await?;
+                    let cursor = next.unwrap_or(page.through);
+                    if cursor <= after {
+                        return Err(cursor_error("History did not advance".into()));
+                    }
+                    let events = page
+                        .events
+                        .into_iter()
+                        .map(decode_native)
+                        .collect::<Result<Vec<Event>, _>>()?;
+                    if cursor >= last && !events.iter().any(|event| event.sequence == last) {
+                        return Err(cursor_error(
+                            "Missing last event during branch switch".into(),
+                        ));
+                    }
+                    outbox.drained().await?;
+                    Ok(CatchUp { events, cursor })
+                }
+                .await;
+                Work::SwitchPage(id, token, branch, result)
+            });
+            return Ok(());
+        }
+        for (method, params) in std::mem::take(&mut switch.held).notices {
+            self.dispatch_notice(method, params).await?;
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
-            && s.v2.switching == Some(token)
+            && s.v2
+                .switching
+                .as_ref()
+                .is_some_and(|switch| switch.token == token)
         {
             s.v2.switching = None;
         }
         self.questions(&id);
         self.drive_v2(id)
+    }
+
+    pub(super) async fn switch_page(
+        &mut self,
+        id: String,
+        token: u64,
+        branch: String,
+        result: Result<CatchUp, Error>,
+    ) -> Result<(), Error> {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return Ok(());
+        };
+        let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
+            return Ok(());
+        };
+        let page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                if s.removing {
+                    self.finish_close(&id, Err(error))?;
+                }
+                return self.drain_switch(id, token, true).await;
+            }
+        };
+        let gap = switch.gaps.get_mut(&branch).unwrap();
+        let range = gap.first..=gap.last;
+        if page.cursor >= gap.last {
+            switch.gaps.remove(&branch);
+        } else {
+            gap.after = page.cursor;
+            gap.first = gap.first.max(page.cursor + 1);
+        }
+        for event in page.events {
+            if range.contains(&event.sequence) {
+                self.event_notice(EventNotice {
+                    session_id: id.clone(),
+                    branch_id: branch.clone(),
+                    event,
+                })
+                .await?;
+            }
+        }
+        self.drain_switch(id, token, false).await
     }
 
     pub(super) fn resume_v2(
@@ -789,9 +1003,8 @@ impl Gateway {
                 reply,
                 phase: Phase::Preparing(staged.clone()),
                 stop: stop.clone(),
-                held: Vec::new(),
+                held: Held::default(),
                 actions: Vec::new(),
-                bytes: 0,
                 replay: args.replay_from.is_some(),
             },
         );
@@ -861,7 +1074,7 @@ impl Gateway {
             }
             return self.finish_close(id, Ok(()));
         }
-        for (method, params) in pending.held {
+        for (method, params) in pending.held.notices {
             self.deliver_notice(method, params).await?;
         }
         for action in pending.actions {
@@ -892,6 +1105,7 @@ impl Gateway {
         } else if pending.replay
             && pending
                 .held
+                .notices
                 .iter()
                 .any(|(method, params)| default_changed(method, params))
         {
@@ -970,7 +1184,7 @@ impl Gateway {
         for update in moved_idle.into_iter().chain(updates) {
             self.update_v2(&id, update)?;
         }
-        for (method, params) in pending.held {
+        for (method, params) in pending.held.notices {
             self.deliver_notice(method, params).await?;
         }
         let Some(Slot::Ready(s)) = self.sessions.get(&id) else {

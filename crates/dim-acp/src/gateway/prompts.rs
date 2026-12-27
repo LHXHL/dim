@@ -10,7 +10,7 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) activity: activity::Activity,
-    pub(super) switching: Option<u64>,
+    pub(super) switching: Option<resume::Switch>,
     pub(super) root_through: u64,
     commands: std::collections::VecDeque<Local>,
     pending: Vec<Pending>,
