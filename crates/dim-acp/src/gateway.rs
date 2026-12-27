@@ -4,10 +4,14 @@ use crate::{
     projection::Projection,
     rpc::{self, Native, Rpc},
 };
-use agent_client_protocol::{Client, ConnectionTo, Error, UntypedMessage, schema::v1 as acp};
+use agent_client_protocol::{
+    Client, Error, UntypedMessage,
+    v1::{ConnectionTo, schema as acp},
+};
 use dim_agent_types::{
-    ModelPreferenceUpdate, PermissionPreset, PreferenceUpdate, ROOT_BRANCH_ID,
-    SessionConfigExpectation, ToolCallView, TurnOutcome, UserInput,
+    ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PermissionPreset,
+    PreferenceUpdate, ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome,
+    UserInput,
 };
 use dim_client::window::{
     DisplayMode, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES_LIMIT, LOAD_ROW_IDENTITY_LIMIT, Window,
@@ -350,8 +354,56 @@ struct Prompt {
     uploading: CancellationToken,
     cancel_uncertain: bool,
     consumed: HashMap<String, String>,
-    ended: HashMap<String, TurnOutcome>,
+    ended: HashMap<String, EndedTurn>,
     deleted: HashSet<String>,
+    model: LastModel,
+}
+struct EndedTurn {
+    outcome: TurnOutcome,
+    failure: Option<FailureReason>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureReason {
+    RateLimit,
+}
+#[derive(Default)]
+struct LastModel {
+    turn: Option<String>,
+    error: Option<String>,
+    failure: Option<FailureReason>,
+}
+impl LastModel {
+    fn event(&mut self, content: &EventContent, turn: Option<&str>) {
+        let (turn_id, failure) = match content {
+            EventContent::ModelStart(data) => (Some(data.turn_id.clone()), None),
+            EventContent::ModelEnd(data) => {
+                (Some(data.turn_id.clone()), model_failure(&data.outcome))
+            }
+            _ => return,
+        };
+        if turn.is_some_and(|turn| Some(turn) != turn_id.as_deref()) {
+            return;
+        }
+        self.turn = turn_id;
+        self.error = failure.map(|(error, _)| error.to_owned());
+        self.failure = failure.map(|(_, reason)| reason);
+    }
+    fn failure(&self, turn: &str, outcome: &TurnOutcome) -> Option<FailureReason> {
+        let TurnOutcome::Failed { error } = outcome else {
+            return None;
+        };
+        self.failure.filter(|_| {
+            self.turn.as_deref() == Some(turn) && self.error.as_deref() == Some(error.as_str())
+        })
+    }
+}
+fn model_failure(outcome: &ModelOutputOutcome) -> Option<(&str, FailureReason)> {
+    let ModelOutputOutcome::Failed { error, failure, .. } = outcome else {
+        return None;
+    };
+    let failure = failure.as_deref()?;
+    (failure.kind == ModelFailureKind::RateLimited)
+        .then_some((error.as_str(), FailureReason::RateLimit))
 }
 impl Prompt {
     fn accepted(&mut self, input: String) -> Option<Result<acp::PromptResponse, Error>> {
@@ -362,16 +414,20 @@ impl Prompt {
         }
         self.input = Some(input);
         self.consumed.clear();
-        let outcome = self.turn.as_ref().and_then(|turn| self.ended.remove(turn));
+        let ended = self.turn.as_ref().and_then(|turn| self.ended.remove(turn));
         self.ended.clear();
         if deleted {
             Some(Ok(cancelled_prompt(false)))
         } else {
-            outcome.map(|outcome| prompt_outcome(self.cancelled, &outcome))
+            ended.map(|ended| prompt_outcome(self.cancelled, &ended.outcome, ended.failure))
         }
     }
 }
-fn prompt_outcome(cancelled: bool, outcome: &TurnOutcome) -> Result<acp::PromptResponse, Error> {
+fn prompt_outcome(
+    cancelled: bool,
+    outcome: &TurnOutcome,
+    failure: Option<FailureReason>,
+) -> Result<acp::PromptResponse, Error> {
     if cancelled {
         return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
     }
@@ -382,7 +438,13 @@ fn prompt_outcome(cancelled: bool, outcome: &TurnOutcome) -> Result<acp::PromptR
         TurnOutcome::Completed { .. } => Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
         TurnOutcome::Cancelled { .. } => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
         TurnOutcome::Failed { error } => {
-            Err(Error::new(-32001, error.clone()).data(json!({"code":"turn_failed"})))
+            let data = match failure {
+                Some(FailureReason::RateLimit) => {
+                    json!({"code":"turn_failed","errorKind":"rate_limit"})
+                }
+                None => json!({"code":"turn_failed"}),
+            };
+            Err(Error::new(-32001, error.clone()).data(data))
         }
     }
 }
@@ -472,6 +534,7 @@ pub(crate) struct Gateway {
     authenticating: std::collections::HashSet<String>,
     subagent_events: bool,
     compaction_updates: bool,
+    history_version_two: bool,
     recovering: bool,
     recovering_sessions: usize,
     outbox: Outbox,
@@ -527,7 +590,10 @@ impl Gateway {
     fn capabilities(&self) -> acp::AgentCapabilities {
         let fork = self.rpc.supports("session.fork") && self.rpc.supports("session.turn.get");
         let mut lody = acp::Meta::new();
-        lody.insert("lody".into(), crate::lody::capabilities(fork));
+        lody.insert(
+            "lody".into(),
+            crate::lody::capabilities(fork, self.history_version_two),
+        );
         acp::AgentCapabilities::new()
             .load_session(true)
             .prompt_capabilities(
@@ -594,6 +660,7 @@ impl Gateway {
             authenticating: std::collections::HashSet::new(),
             subagent_events: false,
             compaction_updates: false,
+            history_version_two: false,
             recovering: false,
             recovering_sessions: 0,
             outbox,
@@ -828,6 +895,10 @@ impl Gateway {
                 .params
                 .pointer("/clientCapabilities/_meta/lody/subagentEvents/version")
                 == Some(&json!(1));
+            self.history_version_two = request
+                .params
+                .pointer("/clientCapabilities/_meta/lody/sessionHistory/version")
+                == Some(&json!(2));
             let initialize: acp::InitializeRequest = match params(request.params) {
                 Ok(value) => value,
                 Err(error) => return reply.respond_with_error(error),
@@ -1245,8 +1316,9 @@ impl Gateway {
                     return reply.respond_with_error(Error::invalid_params());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply
-                        .respond_with_error(Error::resource_not_found(Some(args.session_id)));
+                    return reply.respond_with_error(
+                        acp::Error::resource_not_found(Some(args.session_id)).into(),
+                    );
                 };
                 if session.prompt.is_some()
                     || session.configuring
@@ -1437,7 +1509,8 @@ impl Gateway {
                 };
                 let id = request.session_id.to_string();
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
                 };
                 if session.prompt.is_some()
                     || session.command.is_some()
@@ -1516,6 +1589,7 @@ impl Gateway {
                     consumed: HashMap::new(),
                     ended: HashMap::new(),
                     deleted: HashSet::new(),
+                    model: LastModel::default(),
                 });
                 let conversation = session.projection.branch.clone();
                 let mcp = self.mcp.clone();
@@ -1565,7 +1639,7 @@ impl Gateway {
                             .await
                             .and_then(|result| {
                                 if result["deleted"] == false {
-                                    Err(Error::resource_not_found(Some(id.clone())))
+                                    Err(acp::Error::resource_not_found(Some(id.clone())).into())
                                 } else {
                                     Ok(result)
                                 }
@@ -1580,8 +1654,9 @@ impl Gateway {
                     return Ok(());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply
-                        .respond_with_error(Error::resource_not_found(Some(args.session_id)));
+                    return reply.respond_with_error(
+                        acp::Error::resource_not_found(Some(args.session_id)).into(),
+                    );
                 };
                 if session.removing || session.configuring {
                     return reply.respond_with_error(busy());
@@ -1640,7 +1715,8 @@ impl Gateway {
                     return Ok(());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
                 };
                 if session.configuring
                     || session.removing
@@ -1968,7 +2044,8 @@ impl Gateway {
                     return reply.respond_with_error(Error::request_cancelled());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
                 };
                 match result {
                     Ok(HistoryOutcome::Page(page)) => {
@@ -2232,7 +2309,7 @@ impl Gateway {
                         }
                         if let Some(previous) = loading.previous {
                             self.sessions.insert(id.clone(), Slot::Ready(previous));
-                        } else if error.code != agent_client_protocol::ErrorCode::ResourceNotFound
+                        } else if error.code != agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
                             && !error.data.as_ref().is_some_and(|data| {
                                 matches!(
                                     data["nativeAppError"].as_str(),
@@ -2442,7 +2519,8 @@ impl Gateway {
                     }));
                 };
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply
+                        .respond_with_error(acp::Error::resource_not_found(Some(id)).into());
                 };
                 session.configuring = false;
                 match result {
@@ -2554,7 +2632,7 @@ impl Gateway {
                 let text = match result {
                     Ok(text) => text,
                     Err(error)
-                        if error.code == agent_client_protocol::ErrorCode::RequestCancelled =>
+                        if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED =>
                     {
                         cancelled = true;
                         None
@@ -2663,6 +2741,11 @@ impl Gateway {
                         let title_revision = prepared.title_revision;
                         session.config = prepared.config;
                         session.model_through = prepared.model_through;
+                        let child = prepared
+                            .history
+                            .into_iter()
+                            .next_back()
+                            .expect("a history window");
                         for (branch, (cut, batches)) in prepared.questions {
                             session.questions.clear_branch(&branch);
                             session.question_through.insert(branch.clone(), cut);
@@ -2705,9 +2788,17 @@ impl Gateway {
                                 prompt.terminal = Some(Ok(cancelled_prompt(false)));
                             } else if let Some(turn) = read.turn {
                                 prompt.turn = Some(turn.turn_id.clone());
+                                let mut model = LastModel::default();
+                                for event in &child.events {
+                                    model.event(&event.content, Some(&turn.turn_id));
+                                }
+                                prompt.model = model;
                                 if let Some(outcome) = turn.outcome {
-                                    prompt.terminal =
-                                        Some(prompt_outcome(prompt.cancelled, &outcome));
+                                    prompt.terminal = Some(prompt_outcome(
+                                        prompt.cancelled,
+                                        &outcome,
+                                        prompt.model.failure(&turn.turn_id, &outcome),
+                                    ));
                                 } else if turn.ended {
                                     prompt.terminal = Some(Err(Error::new(-32001,"The accepted input's turn outcome is unavailable").data(json!({"code":"turn_outcome_unavailable","inputId":prompt.input,"turnId":turn.turn_id}))));
                                 }
@@ -2721,11 +2812,6 @@ impl Gateway {
                             prompt.terminal =
                                 Some(Err(submission_unknown(&id, &prompt.submission)));
                         }
-                        let child = prepared
-                            .history
-                            .into_iter()
-                            .next_back()
-                            .expect("a history window");
                         session.projection.enter_branch(branch.clone());
                         for (input, user) in &child.inputs {
                             session
@@ -2930,11 +3016,9 @@ impl Gateway {
                 }
                 Some(Slot::Loading(loading)) => {
                     for waiter in loading.waiters {
-                        waiter
-                            .reply
-                            .respond_with_error(Error::resource_not_found(Some(
-                                closed.session_id.clone(),
-                            )))?;
+                        waiter.reply.respond_with_error(
+                            acp::Error::resource_not_found(Some(closed.session_id.clone())).into(),
+                        )?;
                     }
                 }
                 None => {}
@@ -3377,6 +3461,7 @@ impl Gateway {
         }
         let mut finish = None;
         if let Some(prompt) = &mut session.prompt {
+            prompt.model.event(&notice.event.content, None);
             match &notice.event.content {
                 EventContent::Input(data)
                     if data.submission_id.as_deref() == Some(&prompt.submission) =>
@@ -3406,12 +3491,20 @@ impl Gateway {
                     prompt.deleted.insert(data.input_id.clone());
                 }
                 EventContent::TurnEnd(data) if prompt.turn.as_deref() == Some(&data.turn_id) => {
-                    finish = Some(prompt_outcome(prompt.cancelled, &data.outcome));
+                    finish = Some(prompt_outcome(
+                        prompt.cancelled,
+                        &data.outcome,
+                        prompt.model.failure(&data.turn_id, &data.outcome),
+                    ));
                 }
                 EventContent::TurnEnd(data) if prompt.input.is_none() => {
-                    prompt
-                        .ended
-                        .insert(data.turn_id.clone(), data.outcome.clone());
+                    prompt.ended.insert(
+                        data.turn_id.clone(),
+                        EndedTurn {
+                            outcome: data.outcome.clone(),
+                            failure: prompt.model.failure(&data.turn_id, &data.outcome),
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -4000,7 +4093,7 @@ async fn read_history(
                 .as_ref()
                 .is_some_and(|data| data["nativeAppError"] == "session_closed")
             {
-                Error::resource_not_found(Some(id.to_owned()))
+                acp::Error::resource_not_found(Some(id.to_owned())).into()
             } else {
                 error
             }

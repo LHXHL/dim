@@ -1,5 +1,5 @@
 use crate::rpc::{self, Rpc};
-use agent_client_protocol::{Error, schema::v1 as acp};
+use agent_client_protocol::{Error, v1::schema as acp};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
