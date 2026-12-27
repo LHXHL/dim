@@ -1,4 +1,4 @@
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeModeConfig {
     pub max_code_bytes: usize,
     pub max_runtime_ms: u64,
@@ -12,6 +12,102 @@ pub struct CodeModeConfig {
     pub max_single_result_bytes: usize,
     pub max_discovery_page_tools: usize,
     pub max_discovery_page_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CodeModeConfigError {
+    #[error("{field} must be greater than 0")]
+    ZeroLimit { field: &'static str },
+    #[error(
+        "max_programs_per_session ({max_programs_per_session}) must not exceed max_programs ({max_programs})"
+    )]
+    ProgramsPerSessionExceedsMax {
+        max_programs_per_session: usize,
+        max_programs: usize,
+    },
+    #[error(
+        "max_memory_bytes ({max_memory_bytes}) must not exceed max_total_memory_bytes ({max_total_memory_bytes})"
+    )]
+    MemoryPerProgramExceedsTotal {
+        max_memory_bytes: usize,
+        max_total_memory_bytes: usize,
+    },
+}
+
+impl CodeModeConfig {
+    pub fn validate(&self) -> Result<(), CodeModeConfigError> {
+        if self.max_code_bytes == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_code_bytes",
+            });
+        }
+        if self.max_runtime_ms == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_runtime_ms",
+            });
+        }
+        if self.max_calls == 0 {
+            return Err(CodeModeConfigError::ZeroLimit { field: "max_calls" });
+        }
+        if self.max_parallel_calls == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_parallel_calls",
+            });
+        }
+        if self.max_memory_bytes == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_memory_bytes",
+            });
+        }
+        if self.max_total_memory_bytes == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_total_memory_bytes",
+            });
+        }
+        if self.max_programs == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_programs",
+            });
+        }
+        if self.max_programs_per_session == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_programs_per_session",
+            });
+        }
+        if self.max_output_bytes == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_output_bytes",
+            });
+        }
+        if self.max_single_result_bytes == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_single_result_bytes",
+            });
+        }
+        if self.max_discovery_page_tools == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_discovery_page_tools",
+            });
+        }
+        if self.max_discovery_page_bytes == 0 {
+            return Err(CodeModeConfigError::ZeroLimit {
+                field: "max_discovery_page_bytes",
+            });
+        }
+        if self.max_programs_per_session > self.max_programs {
+            return Err(CodeModeConfigError::ProgramsPerSessionExceedsMax {
+                max_programs_per_session: self.max_programs_per_session,
+                max_programs: self.max_programs,
+            });
+        }
+        if self.max_memory_bytes > self.max_total_memory_bytes {
+            return Err(CodeModeConfigError::MemoryPerProgramExceedsTotal {
+                max_memory_bytes: self.max_memory_bytes,
+                max_total_memory_bytes: self.max_total_memory_bytes,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for CodeModeConfig {

@@ -113,6 +113,7 @@ pub(crate) async fn run_program(
     context: ToolExecutionContext,
     cancel: CancellationToken,
 ) -> Result<ToolResult, CodeModeError> {
+    debug_assert!(config.validate().is_ok());
     let timeout = Duration::from_millis(config.max_runtime_ms);
     let max_calls = config.max_calls;
     let deadline = Instant::now() + timeout;
@@ -132,7 +133,7 @@ pub(crate) async fn run_program(
     );
     let definitions = Arc::new(definitions);
     let calls = Arc::new(AtomicU64::new(0));
-    let parallel = Arc::new(Semaphore::new(config.max_parallel_calls.max(1)));
+    let parallel = Arc::new(Semaphore::new(config.max_parallel_calls));
     let child_cancel = cancel.child_token();
     let gate = match ToolExecutor::open(
         &executor,
@@ -149,10 +150,7 @@ pub(crate) async fn run_program(
             message: format!("runtime: {error}"),
         }
     })?;
-    let per_program_limit = config.max_memory_bytes.min(config.max_total_memory_bytes);
-    if per_program_limit > 0 {
-        runtime.set_memory_limit(per_program_limit).await;
-    }
+    runtime.set_memory_limit(config.max_memory_bytes).await;
     let interrupted = child_cancel.clone();
     runtime
         .set_interrupt_handler(Some(Box::new(move || {

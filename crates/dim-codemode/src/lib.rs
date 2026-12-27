@@ -8,7 +8,7 @@ mod session;
 mod tool_state;
 
 pub use branch::{CodeModeError, CodeModeLine, RunProgram};
-pub use config::CodeModeConfig;
+pub use config::{CodeModeConfig, CodeModeConfigError};
 pub use process::{CodeModeSlots, CodeModeSlotsError};
 
 use dim_agent_runtime::{AgentBuilder, BRANCH_GROUP, names::register};

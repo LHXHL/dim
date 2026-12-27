@@ -2561,3 +2561,41 @@ fn a_startup_connection_user_agent_wins_over_the_identity() {
         );
     }
 }
+
+#[test]
+fn app_server_subcommand_forwards_codemode_flags() {
+    let help = Command::new(env!("CARGO_BIN_EXE_dimcode"))
+        .args(["app-server", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let usage = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        usage.contains("--codemode-max-programs COUNT"),
+        "dimcode app-server --help must expose codemode flags: {usage}"
+    );
+
+    let home = Home::new();
+    let socket = home.0.join("rust/daemon.sock");
+    let rejected = Command::new(env!("CARGO_BIN_EXE_dimcode"))
+        .args(["app-server", "--product-home"])
+        .arg(&home.0)
+        .arg("--unix")
+        .arg(&socket)
+        .args(["--no-ws", "--codemode-max-programs", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("max_programs must be greater than 0"),
+        "dimcode app-server must forward and validate codemode flags: {stderr}"
+    );
+    assert!(!socket.exists());
+}
