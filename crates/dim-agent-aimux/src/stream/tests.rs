@@ -1790,6 +1790,8 @@ fn specific_codes_and_http_status_take_precedence_over_overflow_messages() {
     for (origin, status, code, want) in [
         (Http, Some(400), None, ContextTooLong),
         (Event, None, None, ContextTooLong),
+        (Event, Some(401), None, Unknown),
+        (Event, Some(503), None, Unknown),
         (Event, Some(429), None, Unknown),
         (Event, Some(413), None, Unknown),
         (Http, Some(413), None, InvalidRequest),
@@ -1822,13 +1824,25 @@ fn specific_codes_and_http_status_take_precedence_over_overflow_messages() {
         ));
         assert_eq!(facts.kind, RateLimited);
     }
-    let (_, facts) = classified(call_failure(
-        Event,
-        None,
-        json!({"code":429,"message":message}),
-        None,
-    ));
-    assert_eq!(facts.kind, RateLimited);
+    for (status, want) in [
+        (401, ModelFailureKind::AuthRejected),
+        (429, RateLimited),
+        (500, ModelFailureKind::ServerError),
+        (503, ModelFailureKind::ServerError),
+    ] {
+        let body = json!({"code":status,"message":message});
+        assert_eq!(
+            classified(call_failure(Event, None, body, None)).1.kind,
+            want
+        );
+        for body in [
+            json!({"type":"error","status":status,"error":{"message":message}}),
+            json!({"statusCode":status,"message":message}),
+        ] {
+            let (_, facts) = classified(call_failure(Event, Some(status), body.clone(), None));
+            assert_eq!(facts.kind, Unknown, "{body}");
+        }
+    }
     let mut failure = call_failure(Http, Some(400), json!({"message":message}), None);
     let AiMuxError::ApiCall(detail) = &mut failure else {
         unreachable!()

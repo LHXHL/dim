@@ -944,6 +944,9 @@ fn generic_rejection(data: &Value) -> Option<&Value> {
         .filter_map(|key| error.get(key));
     error_types(data, error)
         .chain(codes)
+        .chain(data.get("code"))
+        .chain(data.get("status"))
+        .chain(data.get("statusCode"))
         .chain(error.pointer("/metadata/provider_code"))
         .all(|code| match code {
             Value::Null => true,
@@ -954,9 +957,10 @@ fn generic_rejection(data: &Value) -> Option<&Value> {
 }
 
 fn reports_overflow(detail: &aimux_provider::ApiCallError) -> bool {
+    let status = detail.status_code;
     let eligible = match detail.origin {
-        ApiCallErrorOrigin::HttpResponse => detail.status_code == Some(400),
-        ApiCallErrorOrigin::StreamEvent => !matches!(detail.status_code, Some(413 | 429)),
+        ApiCallErrorOrigin::HttpResponse => status == Some(400),
+        ApiCallErrorOrigin::StreamEvent => matches!(status, None | Some(200..=299 | 400 | 500)),
         _ => false,
     };
     let aws_code = detail
