@@ -1512,6 +1512,144 @@ async fn a_max_unused_setting_throttles_after_one_unused_offer() {
     fixture.end().await;
 }
 
+async fn repeat_then_clear(reason: &str) {
+    for limit in [2, 1] {
+        let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
+        let (mut client, id) = create(&fixture, true).await;
+        let mut other = attach(&fixture, &id).await;
+        let branch = if reason == "branch_changed" {
+            let cut = through(&mut client, &id, "main").await;
+            let opened = client
+                .rpc(
+                    "session.branch_create",
+                    json!({
+                        "sessionId":id,"parentBranchId":"main","at":cut,"prompt":"line"
+                    }),
+                )
+                .await;
+            assert_ok(&opened);
+            let branch = opened["result"]["branch"]["branchId"].clone();
+            assert_ok(
+                &client
+                    .rpc("session.idle", json!({"sessionId":id,"branchId":branch}))
+                    .await,
+            );
+            Some(branch)
+        } else {
+            None
+        };
+        configure(&mut client, json!({"enabled":true,"maxUnused":limit})).await;
+        submit(&mut client, &id, "add a test").await;
+        let turn = latest_turn(&mut client, &id).await;
+        assert_eq!(
+            suggest(&mut client, &id, &turn).await,
+            json!({"accepted":true})
+        );
+        suggestion_notice(&mut client, "offer").await;
+        let repeat = suggest(&mut other, &id, &turn).await;
+        if limit == 1 {
+            assert_eq!(repeat, json!({"accepted":false,"reason":"throttled"}));
+        } else {
+            assert_eq!(repeat, json!({"accepted":true}));
+            suggestion_notice(&mut client, "offer").await;
+        }
+        assert_eq!(fixture.model.suggestions().len(), limit);
+        if let Some(branch) = branch {
+            assert_ok(
+                &other
+                    .rpc(
+                        "session.branch_set_default",
+                        json!({
+                            "sessionId":id,"branchId":branch
+                        }),
+                    )
+                    .await,
+            );
+        } else if reason == "disabled" {
+            configure(&mut other, json!({"enabled":false})).await;
+        } else {
+            submit(&mut other, &id, "another message").await;
+        }
+        let cleared = suggestion_notice(&mut client, "cleared").await;
+        assert_eq!(
+            cleared["params"]["data"],
+            json!({"turnId":turn,"reason":reason})
+        );
+        if reason == "new_input" {
+            let next = latest_turn(&mut client, &id).await;
+            assert_eq!(
+                suggest(&mut client, &id, &next).await,
+                json!({"accepted":false,"reason":"throttled"})
+            );
+            configure(&mut client, json!({"enabled":true,"maxUnused":limit+1})).await;
+            assert_eq!(
+                suggest(&mut client, &id, &next).await,
+                json!({"accepted":true})
+            );
+            suggestion_notice(&mut client, "offer").await;
+            assert_eq!(fixture.model.suggestions().len(), limit + 1);
+        }
+        through(&mut client, &id, "main").await;
+        assert!(
+            client
+                .notices
+                .iter()
+                .all(|n| n["params"]["source"] != "PromptSuggestion")
+        );
+        fixture.end().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_requests_keep_the_offer_until_disabled() {
+    repeat_then_clear("disabled").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_requests_keep_the_offer_until_a_branch_change() {
+    repeat_then_clear("branch_changed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_requests_count_the_offer_once_on_new_input() {
+    repeat_then_clear("new_input").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_requests_recheck_the_limit_before_replacing_an_offer() {
+    let held = Arc::new(Held::default());
+    let fixture =
+        serve_compaction_fixture_with(Reply::Text("run the tests".into()), held.clone()).await;
+    let (mut client, id) = create(&fixture, true).await;
+    let mut other = attach(&fixture, &id).await;
+    configure(&mut client, json!({"enabled":true,"maxUnused":2})).await;
+    submit(&mut client, &id, "add a test").await;
+    let turn = latest_turn(&mut client, &id).await;
+    assert_eq!(
+        suggest(&mut client, &id, &turn).await,
+        json!({"accepted":true})
+    );
+    suggestion_notice(&mut client, "offer").await;
+    held.hold_configuration(&fixture, &id).await;
+    let asked = (id.clone(), turn.clone());
+    let repeat = tokio::spawn(async move { suggest(&mut other, &asked.0, &asked.1).await });
+    held.entered().await;
+    configure(&mut client, json!({"enabled":true,"maxUnused":1})).await;
+    held.release();
+    assert_eq!(
+        repeat.await.unwrap(),
+        json!({"accepted":false,"reason":"throttled"})
+    );
+    assert_eq!(fixture.model.suggestions().len(), 1);
+    configure(&mut client, json!({"enabled":false})).await;
+    let cleared = suggestion_notice(&mut client, "cleared").await;
+    assert_eq!(
+        cleared["params"]["data"],
+        json!({"turnId":turn,"reason":"disabled"})
+    );
+    fixture.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn twenty_unused_offers_stop_offering_until_an_accept() {
     let fixture = serve_fixture(Reply::Text("run the tests".into())).await;

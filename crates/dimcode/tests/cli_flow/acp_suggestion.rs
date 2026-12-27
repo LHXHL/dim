@@ -192,6 +192,103 @@ fn predictions_follow_the_user_setting_and_resume_after_raising_the_limit() {
     assert!(model.requests.try_recv().is_err());
 }
 
+enum Withdrawal {
+    Disable,
+    Branch,
+    Input,
+}
+
+fn repeated_offer(withdrawal: Withdrawal) {
+    for limit in [2, 1] {
+        let home = Home::new();
+        let model = Model::new(&home);
+        let endpoint = home.0.join("rust/model.sock");
+        let _server = model_server(&home, &endpoint);
+        let (mut native, mut peer, rx, observer) = connect(&home, endpoint);
+        let session = open(&mut peer, &home);
+        native.send(json!({"jsonrpc":"2.0","id":4,"method":"session.attach","params":{"sessionId":session}}));
+        response(&mut native, 4);
+        let branch = if matches!(withdrawal, Withdrawal::Branch) {
+            native.send(json!({"jsonrpc":"2.0","id":5,"method":"session.history",
+                "params":{"sessionId":session,"branchId":"main","after":0,"limit":256}}));
+            let cut = response(&mut native, 5)["through"].clone();
+            native.send(json!({"jsonrpc":"2.0","id":6,"method":"session.branch_create",
+                "params":{"sessionId":session,"parentBranchId":"main","at":cut,"prompt":"Branch work"}}));
+            let branch = response(&mut native, 6)["branch"]["branchId"].clone();
+            answer(model.next("Branch work"), "Branch reply");
+            native.send(json!({"jsonrpc":"2.0","id":7,"method":"session.idle",
+                "params":{"sessionId":session,"branchId":branch}}));
+            response(&mut native, 7);
+            Some(branch)
+        } else {
+            None
+        };
+        configure(&mut native, true, limit);
+        prompt(&mut peer, 3, &session);
+        answer(model.next("message 3"), "Done");
+        completed(&mut peer, 3);
+        assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), json!({"accepted":true}));
+        answer(model.next("You predict the next message"), "Show the diff");
+        let turn = suggestion(&mut peer, &session, Some("Show the diff"));
+        native.send(json!({"jsonrpc":"2.0","id":8,"method":REQUEST,
+            "params":{"sessionId":session,"turnId":turn}}));
+        let repeat = response(&mut native, 8);
+        if limit == 1 {
+            assert_eq!(repeat, json!({"accepted":false,"reason":"throttled"}));
+        } else {
+            assert_eq!(repeat, json!({"accepted":true}));
+            answer(model.next("You predict the next message"), "Run the tests");
+            loop {
+                let frame = native.frame();
+                if frame["params"]["source"] == "PromptSuggestion"
+                    && frame["params"]["kind"] == "offer"
+                {
+                    assert_eq!(frame["params"]["data"]["text"], "Run the tests");
+                    break;
+                }
+            }
+        }
+        if let Some(branch) = branch {
+            native.send(
+                json!({"jsonrpc":"2.0","id":9,"method":"session.branch_set_default",
+                "params":{"sessionId":session,"branchId":branch}}),
+            );
+            response(&mut native, 9);
+        } else if matches!(withdrawal, Withdrawal::Input) {
+            native.send(json!({"jsonrpc":"2.0","id":10,"method":"session.submit",
+                "params":{"sessionId":session,"branchId":"main","text":"Another message"}}));
+            response(&mut native, 10);
+            answer(model.next("Another message"), "Another reply");
+            native.send(json!({"jsonrpc":"2.0","id":11,"method":"session.idle",
+                "params":{"sessionId":session,"branchId":"main"}}));
+            response(&mut native, 11);
+        } else {
+            configure(&mut native, false, limit);
+        }
+        assert_eq!(suggestion(&mut peer, &session, None), turn);
+        session_goal::barrier(&mut peer, 4);
+        peer.close();
+        observer.join().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(model.requests.try_recv().is_err());
+    }
+}
+
+#[test]
+fn repeated_requests_still_withdraw_once_when_disabled() {
+    repeated_offer(Withdrawal::Disable);
+}
+
+#[test]
+fn repeated_requests_still_withdraw_once_when_switching_branches() {
+    repeated_offer(Withdrawal::Branch);
+}
+
+#[test]
+fn repeated_requests_still_withdraw_once_on_new_input() {
+    repeated_offer(Withdrawal::Input);
+}
+
 enum GoalOrder {
     GoalOnly,
     GoalThenOther,

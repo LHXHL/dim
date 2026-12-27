@@ -837,7 +837,6 @@ impl Part {
                 Decision::Ready(_, _) => {
                     let invocation = state.next_invocation();
                     let _ = state.cancel_in_flight();
-                    state.take_offer();
                     let (sender, outcome) = watch::channel(None);
                     state.in_flight = Some(InFlight {
                         turn_id: params.turn_id.clone(),
@@ -912,6 +911,7 @@ impl Part {
                     Decision::Ready(call, content) => (call, content),
                 };
             state.enabled = Some(settings.enabled);
+            state.take_offer();
             if let Some(flight) = state.in_flight.as_mut() {
                 flight.started = true;
                 sender.send_replace(Some(Settled::Started));
@@ -1017,7 +1017,8 @@ impl Part {
         {
             return Decision::Shared;
         }
-        if state.unused >= settings.max_unused.clamp(1, 100) {
+        let unused = state.unused + u32::from(state.offer.is_some());
+        if unused >= settings.max_unused.clamp(1, 100) {
             return Decision::Refused("throttled");
         }
         if let Some(reason) = self.refuse(state, turn_id) {
