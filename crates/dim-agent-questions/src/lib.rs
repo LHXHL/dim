@@ -1,8 +1,8 @@
 use dim_agent_capabilities::{
-    external_agent::{QuestionAnswer, QuestionItem},
+    agent_loop::external_agent::{QuestionAnswer, QuestionItem},
+    host::session_broadcast::AttentionSource,
     host::{CancelledFn, HostError, HostFuture, ToolExecutionContext, call_until_cancelled},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
-    session_broadcast::AttentionSource,
     timeline_tree::TimelineTree,
     tool_registry::{
         ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution, ToolHandler,

@@ -12,7 +12,7 @@ use dim_agent_capabilities::{
         ModalityConnectionHost, ModalityTarget, ModelChunk, ModelConnection, ModelHost,
         ModelPortError, ModelProtocol, ModelStopReason, ProviderConnectionResolver,
     },
-    provider_service::{ProviderService as ProviderFace, SelectableRequest},
+    model_provider::service::{ProviderService as ProviderFace, SelectableRequest},
 };
 use dim_agent_runtime::{Names, names::ServiceCatalog};
 use dim_agent_types::{Message, ModelId, ModelRequest, Role};
@@ -6452,7 +6452,7 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let host = root.get::<ModelHost>().unwrap();
     let auxiliary = root
-        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
         .unwrap();
     let cancel = CancellationToken::new();
     let base = format!("http://{address}");
@@ -9519,7 +9519,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     active(&view).await;
     let provider = root.get::<ProviderService>().unwrap();
     let auxiliary = root
-        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
         .unwrap();
     let cancel = CancellationToken::new();
     let mut spec = input(
@@ -12711,7 +12711,7 @@ mod route_context;
 mod identity;
 
 async fn invoke_auxiliary(
-    provider: &dim_agent_capabilities::provider_service::ProviderService,
+    provider: &dim_agent_capabilities::model_provider::service::ProviderService,
     model: ModelId,
     request: AuxiliaryRequest,
     cancel: CancellationToken,
@@ -12731,11 +12731,11 @@ async fn invoke_auxiliary(
     }
     let reply = provider
         .invoke(
-            dim_agent_capabilities::provider_service::InvokeRequest {
+            dim_agent_capabilities::model_provider::service::InvokeRequest {
                 request: model_request,
-                mode: dim_agent_capabilities::provider_service::InvokeMode::Once,
+                mode: dim_agent_capabilities::model_provider::service::InvokeMode::Once,
             },
-            dim_agent_capabilities::provider_service::cancelled_on(&cancel),
+            dim_agent_capabilities::model_provider::service::cancelled_on(&cancel),
         )
         .await
         .map_err(|error| dim_agent_capabilities::host::AuxiliaryError {
@@ -12777,7 +12777,7 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
         .await
         .unwrap();
     let selectable = root
-        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
         .unwrap();
     let cancel = CancellationToken::new();
 
@@ -12813,7 +12813,7 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
     }
 
     let modality = selectable
-        .selectable(dim_agent_capabilities::provider_service::SelectableRequest {})
+        .selectable(dim_agent_capabilities::model_provider::service::SelectableRequest {})
         .await
         .unwrap()
         .modality;

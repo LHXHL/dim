@@ -1,20 +1,19 @@
 use crate::{
-    approval::{Approval, DecideRequest},
-    branch_input::append_own,
+    agent_loop::branch_input::append_own,
+    agent_loop::input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
     context::block::{element, raw},
     hooks::{
-        HookEvent, HookHandler, HookSourceId, HookSourcesHost, HookSourcesSnapshot, OnFailure,
-        handlers,
+        HookEvent, HookHandler, HookSourceId, HookSources, HookSourcesSnapshot, OnFailure, handlers,
     },
     host::HostError,
     host_platform::{
         HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
-    input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    permission::approval::{Approval, DecideRequest},
     permission::{AdviceReply, AdviceRequest, AdvisorOutcome, AdvisorRun, Decision, Permission},
-    tool_binding::ToolBinding,
     tool_registry::ToolRegistry,
+    workspace_tools::tool_binding::ToolBinding,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_runtime::{
@@ -75,7 +74,7 @@ pub struct HookRun {
 type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
 
 pub struct HooksRuntime {
-    sources: Arc<HookSourcesHost>,
+    sources: Arc<HookSources>,
     platform: Arc<HostPlatform>,
     host: HostInfo,
     config: Arc<SessionConfig>,
@@ -86,9 +85,7 @@ pub struct HooksRuntime {
 
 impl HooksRuntime {
     async fn snapshot(&self) -> Option<HookSourcesSnapshot> {
-        match self
-            .sources
-            .read(Path::new(&self.config.cwd), &self.cancel)
+        match super::read_hook_sources(&self.sources, Path::new(&self.config.cwd), &self.cancel)
             .await
         {
             Ok(snapshot) => Some(snapshot),
@@ -433,7 +430,7 @@ impl HooksRuntime {
             .into_iter()
             .map(|key| (key.to_owned(), None))
             .collect();
-        let home = match self.sources.0.home() {
+        let home = match super::hook_sources_home(&self.sources) {
             Some(home) => Some(
                 home.to_str()
                     .ok_or_else(|| "DIMCODE_HOME is not UTF-8".to_owned())?
@@ -873,7 +870,7 @@ impl PromptSubmitCheck {
 }
 
 pub struct HooksSessionPlugin {
-    sources: Key<HookSourcesHost>,
+    sources: Key<HookSources>,
     platform: Key<HostPlatform>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionScope>,
@@ -987,7 +984,7 @@ fn alias(
     if let (Some(server), Some(original)) = (server, original) {
         return vec![
             format!("mcp__{server}__{original}"),
-            crate::mcp_names::legacy(server, original),
+            crate::tool_registry::mcp_names::legacy(server, original),
         ];
     }
     match (name, risk) {
@@ -1263,9 +1260,9 @@ impl Branch {
                 .chain(bound.iter().map(fields))
                 .chain(declared.as_deref().unwrap_or_default().iter().map(fields)),
             |name, server, original| match self.binding.legacy_alias(request_id, name) {
-                crate::mcp_names::LegacyAlias::Unique(_) => true,
-                crate::mcp_names::LegacyAlias::Ambiguous(_) => false,
-                crate::mcp_names::LegacyAlias::None => {
+                crate::tool_registry::mcp_names::LegacyAlias::Unique(_) => true,
+                crate::tool_registry::mcp_names::LegacyAlias::Ambiguous(_) => false,
+                crate::tool_registry::mcp_names::LegacyAlias::None => {
                     self.binding.origin_selects(server, original, name)
                 }
             },
@@ -1962,8 +1959,11 @@ impl Branch {
             .results
             .into_iter()
             .filter(|item| {
-                crate::tool_executor::SettlementDisposition::of(tags.as_deref(), &item.call_id)
-                    .is_none()
+                crate::workspace_tools::tool_executor::SettlementDisposition::of(
+                    tags.as_deref(),
+                    &item.call_id,
+                )
+                .is_none()
             })
             .collect();
         if results.is_empty() {
@@ -2967,7 +2967,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pretooluse_matcher_selects_by_current_name_or_either_alias() {
-        let legacy = crate::mcp_names::legacy("docs", "lookup/item");
+        let legacy = crate::tool_registry::mcp_names::legacy("docs", "lookup/item");
         let aliases = alias("unused", None, Some("docs"), Some("lookup/item"));
         let document = |matcher: &str| {
             serde_json::from_value::<HooksDocument>(serde_json::json!({
@@ -2989,7 +2989,7 @@ mod tests {
                 document: Some(document(matcher)),
             }],
         };
-        let name = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        let name = crate::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
         assert!(
             !handlers(
                 &snapshot(&name),
@@ -3148,7 +3148,7 @@ mod tests {
         );
         let host = platform.info().await.unwrap();
         Arc::new(HooksRuntime {
-            sources: Arc::new(HookSourcesHost(sources)),
+            sources: Arc::new(HookSources::new(sources)),
             platform: Arc::new(platform),
             host,
             config: Arc::new(SessionConfig {

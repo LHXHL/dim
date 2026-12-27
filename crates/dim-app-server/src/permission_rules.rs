@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
     host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     permission::PermissionRules,
-    session_grants::{
+    permission::session_grants::{
         GrantRemovalTargets, resolve_grant_path_with_home, resolve_grant_removal_targets,
         select_grant_removal_target,
     },

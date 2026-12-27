@@ -7,23 +7,23 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use dim_agent_capabilities::agent_loop::{AgentLoop, external_agent_loop};
-use dim_agent_capabilities::approval::Approval;
-use dim_agent_capabilities::environment::SessionEnvironments;
-use dim_agent_capabilities::external_agent::{
+use dim_agent_capabilities::agent_loop::external_agent::{
     ExecutionContext, ExternalAgentError, ExternalHistoryMessage, ExternalHistoryPart,
     ExternalHistoryRole, SessionCloseReply, SessionCloseRequest,
     TurnOutcome as ExternalTurnOutcome, TurnRunReply, TurnRunRequest, normalize_utf8_path,
 };
+use dim_agent_capabilities::agent_loop::{AgentLoop, external_agent_loop};
+use dim_agent_capabilities::environment::SessionEnvironments;
 use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_capabilities::host_config::HostAdoption;
 use dim_agent_capabilities::model_provider::{
     ModelProgress, ModelProvider, external_model_provider,
 };
 use dim_agent_capabilities::permission::PermissionState;
+use dim_agent_capabilities::permission::approval::Approval;
+use dim_agent_capabilities::prompt::state::PromptSnapshot;
 use dim_agent_capabilities::prompt::{Prompt, TurnDelivery};
-use dim_agent_capabilities::prompt_state::PromptSnapshot;
-use dim_agent_capabilities::tool_binding::ToolBinding;
+use dim_agent_capabilities::workspace_tools::tool_binding::ToolBinding;
 use dim_agent_questions::Questions;
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot, Names,

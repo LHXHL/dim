@@ -943,7 +943,7 @@ async fn launch_s3_server(
     );
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts_with_model(&mut builder, Default::default(), model);
     let models = test_models();
     let default_model = models.default_model().clone();

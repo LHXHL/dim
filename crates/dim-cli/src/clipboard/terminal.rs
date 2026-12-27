@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_wide_terminal_image_is_scaled() {
-        use dim_agent_capabilities::images::MAX_EDGE;
+        use dim_agent_capabilities::file_storage::images::MAX_EDGE;
         let now = Instant::now();
         let (mut read, _) = Read::start("dim-5".into(), now);
         read.feed(data("dim-5", ".", b"image/png"), now);

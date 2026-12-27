@@ -131,7 +131,7 @@ impl PeerRolePolicy {
             inbound: InboundPolicy {
                 allow_service_families: BTreeSet::from([
                     "env".to_owned(),
-                    "fsHost".to_owned(),
+                    "fileStorage".to_owned(),
                     "hostPlatform".to_owned(),
                 ]),
                 deny_service_families: BTreeSet::new(),

@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
         ToolExecutionContext,
     },
     host_platform::FileToolBoundary,
-    provider_service::{ProviderService, ResolveRequest},
+    model_provider::service::{ProviderService, ResolveRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{AgentBuilder, BranchLifecycle, Names, PartRegistry, PartScope, Timeline};

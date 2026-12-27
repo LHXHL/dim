@@ -1,7 +1,7 @@
 use base64::Engine;
-use dim_agent_capabilities::execution_settings::{ExecutionSettings, Switches};
+use dim_agent_capabilities::host_platform::execution_settings::{ExecutionSettings, Switches};
+use dim_agent_capabilities::host_platform::toolchain::{InstalledToolchain, Toolchains};
 use dim_agent_capabilities::host_platform::*;
-use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use rutis::host::CtxHost;
 use std::{
     ffi::OsString,
@@ -429,7 +429,7 @@ async fn unchanged_shell_preferences_reuse_detection_and_edits_recover() {
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root
-        .provide(dim_agent_capabilities::toolchain::ToolchainSourceHost::fixed(vec![]))
+        .provide(dim_agent_capabilities::host_platform::toolchain::Toolchains::fixed(vec![]))
         .unwrap();
     let platform = root.plugin(
         HostPlatformPlugin::new(
@@ -1331,7 +1331,7 @@ fn toolchain_platform(pairs: &[(&str, &str)], toolchains: Vec<InstalledToolchain
     }))
     .unwrap();
     facts.env = env(pairs);
-    facts.toolchain = Some(ToolchainSourceHost::fixed(toolchains));
+    facts.toolchain = Some(Toolchains::fixed(toolchains));
     testing::platform_with(facts)
 }
 
@@ -1462,7 +1462,7 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1641,7 +1641,7 @@ async fn the_host_platform_service_serves_a_shell() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1766,7 +1766,7 @@ async fn the_host_platform_service_runs_a_command_with_stdin() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1826,7 +1826,7 @@ async fn the_host_platform_service_runs_a_confined_helper() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1885,7 +1885,7 @@ async fn the_host_platform_service_removes_output_and_composes_a_path() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1948,7 +1948,7 @@ async fn a_wait_timeout_leaves_the_command_running() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2036,7 +2036,7 @@ async fn output_removal_refuses_traversal_and_links() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2121,7 +2121,7 @@ async fn remove_output_directory_accepts_a_symlinked_home() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2159,7 +2159,7 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2273,7 +2273,7 @@ async fn a_shell_command_capture_is_owned_by_the_host() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2505,7 +2505,7 @@ async fn a_job_write_terminalizes_and_reads_its_output() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2633,7 +2633,7 @@ async fn a_job_without_a_pid_stays_running_until_the_shell_sweep() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -4210,7 +4210,7 @@ async fn a_started_process_reads_the_product_home_as_dimcode_home() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let platform = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -4397,7 +4397,7 @@ async fn agent_exec_filters_host_environment_unless_opted_in_with_sandbox_off() 
         strict: false,
         env: vec!["DIM_OPTIN_VAR".into()],
     })));
-    facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+    facts.toolchain = Some(Toolchains::fixed(vec![InstalledToolchain {
         bin: toolchain_bin.clone(),
         root: toolchain_root.clone(),
     }]));
@@ -5830,7 +5830,7 @@ async fn protected_files_are_denied_in_sandbox_and_grant_checks() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Switches::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let platform = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -6938,7 +6938,7 @@ async fn macos_model_a_hardening_and_strict_isolation_invariants() {
             "DIMCODE_HOME".into(),
             dimcode_home.as_os_str().to_os_string(),
         ));
-        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+        facts.toolchain = Some(Toolchains::fixed(vec![InstalledToolchain {
             bin: current_exe_dir.clone(),
             root: current_exe_dir.clone(),
         }]));
@@ -7662,9 +7662,9 @@ async fn confined_helper_honors_sandbox_backend_when_bwrap_fails_or_rejects_unsh
 #[cfg(all(unix, not(target_os = "macos")))]
 #[tokio::test]
 async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execution_state() {
-    use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
+    use dim_agent_capabilities::agent_loop::execution_prompt::{SNAPSHOT_SOURCE, register_parts};
+    use dim_agent_capabilities::defaults::adapters::{DefaultPrepareModelPlugin, EchoModel};
     use dim_agent_capabilities::defaults::{self, NoTools};
-    use dim_agent_capabilities::execution_settings::prompt::{SNAPSHOT_SOURCE, register_parts};
     use dim_agent_capabilities::history::HistoryRenderer;
     use dim_agent_capabilities::host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost, PrepareContextHost,
@@ -8406,8 +8406,8 @@ if [ -f /tmp/dim-per-cmd-only.txt ]; then echo PER_CMD_TMP=present; else echo PE
 #[cfg(unix)]
 #[tokio::test]
 async fn session_close_cleans_up_session_tmpdir_across_exec_and_persistent_shell() {
-    use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
     use dim_agent_capabilities::defaults;
+    use dim_agent_capabilities::defaults::adapters::{DefaultPrepareModelPlugin, EchoModel};
     use dim_agent_capabilities::history::HistoryRenderer;
     use dim_agent_capabilities::host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost, PrepareContextHost,
@@ -8741,9 +8741,7 @@ async fn host_platform_startup_sweeps_crashed_session_tmpdir_while_sparing_live_
     let _execution = root_ctx
         .provide(ExecutionSettings::fixed(Switches::default()))
         .unwrap();
-    let _toolchain = root_ctx
-        .provide(ToolchainSourceHost::fixed(Vec::new()))
-        .unwrap();
+    let _toolchain = root_ctx.provide(Toolchains::fixed(Vec::new())).unwrap();
     let plugin = root_ctx.plugin(
         HostPlatformPlugin::new(
             &names,

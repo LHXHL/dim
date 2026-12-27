@@ -2,7 +2,7 @@ use super::{
     CatalogEntry, CatalogVersion, CatalogView, InstallOutcome, RefreshTarget, Replace,
     SelectedSkill, SkillIssue, SkillPreview, SkillsCatalog, SkillsError,
 };
-use crate::skill_settings::{SkillInstallSource, SkillInstallation};
+use crate::skills::settings::{SkillInstallSource, SkillInstallation};
 use rutis::host::Key;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 

@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use dim_agent_capabilities::steer::REPLACED_BY_STEER;
+use dim_agent_capabilities::agent_loop::steer::REPLACED_BY_STEER;
 
 use crate::model::shell::ShellRun;
 use crate::model::view::{

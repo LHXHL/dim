@@ -8,7 +8,7 @@ pub use dim_agent_capabilities::{
     make_session_permissions, make_sessions,
 };
 use dim_agent_capabilities::{
-    host::ModelPortError, permission::PermissionState, provider_service::ResolveRequest,
+    host::ModelPortError, model_provider::service::ResolveRequest, permission::PermissionState,
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::AgentError;

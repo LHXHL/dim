@@ -246,7 +246,7 @@ pub(crate) async fn workspace_fs(
         .lock()
         .unwrap()
         .as_ref()
-        .and_then(|ctx| ctx.get::<crate::images::ImageDecodeBudget>())
+        .and_then(|ctx| ctx.get::<crate::file_storage::images::ImageDecodeBudget>())
         .unwrap_or_else(|| storage.image_decode_budget.clone());
     let requested = boundary.map(|boundary| boundary.boundary()).transpose()?;
     let effective = match (host, requested) {

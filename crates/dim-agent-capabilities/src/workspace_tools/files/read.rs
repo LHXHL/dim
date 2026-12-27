@@ -5,8 +5,8 @@ use super::{
     failed, field, hex, invalid_input, js_len, not_regular, object, refused, resolve_path,
     succeeded,
 };
+use crate::file_storage::images::{self, ImageKind, ImageRefusal, ImageSize, ScaledImage, Sniffed};
 use crate::host::{BLOB_REF_PREFIX, HostError, SessionFileErrorCode, SessionFiles};
-use crate::images::{self, ImageKind, ImageRefusal, ImageSize, ScaledImage, Sniffed};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
     ImageSource, ImageSourceType, JsonObject, ToolContent, ToolContentBlock, ToolResult,

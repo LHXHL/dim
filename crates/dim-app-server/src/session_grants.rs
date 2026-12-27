@@ -4,9 +4,10 @@ use dim_agent_capabilities::{
     file_storage::FileStorage,
     host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    session_grants::{
-        BoundGrantTarget, GrantRemovalTargets, ReadSessionGrants, SessionGrantsHost,
-        resolve_grant_path_with_home, resolve_grant_removal_targets, select_grant_removal_target,
+    permission::session_grants::{
+        BoundGrantTarget, GrantRemovalTargets, PersistSessionGrant, ReadSessionGrants,
+        SessionGrantStore, SessionGrants, resolve_grant_path_with_home,
+        resolve_grant_removal_targets, select_grant_removal_target,
     },
 };
 use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
@@ -63,7 +64,14 @@ impl ReadSessionGrants for StoreGrants {
     fn revision(&self) -> u64 {
         self.store.grants_revision()
     }
+}
 
+struct StoreGrantWriter {
+    store: Arc<SessionStore>,
+    session_id: String,
+}
+
+impl PersistSessionGrant for StoreGrantWriter {
     fn persist_grant(
         &self,
         scope: GrantScope,
@@ -94,7 +102,8 @@ impl ReadSessionGrants for StoreGrants {
 }
 
 struct SessionGrantsPlugin {
-    host: Key<SessionGrantsHost>,
+    host: Key<SessionGrants>,
+    writer: Key<SessionGrantStore>,
     store: Key<SessionStore>,
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
@@ -105,6 +114,7 @@ impl SessionGrantsPlugin {
     fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
             host: names.key()?,
+            writer: names.key()?,
             store: names.key()?,
             identity: names.key()?,
             config: names.key()?,
@@ -147,12 +157,19 @@ impl DynPlugin for SessionGrantsPlugin {
             let cwd = PathBuf::from(&config.cwd);
             ctx.provide_at(
                 self.host.clone(),
-                Arc::new(SessionGrantsHost(Arc::new(StoreGrants {
+                Arc::new(SessionGrants::new(Arc::new(StoreGrants {
                     ctx: ctx.clone(),
                     environments: self.environments.clone(),
                     store: store.clone(),
                     session_id: session_id.clone(),
                     fallback_workspace: cwd.clone(),
+                }))),
+            )?;
+            ctx.provide_at(
+                self.writer.clone(),
+                Arc::new(SessionGrantStore::new(Arc::new(StoreGrantWriter {
+                    store: store.clone(),
+                    session_id: session_id.clone(),
                 }))),
             )?;
             let owner = store.clone();

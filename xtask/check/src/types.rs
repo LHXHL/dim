@@ -1,12 +1,89 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub const CONDITIONAL_PROCESS_SERVICES: &[&str] =
+    &["collaborationMember", "dimAccount", "envManifest"];
 
 fn file(root: &Path) -> PathBuf {
     root.join("npm/branch-services.d.ts")
 }
 
-fn calls(root: &Path, services: &str) -> Result<String> {
+fn existing_scope_map(text: &str) -> BTreeMap<String, &'static str> {
+    let mut map = BTreeMap::new();
+    for (section, group) in [
+        ("export type ProcessServices = {", "process"),
+        ("export type SessionServices = {", "session"),
+        ("export type BranchServices = {", "branch"),
+    ] {
+        let Some(start) = text.find(section) else {
+            continue;
+        };
+        for line in text[start + section.len()..].lines() {
+            let line = line.trim();
+            if line == "}" {
+                break;
+            }
+            if let Some(name) = line.split(':').next().map(str::trim)
+                && !name.is_empty()
+            {
+                map.insert(name.to_owned(), group);
+            }
+        }
+    }
+    map
+}
+
+#[derive(Debug)]
+struct ScopedPartitions {
+    process: Vec<(String, String)>,
+    session: Vec<(String, String)>,
+    branch: Vec<(String, String)>,
+}
+
+fn partition_exported_services(
+    exported: &BTreeMap<&str, &str>,
+    scopes: &BTreeMap<String, &'static str>,
+) -> Result<ScopedPartitions> {
+    let mut process_services = Vec::new();
+    let mut session_services = Vec::new();
+    let mut branch_services = Vec::new();
+    let mut unknown = Vec::new();
+    for (name, ty) in exported {
+        let group = scopes.get(*name).copied().or_else(|| {
+            CONDITIONAL_PROCESS_SERVICES
+                .contains(name)
+                .then_some("process")
+        });
+        let entry = ((*name).to_owned(), (*ty).to_owned());
+        match group {
+            Some("process") => process_services.push(entry),
+            Some("session") => session_services.push(entry),
+            Some("branch") => branch_services.push(entry),
+            Some(other) => unknown.push(format!("{name} (unknown scope {other})")),
+            None => unknown.push(format!("{name} (missing from live assembly)")),
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(format!(
+            "exported Services missing scope metadata: {}",
+            unknown.join(", ")
+        )
+        .into());
+    }
+    Ok(ScopedPartitions {
+        process: process_services,
+        session: session_services,
+        branch: branch_services,
+    })
+}
+
+fn calls(
+    root: &Path,
+    services: &str,
+    live_scopes: Option<&BTreeMap<String, &'static str>>,
+) -> Result<String> {
     let unroutable = unroutable(root)?;
     let exported = exported_services(services);
     let declared: Vec<&str> = services
@@ -19,20 +96,36 @@ fn calls(root: &Path, services: &str) -> Result<String> {
         .collect();
     let mut session = Vec::new();
     let mut line = Vec::new();
-    for (name, group) in registered(root)? {
-        if unroutable.contains(&name) || name == "sessionScope" {
+    let fallback_scopes;
+    let scope_source = match live_scopes {
+        Some(scopes) => scopes,
+        None => {
+            let written = std::fs::read_to_string(file(root)).unwrap_or_default();
+            fallback_scopes = existing_scope_map(&written);
+            &fallback_scopes
+        }
+    };
+    let ScopedPartitions {
+        process: process_services,
+        session: session_services,
+        branch: branch_services,
+    } = partition_exported_services(&exported, scope_source)?;
+    let groups = registered(root)?;
+    for (name, group) in &groups {
+        if unroutable.contains(name) || name == "sessionScope" {
             continue;
         }
-        let Some(ty) = exported
-            .get(name.as_str())
-            .copied()
-            .or_else(|| declared.iter().find(|ty| catalog_name(ty) == name).copied())
-        else {
+        let Some(ty) = exported.get(name.as_str()).copied().or_else(|| {
+            declared
+                .iter()
+                .find(|ty| catalog_name(ty) == *name)
+                .copied()
+        }) else {
             continue;
         };
         match group.as_str() {
-            "session" => session.push((name, ty.to_owned())),
-            "branch" => line.push((name, ty.to_owned())),
+            "session" => session.push((name.clone(), ty.to_owned())),
+            "branch" => line.push((name.clone(), ty.to_owned())),
             _ => {}
         }
     }
@@ -41,7 +134,6 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     line.sort();
     line.dedup();
     let refused = lifecycle(root)?;
-    let groups = registered(root)?;
     let derived: Vec<(String, String)> = derived_lifecycle(root)?
         .into_iter()
         .filter(|(service, method)| {
@@ -88,7 +180,20 @@ fn calls(root: &Path, services: &str) -> Result<String> {
         }
         text + "}\n"
     };
-    let mut text = String::from("/** The data faces a line reaches. */\n");
+    let scope_map = |items: &[(String, String)], name: &str| {
+        let mut text = format!("export type {name} = {{\n");
+        for (member, ty) in items {
+            text += &format!("  {member}: {ty}\n");
+        }
+        text + "}\n"
+    };
+    let mut text = String::from("/** Services available in process scope. */\n");
+    text += &scope_map(&process_services, "ProcessServices");
+    text += "\n/** Services available in Session scope. */\n";
+    text += &scope_map(&session_services, "SessionServices");
+    text += "\n/** Services available in branch scope. */\n";
+    text += &scope_map(&branch_services, "BranchServices");
+    text += "\n/** The data faces a line reaches. */\n";
     text += &faces(&line, "LineFaces");
     text += "\n/** The data faces a Session reaches. */\n";
     text += &faces(&session, "SessionFaces");
@@ -750,7 +855,10 @@ fn catalog_name(type_name: &str) -> String {
         .collect()
 }
 
-fn declarations(root: &Path) -> Result<String> {
+fn declarations(
+    root: &Path,
+    live_scopes: Option<&BTreeMap<String, &'static str>>,
+) -> Result<String> {
     let services = rutis_types::Exports::new()
         .declared(
             "dim_agent_capabilities::file_storage::Name",
@@ -825,11 +933,11 @@ fn declarations(root: &Path) -> Result<String> {
         )
         .declared("dim_agent_types::Usage", "import('./plugin.js').ProviderUsage")
         .declared(
-            "dim_agent_capabilities::provider_service::CompactPercent",
+            "dim_agent_capabilities::model_provider::service::CompactPercent",
             "string",
         )
         .declared(
-            "dim_agent_capabilities::input_queue::CheckCancelled",
+            "dim_agent_capabilities::agent_loop::input_queue::CheckCancelled",
             "() => Promise<void>",
         )
         .declared(
@@ -859,7 +967,8 @@ fn declarations(root: &Path) -> Result<String> {
         .declarations(root.join("xtask"))?;
     let services = present_or_absent(services)?;
     let services = partial_fields(services)?;
-    let calls = calls(root, &services)?;
+    let services = empty_object_types(services);
+    let calls = calls(root, &services, live_scopes)?;
     let mut text = replaced(services)?;
     if !text.ends_with('\n') {
         text.push('\n');
@@ -875,6 +984,26 @@ const PRESENT_OR_ABSENT: &[(&str, &str)] = &[
 ];
 
 const PARTIAL_FIELDS: &[(&str, &str)] = &[("LaunchRequest", "policy")];
+
+fn empty_object_types(services: String) -> String {
+    let mut out = String::with_capacity(services.len());
+    let mut lines = services.lines().peekable();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.strip_prefix("export type ")
+            && let Some(name) = rest.strip_suffix(" = {")
+            && lines.peek().is_some_and(|next| next.trim() == "}")
+        {
+            lines.next();
+            out.push_str("export type ");
+            out.push_str(name);
+            out.push_str(" = Record<string, never>\n");
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
 
 fn partial_fields(services: String) -> Result<String> {
     let mut text = String::with_capacity(services.len());
@@ -1179,6 +1308,13 @@ fn check_plugin_sdk(branch_services: &str, plugin_sdk: &str) -> Result<()> {
         .collect();
     missing.sort_unstable();
     missing.dedup();
+    for scope_type in ["ProcessServices", "SessionServices", "BranchServices"] {
+        if branch_services.contains(&format!("export type {scope_type} = {{"))
+            && !reexported.contains(scope_type)
+        {
+            missing.push(scope_type);
+        }
+    }
     if !missing.is_empty() {
         return Err(format!(
             "npm/plugin.d.ts does not re-export generated Services interfaces from npm/branch-services.d.ts: [{}]",
@@ -1294,8 +1430,19 @@ fn collect_crate_services(
     }
 }
 
-pub fn write(root: &Path) -> Result<()> {
-    std::fs::write(file(root), declarations(root)?)?;
+pub fn write_with_scopes(root: &Path, live_scopes: &BTreeMap<String, &'static str>) -> Result<()> {
+    std::fs::write(file(root), declarations(root, Some(live_scopes))?)?;
+    Ok(())
+}
+
+pub fn check_with_scopes(root: &Path, live_scopes: &BTreeMap<String, &'static str>) -> Result<()> {
+    let path = file(root);
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    let expected = declarations(root, Some(live_scopes))?;
+    check_declarations_match(&path, &written, &expected)?;
+    check_service_crates(root, &written)?;
+    let plugin_sdk = std::fs::read_to_string(plugin_sdk_file(root))?;
+    check_plugin_sdk(&written, &plugin_sdk)?;
     Ok(())
 }
 
@@ -1321,7 +1468,7 @@ fn check_declarations_match(path: &Path, written: &str, expected: &str) -> Resul
 pub fn check(root: &Path) -> Result<()> {
     let path = file(root);
     let written = std::fs::read_to_string(&path).unwrap_or_default();
-    let expected = declarations(root)?;
+    let expected = declarations(root, None)?;
     check_declarations_match(&path, &written, &expected)?;
     check_service_crates(root, &written)?;
     let plugin_sdk = std::fs::read_to_string(plugin_sdk_file(root))?;
@@ -1397,6 +1544,68 @@ mod derivation_tests {
             .map(|(service, method)| format!("{service}.{method}"))
             .collect();
         assert_eq!(extra, vec!["example.get".to_owned()]);
+    }
+
+    #[test]
+    fn partition_exported_services_rejects_unknown_service_without_defaulting() {
+        let exported = BTreeMap::from([
+            ("settings", "Settings"),
+            ("dimAccount", "DimAccount"),
+            ("mysteryService", "MysteryService"),
+        ]);
+        let live = BTreeMap::from([("settings".to_owned(), "process")]);
+        let error = partition_exported_services(&exported, &live)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("mysteryService"), "{error}");
+        assert!(!error.contains("dimAccount"), "{error}");
+    }
+
+    #[test]
+    fn empty_object_types_emit_record_string_never() {
+        let input = "export type Empty = {\n}\n\nexport type EmptyRequest = {\n}\n\nexport type NonEmpty = {\n  id: string\n}\n";
+        let output = empty_object_types(input.to_owned());
+        assert!(
+            output.contains("export type Empty = Record<string, never>\n"),
+            "{output}"
+        );
+        assert!(
+            output.contains("export type EmptyRequest = Record<string, never>\n"),
+            "{output}"
+        );
+        assert!(
+            output.contains("export type NonEmpty = {\n  id: string\n}\n"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn check_plugin_sdk_requires_scope_service_views() {
+        let generated = r#"
+export interface Foo {
+  ping(): Promise<void>
+}
+export interface Services {
+  foo: Foo
+}
+export type ProcessServices = {
+  foo: Foo
+}
+export type SessionServices = {
+}
+export type BranchServices = {
+}
+"#;
+        let missing = "export type { Foo } from './branch-services.js';\n";
+        let error = check_plugin_sdk(generated, missing)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ProcessServices"), "{error}");
+        assert!(error.contains("SessionServices"), "{error}");
+        assert!(error.contains("BranchServices"), "{error}");
+
+        let ok = "export type { Foo, ProcessServices, SessionServices, BranchServices } from './branch-services.js';\n";
+        assert!(check_plugin_sdk(generated, ok).is_ok());
     }
 
     #[test]

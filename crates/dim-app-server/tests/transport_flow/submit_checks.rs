@@ -1,9 +1,9 @@
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    adapters::EchoModel,
+    agent_loop::input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    defaults::adapters::EchoModel,
     host::{HostError, HostFuture, ModelConnection, ModelDriver, ModelStream},
-    input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
@@ -121,7 +121,11 @@ impl ModelDriver for Recording {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
         self.0.lock().unwrap().push(request.clone());
-        dim_agent_capabilities::adapters::EchoModel.invoke(request, ModelConnection::Local, cancel)
+        dim_agent_capabilities::defaults::adapters::EchoModel.invoke(
+            request,
+            ModelConnection::Local,
+            cancel,
+        )
     }
 }
 impl Recording {

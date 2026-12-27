@@ -5593,7 +5593,7 @@ impl Worker {
             "session.notice"
                 if params["sessionId"] == self.session_id
                     && params["source"]
-                        == dim_agent_capabilities::prompt_suggestion::NOTICE_SOURCE =>
+                        == dim_agent_capabilities::agent_loop::prompt_suggestion::NOTICE_SOURCE =>
             {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]

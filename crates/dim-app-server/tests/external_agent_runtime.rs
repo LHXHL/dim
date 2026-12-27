@@ -5,9 +5,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use dim_agent_capabilities::adapters::MockTools;
-use dim_agent_capabilities::defaults;
-use dim_agent_capabilities::external_agent::{
+use dim_agent_capabilities::agent_loop::external_agent::{
     AvailabilityState, CommitBatchReply, CommitBatchRequest, ConfigEntry, ConfigListReply,
     ConfigListRequest, ConfigPatchReply, ConfigPatchRequest, ConfigScope, DescribeReply,
     DescribeRequest, EmitProgressReply, EmitProgressRequest, ExternalAgentError,
@@ -18,7 +16,11 @@ use dim_agent_capabilities::external_agent::{
     SERVICE_EXTERNAL_TURN_SINK, SessionCloseReply, SessionCloseRequest, TurnOutcome, TurnRunReply,
     TurnRunRequest,
 };
-use dim_agent_capabilities::input_queue::{SubmitCheckReply, SubmitChecks, SubmitEntry};
+use dim_agent_capabilities::agent_loop::input_queue::{
+    SubmitCheckReply, SubmitChecks, SubmitEntry,
+};
+use dim_agent_capabilities::defaults;
+use dim_agent_capabilities::defaults::adapters::MockTools;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, Names};
 use dim_agent_types::{ApprovalCallData, ROOT_BRANCH_ID, ToolCall, ToolContent, ToolResult, Usage};
 use dim_app_server::{RunningServer, ServerConfig, serve};
@@ -4863,8 +4865,8 @@ async fn external_agent_revokes_queued_project_and_user_rules_when_own_session_d
     submit_and_wait_turn_end(&mut client, &session_id, "task 2").await;
     let turns = wait_for_recorded_turns(&state, 2).await;
     let turn2 = turn_input_text(&turns[1]);
-    let project_source = dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
-    let user_source = dim_agent_capabilities::prompt_sources::USER_INSTRUCTIONS;
+    let project_source = dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS;
+    let user_source = dim_agent_capabilities::prompt::sources::USER_INSTRUCTIONS;
     assert!(turn2.contains("task 2"), "{turn2}");
     assert!(rule_revoked_in_text(&turn2, project_source), "{turn2}");
     assert!(
@@ -4948,8 +4950,8 @@ async fn external_agent_member_revokes_queued_rule_when_parent_session_disables_
     std::fs::write(&project_file, "PROJECT_RULE_V1").unwrap();
     std::fs::write(&user_file, "USER_RULE_V1").unwrap();
 
-    let project_source = dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
-    let user_source = dim_agent_capabilities::prompt_sources::USER_INSTRUCTIONS;
+    let project_source = dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS;
+    let user_source = dim_agent_capabilities::prompt::sources::USER_INSTRUCTIONS;
 
     let server = start_instruction_server(&root).await;
     let state = MockDriverState::new(
@@ -5258,7 +5260,7 @@ async fn external_agent_own_session_reopens_project_source_and_delivers_once() {
     let turns = wait_for_recorded_turns(&state, 2).await;
     assert!(rule_revoked_in_text(
         &turn_input_text(&turns[1]),
-        dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS
+        dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS
     ));
 
     std::fs::write(&project_file, "PROJECT_RULE_V2").unwrap();
@@ -5279,7 +5281,7 @@ async fn external_agent_own_session_reopens_project_source_and_delivers_once() {
     assert!(
         !rule_revoked_in_text(
             &turn3,
-            dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS
+            dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS
         ),
         "{turn3}"
     );
@@ -5950,7 +5952,7 @@ async fn external_agent_member_reopens_after_parent_project_reopen() {
     assert!(
         !rule_revoked_in_text(
             &turn2,
-            dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS
+            dim_agent_capabilities::prompt::sources::PROJECT_INSTRUCTIONS
         ),
         "{turn2}"
     );

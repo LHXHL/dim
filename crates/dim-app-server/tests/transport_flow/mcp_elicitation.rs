@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::post,
 };
-use dim_agent_capabilities::mcp_names;
+use dim_agent_capabilities::tool_registry::mcp_names;
 use dim_agent_types::{MCP_ELICITATION_FORM_FEATURE, MCP_ELICITATION_URL_FEATURE};
 use std::collections::HashMap;
 use std::convert::Infallible;

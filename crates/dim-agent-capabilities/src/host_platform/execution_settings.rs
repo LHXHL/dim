@@ -6,8 +6,6 @@ use tokio_util::sync::CancellationToken;
 
 pub const SOURCE: &str = "execution";
 
-pub mod prompt;
-
 fn default_true() -> bool {
     true
 }

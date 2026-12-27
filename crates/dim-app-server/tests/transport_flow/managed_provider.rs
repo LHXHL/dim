@@ -1,7 +1,7 @@
 use super::*;
 use axum::{Router, body::Body, http::StatusCode, routing::post};
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
+    defaults::adapters::DefaultPrepareModelPlugin,
     history::HistoryRenderer,
     host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelProtocol,

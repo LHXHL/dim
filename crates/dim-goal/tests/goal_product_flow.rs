@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dim_agent_capabilities::adapters::EchoModel;
+use dim_agent_capabilities::defaults::adapters::EchoModel;
 use dim_agent_capabilities::history::summary_message;
 use dim_agent_capabilities::host::{
     HostError, HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream,

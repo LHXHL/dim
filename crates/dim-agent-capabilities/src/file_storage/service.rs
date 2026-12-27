@@ -109,13 +109,15 @@ impl Name {
 
 impl Serialize for Name {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        crate::os_string::serialize(&self.0, serializer)
+        crate::host_platform::os_string::serialize(&self.0, serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for Name {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self(crate::os_string::deserialize(deserializer)?))
+        Ok(Self(crate::host_platform::os_string::deserialize(
+            deserializer,
+        )?))
     }
 }
 
@@ -362,7 +364,7 @@ pub(super) struct Held {
 }
 impl Held {}
 
-#[rutis::service(name = "fsHost")]
+#[rutis::service(name = "fileStorage")]
 impl FileStorage {
     async fn open_parent(
         &self,

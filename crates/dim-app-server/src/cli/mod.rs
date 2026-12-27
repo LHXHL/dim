@@ -9,10 +9,10 @@ use crate::{
 };
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, MockTools},
     context::model::ProductContextModel,
     context::summary_strategy::ProductSummaryStrategyConfig,
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, MockTools},
     history::HistoryRenderer,
     host::PrepareContextHost,
     model_provider::ModelProviderPlugin,
@@ -763,7 +763,7 @@ pub fn run_with(
             hooks_settings::install(&mut builder);
             dim_agent_capabilities::hooks::install(&mut builder);
             crate::session_grants::install(&mut builder);
-            dim_agent_capabilities::file_access::install(&mut builder);
+            dim_agent_capabilities::permission::file_access::install(&mut builder);
             builder
                 .session_value(Arc::new(HistoryRenderer::default()))
                 .session_value(Arc::new(PrepareContextHost(Arc::new(
@@ -797,7 +797,7 @@ pub fn run_with(
                         }),
                 );
             }
-            dim_agent_capabilities::prompt_suggestion::install(&mut builder);
+            dim_agent_capabilities::agent_loop::prompt_suggestion::install(&mut builder);
             collaboration::install(&mut builder);
             dim_agent_questions::install(&mut builder);
             if let Some(root) = config

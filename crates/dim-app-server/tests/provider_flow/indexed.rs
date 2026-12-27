@@ -1,10 +1,10 @@
 use super::*;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, MockTools},
     context::compaction_settings::{CompactionContextModel, CompactionSettingsBinding},
     context::model::ProductContextModel,
     context::summary_strategy::ProductSummaryStrategyConfig,
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, MockTools},
     history::HistoryRenderer,
     host::{HostFuture, IdentityContext, ModelDriver, ModelStream, PrepareContextHost},
 };

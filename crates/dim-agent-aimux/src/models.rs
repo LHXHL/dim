@@ -214,12 +214,14 @@ impl AimuxModels {
         &self,
         provider: &str,
         model: &str,
-    ) -> Option<dim_agent_capabilities::images::ImageDestination<'_>> {
+    ) -> Option<dim_agent_capabilities::file_storage::images::ImageDestination<'_>> {
         let model = self.providers.get(provider)?.get(model)?;
-        Some(dim_agent_capabilities::images::ImageDestination {
-            protocol: Some(model.kind),
-            preset: model.preset.as_deref(),
-        })
+        Some(
+            dim_agent_capabilities::file_storage::images::ImageDestination {
+                protocol: Some(model.kind),
+                preset: model.preset.as_deref(),
+            },
+        )
     }
 
     pub(crate) fn has_provider(&self, provider: &str) -> bool {

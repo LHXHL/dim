@@ -29,7 +29,7 @@ struct Snapshot {
     definitions: HashMap<String, ToolDefinition>,
     visible: HashSet<String>,
     delegated: HashSet<String>,
-    legacy: HashMap<String, crate::mcp_names::LegacyAlias>,
+    legacy: HashMap<String, crate::tool_registry::mcp_names::LegacyAlias>,
     claimed_calls: Vec<String>,
 }
 
@@ -74,7 +74,7 @@ pub struct ToolBinding {
     branch_id: String,
     #[cfg(feature = "testing")]
     session_id: String,
-    origins: Arc<crate::mcp_names::LegacyOrigins>,
+    origins: Arc<crate::tool_registry::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
     adoption: tokio::sync::Mutex<()>,
     changed: tokio::sync::Notify,
@@ -330,19 +330,20 @@ impl ToolBinding {
             if definitions.contains_key(&tool.name) {
                 continue;
             }
-            let alias = match crate::mcp_names::identity(tool) {
+            let alias = match crate::tool_registry::mcp_names::identity(tool) {
                 Some((server, original)) => {
                     let owners: Vec<(Option<&str>, &str)> = source_tools
                         .iter()
                         .filter_map(|(key, candidate)| {
-                            (crate::mcp_names::identity(candidate) == Some((server, original)))
-                                .then_some((Some(key.as_str()), candidate.name.as_str()))
+                            (crate::tool_registry::mcp_names::identity(candidate)
+                                == Some((server, original)))
+                            .then_some((Some(key.as_str()), candidate.name.as_str()))
                         })
                         .collect();
                     let origin = self.origins.get(server, original);
-                    crate::mcp_names::legacy_alias(tool, owners, origin.as_ref())
+                    crate::tool_registry::mcp_names::legacy_alias(tool, owners, origin.as_ref())
                 }
-                None => crate::mcp_names::LegacyAlias::None,
+                None => crate::tool_registry::mcp_names::LegacyAlias::None,
             };
             legacy.insert(tool.name.clone(), alias);
             definitions.insert(tool.name.clone(), tool.clone());
@@ -395,29 +396,30 @@ impl ToolBinding {
         &self,
         request_id: &str,
         name: &str,
-    ) -> crate::mcp_names::LegacyAlias {
+    ) -> crate::tool_registry::mcp_names::LegacyAlias {
         let state = self.state.lock().unwrap();
         state
             .snapshots
             .get(request_id)
             .and_then(|snapshot| snapshot.legacy.get(name))
             .cloned()
-            .unwrap_or(crate::mcp_names::LegacyAlias::None)
+            .unwrap_or(crate::tool_registry::mcp_names::LegacyAlias::None)
     }
 
-    pub(crate) fn current_alias(&self, name: &str) -> crate::mcp_names::LegacyAlias {
+    pub(crate) fn current_alias(&self, name: &str) -> crate::tool_registry::mcp_names::LegacyAlias {
         let Some((definition, owners)) = ToolRegistry::owners_of(&self.registry, name) else {
-            return crate::mcp_names::LegacyAlias::None;
+            return crate::tool_registry::mcp_names::LegacyAlias::None;
         };
-        let Some((server, original)) = crate::mcp_names::identity(&definition) else {
-            return crate::mcp_names::LegacyAlias::None;
+        let Some((server, original)) = crate::tool_registry::mcp_names::identity(&definition)
+        else {
+            return crate::tool_registry::mcp_names::LegacyAlias::None;
         };
         let origin = self.origins.get(server, original);
         let owners: Vec<(Option<&str>, &str)> = owners
             .iter()
             .map(|(key, name)| (Some(key.as_str()), name.as_str()))
             .collect();
-        crate::mcp_names::legacy_alias(&definition, owners, origin.as_ref())
+        crate::tool_registry::mcp_names::legacy_alias(&definition, owners, origin.as_ref())
     }
 
     pub(crate) fn origin_selects(&self, server: &str, original: &str, name: &str) -> bool {
@@ -679,7 +681,7 @@ impl ToolBinding {
                             &sources,
                         )
                     } else {
-                        crate::mcp_names::LegacyOrigin::Undetermined
+                        crate::tool_registry::mcp_names::LegacyOrigin::Undetermined
                     };
                     origins.push((identity, origin));
                 }
@@ -897,32 +899,32 @@ fn backfilled_origin(
     original: &str,
     name: &str,
     source_keys: &[String],
-) -> crate::mcp_names::LegacyOrigin {
+) -> crate::tool_registry::mcp_names::LegacyOrigin {
     let keys: Vec<&str> = source_keys
         .iter()
         .map(String::as_str)
         .filter(|key| crate::tool_registry::source_key_matches(key, server))
         .collect();
-    if name == crate::mcp_names::legacy(server, original) {
+    if name == crate::tool_registry::mcp_names::legacy(server, original) {
         return match keys.as_slice() {
-            [key] => crate::mcp_names::LegacyOrigin::Bound {
+            [key] => crate::tool_registry::mcp_names::LegacyOrigin::Bound {
                 source_key: Some((*key).to_owned()),
                 tool_name: crate::tool_registry::minted_for_source(key, server, original)
                     .expect("a matched source key names one configured or temporary source"),
             },
-            _ => crate::mcp_names::LegacyOrigin::Undetermined,
+            _ => crate::tool_registry::mcp_names::LegacyOrigin::Undetermined,
         };
     }
     match keys.as_slice() {
-        [key] => crate::mcp_names::LegacyOrigin::Bound {
+        [key] => crate::tool_registry::mcp_names::LegacyOrigin::Bound {
             source_key: Some((*key).to_owned()),
             tool_name: name.to_owned(),
         },
-        [] => crate::mcp_names::LegacyOrigin::Bound {
+        [] => crate::tool_registry::mcp_names::LegacyOrigin::Bound {
             source_key: None,
             tool_name: name.to_owned(),
         },
-        _ => crate::mcp_names::LegacyOrigin::Undetermined,
+        _ => crate::tool_registry::mcp_names::LegacyOrigin::Undetermined,
     }
 }
 
@@ -988,7 +990,7 @@ impl DynPlugin for ToolBindingPlugin {
                 branch_id: phase.identity().branch_id,
                 #[cfg(feature = "testing")]
                 session_id: phase.identity().session_id,
-                origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
+                origins: Arc::new(crate::tool_registry::mcp_names::LegacyOrigins::default()),
                 state: Mutex::new(State {
                     mount: Arc::new(mount),
                     instructions: None,
@@ -1292,7 +1294,7 @@ mod tests {
             branch_id: ROOT_BRANCH_ID.into(),
             #[cfg(feature = "testing")]
             session_id: "session".into(),
-            origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
+            origins: Arc::new(crate::tool_registry::mcp_names::LegacyOrigins::default()),
             state: Mutex::default(),
             adoption: tokio::sync::Mutex::default(),
             changed: tokio::sync::Notify::new(),
@@ -1354,7 +1356,7 @@ mod tests {
             vec![],
             store.clone(),
         );
-        let minted = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        let minted = crate::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
         let mut records = vec![configured(
             0,
             Some(vec![declared(&minted, "docs", "lookup/item")]),
@@ -1391,7 +1393,7 @@ mod tests {
             .expect("the rebuild reads the prefix its scan started on");
         assert_eq!(
             binding.origins.get("docs", "lookup/item"),
-            Some(crate::mcp_names::LegacyOrigin::Bound {
+            Some(crate::tool_registry::mcp_names::LegacyOrigin::Bound {
                 source_key: Some("mcp:docs".into()),
                 tool_name: minted,
             })

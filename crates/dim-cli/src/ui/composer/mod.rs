@@ -2308,7 +2308,7 @@ mod tests {
 
     #[test]
     fn a_path_attached_to_an_image_model_keeps_its_scaled_block_and_sizes() {
-        use dim_agent_capabilities::images::MAX_EDGE;
+        use dim_agent_capabilities::file_storage::images::MAX_EDGE;
         let width = MAX_EDGE * 2;
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("wide.png");
@@ -2373,7 +2373,7 @@ mod tests {
 
     #[test]
     fn a_jpeg_that_fits_only_after_the_reencode_says_reencoded() {
-        use dim_agent_capabilities::images::{MAX_BASE64_BYTES, base64_len};
+        use dim_agent_capabilities::file_storage::images::{MAX_BASE64_BYTES, base64_len};
         let bytes = noise_jpeg(1500, 1500, 100);
         assert!(
             base64_len(bytes.len() as u64) > MAX_BASE64_BYTES,
@@ -2389,7 +2389,7 @@ mod tests {
 
     #[test]
     fn a_clipboard_image_shows_both_sizes_in_its_marker() {
-        use dim_agent_capabilities::images::MAX_EDGE;
+        use dim_agent_capabilities::file_storage::images::MAX_EDGE;
         let width = MAX_EDGE * 2;
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("wide.png");

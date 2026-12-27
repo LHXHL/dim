@@ -1,7 +1,7 @@
 use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
-    prompt_sources::{self, SessionLanguage},
+    prompt::sources::{self as prompt_sources, SessionLanguage},
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{LineCall, Names, ReplyLanguage, SessionScope};

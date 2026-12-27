@@ -1,6 +1,6 @@
-use super::{ExecutionSettings, SOURCE, Switches};
+use crate::host_platform::execution_settings::{ExecutionSettings, SOURCE, Switches};
 use crate::{
-    branch_input::{append_own, append_own_dispatched},
+    agent_loop::branch_input::{append_own, append_own_dispatched},
     host::{ToolExecutionContext, cancelled_on},
     host_platform::{HostPlatform, LaunchBoundary, Os, RefusalKind},
     permission::Permission,

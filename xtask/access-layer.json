@@ -9,8 +9,11 @@
     "collaborationDirectory",
     "commandRules",
     "configureControl",
+    "credentialVariablesHost",
     "eventSubscriptions",
+    "execShellSettingsHost",
     "executionSettingsHost",
+    "fsHost",
     "initialPromptConfiguration",
     "localId",
     "loopState",
@@ -33,6 +36,7 @@
     "submitChecksFace",
     "summaryPromptSettingsHost",
     "timelineIdentity",
+    "toolchainSourceHost",
     "wakeups"
   ]
 }

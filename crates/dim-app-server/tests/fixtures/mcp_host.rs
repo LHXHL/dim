@@ -38,7 +38,7 @@ impl std::ops::Deref for Directory {
 }
 
 pub fn provide_credentials(root: &Ctx) {
-    root.provide(dim_agent_capabilities::host::CredentialVariablesHost::new(
+    root.provide(dim_agent_capabilities::host::CredentialVariables::new(
         std::sync::Arc::new(std::collections::BTreeSet::<String>::new),
     ))
     .unwrap();
