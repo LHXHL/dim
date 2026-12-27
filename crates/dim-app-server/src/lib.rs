@@ -137,6 +137,7 @@ pub struct ServerConfig {
     pub plugin_files: Option<PathBuf>,
     pub plugin_tools: bool,
     pub mcp_disable_local_stdio: bool,
+    pub code_mode: Option<dim_codemode::CodeModeConfig>,
     pub peer_id: Option<String>,
     pub expose_env: Option<String>,
     pub go_plugin_dirs: Vec<PathBuf>,
@@ -197,6 +198,7 @@ impl Default for ServerConfig {
             plugin_files: None,
             plugin_tools: true,
             mcp_disable_local_stdio: false,
+            code_mode: None,
             peer_id: None,
             expose_env: None,
             go_plugin_dirs: Vec::new(),
@@ -893,6 +895,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             "the idle unload grace period must be positive".into(),
         ));
     }
+    if let Some(code_mode) = &config.code_mode {
+        code_mode
+            .validate()
+            .map_err(|error| ServerError::Configuration(error.to_string()))?;
+    }
     let expose_target = config
         .expose_env
         .as_deref()
@@ -1231,6 +1238,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     root.provide(methods::reserved_for_sessions())
         .map_err(|error| ServerError::Runtime(error.into()))?;
     let mut builtins = Modules::new();
+    if let Some(code_mode) = config.code_mode.clone() {
+        dim_codemode::install_with_config(&mut builder, code_mode);
+    }
     dim_agent_capabilities::register_names(&mut builder);
     register_names(builder.catalog_mut());
     crate::plugin_manager::session_typescript::share_names(builder.catalog_mut());

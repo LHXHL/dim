@@ -385,6 +385,8 @@ pub fn run_with(
     let mut blob_s3_path_style = env_bool("DIM_BLOB_S3_PATH_STYLE")?;
     let mut blob_s3_credentials_file =
         std::env::var_os("DIM_BLOB_S3_CREDENTIALS_FILE").map(PathBuf::from);
+    let mut code_mode = dim_codemode::CodeModeConfig::default();
+    let mut code_mode_overridden = false;
     let mut args = argv.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -552,7 +554,7 @@ pub fn run_with(
             }
             "--help" => {
                 println!(
-                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--root DIR] [--blob-store local|s3 [--blob-s3-bucket NAME --blob-s3-region REGION [--blob-s3-endpoint URL] [--blob-s3-prefix PREFIX] [--blob-s3-path-style] [--blob-s3-credentials-file FILE]]] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--mcp-disable-local-stdio] [--go-plugins DIR] [--links FILE] [--bridge-config FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--root DIR] [--blob-store local|s3 [--blob-s3-bucket NAME --blob-s3-region REGION [--blob-s3-endpoint URL] [--blob-s3-prefix PREFIX] [--blob-s3-path-style] [--blob-s3-credentials-file FILE]]] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--mcp-disable-local-stdio] [--codemode-max-programs COUNT] [--codemode-max-programs-per-session COUNT] [--codemode-max-memory-bytes BYTES] [--codemode-max-total-memory-bytes BYTES] [--codemode-max-runtime-ms MS] [--codemode-max-calls COUNT] [--codemode-max-parallel-calls COUNT] [--codemode-max-code-bytes BYTES] [--codemode-max-output-bytes BYTES] [--codemode-max-single-result-bytes BYTES] [--go-plugins DIR] [--links FILE] [--bridge-config FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
@@ -566,7 +568,13 @@ pub fn run_with(
                     format!("Use {MIGRATE_PROMPT_REFERENCES_USAGE} as the first argument").into(),
                 );
             }
-            _ => return Err(format!("Unknown argument: {arg}").into()),
+            _ => {
+                if parse_code_mode_flag(&arg, &mut args, &mut code_mode)? {
+                    code_mode_overridden = true;
+                } else {
+                    return Err(format!("Unknown argument: {arg}").into());
+                }
+            }
         }
     }
     let anchor = session_rows
@@ -656,6 +664,10 @@ pub fn run_with(
         force_path_style: blob_s3_path_style,
         credentials_file: blob_s3_credentials_file,
     })?;
+    if code_mode_overridden && mock_model {
+        return Err("Code Mode flags require --product-home or --model-config".into());
+    }
+    code_mode.validate()?;
     if config.product_home.is_none() && config.plugin_files.is_none() {
         config.plugin_files = config.target_home.clone();
     }
@@ -680,6 +692,7 @@ pub fn run_with(
     }
     if config.product_home.is_some() || model_config.is_some() {
         product_session_defaults(&mut config.session_defaults);
+        config.code_mode = Some(code_mode);
     } else {
         config.session_defaults.permission_policy.allowed_tools =
             vec!["echo".into(), "wait".into()];
@@ -787,7 +800,6 @@ pub fn run_with(
             dim_agent_capabilities::prompt_suggestion::install(&mut builder);
             collaboration::install(&mut builder);
             dim_agent_questions::install(&mut builder);
-            dim_codemode::install(&mut builder);
             if let Some(root) = config
                 .product_home
                 .as_ref()
@@ -958,6 +970,64 @@ async fn terminate_signal() -> std::io::Result<()> {
     }
     #[cfg(not(any(unix, windows)))]
     std::future::pending().await
+}
+
+fn parse_flag_value<T>(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+    expected: &str,
+) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let raw = args
+        .next()
+        .filter(|value| !value.is_empty() && !value.starts_with("--"))
+        .ok_or_else(|| format!("{flag} requires {expected}"))?;
+    raw.parse::<T>()
+        .map_err(|error| format!("Invalid {flag} value {raw:?}: {error}"))
+}
+
+fn parse_code_mode_flag(
+    arg: &str,
+    args: &mut impl Iterator<Item = String>,
+    config: &mut dim_codemode::CodeModeConfig,
+) -> Result<bool, String> {
+    match arg {
+        "--codemode-max-programs" => {
+            config.max_programs = parse_flag_value(args, arg, "a count")?;
+        }
+        "--codemode-max-programs-per-session" => {
+            config.max_programs_per_session = parse_flag_value(args, arg, "a count")?;
+        }
+        "--codemode-max-memory-bytes" => {
+            config.max_memory_bytes = parse_flag_value(args, arg, "a byte count")?;
+        }
+        "--codemode-max-total-memory-bytes" => {
+            config.max_total_memory_bytes = parse_flag_value(args, arg, "a byte count")?;
+        }
+        "--codemode-max-runtime-ms" => {
+            config.max_runtime_ms = parse_flag_value(args, arg, "a duration in milliseconds")?;
+        }
+        "--codemode-max-calls" => {
+            config.max_calls = parse_flag_value(args, arg, "a count")?;
+        }
+        "--codemode-max-parallel-calls" => {
+            config.max_parallel_calls = parse_flag_value(args, arg, "a count")?;
+        }
+        "--codemode-max-code-bytes" => {
+            config.max_code_bytes = parse_flag_value(args, arg, "a byte count")?;
+        }
+        "--codemode-max-output-bytes" => {
+            config.max_output_bytes = parse_flag_value(args, arg, "a byte count")?;
+        }
+        "--codemode-max-single-result-bytes" => {
+            config.max_single_result_bytes = parse_flag_value(args, arg, "a byte count")?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 struct BlobStoreCliArgs {
