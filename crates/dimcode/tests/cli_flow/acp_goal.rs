@@ -1389,3 +1389,198 @@ fn cancellation_checks_the_turn_at_the_read_position_after_a_missed_withdrawal()
     close(peer);
     daemon.join().unwrap();
 }
+
+fn listen(home: &Home) -> UnixListener {
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    listener
+}
+
+fn ended(n: u64, turn: &str) -> Value {
+    event(
+        n,
+        "end",
+        "turn",
+        "end",
+        json!({"turn_id":turn,"status":"cancelled","reason":"stopped"}),
+    )
+}
+
+fn restore_reads(wire: &mut Wire, count: usize, through: u64) -> Vec<Value> {
+    let mut reads = Vec::new();
+    while reads.len() < count {
+        let request = wire.frame();
+        match request["method"].as_str().unwrap() {
+            "session.attach" => wire.reply(
+                &request,
+                json!({
+                    "defaultBranch":{"branchId":"main","sequence":through}
+                }),
+            ),
+            "session.history" => wire.reply(
+                &request,
+                json!({
+                    "events":[],"through":through,"nextAfter":through,"done":true
+                }),
+            ),
+            "session.methods" => {
+                let methods = GOALS
+                    .iter()
+                    .map(|name| json!({"name":name,"mutating":!name.ends_with(".get")}))
+                    .collect::<Vec<_>>();
+                wire.reply(&request, json!({"methods":methods}));
+            }
+            "session.goal.get" => reads.push(request),
+            _ => assert!(wire.empty_state(&request), "{request}"),
+        }
+    }
+    reads
+}
+
+#[test]
+fn revision_previous_owner_cannot_complete_a_recovered_read() {
+    let home = Home::new();
+    let listener = listen(&home);
+    let (go, ready) = mpsc::sync_channel(0);
+    let (resumed, wait) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let mut w = accept_native(&listener);
+        begin(&mut w, "clear");
+        ready.recv_timeout(PATIENCE).unwrap();
+        drop(w);
+        let mut w = accept_native(&listener);
+        hello(&mut w);
+        let first = restore_reads(&mut w, 1, 8);
+        w.reply(
+            &first[0],
+            json!({"branchId":"main","through":8,"goal":view("active")}),
+        );
+        let attach = w.read("session.attach");
+        w.reply(&attach, json!({}));
+        let history = w.read("session.history");
+        let images = ["one", "two"].map(|id| {
+            json!({
+                "type":"image","source":{"type":"file","mediaType":"image/png","fileId":id}
+            })
+        });
+        w.reply(
+            &history,
+            json!({"events":[
+            event(1,"media","input","message",json!({"user":{"content":images},"mode":"queue"})),
+            event(2,"start","turn","start",json!({"turn_id":"old"})),
+            event(3,"used","input","consumed",json!({"input_id":"media"})),
+            ended(4,"old")
+        ],"through":8,"nextAfter":8,"done":true}),
+        );
+        command_methods(&mut w, GOALS);
+        read(&mut w, 8, view("clear"));
+        for _ in 0..2 {
+            let read = w.read("attachment.read");
+            w.reply(&read, json!({"data":"A".repeat(7*1024*1024),"eof":false}));
+            let read = w.read("attachment.read");
+            w.reply(&read, json!({"data":"","eof":true}));
+        }
+        marker(&mut w, 9, "append");
+        drop(w);
+        let mut w = accept_native(&listener);
+        hello(&mut w);
+        resumed.send(()).unwrap();
+        let mut reads = restore_reads(&mut w, 3, 9);
+        let old = reads.remove(0);
+        assert_eq!(old["params"]["sessionId"], "session");
+        for r in reads {
+            w.reply(
+                &r,
+                json!({"branchId":"main","through":9,"goal":view("user")}),
+            );
+        }
+        listed(&mut w);
+        w.reply(
+            &old,
+            json!({"branchId":"main","through":9,"goal":view("active")}),
+        );
+        listed(&mut w);
+        marker(&mut w, 10, "append");
+        read(&mut w, 10, view("completed"));
+        detached_eof(&mut w);
+    });
+    let mut b = mock(&home);
+    go.send(()).unwrap();
+    wait_status(&mut b, 0, "active");
+    b.send(
+        3,
+        "session/load",
+        json!({"sessionId":"second","cwd":home.0,"mcpServers":[]}),
+    );
+    wait.recv_timeout(PATIENCE).unwrap();
+    assert!(b.response(3)["error"].is_null());
+    for id in ["session", "second"] {
+        b.wait_update("restored", &|f| {
+            f["params"]["sessionId"] == id && snapshot(f).is_some_and(|g| g["status"] == "paused")
+        });
+    }
+    barrier(&mut b, 4);
+    b.updates.clear();
+    let from = b.updates.len();
+    barrier(&mut b, 5);
+    wait_status(&mut b, from, "complete");
+    assert!(
+        b.updates[from..]
+            .iter()
+            .filter_map(snapshot)
+            .all(|g| g["status"] != "active")
+    );
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn revision_late_clear_cannot_restore_a_snapshot_invalidated_by_failure() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let (resume, ready) = mpsc::sync_channel(0);
+    let (sent, wait) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        begin(wire, "active");
+        change(wire, "session.goal.clear", 9);
+        let control = wire.read("session.goal.get");
+        marker(wire, 9, "append");
+        read(wire, 9, Value::Null);
+        marker(wire, 10, "append");
+        reject_read(wire);
+        sent.send(()).unwrap();
+        listed(wire);
+        ready.recv_timeout(PATIENCE).unwrap();
+        wire.reply(&control, json!({"branchId":"main","through":9,"goal":null}));
+        read(wire, 10, view("active"));
+        detached_eof(wire);
+    });
+    let mut b = mock(&home);
+    b.send(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId":"session","action":"clear"}),
+    );
+    wait.recv_timeout(PATIENCE).unwrap();
+    barrier(&mut b, 4);
+    resume.send(()).unwrap();
+    assert_eq!(b.response(3)["result"].get("goal"), Some(&Value::Null));
+    let from = b.updates.len();
+    b.send(
+        5,
+        "session/resume",
+        json!({"sessionId":"session","cwd":cwd,"mcpServers":[]}),
+    );
+    assert!(b.response(5)["error"].is_null());
+    assert!(
+        !b.updates[from..]
+            .iter()
+            .filter_map(snapshot)
+            .any(Value::is_null),
+        "late clear restored an invalidated snapshot"
+    );
+    wait_status(&mut b, from, "active");
+    close(b);
+    daemon.join().unwrap();
+}

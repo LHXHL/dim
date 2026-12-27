@@ -5,6 +5,7 @@ use dim_client::wire::{Event, EventContent};
 pub(crate) struct State {
     pub read: Option<GoalRead>,
     pub dirty: u64,
+    pub floor: u64,
     pub owner: u64,
     pub reading: Option<u64>,
     pub retry: bool,
@@ -57,11 +58,19 @@ impl Run {
 }
 
 impl State {
+    pub fn new(owner: u64) -> Self {
+        Self {
+            owner,
+            ..Self::default()
+        }
+    }
+
     pub fn adopt(&mut self, read: GoalRead) -> bool {
         self.retry = false;
-        if matches!(&self.read, Some(old) if old.through > read.through) {
+        if read.through < self.floor {
             return false;
         }
+        self.floor = read.through;
         let changed = self.read.as_ref().is_none_or(|old| old.goal != read.goal);
         self.read = Some(read);
         changed

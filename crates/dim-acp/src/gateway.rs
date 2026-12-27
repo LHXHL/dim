@@ -125,12 +125,7 @@ pub(crate) enum Work {
         id: String,
         result: Result<Value, Error>,
     },
-    Goal {
-        owner: u64,
-        id: String,
-        reply: Option<Responder>,
-        result: Result<GoalRead, Error>,
-    },
+    Goal(String, u64, Option<Responder>, Result<GoalRead, Error>),
     RateLimits {
         reply: Option<Responder>,
         result: Result<crate::lody::Snapshot, Error>,
@@ -1940,12 +1935,7 @@ impl Gateway {
                         read_goal(&rpc, &id, &branch, at).await
                     }
                     .await;
-                    Work::Goal {
-                        owner,
-                        id,
-                        reply: Some(reply),
-                        result,
-                    }
+                    Work::Goal(id, owner, Some(reply), result)
                 });
                 Ok(())
             }
@@ -2261,9 +2251,7 @@ impl Gateway {
                     self.authenticating.remove(&provider);
                     return reply.respond_with_error(rpc::unavailable());
                 }
-                Work::Goal {
-                    reply: Some(reply), ..
-                }
+                Work::Goal(_, _, Some(reply), _)
                 | Work::Providers { reply, .. }
                 | Work::Listed { reply, .. }
                 | Work::History { reply, .. }
@@ -2278,12 +2266,7 @@ impl Gateway {
             }
         }
         match work {
-            Work::Goal {
-                id,
-                owner,
-                reply,
-                result,
-            } => {
+            Work::Goal(id, owner, reply, result) => {
                 let slot = self.sessions.get_mut(&id);
                 if let Some(reply) = reply {
                     let response = result.as_ref().map(crate::lody::goal).map_err(Clone::clone);
@@ -2299,10 +2282,13 @@ impl Gateway {
                     _ => return Ok(()),
                 };
                 let state = &mut session.goal;
-                let at = state.reading.take().unwrap();
+                let Some(at) = state.reading.take() else {
+                    return Ok(());
+                };
                 if let Err(error) = &result
                     && (state.stale() || state.retry)
                 {
+                    state.floor = state.floor.max(state.dirty);
                     state.read = None;
                     let retried = std::mem::take(&mut state.retry);
                     if matches!(&session.prompt, Some(p) if p.goal.is_some() && !p.cancelled) {
@@ -2503,10 +2489,7 @@ impl Gateway {
                         let chain_through = prepared.cursor_through();
                         let chain = (branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
                         let mut session = Session {
-                            goal: goal::State {
-                                owner: preparation,
-                                ..Default::default()
-                            },
+                            goal: goal::State::new(preparation),
                             cwd: loading.cwd.clone(),
                             grantable: prepared.grantable,
                             projection: Projection::new(
@@ -3191,7 +3174,8 @@ impl Gateway {
                             let result = prompt.cancelled.then(|| cancelled_prompt(true));
                             prompt.reply.respond_with_result(result.ok_or(unknown))?;
                         }
-                        session.goal = goal::State::default();
+                        self.next_preparation += 1;
+                        session.goal = goal::State::new(self.next_preparation);
                         if let Some(run) = session.prompt.as_ref().and_then(|p| p.goal.as_ref()) {
                             session.goal.dirty = run.sequence.unwrap_or_default();
                             session.goal.retry = prepared.goal.is_none();
@@ -4192,12 +4176,8 @@ impl Gateway {
             let branch = session.projection.branch.clone();
             let id = id.to_owned();
             self.spawn(async move {
-                Work::Goal {
-                    owner,
-                    reply: None,
-                    result: read_goal(&rpc, &id, &branch, at).await,
-                    id,
-                }
+                let result = read_goal(&rpc, &id, &branch, at).await;
+                Work::Goal(id, owner, None, result)
             });
         }
         Ok(())
