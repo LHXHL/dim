@@ -53,11 +53,7 @@ pub fn explicit_images<'a>(request: &'a ModelRequest) -> Result<Vec<&'a ImageSou
             .and_then(|s| s.capabilities.input_limits),
     );
     let mut include = |source: &'a ImageSource| -> Result<(), HostError> {
-        budget
-            .include(source.data.as_ref().map_or(0, String::len))
-            .map_err(|error| {
-                HostError::classified(HostErrorKind::InvalidRequest, error.to_string())
-            })?;
+        budget.include(source.data.as_ref().map_or(0, String::len))?;
         images.push(source);
         Ok(())
     };

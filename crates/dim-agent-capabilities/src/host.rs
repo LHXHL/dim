@@ -1,5 +1,6 @@
 pub(crate) mod port_faces;
 pub mod session_broadcast;
+use crate::file_storage::images::ImageBudgetError;
 use crate::history::HistoryEntry;
 use dim_agent_runtime::{AgentError, CAPABILITY_RELOADING, PromptSourceTarget};
 use dim_agent_types::*;
@@ -30,6 +31,12 @@ pub enum HostError {
     },
     #[error("{0}")]
     Cancelled(String),
+}
+
+impl From<ImageBudgetError> for HostError {
+    fn from(error: ImageBudgetError) -> Self {
+        Self::classified(HostErrorKind::InvalidRequest, error.to_string())
+    }
 }
 
 impl From<rutis::host::CallError> for HostError {
