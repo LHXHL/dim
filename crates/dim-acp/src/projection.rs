@@ -1106,6 +1106,14 @@ impl Projection {
         };
         cursors.entry(id.to_owned()).or_default().committed(delta)
     }
+    pub(crate) fn replayed_text(&mut self, id: &str, thought: bool, characters: u64) {
+        let cursors = if thought {
+            &mut self.thoughts
+        } else {
+            &mut self.texts
+        };
+        cursors.entry(id.to_owned()).or_default().emitted = characters;
+    }
     pub(crate) fn close_output(&mut self, id: String) {
         self.closed_requests.insert(id);
     }

@@ -561,6 +561,20 @@ async fn snapshot(
     })
 }
 
+#[derive(Clone)]
+pub(crate) struct OutputPosition {
+    pub(super) branch: String,
+    pub(super) request: String,
+    pub(super) thought: bool,
+    pub(super) characters: u64,
+}
+
+struct Message {
+    request: String,
+    thought: bool,
+    text: String,
+}
+
 struct Replay {
     outbox: Outbox,
     incoming: mpsc::Sender<Incoming>,
@@ -569,7 +583,12 @@ struct Replay {
 }
 
 impl Replay {
-    async fn emit(&self, id: &str, update: Update) -> Result<(), Error> {
+    async fn emit(
+        &self,
+        id: &str,
+        update: Update,
+        position: Option<OutputPosition>,
+    ) -> Result<(), Error> {
         let mut params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
         let size = serde_json::to_vec(&params)
             .map_err(|_| Error::internal_error())?
@@ -583,7 +602,8 @@ impl Replay {
         }
         loop {
             let (ack, received) = tokio::sync::oneshot::channel();
-            let frame = Work::ReplayFrame(id.into(), self.token, params, size, ack);
+            let frame =
+                Work::ReplayFrame(id.into(), self.token, position.clone(), params, size, ack);
             self.incoming
                 .send(Incoming::Work(self.generation, Box::new(frame)))
                 .await
@@ -596,6 +616,41 @@ impl Replay {
         }
     }
 
+    async fn messages(
+        &self,
+        id: &str,
+        branch: &str,
+        messages: &mut Vec<Message>,
+        request: Option<&str>,
+    ) -> Result<(), Error> {
+        while let Some(i) = messages
+            .iter()
+            .position(|m| request.is_none_or(|r| r == m.request))
+        {
+            let Message {
+                request,
+                thought,
+                text,
+            } = messages.remove(i);
+            let position = OutputPosition {
+                branch: branch.into(),
+                request: request.clone(),
+                thought,
+                characters: text.chars().count() as u64,
+            };
+            let blocks = vec![v2::ContentBlock::Text(v2::TextContent::new(text))];
+            let update = if thought {
+                Update::AgentThought(
+                    v2::AgentThought::new(format!("thought:{request}")).content(blocks),
+                )
+            } else {
+                Update::AgentMessage(v2::AgentMessage::new(request).content(blocks))
+            };
+            self.emit(id, update, Some(position)).await?;
+        }
+        Ok(())
+    }
+
     async fn history(
         &self,
         rpc: &Rpc,
@@ -604,7 +659,7 @@ impl Replay {
         head: Option<u64>,
         s: &mut Session,
     ) -> Result<u64, Error> {
-        let mut seen = HashSet::new();
+        let mut messages = Vec::<Message>::new();
         for index in 0..=chain.current() {
             let branch = chain.branch(index);
             s.projection.enter_branch(branch);
@@ -624,27 +679,45 @@ impl Replay {
                     {
                         continue;
                     }
+                    let fragment = match &event.content {
+                        EventContent::Text(d) => Some((&d.request_id, &d.delta, false)),
+                        EventContent::Thinking(d) => Some((&d.request_id, &d.delta, true)),
+                        _ => None,
+                    };
+                    if let Some((request, delta, thought)) = fragment {
+                        let part = s.projection.committed_text(request, delta, thought);
+                        if part.is_empty() {
+                            continue;
+                        }
+                        if let Some(m) = messages
+                            .iter_mut()
+                            .find(|m| m.request == *request && m.thought == thought)
+                        {
+                            if m.text.len() + part.len() > crate::FRAME_LIMIT {
+                                return Err(Error::new(
+                                    -32001,
+                                    "Session update exceeds the output frame limit",
+                                ));
+                            }
+                            m.text.push_str(&part);
+                        } else {
+                            messages.push(Message {
+                                request: request.clone(),
+                                thought,
+                                text: part,
+                            });
+                        }
+                        continue;
+                    }
                     step(s.hydrate_v2(rpc, id, &event, true)).await?;
                     for update in s.project_v2(&event) {
-                        let update = match update {
-                            Update::StateUpdate(_) => continue,
-                            Update::AgentMessageChunk(c) if seen.insert(c.message_id.clone()) => {
-                                Update::AgentMessage(
-                                    v2::AgentMessage::new(c.message_id).content(vec![c.content]),
-                                )
-                            }
-                            Update::AgentThoughtChunk(c) if seen.insert(c.message_id.clone()) => {
-                                Update::AgentThought(
-                                    v2::AgentThought::new(c.message_id).content(vec![c.content]),
-                                )
-                            }
-                            other => other,
-                        };
-                        self.emit(id, update).await?;
+                        if !matches!(update, Update::StateUpdate(_)) {
+                            self.emit(id, update, None).await?;
+                        }
                     }
                     if let EventContent::ModelEnd(end) = event.content {
-                        seen.remove(&v2::MessageId::new(end.request_id.clone()));
-                        seen.remove(&v2::MessageId::new(format!("thought:{}", end.request_id)));
+                        self.messages(id, branch, &mut messages, Some(&end.request_id))
+                            .await?;
                     }
                 }
                 let Some(cursor) = next else {
@@ -653,9 +726,10 @@ impl Replay {
                 };
                 after = cursor;
             }
+            self.messages(id, branch, &mut messages, None).await?;
             if index != chain.current() {
                 for update in s.leave_ancestor() {
-                    self.emit(id, update).await?;
+                    self.emit(id, update, None).await?;
                 }
             }
         }

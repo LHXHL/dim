@@ -59,10 +59,6 @@ async fn replay_pins_the_first_page_then_joins_progress_and_commits_once() {
     c.event("main", terminal("early", 3, "applied"));
     c.ok(&first,json!({"events":[message("early",2),terminal("early",3,"applied"),turn("t",4,None),delta(5,"text","ab")],"through":7,"nextAfter":5,"done":false}));
     assert_eq!(update(&mut h, "user_message").await["messageId"], "early");
-    assert_eq!(
-        update(&mut h, "agent_message").await["content"][0]["text"],
-        "ab"
-    );
     let second = c.call("session.history").await;
     assert_eq!(
         second["params"],
@@ -86,12 +82,12 @@ async fn replay_pins_the_first_page_then_joins_progress_and_commits_once() {
     );
     c.directory("main").await;
     assert_eq!(
-        update(&mut h, "agent_thought").await["messageId"],
-        "thought:r"
+        update(&mut h, "agent_message").await["content"][0]["text"],
+        "abc"
     );
     assert_eq!(
-        update(&mut h, "agent_message_chunk").await["content"]["text"],
-        "c"
+        update(&mut h, "agent_thought").await["messageId"],
+        "thought:r"
     );
     update(&mut h, "replay_complete").await;
     for part in ["d", "e"] {
@@ -1210,6 +1206,65 @@ async fn detach_can_outlive_shutdown_and_retry_after_the_last_client_is_gone() {
             c.ok(&detach, json!({}));
             assert_eq!(h.answer(3).await["result"], json!({}));
         }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_replay_preserves_the_entire_message_and_appends_each_live_character_once() {
+    for fail_after_message in [false, true] {
+        let (mut h, mut c) = initialized_with(Daemon::CloseCommands).await;
+        let first = begin(&mut h, &mut c, 2).await;
+        c.ok(&first, page(8, json!([])));
+        c.answer(
+            "session.exec.pending",
+            json!({"branchId":"main","through":8,"tasks":[]}),
+        )
+        .await;
+        c.directory("main").await;
+        update(&mut h, "replay_complete").await;
+        h.state("idle").await;
+        h.answer(2).await;
+        c.event("main", delta(9, "text", "A"));
+        c.event("main", delta(10, "text", "B"));
+        for part in ["A", "B"] {
+            assert_eq!(
+                update(&mut h, "agent_message_chunk").await["content"]["text"],
+                part
+            );
+        }
+        let first = begin(&mut h, &mut c, 3).await;
+        c.event("main", delta(11, "text", "C"));
+        c.ok(
+            &first,
+            json!({"events":[delta(9,"text","A")],"through":11,"nextAfter":9,"done":false}),
+        );
+        let second = c.call("session.history").await;
+        if fail_after_message {
+            c.ok(
+                &second,
+                page(11, json!([delta(10, "text", "B"), delta(11, "text", "C")])),
+            );
+            let message = update(&mut h, "agent_message").await;
+            assert_eq!(message["messageId"], "r");
+            assert_eq!(message["content"][0]["text"], "ABC");
+            let pending = c.call("session.exec.pending").await;
+            c.reject(&pending, "failed");
+        } else {
+            c.reject(&second, "failed");
+        }
+        assert_eq!(h.frame().await["error"]["code"], -32001);
+        if !fail_after_message {
+            assert_eq!(
+                update(&mut h, "agent_message_chunk").await["content"]["text"],
+                "C"
+            );
+        }
+        c.event("main", delta(12, "text", "D"));
+        assert_eq!(
+            update(&mut h, "agent_message_chunk").await["content"]["text"],
+            "D"
+        );
         h.finish().await;
     }
 }

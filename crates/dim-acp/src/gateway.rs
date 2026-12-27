@@ -73,6 +73,7 @@ pub(crate) enum Work {
     ReplayFrame(
         String,
         u64,
+        Option<resume::OutputPosition>,
         Value,
         usize,
         tokio::sync::oneshot::Sender<Result<Option<Value>, Error>>,
@@ -2745,16 +2746,25 @@ impl Gateway {
             }
         }
         match work {
-            Work::ReplayFrame(id, token, params, size, ack) => {
+            Work::ReplayFrame(id, token, position, params, size, ack) => {
                 if let Some(pending) = self.resumes.get(&id)
                     && pending.preparing(token)
                 {
                     let result = if pending.cancelled() || self.closing.contains_key(&id) {
                         Err(Error::request_cancelled())
                     } else if self.outbox.replay_fits(size) {
-                        self.outbox
-                            .notify(&self.cx, "session/update", params)
-                            .map(|()| None)
+                        self.outbox.notify(&self.cx, "session/update", params)?;
+                        if let Some(position) = position
+                            && let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+                            && position.branch == s.projection.branch
+                        {
+                            s.projection.replayed_text(
+                                &position.request,
+                                position.thought,
+                                position.characters,
+                            );
+                        }
+                        Ok(None)
                     } else {
                         Ok(Some(params))
                     };
