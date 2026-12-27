@@ -23,7 +23,7 @@ impl ModelDriver for Model {
                     result=rx=>result.unwrap()?,
                 }
             }
-            dim_agent_capabilities::adapters::EchoModel
+            defaults::adapters::EchoModel
                 .invoke(request, connection, cancel)
                 .await
         })
