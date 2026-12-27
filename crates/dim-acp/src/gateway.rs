@@ -601,6 +601,7 @@ struct Session {
     config: Config,
     agent_id: Option<String>,
     configuring: bool,
+    config_delivery: resume::ConfigDelivery,
     policy_revision: u64,
     model_through: u64,
     questions: dim_client::question::Pending,
@@ -1138,23 +1139,25 @@ impl Gateway {
         Ok(())
     }
 
-    async fn update_configured(&self, id: &str) -> Result<(), Error> {
-        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+    async fn update_configured(&mut self, id: &str) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
         };
         if self.protocol == ProtocolVersion::V2 {
+            if session.config_delivery != resume::ConfigDelivery::Live {
+                session.config_delivery = resume::ConfigDelivery::Changed;
+                return Ok(());
+            }
+            let options = session.config.v2_options();
             return self.update_v2(
                 id,
-                v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(
-                    session.config.v2_options(),
-                )),
+                v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(options)),
             );
         }
+        let options = session.config.options();
         self.update(
             id,
-            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(
-                session.config.options(),
-            )),
+            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
         )
         .await
     }
@@ -3030,6 +3033,7 @@ impl Gateway {
                             config: prepared.config,
                             agent_id: prepared.agent_id,
                             configuring: false,
+                            config_delivery: resume::ConfigDelivery::Live,
                             policy_revision: 0,
                             model_through: prepared.model_through,
                             questions: dim_client::question::Pending::default(),
@@ -3049,6 +3053,7 @@ impl Gateway {
                                 .map(|previous| std::mem::take(&mut previous.subagents))
                                 .unwrap_or_default(),
                         };
+                        session.v2.activity.config_through = prepared.through;
                         let segments = prepared.history;
                         let inherited = segments.len() > 1;
                         let mut entered = session.projection.branch.clone();
@@ -3741,6 +3746,7 @@ impl Gateway {
                         let title_source = prepared.title_source;
                         let provider_moved = replace_config(session, prepared.config);
                         session.model_through = prepared.model_through;
+                        session.v2.activity.config_through = prepared.through;
                         let child = prepared
                             .history
                             .into_iter()
@@ -4637,6 +4643,29 @@ impl Gateway {
             }
         }
         if self.protocol == ProtocolVersion::V2
+            && notice.branch_id == session.projection.branch
+            && matches!(
+                &notice.event.content,
+                EventContent::Configuration(_) | EventContent::PermissionChanged(_)
+            )
+        {
+            let sequence = notice.event.sequence;
+            if sequence <= session.v2.activity.config_through {
+                return Ok(());
+            }
+            session.v2.activity.config_through = sequence;
+            if matches!(notice.event.content, EventContent::Configuration(_)) {
+                if sequence <= session.model_through {
+                    return Ok(());
+                }
+                session.model_through = sequence;
+            } else {
+                session.policy_revision += 1;
+            }
+            session.config.event(&notice.event);
+            return self.update_configured(&notice.session_id).await;
+        }
+        if self.protocol == ProtocolVersion::V2
             && (notice.branch_id != session.projection.branch
                 || notice.event.sequence <= session.projection.through)
         {
@@ -4746,9 +4775,6 @@ impl Gateway {
         );
         if self.protocol == ProtocolVersion::V2 {
             session.projection.through = notice.event.sequence;
-            if config_update {
-                return self.update_configured(&notice.session_id).await;
-            }
             session
                 .hydrate_v2(&self.rpc, &notice.session_id, &notice.event, false)
                 .await?;

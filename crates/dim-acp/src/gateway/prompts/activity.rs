@@ -6,6 +6,7 @@ use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status
 #[derive(Default)]
 pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) reported: bool,
+    pub(in crate::gateway) config_through: u64,
     pub(super) echoed: HashSet<String>,
     pub(super) released: HashSet<String>,
     pub(super) compacting: HashSet<u64>,

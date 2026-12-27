@@ -6,6 +6,13 @@ use v2::SessionUpdate as Update;
 
 const HELD_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(PartialEq)]
+pub(super) enum ConfigDelivery {
+    Live,
+    Held,
+    Changed,
+}
+
 pub(super) struct Pending {
     pub(super) token: u64,
     reply: Responder,
@@ -122,7 +129,7 @@ pub(crate) struct Ready {
 }
 
 enum ResumeState {
-    Live(Option<Config>),
+    Live(Option<(Config, u64)>),
     Snapshot(Snapshot),
 }
 
@@ -428,6 +435,44 @@ async fn branch_config(
     step(Config::read(rpc, id, branch, model)).await
 }
 
+async fn refresh_config(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    config: &mut Config,
+    through: Option<u64>,
+) -> Result<u64, Error> {
+    let cut = if rpc.supports("session.model.get") {
+        let (cut, model) = step(crate::config::adopted(rpc, id, branch, through)).await?;
+        if through.is_some_and(|fixed| fixed != cut) {
+            return Err(Error::internal_error());
+        }
+        if model.is_some() {
+            config.model = model;
+        }
+        cut
+    } else if let Some(cut) = through {
+        cut
+    } else {
+        directory(rpc, id)
+            .await?
+            .branches
+            .into_iter()
+            .find(|b| b.branch_id == branch)
+            .ok_or_else(Error::internal_error)?
+            .head
+    };
+    if config.preset.is_some() {
+        config.preset = Some(
+            step(crate::config::permission(rpc, id, branch))
+                .await?
+                .policy
+                .preset,
+        );
+    }
+    Ok(cut)
+}
+
 async fn prepare(
     rpc: &Rpc,
     id: &str,
@@ -466,8 +511,9 @@ async fn prepare(
         }
     }
     if live {
+        let cut = refresh_config(rpc, id, branch, &mut config, None).await?;
         return Ok(Box::new(Ready {
-            state: ResumeState::Live(Some(config)),
+            state: ResumeState::Live(Some((config, cut))),
             attached,
         }));
     }
@@ -535,6 +581,7 @@ async fn snapshot(
         prompt: None,
         command: None,
         configuring: false,
+        config_delivery: ConfigDelivery::Live,
         policy_revision: 0,
         model_through: 0,
         questions: Default::default(),
@@ -556,16 +603,9 @@ async fn snapshot(
     } else {
         read.current(rpc, &mut session).await?;
     }
-    if rpc.supports("session.model.get") {
-        let (cut, model) = step(crate::config::adopted(rpc, id, branch, read.through)).await?;
-        if Some(cut) != read.through {
-            return Err(Error::internal_error());
-        }
-        session.model_through = cut;
-        if model.is_some() {
-            session.config.model = model;
-        }
-    }
+    let cut = refresh_config(rpc, id, branch, &mut session.config, read.through).await?;
+    session.v2.activity.config_through = cut;
+    session.model_through = cut;
     let (updates, questions) = read.pending(rpc, &mut session).await?;
     let verified = directory(rpc, id).await?;
     if let Some(root) = verified
@@ -941,8 +981,11 @@ impl Gateway {
             },
         );
         let rpc = self.rpc.clone();
-        let active = match self.sessions.get(&id) {
-            Some(Slot::Ready(s)) => Some(s.projection.branch.clone()),
+        let active = match self.sessions.get_mut(&id) {
+            Some(Slot::Ready(s)) => {
+                s.config_delivery = ConfigDelivery::Held;
+                Some(s.projection.branch.clone())
+            }
             _ => None,
         };
         let replay = args.replay_from.is_some().then(|| Replay {
@@ -968,8 +1011,24 @@ impl Gateway {
     }
 
     pub(super) fn abort_resumes(&mut self) -> Result<(), Error> {
-        for (_, pending) in self.resumes.drain() {
+        for (id, pending) in self.resumes.drain() {
+            if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+                s.config_delivery = ConfigDelivery::Live;
+            }
             pending.abort(rpc::unavailable())?;
+        }
+        Ok(())
+    }
+
+    async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
+        for (method, params) in held.notices {
+            self.deliver_notice(method, params).await?;
+        }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+            && std::mem::replace(&mut s.config_delivery, ConfigDelivery::Live)
+                == ConfigDelivery::Changed
+        {
+            self.update_configured(id).await?;
         }
         Ok(())
     }
@@ -1011,9 +1070,7 @@ impl Gateway {
             }
             return self.finish_close(id, Ok(()));
         }
-        for (method, params) in pending.held.notices {
-            self.deliver_notice(method, params).await?;
-        }
+        self.release_held(id, pending.held).await?;
         for action in pending.actions {
             self.action_v2(id.into(), action)?;
         }
@@ -1106,8 +1163,10 @@ impl Gateway {
                 let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                     return pending.reply.respond_with_error(self.missing(id));
                 };
-                if let Some(config) = config {
+                if let Some((config, cut)) = config {
                     s.config = config;
+                    s.model_through = cut;
+                    s.v2.activity.config_through = cut;
                 }
                 s.v2.activity.reported = false;
                 s.title_revision = None;
@@ -1127,6 +1186,7 @@ impl Gateway {
                     previous.title_revision = None;
                 } else {
                     session.merge_questions(questions);
+                    session.config_delivery = ConfigDelivery::Held;
                     self.sessions.insert(id.clone(), Slot::Ready(session));
                 }
                 updates
@@ -1138,9 +1198,7 @@ impl Gateway {
         for update in moved_idle.into_iter().chain(updates) {
             self.update_v2(&id, update)?;
         }
-        for (method, params) in pending.held.notices {
-            self.deliver_notice(method, params).await?;
-        }
+        self.release_held(&id, pending.held).await?;
         let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
             return pending.reply.respond_with_error(self.missing(id));
         };

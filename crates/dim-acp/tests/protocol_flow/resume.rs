@@ -1294,3 +1294,133 @@ async fn live_resume_without_history_keeps_input_and_refreshes_each_background_i
     }
     h.finish().await;
 }
+
+fn policy(preset: &str) -> Value {
+    json!({"version":1,"policy":{"preset":preset}})
+}
+
+fn permission(seq: u64, preset: &str) -> Value {
+    json!({"id":format!("mode-{seq}"),"sequence":seq,"create_at":1,
+        "type":"permission","name":"changed","data":{"policy":{"preset":preset}}})
+}
+
+async fn config_page(h: &mut Harness, c: &mut Controls, id: u64) -> Value {
+    h.request(id, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.directory("main").await;
+    c.answer("session.permission.get", policy("read-only"))
+        .await;
+    c.call("session.history").await
+}
+
+async fn configured_session() -> (Harness, Controls) {
+    let (mut h, mut c) = initialized_with(Daemon::ResumeConfig).await;
+    let first = config_page(&mut h, &mut c, 2).await;
+    c.event("main", permission(9, "full-access"));
+    c.ok(&first, page(9, json!([permission(9, "full-access")])));
+    c.answer("session.permission.get", policy("full-access"))
+        .await;
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    update(&mut h, "state_update").await;
+    let response = h.frame().await;
+    assert_eq!(
+        response["result"]["configOptions"][0]["currentValue"], "full-access",
+        "{response}"
+    );
+    (h, c)
+}
+
+#[tokio::test]
+async fn resume_applies_its_own_mode_after_older_held_permissions_without_skipping_input() {
+    let (mut h, mut c) = configured_session().await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp",
+        "configOptions":[{"configId":"mode","type":"id","value":"read-only"}]}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":9})).await;
+    c.directory("main").await;
+    c.event("main", permission(10, "full-access"));
+    c.event("main", message("kept", 11));
+    c.event("main", terminal("kept", 12, "applied"));
+    for _ in 0..2 {
+        c.answer("session.permission.get", policy("full-access"))
+            .await;
+    }
+    let change = c.call("session.permission.update").await;
+    assert_eq!(change["params"]["policy"]["preset"], "read-only");
+    c.ok(&change, json!({}));
+    c.answer("session.permission.get", policy("read-only"))
+        .await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":13}]}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("read-only"))
+        .await;
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "kept");
+    update(&mut h, "state_update").await;
+    let response = h.frame().await;
+    assert_eq!(
+        response["result"]["configOptions"][0]["currentValue"], "read-only",
+        "{response}"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn concurrent_configuration_answers_immediately_and_notifies_once_after_replay_or_error() {
+    for failed in [false, true] {
+        let (mut h, mut c) = configured_session().await;
+        let first = config_page(&mut h, &mut c, 3).await;
+        h.request(
+            4,
+            "session/set_config_option",
+            json!({"sessionId":"session","configId":"mode","type":"id","value":"read-only"}),
+        )
+        .await;
+        c.answer("session.permission.get", policy("full-access"))
+            .await;
+        c.answer("session.permission.update", json!({})).await;
+        c.answer("session.permission.get", policy("read-only"))
+            .await;
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 4);
+        assert_eq!(
+            reply["result"]["configOptions"][0]["currentValue"],
+            "read-only"
+        );
+        c.event("main", permission(10, "read-only"));
+        c.event("main", permission(11, "workspace-write"));
+        if failed {
+            c.reject(&first, "failed");
+            assert_eq!(h.frame().await["error"]["code"], -32001);
+        } else {
+            c.ok(&first, page(9, json!([])));
+            c.answer("session.permission.get", policy("full-access"))
+                .await;
+            c.directory("main").await;
+            update(&mut h, "replay_complete").await;
+        }
+        let options = update(&mut h, "config_option_update").await;
+        assert_eq!(
+            options["configOptions"][0]["currentValue"],
+            "workspace-write"
+        );
+        if !failed {
+            update(&mut h, "state_update").await;
+            assert_eq!(
+                h.frame().await["result"]["configOptions"],
+                options["configOptions"]
+            );
+        }
+        h.request(5, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 5);
+        h.finish().await;
+    }
+}

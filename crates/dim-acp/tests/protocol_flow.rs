@@ -43,6 +43,7 @@ enum Daemon {
     V2Auth,
     V2Close,
     CloseCommands,
+    ResumeConfig,
     Questions,
     Script,
     HoldFirstDetach,
@@ -115,6 +116,7 @@ async fn greeted(
         daemon,
         Daemon::V2Close
             | Daemon::Script
+            | Daemon::ResumeConfig
             | Daemon::CloseCommands
             | Daemon::Questions
             | Daemon::HoldFirstDetach
@@ -128,10 +130,23 @@ async fn greeted(
             features.extend(["session.branches", "session.turn.get"]);
             features.retain(|name| *name != "session.input.acrossBranches");
         }
-        Daemon::Script | Daemon::HoldFirstDetach | Daemon::CloseCommands | Daemon::Questions => {
+        Daemon::Script
+        | Daemon::HoldFirstDetach
+        | Daemon::ResumeConfig
+        | Daemon::CloseCommands
+        | Daemon::Questions => {
             features.retain(|name| name.starts_with("session."));
             features.push("mcp.temporary.capabilities");
             features.extend(["session.methods", "session.turn.get.inputId"]);
+            if daemon == Daemon::ResumeConfig {
+                features.extend([
+                    "session.permission.get",
+                    "session.permission.update",
+                    "session.model.preview",
+                    "provider.models.query",
+                    "session.model.update",
+                ]);
+            }
             if daemon == Daemon::Questions {
                 features.push("_test.questionForms");
             }
@@ -201,7 +216,11 @@ async fn start_with(
         let (mut read, mut write) = greeted(daemon, "fixture", &listener, deadline).await;
         if matches!(
             daemon,
-            Daemon::Script | Daemon::HoldFirstDetach | Daemon::CloseCommands | Daemon::Questions
+            Daemon::Script
+                | Daemon::HoldFirstDetach
+                | Daemon::ResumeConfig
+                | Daemon::CloseCommands
+                | Daemon::Questions
         ) {
             let mut hold_detach = daemon == Daemon::HoldFirstDetach;
             let mut lines = read.lines();
@@ -210,7 +229,9 @@ async fn start_with(
                     line=lines.next_line()=>{
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
-                        if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
+                        if frame["method"]=="provider.models.query" && daemon == Daemon::ResumeConfig {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"models":[]}})).await;
+                        } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
                             let preset = if frame["params"]["branchId"]=="child" {"full-access"} else {"read-only"};
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":preset}}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::CloseCommands {
