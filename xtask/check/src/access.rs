@@ -119,8 +119,17 @@ pub fn check(root: &Path) -> Result<()> {
     for rule in violations(root)? {
         *found.entry(rule).or_default() += 1;
     }
+    let allow = load(root)?.allow;
+    if !allow.is_empty() {
+        let entries = allow
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!("{FILE} must keep an empty allow list:\n{entries}").into());
+    }
     let mut allowed: BTreeMap<Rule, usize> = BTreeMap::new();
-    for rule in load(root)?.allow {
+    for rule in allow {
         *allowed.entry(rule).or_default() += 1;
     }
     let mut problems = String::new();

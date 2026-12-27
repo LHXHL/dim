@@ -1523,6 +1523,117 @@ fn exec_keeps_exit_two_for_a_failure_with_no_calls() {
 }
 
 #[test]
+fn exec_hides_a_recovery_failure_and_keeps_the_answer() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.start(false);
+        let submit = wire.read("session.submit");
+        wire.reply(&submit, json!({"event":{"id":"input"}}));
+        let idle = wire.read("session.idle");
+        open_turn(wire, "turn", "input");
+        let budget = json!({"inputTokens":34153.0,"contextWindow":1000000.0,
+            "requestedMaxTokens":8000.0,"allowedMaxTokens":0.0,"ratio":1.0});
+        wire.event(12, "model-output-end", json!({
+            "turn_id":"turn","request_id":"rejected","status":"failed",
+            "error":"The conversation is longer than the model accepts",
+            "failure":{"kind":"context_too_long","reason":"too long","attempts":1,"waitedMs":0},
+            "budget":budget,
+        }));
+        wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":
+            {"id":"compaction-start","sequence":13,"create_at":1,"type":"context","name":"compaction-start",
+             "data":{"through":9,"trigger":"provider_output_budget_exhausted","strategy":"summary"}}}));
+        wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":
+            {"id":"compaction","sequence":14,"create_at":1,"type":"context","name":"compaction",
+             "data":{"through":9,"start":13,"status":"completed","retain_from":"dim-2","strategy":"summary",
+                     "replacement":[{"role":"user","content":"<dim-summary>\nEarlier turns.\n</dim-summary>"}],
+                     "diagnostics":{"reason":"auto","trigger":"provider_output_budget_exhausted","estimatedInputTokens":300.0,
+                                    "entriesReplaced":3,"modelCallCount":1,"durationMs":10,"strategy":{"kind":"summary"}}}}}));
+        wire.event(15, "text", json!({"turn_id":"turn","request_id":"retry","delta":"the answer"}));
+        wire.event(16, "model-output-end", json!({"turn_id":"turn","request_id":"retry",
+            "status":"completed","finish_reason":"end_turn"}));
+        wire.end(json!({"turn_id":"turn","status":"completed","reason":"end_turn"}));
+        wire.reply(&idle, json!({"sequence":20}));
+        wire.detach();
+    });
+    let output = home.command().args(["exec", "-p", "go"]).output().unwrap();
+    daemon.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stdout.contains("the answer"), "{stdout}");
+    assert!(!stderr.contains("[failed]"), "{stderr}");
+}
+
+#[test]
+fn exec_prints_the_final_overflow_failure_once_with_its_contributors() {
+    let note = "Largest estimated parts: messages 34153 tokens, tools 5120 tokens";
+    let error = format!(
+        "The conversation is longer than the model accepts: too long. {note}. Compact the conversation or start a new session."
+    );
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.start(false);
+        let submit = wire.read("session.submit");
+        wire.reply(&submit, json!({"event":{"id":"input"}}));
+        let idle = wire.read("session.idle");
+        open_turn(wire, "turn", "input");
+        wire.event(
+            20,
+            "model-output-end",
+            json!({
+                "turn_id":"turn","request_id":"retry","status":"failed",
+                "error":error.clone(),
+                "failure":{"kind":"context_too_long","reason":note,"attempts":1,"waitedMs":0},
+            }),
+        );
+        wire.end(json!({"turn_id":"turn","status":"failed","error":error}));
+        wire.reply(&idle, json!({"sequence":10}));
+        wire.detach();
+    });
+    let output = home.command().args(["exec", "-p", "go"]).output().unwrap();
+    daemon.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(stderr.matches("[failed]").count(), 1, "{stderr}");
+    assert!(stderr.contains("Largest estimated parts"), "{stderr}");
+    assert!(!stderr.contains("Model or turn failed"), "{stderr}");
+}
+
+#[test]
+fn exec_reports_recovery_preparation_failure_without_the_private_summary_error() {
+    let note = "Largest estimated parts: messages 34153 tokens, tools 5120 tokens";
+    let error = format!("private summary error. {note}");
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.start(false);
+        let submit = wire.read("session.submit");
+        wire.reply(&submit, json!({"event":{"id":"input"}}));
+        let idle = wire.read("session.idle");
+        open_turn(wire, "turn", "input");
+        wire.event(
+            20,
+            "model-output-end",
+            json!({
+                "turn_id":"turn","request_id":"retry","status":"failed",
+                "error":error.clone(),
+                "failure":{"kind":"context_too_long","reason":format!("Context recovery failed. {note}"),"attempts":0,"waitedMs":0},
+            }),
+        );
+        wire.end(json!({"turn_id":"turn","status":"failed","error":error}));
+        wire.reply(&idle, json!({"sequence":10}));
+        wire.detach();
+    });
+    let output = home.command().args(["exec", "-p", "go"]).output().unwrap();
+    daemon.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(stderr.matches("[failed]").count(), 1, "{stderr}");
+    assert!(stderr.contains("Largest estimated parts"), "{stderr}");
+    assert!(!stderr.contains("private summary error"), "{stderr}");
+    assert!(!stderr.contains("Model or turn failed"), "{stderr}");
+}
+
+#[test]
 fn exec_prints_the_model_failure_line_not_the_daemon_sentence() {
     for (failure, presentation, expected) in [
         (

@@ -640,9 +640,10 @@ async fn serve_with(setup: Setup) -> Served {
         None => defaults::install(&mut builder),
         Some(rules) => {
             use dim_agent_capabilities::{
-                host::EmptyPromptHost, model_provider::ModelProviderPlugin, prompt_sources,
+                host::EmptyPrompt, model_provider::ModelProviderPlugin,
+                prompt::sources as prompt_sources,
             };
-            prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+            prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
             builder.require_feature(Feature::new("held-rules").session(
                 "held-rules",
                 move |names| {
@@ -659,7 +660,9 @@ async fn serve_with(setup: Setup) -> Served {
     match setup.model {
         None => defaults::mock_model_hosts(&mut builder),
         Some(model) => {
-            use dim_agent_capabilities::{adapters::DefaultPrepareModelPlugin, history, host};
+            use dim_agent_capabilities::{
+                defaults::adapters::DefaultPrepareModelPlugin, history, host,
+            };
             builder
                 .session_value(Arc::new(history::HistoryRenderer::default()))
                 .process_value(Arc::new(host::ModelHost(model)))
@@ -1539,7 +1542,7 @@ async fn a_consumer_launches_writes_waits_and_withdraws_by_input_id() {
 fn client_presence(kind: &EventKind) -> bool {
     let presence = format!(
         "<dim-state source=\"{}\">",
-        dim_agent_capabilities::environment_clients::CLIENTS
+        dim_agent_capabilities::agent_loop::environment_clients::CLIENTS
     );
     matches!(kind, EventKind::InputMessage(data)
         if data.user.is_none()
@@ -3804,7 +3807,7 @@ async fn minted(session: &Session) -> String {
 }
 
 fn docs_legacy_spelling() -> String {
-    dim_agent_capabilities::mcp_names::legacy("docs", "lookup/item")
+    dim_agent_capabilities::tool_registry::mcp_names::legacy("docs", "lookup/item")
 }
 
 async fn decide(session: &Session, tool: &str) -> Decision {
@@ -3838,7 +3841,8 @@ async fn launch_inherits_a_legacy_allow_that_admits_only_the_registration_it_was
         std::env::temp_dir().join(format!("dim-launch-mcp-cwd-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&child_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let Served {
         server,
         agent,
@@ -3907,7 +3911,8 @@ async fn launch_cap_drops_a_cross_spelling_entry_and_inherits_it_for_no_lookalik
     std::fs::create_dir_all(&minted_cwd).unwrap();
     std::fs::create_dir_all(&legacy_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let Served {
         server,
         agent,
@@ -3987,7 +3992,8 @@ async fn a_legacy_spelling_squatter_keeps_its_own_allow_decision() {
     std::fs::create_dir_all(&ordinary_cwd).unwrap();
     std::fs::create_dir_all(&child_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let Served {
         server,
         agent,
@@ -4074,7 +4080,8 @@ async fn a_legacy_spelling_squatter_keeps_its_own_deny_decision() {
     std::fs::create_dir_all(&ordinary_cwd).unwrap();
     std::fs::create_dir_all(&child_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let Served {
         server,
         agent,
@@ -4212,7 +4219,8 @@ async fn a_forged_mcp_identity_cannot_take_a_saved_legacy_decision() {
     std::fs::create_dir_all(&allow_cwd).unwrap();
     std::fs::create_dir_all(&deny_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let allow_report: ForgedReport = Arc::new(std::sync::Mutex::new(None));
     let deny_report: ForgedReport = Arc::new(std::sync::Mutex::new(None));
     let Served {
@@ -4423,7 +4431,7 @@ async fn line_state_answers_the_active_turns_identity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_config_tracks_late_handlers_and_keeps_live_mcp_calls_with_an_empty_list() {
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
     use dim_agent_capabilities::tool_registry::{ToolContribution, ToolRegistry, definition};
     let (url, stop) = docs_mcp().await;
     let home = private_temp_dir("dh-");
@@ -4441,7 +4449,8 @@ async fn host_config_tracks_late_handlers_and_keeps_live_mcp_calls_with_an_empty
     })
     .await;
     save_docs_mcp(&mut client, &url).await;
-    let expected = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let expected =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let session = client_session(
         &mut client,
         &agent,

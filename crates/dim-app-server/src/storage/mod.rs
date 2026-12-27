@@ -44,14 +44,14 @@ pub(crate) use catalog::{
 pub use catalog::{ThreadLookupReadTrace, ThreadReferenceTarget};
 #[cfg(feature = "testing")]
 pub use codec::NodeLoads;
-pub use dim_agent_capabilities::file_access::WorktreeDirectory;
+pub use dim_agent_capabilities::permission::file_access::WorktreeDirectory;
 pub use export::export_timeline;
 pub use face::{StoreError, StoreService};
 pub use identities::initialize_session_output_id_index;
 pub use members::initialize_session_member_index;
 #[cfg(feature = "testing")]
 pub use metadata::testing;
-pub use metadata::{MetadataError, SessionMetadata, Title, TitleFields, TitleSource};
+pub use metadata::{MetadataError, SessionMetadata, Title, TitleSource};
 #[cfg(feature = "testing")]
 pub use migrate::migrate_store_prepare_with_fault;
 pub use migrate::{MigratedStore, OfflineMigration, migrate_store};

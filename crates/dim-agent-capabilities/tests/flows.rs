@@ -253,7 +253,7 @@ async fn the_prompt_projection_covers_the_facts_a_restored_branch_published() {
     let projection = |session: &Session| {
         session
             .line("main")
-            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
             .unwrap()
             .unwrap()
     };

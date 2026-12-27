@@ -5,12 +5,12 @@ use crate::scenario_eval::{
     retry_declines, selection,
 };
 use crate::summary_eval::complete_detailed;
-use dim_agent_capabilities::history::fold_output_parts;
-use dim_agent_capabilities::host::{ModelHost, ProviderConnectionResolver};
-use dim_agent_capabilities::prompt_suggestion::{
+use dim_agent_capabilities::agent_loop::prompt_suggestion::{
     PromptSuggestionConfig, compaction_due, instruction, last_user_text, part_text, refusal_rule,
     suggestion_request, validate_reply,
 };
+use dim_agent_capabilities::history::fold_output_parts;
+use dim_agent_capabilities::host::{ModelHost, ProviderConnectionResolver};
 use dim_agent_types::{
     AgentEvent, EventKind, Message, MessageContent, MessagePart, ModelId, ModelRequest,
     ModelSelection, Role, SystemPrompt, TurnOutcome, Usage,

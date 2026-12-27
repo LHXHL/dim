@@ -462,6 +462,18 @@ test("the turn repeat of a model failure is dropped", () => {
   assert.equal(projection.rows.filter((row) => row.kind === "error").length, 1)
 })
 
+test("the final failure names what occupies the context", () => {
+  const note = "Largest estimated parts: messages 34153 tokens, tools 5120 tokens"
+  const reason = `This model's maximum context length is 1000000 tokens. ${note}`
+  const error = `The conversation is longer than the model accepts: ${reason}. Compact the conversation or start a new session.`
+  const projection = new Projection()
+  projection.apply(event(2, { kind: "model-end", requestId: "r1", error, failure: failure({ kind: "context_too_long", reason }) }))
+  projection.apply(event(3, { kind: "turn-end", outcome: "failed", error }))
+  const errors = projection.rows.filter((row) => row.kind === "error")
+  assert.equal(errors.length, 1)
+  assert.ok(errors[0].text.includes(note), errors[0].text)
+})
+
 test("a turn failure that is not the model failure still prints", () => {
   const projection = new Projection()
   projection.apply(event(2, { kind: "model-end", requestId: "r1", error: "boom", failure: failure() }))

@@ -16,6 +16,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Authorize and enable" => "Izinkan dan aktifkan",
         "Enable a connection method first." => "Aktifkan metode koneksi terlebih dahulu.",
         "No authorized devices" => "Belum ada perangkat yang diizinkan",
+        "Lists Dim-account authorizations only; LAN and Tailscale pairings stay under their own method." => {
+            "Hanya menampilkan otorisasi akun Dim; pemasangan LAN dan Tailscale tetap di metodenya."
+        }
         "Revoke access" => "Cabut akses",
         "Device authorization" => "Izin perangkat",
         "Revoke access?" => "Cabut akses?",

@@ -156,22 +156,24 @@ pub(super) async fn download(
         );
     };
     let cancel = site.stopping.child_token();
-    let first = match files
-        .0
-        .read(session.clone(), file.clone(), 0, cancel.clone())
-        .await
-    {
-        Ok(first) => first,
-        Err(_) => {
-            return error(
-                StatusCode::NOT_FOUND,
-                "file_missing",
-                "Session file is unavailable",
-            );
+    let first =
+        match AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files)
+            .read(session.clone(), file.clone(), 0, cancel.clone())
+            .await
+        {
+            Ok(first) => first,
+            Err(_) => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "file_missing",
+                    "Session file is unavailable",
+                );
+            }
+        };
+    let media = match dim_agent_capabilities::file_storage::images::sniff(&first) {
+        Some(dim_agent_capabilities::file_storage::images::Sniffed::Image(kind)) => {
+            kind.media_type()
         }
-    };
-    let media = match dim_agent_capabilities::images::sniff(&first) {
-        Some(dim_agent_capabilities::images::Sniffed::Image(kind)) => kind.media_type(),
         _ => "application/octet-stream",
     };
     let stream = futures_util::stream::try_unfold(
@@ -179,11 +181,12 @@ pub(super) async fn download(
         |(files, session, file, cancel, offset, first)| async move {
             let data = match first {
                 Some(data) => data,
-                None => files
-                    .0
-                    .read(session.clone(), file.clone(), offset, cancel.clone())
-                    .await
-                    .map_err(std::io::Error::other)?,
+                None => {
+                    AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files)
+                        .read(session.clone(), file.clone(), offset, cancel.clone())
+                        .await
+                        .map_err(std::io::Error::other)?
+                }
             };
             if data.is_empty() {
                 return Ok::<_, std::io::Error>(None);

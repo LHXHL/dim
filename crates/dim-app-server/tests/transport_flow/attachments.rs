@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_capabilities::session_broadcast::SessionNotice;
+use dim_agent_capabilities::host::session_broadcast::SessionNotice;
 use std::collections::HashSet;
 
 fn notice(data: &str) -> SessionNotice {

@@ -1,0 +1,461 @@
+use crate::storage::SessionStore;
+use dim_agent_capabilities::{
+    environment::{LOCAL_TARGET, SessionEnvironments},
+    file_storage::FileStorage,
+    host_platform::{HostPlatform, is_protected_product_home_grant_write},
+    methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
+    permission::session_grants::{
+        BoundGrantTarget, GrantRemovalTargets, PersistSessionGrant, ReadSessionGrants,
+        SessionGrantStore, SessionGrants, resolve_grant_path_with_home,
+        resolve_grant_removal_targets, select_grant_removal_target,
+    },
+};
+use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
+use dim_agent_types::grant::{GrantKind, GrantMode, GrantScope, SessionGrant};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::{Ctx, Error};
+use serde::Deserialize;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio_util::sync::CancellationToken;
+
+pub fn install(builder: &mut AgentBuilder) {
+    builder.require_feature(
+        dim_agent_runtime::Feature::new("SessionGrants").session("SessionGrants", |names| {
+            Ok(Box::new(SessionGrantsPlugin::new(names)?))
+        }),
+    );
+}
+
+struct StoreGrants {
+    ctx: Ctx,
+    environments: Option<Key<SessionEnvironments>>,
+    store: Arc<SessionStore>,
+    session_id: String,
+    fallback_workspace: PathBuf,
+}
+impl ReadSessionGrants for StoreGrants {
+    fn grants(
+        &self,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<SessionGrant>, dim_agent_capabilities::host::HostError>> {
+        Box::pin(async move {
+            let raw_cwd = self
+                .environments
+                .as_ref()
+                .and_then(|key| self.ctx.get_at(key))
+                .and_then(|envs| {
+                    envs.get()
+                        .envs
+                        .get(LOCAL_TARGET)
+                        .map(|entry| PathBuf::from(&entry.cwd))
+                })
+                .unwrap_or_else(|| self.fallback_workspace.clone());
+            let workspace_root = canonical_workspace_root(raw_cwd).await;
+            self.store
+                .effective_grants(&self.session_id, workspace_root)
+                .await
+                .map_err(|error| dim_agent_capabilities::host::HostError::failed(error.to_string()))
+        })
+    }
+
+    fn revision(&self) -> u64 {
+        self.store.grants_revision()
+    }
+}
+
+struct StoreGrantWriter {
+    store: Arc<SessionStore>,
+    session_id: String,
+}
+
+impl PersistSessionGrant for StoreGrantWriter {
+    fn persist_grant(
+        &self,
+        scope: GrantScope,
+        target: BoundGrantTarget,
+    ) -> BoxFuture<'_, Result<(), dim_agent_capabilities::host::HostError>> {
+        Box::pin(async move {
+            let result = match scope {
+                GrantScope::Session => {
+                    self.store
+                        .add_grant(&self.session_id, target.path, target.kind, target.mode)
+                        .await
+                }
+                GrantScope::Workspace => {
+                    self.store
+                        .add_workspace_grant(
+                            target.workspace_root,
+                            target.path,
+                            target.kind,
+                            target.mode,
+                        )
+                        .await
+                }
+            };
+            result
+                .map_err(|error| dim_agent_capabilities::host::HostError::failed(error.to_string()))
+        })
+    }
+}
+
+struct SessionGrantsPlugin {
+    host: Key<SessionGrants>,
+    writer: Key<SessionGrantStore>,
+    store: Key<SessionStore>,
+    identity: Key<SessionScope>,
+    config: Key<SessionScope>,
+    methods: Key<SessionMethods>,
+    environments: Option<Key<SessionEnvironments>>,
+}
+impl SessionGrantsPlugin {
+    fn new(names: &Names<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            host: names.key()?,
+            writer: names.key()?,
+            store: names.key()?,
+            identity: names.key()?,
+            config: names.key()?,
+            methods: names.key()?,
+            environments: names
+                .registered::<SessionEnvironments>()
+                .then(|| names.key::<SessionEnvironments>())
+                .transpose()?,
+        })
+    }
+}
+impl DynPlugin for SessionGrantsPlugin {
+    fn name(&self) -> &str {
+        "SessionGrants"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![
+            self.store.erase(),
+            self.identity.erase(),
+            self.config.erase(),
+            self.methods.erase(),
+        ]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let store = ctx.require_at(&self.store)?;
+            let identity = ctx.require_at(&self.identity)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
+            let methods = ctx.require_at(&self.methods)?;
+            let platform = ctx.get::<HostPlatform>();
+            let files = ctx.get::<FileStorage>();
+            let session_id = identity.session_id().clone();
+            let cwd = PathBuf::from(&config.cwd);
+            ctx.provide_at(
+                self.host.clone(),
+                Arc::new(SessionGrants::new(Arc::new(StoreGrants {
+                    ctx: ctx.clone(),
+                    environments: self.environments.clone(),
+                    store: store.clone(),
+                    session_id: session_id.clone(),
+                    fallback_workspace: cwd.clone(),
+                }))),
+            )?;
+            ctx.provide_at(
+                self.writer.clone(),
+                Arc::new(SessionGrantStore::new(Arc::new(StoreGrantWriter {
+                    store: store.clone(),
+                    session_id: session_id.clone(),
+                }))),
+            )?;
+            let owner = store.clone();
+            let root_ctx = ctx.root_ctx().clone();
+            SessionMethods::register_handler(
+                &methods,
+                ctx,
+                "session.grants",
+                ["session.grants.add", "session.grants.remove"]
+                    .into_iter()
+                    .map(|name| MethodDecl::new(name, true, Interruption::Report))
+                    .collect(),
+                Arc::new(move |call, _, _| {
+                    let MethodCall {
+                        method,
+                        params: value,
+                        ..
+                    } = call;
+                    let store = owner.clone();
+                    let platform = platform.clone();
+                    let files = files.clone();
+                    let root_ctx = root_ctx.clone();
+                    let session_id = session_id.clone();
+                    let cwd = cwd.clone();
+                    Box::pin(async move {
+                        match method.as_str() {
+                            "session.grants.add" => {
+                                let p: AddGrant = params(value)?;
+                                let path = resolve(&cwd, files.as_deref(), p.path).await?;
+                                if p.mode == GrantMode::Write
+                                    && let Some(platform) = &platform
+                                {
+                                    let info = platform.info().await.map_err(|error| {
+                                        RpcError::app(
+                                            -32000,
+                                            "session_grants_failed",
+                                            error.to_string(),
+                                        )
+                                    })?;
+                                    let homes = &info.protected_product_homes;
+                                    let blocked =
+                                        is_protected_product_home_grant_write(homes, &path)
+                                            && !(p.kind == GrantKind::Dir
+                                                && is_modality_task_dir(homes, &path));
+                                    if blocked {
+                                        return Err(RpcError::invalid(
+                                            "Write grants cannot target Dim's product home directory",
+                                        ));
+                                    }
+                                }
+                                store
+                                    .add_grant(&session_id, path, p.kind, p.mode)
+                                    .await
+                                    .map_err(failed)?;
+                                reply(crate::protocol::Empty {})
+                            }
+                            "session.grants.remove" => {
+                                let p: RemoveGrant = params(value)?;
+                                let targets =
+                                    resolve_removal_targets(&cwd, files.as_deref(), p.path).await?;
+                                let existing = store.grants(&session_id).await.map_err(failed)?;
+                                let target = match targets {
+                                    GrantRemovalTargets::Direct(path) => Some(path),
+                                    targets @ GrantRemovalTargets::Tilde { .. } => {
+                                        select_grant_removal_target(
+                                            targets,
+                                            existing.iter().map(|grant| grant.path.as_path()),
+                                        )
+                                        .map_err(RpcError::invalid)?
+                                    }
+                                };
+                                if let Some(path) = target {
+                                    let removed_write = existing.iter().any(|grant| {
+                                        grant.path == path && grant.mode == GrantMode::Write
+                                    });
+                                    store
+                                        .remove_grant(&session_id, path.clone())
+                                        .await
+                                        .map_err(failed)?;
+                                    if removed_write && let Some(platform) = &platform {
+                                        let directory =
+                                            root_ctx.get::<crate::agents::AgentDirectory>();
+                                        cleanup_revoked_write_grant(
+                                            &store,
+                                            platform,
+                                            directory.as_deref(),
+                                            path,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                reply(crate::protocol::Empty {})
+                            }
+                            _ => unreachable!("registered session grants method"),
+                        }
+                    })
+                }),
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+pub(crate) async fn cleanup_revoked_write_grant(
+    store: &SessionStore,
+    platform: &HostPlatform,
+    directory: Option<&crate::agents::AgentDirectory>,
+    removed_path: PathBuf,
+) {
+    let remaining_write_grants = match crate::storage::all_write_grant_paths(store).await {
+        Ok(paths) => paths,
+        Err(error) => {
+            tracing::warn!(
+                path = %removed_path.display(),
+                %error,
+                "failed to query remaining write grants before sandbox ACE cleanup"
+            );
+            return;
+        }
+    };
+    let active_workspace_roots = directory
+        .map(crate::agents::AgentDirectory::active_session_workspace_roots)
+        .unwrap_or_default();
+    let platform = platform.clone();
+    let cleanup = tokio::task::spawn_blocking(move || {
+        let target_key = canonical_write_root_key(removed_path.clone());
+        let retained = remaining_write_grants
+            .into_iter()
+            .chain(active_workspace_roots)
+            .any(|path| canonical_write_root_key(path) == target_key);
+        if retained {
+            return;
+        }
+        match dim_agent_capabilities::host_platform::revoke_sandbox_write_root(
+            &platform,
+            &removed_path,
+        ) {
+            Ok(true) => {
+                tracing::debug!(
+                    path = %removed_path.display(),
+                    "revoked sandbox write root ACE after grant removal"
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    path = %removed_path.display(),
+                    %error,
+                    "failed to revoke sandbox write root ACE after grant removal"
+                );
+            }
+        }
+    })
+    .await;
+    if let Err(error) = cleanup {
+        tracing::warn!(%error, "sandbox write root ACE cleanup task failed");
+    }
+}
+
+fn canonical_write_root_key(path: PathBuf) -> String {
+    let resolved =
+        dim_agent_capabilities::host_platform::canonical_prefix(path.clone()).unwrap_or(path);
+    normalize_write_root_key(&resolved)
+}
+
+fn normalize_write_root_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\")
+            && rest.as_bytes().len() >= 2
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+        {
+            rest.to_owned()
+        } else {
+            raw.into_owned()
+        };
+        let mut normalized = stripped.replace('/', "\\");
+        while normalized.len() > 3 && normalized.ends_with('\\') {
+            normalized.pop();
+        }
+        normalized.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut normalized = path.to_string_lossy().into_owned();
+        while normalized.len() > 1 && normalized.ends_with('/') {
+            normalized.pop();
+        }
+        normalized
+    }
+}
+
+async fn canonical_workspace_root(path: PathBuf) -> PathBuf {
+    tokio::task::spawn_blocking(move || {
+        dim_agent_capabilities::host_platform::canonical_prefix(path.clone()).unwrap_or(path)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn failed(error: dim_agent_runtime::AgentError) -> RpcError {
+    RpcError::app(-32000, "session_grants_failed", error.to_string())
+}
+
+fn is_modality_task_dir(protected_homes: &[String], path: &std::path::Path) -> bool {
+    let Ok(canonical) = dim_agent_capabilities::host_platform::canonical_prefix(path.to_path_buf())
+    else {
+        return false;
+    };
+    protected_homes
+        .iter()
+        .map(std::path::Path::new)
+        .any(|home| {
+            let tasks_root = home.join("modality").join("tasks");
+            canonical.strip_prefix(&tasks_root).ok().is_some_and(|rel| {
+                let mut components = rel.components();
+                matches!(components.next(), Some(std::path::Component::Normal(_)))
+                    && components.next().is_none()
+            })
+        })
+}
+
+async fn resolve(
+    cwd: &std::path::Path,
+    files: Option<&FileStorage>,
+    path: String,
+) -> Result<PathBuf, RpcError> {
+    let cwd = cwd.to_path_buf();
+    let effective_home = match files {
+        Some(storage) => {
+            Some(dim_agent_capabilities::file_storage::effective_resolution_home(storage).await)
+        }
+        None => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        resolve_grant_path_with_home(&cwd, effective_home.as_deref(), &path)
+    })
+    .await
+    .map_err(|error| {
+        RpcError::app(
+            -32000,
+            "session_grants_failed",
+            format!("grant path task failed: {error}"),
+        )
+    })?
+    .map_err(RpcError::invalid)
+}
+
+async fn resolve_removal_targets(
+    cwd: &std::path::Path,
+    files: Option<&FileStorage>,
+    path: String,
+) -> Result<GrantRemovalTargets, RpcError> {
+    let cwd = cwd.to_path_buf();
+    let effective_home = match files {
+        Some(storage) => {
+            Some(dim_agent_capabilities::file_storage::effective_resolution_home(storage).await)
+        }
+        None => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        resolve_grant_removal_targets(&cwd, effective_home.as_deref(), &path)
+    })
+    .await
+    .map_err(|error| {
+        RpcError::app(
+            -32000,
+            "session_grants_failed",
+            format!("grant path task failed: {error}"),
+        )
+    })?
+    .map_err(RpcError::invalid)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddGrant {
+    path: String,
+    kind: GrantKind,
+    mode: GrantMode,
+}
+#[derive(Deserialize)]
+struct RemoveGrant {
+    path: String,
+}

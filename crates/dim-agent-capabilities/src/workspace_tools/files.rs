@@ -74,7 +74,7 @@ pub struct WorkspaceFs {
     home: PathBuf,
     boundary: Option<FileToolBoundary>,
     locks: Arc<FileWriteCoordinator>,
-    image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+    image_decode_budget: Arc<crate::file_storage::images::ImageDecodeBudget>,
     #[cfg(test)]
     before_lock: Option<ResolveHook>,
     #[cfg(test)]
@@ -131,13 +131,15 @@ impl WorkspaceFs {
 
     pub fn with_image_decode_budget(
         mut self,
-        image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+        image_decode_budget: Arc<crate::file_storage::images::ImageDecodeBudget>,
     ) -> Self {
         self.image_decode_budget = image_decode_budget;
         self
     }
 
-    pub(crate) fn image_decode_budget(&self) -> &Arc<crate::images::ImageDecodeBudget> {
+    pub(crate) fn image_decode_budget(
+        &self,
+    ) -> &Arc<crate::file_storage::images::ImageDecodeBudget> {
         &self.image_decode_budget
     }
 
@@ -220,7 +222,7 @@ pub(crate) fn env_service_unavailable_result(
     service: EnvService,
 ) -> ToolResult {
     let capability = match service {
-        EnvService::FsHost => "file access",
+        EnvService::FileStorage => "file access",
         EnvService::HostPlatform => "command execution",
     };
     failed(
@@ -637,7 +639,7 @@ impl FileTools {
 
     pub fn with_image_decode_budget(
         mut self,
-        image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+        image_decode_budget: Arc<crate::file_storage::images::ImageDecodeBudget>,
     ) -> Self {
         self.fs = self.fs.with_image_decode_budget(image_decode_budget);
         self
@@ -956,8 +958,8 @@ pub fn read_workspace_image(
     workspace: &Path,
     path: &Path,
     limit: usize,
-) -> Option<(crate::images::ImageKind, Vec<u8>)> {
-    use crate::images::{Sniffed, sniff};
+) -> Option<(crate::file_storage::images::ImageKind, Vec<u8>)> {
+    use crate::file_storage::images::{Sniffed, sniff};
     use std::io::{BufRead, BufReader, Read};
 
     let root = workspace.canonicalize().ok()?;

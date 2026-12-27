@@ -510,7 +510,7 @@ mod tests {
                 "Deleted {name}.",
                 "Nothing was removed: no stored Session {name}.",
                 "Delete failed",
-                crate::commands::session::DELETE_UNSUPPORTED,
+                crate::model::session::DELETE_UNSUPPORTED,
             ] {
                 let translated = table(locale, key);
                 assert!(translated.is_some(), "{code} lacks {key:?}");

@@ -1,7 +1,7 @@
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoop,
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     history::{
         HistoryEntry, HistoryRenderer, project_context_history, project_history, summary_message,
     },
@@ -663,7 +663,9 @@ async fn compressor_cursor_cannot_split_an_assistant_tool_use_from_its_result() 
                 .unwrap()
                 .kind,
             EventKind::TurnEnd(TurnEndData { outcome: TurnOutcome::Failed { error }, .. })
-                if error == "Compaction cut separates a tool call from its results or context."
+                if error.starts_with("Compaction cut separates a tool call from its results or context.")
+                    && error.contains("Largest estimated parts:")
+                    && error.contains("messages ")
         ));
         agent.close().await.unwrap();
     })
@@ -905,6 +907,8 @@ mod digest;
 mod evidence_visibility;
 #[path = "context_flow/manual_compaction.rs"]
 mod manual_compaction;
+#[path = "context_flow/overflow.rs"]
+mod overflow;
 #[path = "context_flow/provider_output.rs"]
 mod provider_output;
 

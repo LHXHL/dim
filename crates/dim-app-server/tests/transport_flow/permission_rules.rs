@@ -36,7 +36,7 @@ async fn command_rules_written_by_the_client_apply_to_the_next_call() {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
         builder,

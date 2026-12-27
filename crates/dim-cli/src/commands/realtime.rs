@@ -1,5 +1,4 @@
-use crate::client::{Client, Message};
-use crate::plugins::Signals;
+use crate::client::{Client, Message, Signals};
 use crate::{Result, args::Options};
 use dim_agent_types::ModelId;
 use serde_json::{Value, json};

@@ -785,7 +785,7 @@ impl Worker {
             }
         }
         if history.done {
-            history.goal_stale |= crate::goal::changed(&event.content);
+            history.goal_stale |= crate::model::goal::changed(&event.content);
             self.apply(branch_id, event);
         } else {
             history.live.push(event);
@@ -1700,8 +1700,8 @@ impl Worker {
                     return Err(format!("Main branch history: {error}").into());
                 }
                 self.fail_history(&request.branch_id, error.clone());
-                let report = crate::report::Captured::observed(
-                    crate::report::Operation::SessionRead,
+                let report = crate::projection::report::Captured::observed(
+                    crate::projection::report::Operation::SessionRead,
                     code.as_deref(),
                     format!("Could not read conversation state: {error}"),
                 );

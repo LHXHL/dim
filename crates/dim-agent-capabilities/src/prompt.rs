@@ -1,4 +1,8 @@
+pub mod guide;
 mod recovery;
+pub mod settings;
+pub mod sources;
+pub mod state;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -6,11 +10,11 @@ use crate::{
     context::block as context_block,
     context::preparation::{ConfigurationPublisher, PublishedInput, ToolSetAdoption},
     host_config::{HostAdoption, InstructionGate, InstructionSource, InstructionTokens, TurnPin},
-    prompt_guide::{GuideComposeRequest, GuideEntries},
-    prompt_sources::{
+    prompt::guide::{GuideComposeRequest, GuideEntries},
+    prompt::sources::{
         InstructionAdmission, InstructionLoad, InstructionStamp, PromptLoadError, PromptSources,
     },
-    prompt_state::PromptSnapshot,
+    prompt::state::PromptSnapshot,
     skills::{INSTRUCTIONS_SOURCE, LIST},
 };
 use dim_agent_runtime::*;
@@ -408,7 +412,7 @@ impl Prompt {
         skip_off: bool,
         turn_adoption: bool,
     ) -> Result<Option<InstructionAdmission>> {
-        let gate = crate::prompt_sources::instruction_gate(&self.sources, source)?;
+        let gate = crate::prompt::sources::instruction_gate(&self.sources, source)?;
         if skip_off && gate.mode == InstructionMode::Off {
             return Ok(None);
         }
@@ -584,7 +588,7 @@ impl Prompt {
                             push_revoke_all(
                                 &current.entries,
                                 &mut changes,
-                                crate::prompt_sources::USER_INSTRUCTIONS,
+                                crate::prompt::sources::USER_INSTRUCTIONS,
                             );
                         }
                     }
@@ -747,7 +751,7 @@ impl Prompt {
                 continue;
             }
             #[cfg(feature = "testing")]
-            if target.source == crate::prompt_sources::USER_INSTRUCTIONS {
+            if target.source == crate::prompt::sources::USER_INSTRUCTIONS {
                 test_pause(self, "load-user").await;
             }
             let span = tracing::info_span!(
@@ -768,7 +772,7 @@ impl Prompt {
                 PromptConfigureError::from(self.report_panic(panic))
             };
             let result: std::result::Result<LoadedValue, PromptLoadError> =
-                if crate::prompt_sources::has_builtin_instructions(&self.sources)
+                if crate::prompt::sources::has_builtin_instructions(&self.sources)
                     && let Some(source) = InstructionSource::from_name(&target.source)
                 {
                     let Some(admission) = self
@@ -787,7 +791,7 @@ impl Prompt {
                         loaded.push((target.clone(), LoadedValue::Instruction(None)));
                         continue;
                     };
-                    AssertUnwindSafe(crate::prompt_sources::load_instruction(
+                    AssertUnwindSafe(crate::prompt::sources::load_instruction(
                         &self.sources,
                         target.clone(),
                         source,
@@ -1017,7 +1021,7 @@ impl Prompt {
         };
         let targets: Vec<PromptSourceTarget> = host
             .as_ref()
-            .filter(|_| crate::prompt_sources::has_builtin_instructions(&self.sources))
+            .filter(|_| crate::prompt::sources::has_builtin_instructions(&self.sources))
             .map(|host| {
                 let state = self.state.lock().unwrap();
                 let pin = state.turn_pin.as_ref().map_or(&host.pin, |(_, pin)| pin);
@@ -1129,7 +1133,7 @@ impl Prompt {
                         .then(|| host.config.model.clone())
                 });
                 if let Some(host) = &host
-                    && crate::prompt_sources::has_builtin_instructions(&self.sources)
+                    && crate::prompt::sources::has_builtin_instructions(&self.sources)
                 {
                     for source in InstructionSource::ALL {
                         if host.pin.mode(source) == InstructionMode::Off {
@@ -1255,7 +1259,7 @@ impl Prompt {
             let moving = owner.clone();
             let delivery = move |system: SystemPrompt| -> BoxFuture<
                 'static,
-                std::result::Result<(), crate::prompt_guide::GuideObserveError>,
+                std::result::Result<(), crate::prompt::guide::GuideObserveError>,
             > {
                 let owner = moving.clone();
                 let seen = seen.clone();
@@ -2154,7 +2158,7 @@ impl Prompt {
 }
 
 impl Prompt {
-    fn snapshot_inner(&self) -> crate::prompt_state::PromptSnapshot {
+    fn snapshot_inner(&self) -> crate::prompt::state::PromptSnapshot {
         self.snapshot.get()
     }
 
@@ -2621,7 +2625,7 @@ pub(crate) fn instruction_read_owed(prompt: &Prompt) -> [bool; 2] {
     std::array::from_fn(|index| state.read_owed[index] > state.read_paid[index])
 }
 
-pub fn snapshot(prompt: &Prompt) -> crate::prompt_state::PromptSnapshot {
+pub fn snapshot(prompt: &Prompt) -> crate::prompt::state::PromptSnapshot {
     prompt.snapshot_inner()
 }
 

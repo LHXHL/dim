@@ -1,8 +1,8 @@
 use super::deletion::{Store, eventually, session, turn};
 use super::*;
-use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
 use dim_agent_capabilities::context::methods::ContextMethodsPlugin;
 use dim_agent_capabilities::context::model::window_facts;
+use dim_agent_capabilities::defaults::adapters::{DefaultPrepareModelPlugin, EchoModel};
 use dim_agent_capabilities::history::{HistoryRenderer, summary_message};
 use dim_agent_capabilities::host::{
     CompactionInput, CompactionStrategy, CompactionStrategyHost, ContextModel, ContextModelHost,
@@ -1399,7 +1399,7 @@ pub(super) async fn launch_configured(
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let socket_dir = private_temp_dir("ds5c-");
     let server = serve(

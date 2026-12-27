@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dim_agent_capabilities::environment::{
-    MountTarget, MountTargetError, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM,
+    MountTarget, MountTargetError, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM,
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -31,6 +31,11 @@ use tokio_util::task::TaskTracker;
 use url::Url;
 use uuid::Uuid;
 
+use crate::environment::sandbox_settings::{
+    ENDPOINT_CONTRACT, EndpointBinarySource, EndpointPlatform, SandboxSettings,
+    SandboxSettingsError, default_endpoint_release_version, is_allowed_release_url,
+    is_incompatible_endpoint_release_tag, parse_endpoint_binary_source,
+};
 use crate::environment::{
     EnvironmentError, EnvironmentSnapshot, ExecutionBackend, ExecutionEnvironments,
     ExecutionProviderError, ExecutionProviderTargetStatus, ExecutionProvisionRequest,
@@ -38,10 +43,6 @@ use crate::environment::{
 };
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
-use crate::sandbox_settings::{
-    EndpointBinarySource, EndpointPlatform, SandboxSettings, SandboxSettingsError,
-    is_allowed_release_url, parse_endpoint_binary_source,
-};
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const MIN_SANDBOX_TIMEOUT_SECONDS: u64 = 10;
@@ -474,6 +475,7 @@ impl E2bEnvironments {
                     Some(trimmed),
                     resolved.endpoint_platform,
                     resolved.endpoint_release_url,
+                    resolved.endpoint_default_release,
                 )
             }
             None => resolved.endpoint_binary,
@@ -567,7 +569,7 @@ impl E2bEnvironments {
             .environments
             .wait_target(
                 &target,
-                &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+                &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
                 remaining,
             )
             .await
@@ -1970,6 +1972,78 @@ async fn wait_fiber_active(
     }
 }
 
+fn is_elf_binary(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[..4] == b"\x7fELF"
+}
+
+fn has_file_storage_contract(bytes: &[u8]) -> bool {
+    let needle = SERVICE_FILE_STORAGE.as_bytes();
+    bytes.windows(needle.len()).any(|window| window == needle)
+}
+
+fn matches_target_elf(bytes: &[u8], platform: EndpointPlatform) -> bool {
+    if bytes.len() < 20 || !is_elf_binary(bytes) {
+        return false;
+    }
+    if bytes[4] != 2 || bytes[5] != 1 {
+        return false;
+    }
+    let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    let expected = match platform {
+        EndpointPlatform::LinuxX64 => 62,
+        EndpointPlatform::LinuxArm64 => 183,
+    };
+    machine == expected && has_file_storage_contract(bytes)
+}
+
+fn local_endpoint_candidates(exe: &Path, platform: EndpointPlatform) -> Vec<PathBuf> {
+    let Some(exe_dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let mut candidates = vec![exe_dir.join("dim-endpoint")];
+    if let Some(parent) = exe_dir.parent() {
+        candidates.push(parent.join("dim-endpoint"));
+    }
+    let triples: &[&str] = match platform {
+        EndpointPlatform::LinuxX64 => &["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"],
+        EndpointPlatform::LinuxArm64 => {
+            &["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"]
+        }
+    };
+    for ancestor in exe_dir.ancestors() {
+        if ancestor.file_name().is_some_and(|name| name == "target") {
+            for triple in triples {
+                for profile in ["release", "debug"] {
+                    candidates.push(ancestor.join(triple).join(profile).join("dim-endpoint"));
+                }
+            }
+            break;
+        }
+    }
+    candidates
+}
+
+async fn find_local_endpoint_binary(exe: &Path, platform: EndpointPlatform) -> Option<Vec<u8>> {
+    for candidate in local_endpoint_candidates(exe, platform) {
+        let Ok(bytes) = tokio::fs::read(&candidate).await else {
+            continue;
+        };
+        if matches_target_elf(&bytes, platform) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn validate_endpoint_contract(bytes: &[u8], source: &str) -> Result<(), E2bEnvironmentError> {
+    if is_elf_binary(bytes) && !has_file_storage_contract(bytes) {
+        return Err(E2bEnvironmentError::EndpointPrepare(format!(
+            "{source} does not implement required contract `{ENDPOINT_CONTRACT}` (missing `{SERVICE_FILE_STORAGE}`)"
+        )));
+    }
+    Ok(())
+}
+
 async fn prepare_endpoint_binary(
     cache_root: &Path,
     prepare_lock: &tokio::sync::Mutex<()>,
@@ -1986,32 +2060,69 @@ async fn prepare_endpoint_binary(
     match source {
         EndpointBinarySource::Preinstalled => Ok(None),
         EndpointBinarySource::LocalFile(path) => {
-            tokio::time::timeout_at(ready_deadline, tokio::fs::read(path))
+            let bytes = tokio::time::timeout_at(ready_deadline, tokio::fs::read(path))
                 .await
                 .map_err(|_| timeout_error())?
-                .map(Some)
                 .map_err(|source| E2bEnvironmentError::EndpointBinary {
                     path: path.display().to_string(),
                     source,
-                })
+                })?;
+            validate_endpoint_contract(&bytes, &path.display().to_string())?;
+            Ok(Some(bytes))
         }
         EndpointBinarySource::Auto {
             platform,
             release_base_url,
+            default_release,
         } => {
-            let cache_path = endpoint_cache_path(cache_root, version, *platform, release_base_url);
+            if is_incompatible_endpoint_release_tag(release_base_url) {
+                return Err(E2bEnvironmentError::Settings(
+                    SandboxSettingsError::InvalidField {
+                        field: "endpointReleaseUrl",
+                        message: format!(
+                            "endpoint release predates required contract `{ENDPOINT_CONTRACT}` (requires v0.1.0-alpha.43+ or v0.6.0-beta.1+)"
+                        ),
+                    },
+                ));
+            }
+            if *default_release
+                && let Ok(exe) = std::env::current_exe()
+                && let Some(bytes) = tokio::time::timeout_at(
+                    ready_deadline,
+                    find_local_endpoint_binary(&exe, *platform),
+                )
+                .await
+                .map_err(|_| timeout_error())?
+            {
+                return Ok(Some(bytes));
+            }
+            let resolved_version = if *default_release {
+                default_endpoint_release_version(version)
+            } else {
+                std::borrow::Cow::Owned(version.to_owned())
+            };
+            let cache_path =
+                endpoint_cache_path(cache_root, &resolved_version, *platform, release_base_url);
             if let Some(bytes) = read_cached_binary(&cache_path).await {
+                validate_endpoint_contract(&bytes, &cache_path.display().to_string())?;
                 return Ok(Some(bytes));
             }
             let _guard = tokio::time::timeout_at(ready_deadline, prepare_lock.lock())
                 .await
                 .map_err(|_| timeout_error())?;
             if let Some(bytes) = read_cached_binary(&cache_path).await {
+                validate_endpoint_contract(&bytes, &cache_path.display().to_string())?;
                 return Ok(Some(bytes));
             }
             let bytes = tokio::time::timeout_at(
                 ready_deadline,
-                download_and_cache_endpoint(&cache_path, *platform, release_base_url, version),
+                download_and_cache_endpoint(
+                    &cache_path,
+                    *platform,
+                    release_base_url,
+                    &resolved_version,
+                    *default_release,
+                ),
             )
             .await
             .map_err(|_| timeout_error())??;
@@ -2029,6 +2140,7 @@ fn endpoint_cache_path(
     let normalized = release_base_url.as_str().trim_end_matches('/');
     let source_hash = &sha256_hex(normalized.as_bytes())[..16];
     cache_root
+        .join(ENDPOINT_CONTRACT)
         .join(version)
         .join(platform.as_str())
         .join(source_hash)
@@ -2045,6 +2157,7 @@ async fn download_and_cache_endpoint(
     platform: EndpointPlatform,
     release_base_url: &Url,
     version: &str,
+    default_release: bool,
 ) -> Result<Vec<u8>, E2bEnvironmentError> {
     let client = reqwest::Client::builder()
         .connect_timeout(ENDPOINT_DOWNLOAD_CONNECT_TIMEOUT)
@@ -2074,8 +2187,14 @@ async fn download_and_cache_endpoint(
     let checksums_url = format!("{base}/SHA256SUMS");
     let archive_url = format!("{base}/{archive_name}");
 
-    let checksums_bytes =
-        fetch_bounded(&client, &checksums_url, MAX_CHECKSUMS_BYTES, "SHA256SUMS").await?;
+    let checksums_bytes = fetch_bounded(
+        &client,
+        &checksums_url,
+        MAX_CHECKSUMS_BYTES,
+        "SHA256SUMS",
+        default_release,
+    )
+    .await?;
     let checksums_text = String::from_utf8(checksums_bytes).map_err(|error| {
         E2bEnvironmentError::EndpointPrepare(format!("SHA256SUMS is not valid UTF-8: {error}"))
     })?;
@@ -2088,6 +2207,7 @@ async fn download_and_cache_endpoint(
         &archive_url,
         MAX_ENDPOINT_ARCHIVE_BYTES,
         &archive_name,
+        default_release,
     )
     .await?;
     let actual_sha256 = sha256_hex(&archive_bytes);
@@ -2113,11 +2233,21 @@ async fn fetch_bounded(
     url: &str,
     max_bytes: usize,
     label: &str,
+    default_release: bool,
 ) -> Result<Vec<u8>, E2bEnvironmentError> {
     let mut response = client.get(url).send().await.map_err(|error| {
         E2bEnvironmentError::EndpointPrepare(format!("failed to download {label}: {error}"))
     })?;
     if !response.status().is_success() {
+        if default_release && response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(E2bEnvironmentError::EndpointPrepare(format!(
+                "release providing endpoint contract `{ENDPOINT_CONTRACT}` \
+                 (for example v0.1.0-alpha.43 or v0.6.0-beta.1) is not published yet \
+                 (HTTP 404 downloading {label} from {url}); earlier releases advertise retired \
+                 `fsHost` and are refused. Build `dim-endpoint` for the target Linux platform \
+                 locally or pass `endpointBinary` (`<path>` or \"preinstalled\")"
+            )));
+        }
         return Err(E2bEnvironmentError::EndpointPrepare(format!(
             "download {label} returned HTTP {}",
             response.status()
@@ -2233,6 +2363,7 @@ fn extract_and_persist_binary(
             "archive is missing regular file `{expected_entry}`"
         ))
     })?;
+    validate_endpoint_contract(&bytes, expected_entry)?;
 
     if let Some(parent) = cache_path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
@@ -2261,4 +2392,106 @@ fn extract_and_persist_binary(
         )));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    async fn spawn_not_found_server() -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        Url::parse(&format!("http://{addr}/v0.1.0-alpha.43")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn default_release_404_reports_contract_not_published() {
+        let base_url = spawn_not_found_server().await;
+        let cache = std::env::temp_dir()
+            .join(format!("dim-e2b-404-{}", Uuid::new_v4()))
+            .join("dim-endpoint");
+        let default_err = download_and_cache_endpoint(
+            &cache,
+            EndpointPlatform::LinuxX64,
+            &base_url,
+            "0.1.0-alpha.43",
+            true,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            default_err.contains(ENDPOINT_CONTRACT)
+                && default_err.contains("not published yet")
+                && default_err.contains("endpointBinary"),
+            "unexpected default release 404 error: {default_err}"
+        );
+
+        let custom_err = download_and_cache_endpoint(
+            &cache,
+            EndpointPlatform::LinuxX64,
+            &base_url,
+            "0.1.0-alpha.43",
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            custom_err.contains("HTTP 404") && !custom_err.contains("not published yet"),
+            "unexpected custom release 404 error: {custom_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incompatible_release_tag_only_rejects_effective_auto_source() {
+        let bad_url =
+            Url::parse("https://github.com/arcships/dim/releases/download/v0.1.0-alpha.42")
+                .unwrap();
+        let cache = std::env::temp_dir().join(format!("dim-e2b-tag-{}", Uuid::new_v4()));
+        let lock = tokio::sync::Mutex::new(());
+        let target = MountTarget::parse("e2b-tag-test").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        let preinstalled = prepare_endpoint_binary(
+            &cache,
+            &lock,
+            &EndpointBinarySource::Preinstalled,
+            "0.1.0-alpha.43",
+            &target,
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert!(preinstalled.is_none());
+
+        let auto_err = prepare_endpoint_binary(
+            &cache,
+            &lock,
+            &EndpointBinarySource::Auto {
+                platform: EndpointPlatform::LinuxX64,
+                release_base_url: bad_url,
+                default_release: false,
+            },
+            "0.1.0-alpha.43",
+            &target,
+            deadline,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            auto_err.contains(ENDPOINT_CONTRACT) && auto_err.contains("v0.1.0-alpha.43+"),
+            "unexpected auto incompatible release error: {auto_err}"
+        );
+    }
 }

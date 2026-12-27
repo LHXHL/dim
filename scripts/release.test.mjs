@@ -1122,7 +1122,7 @@ test('stages public native payload, packs it and rejects modified content', {ski
   assert.equal(staged.status,0,staged.stderr);
   const manifest=JSON.parse(readFileSync(path.join(stage,'release-manifest.json')));
   assert.equal(manifest.account,false);
-  const current=Number(readFileSync(path.join(root,'crates/dim-app-server/src/storage/sqlite.rs'),'utf8').match(/^pub const FORMAT: u32 = (\d+);/m)[1]);
+  const current=Number(readFileSync(path.join(root,'crates/dim-app-server/src/storage/sqlite/schema.rs'),'utf8').match(/^pub const FORMAT: u32 = (\d+);/m)[1]);
   assert.deepEqual(manifest.storeFormats,Array.from({length:current-12},(_,index)=>index+13),
     'installed alpha.36 and alpha.37 updaters refuse a release that omits their store format');
   assert.equal(existsSync(path.join(stage,'runtime')),false);

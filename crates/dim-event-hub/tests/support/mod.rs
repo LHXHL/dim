@@ -270,7 +270,7 @@ async fn start_full(
 ) -> (RunningServer, Arc<ProducerState>) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
-    dim_agent_capabilities::wait::install(&mut builder);
+    dim_agent_capabilities::agent_loop::wait::install(&mut builder);
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_agent_capabilities::workspace_tools::install(
         &mut builder,
