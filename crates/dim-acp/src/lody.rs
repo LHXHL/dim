@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::projection::tool_id;
-use agent_client_protocol::Error;
+use agent_client_protocol::{Error, v1::schema as acp};
 use dim_agent_types::{
     CollaborationDelivery, CollaborationOutcome, PreferenceUpdate, SessionConfigExpectation,
 };
@@ -156,6 +156,14 @@ pub(crate) fn capabilities(fork: bool, history_version_two: bool) -> Value {
         value["forkAtTurn"] = json!({"version":1});
     }
     value
+}
+
+pub(crate) fn elicitation_meta(custom_answer_for: Option<&str>) -> acp::Meta {
+    let elicitation = match custom_answer_for {
+        Some(question) => json!({"version":1,"customAnswerFor":question}),
+        None => json!({"version":1}),
+    };
+    acp::Meta::from_iter([("lody".to_owned(), json!({"elicitation": elicitation}))])
 }
 
 struct Run {
