@@ -1133,6 +1133,9 @@ impl Projection {
             })
         })
     }
+    pub(crate) fn output_closed(&self, id: &str) -> bool {
+        self.closed_requests.contains(id)
+    }
     pub(crate) fn close_output(&mut self, id: String) {
         self.closed_requests.insert(id);
     }

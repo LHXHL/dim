@@ -1666,3 +1666,58 @@ async fn replay_resets_progress_that_has_not_been_committed_yet() {
     assert_eq!(end["content"]["text"], "B");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn replay_keeps_the_first_appearance_of_each_message_across_pages() {
+    let (mut h, mut c) = initialized().await;
+    let first = begin(&mut h, &mut c, 2).await;
+    let mut added = message("added", 3);
+    added["data"]["mode"] = json!("append");
+    let mut applied = terminal("added", 4, "applied");
+    applied["data"]["mode"] = json!("append");
+    c.ok(&first,json!({"events":[turn("t",1,None),delta(2,"text","First"),added,applied],"through":6,"nextAfter":4,"done":false}));
+    c.answer(
+        "session.history",
+        page(
+            6,
+            json!([delta(5, "thinking", "why"), delta(6, "text", "Last")]),
+        ),
+    )
+    .await;
+    c.directory("main").await;
+    let answer = update(&mut h, "agent_message").await;
+    assert_eq!(answer["messageId"], "r");
+    assert_eq!(answer["content"][0]["text"], "FirstLast");
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "added");
+    assert_eq!(
+        update(&mut h, "agent_thought").await["messageId"],
+        "thought:r"
+    );
+    update(&mut h, "replay_complete").await;
+    h.state("running").await;
+    h.answer(2).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_limits_the_combined_size_of_interleaved_messages() {
+    let (mut h, mut c) = initialized().await;
+    let mut read = begin(&mut h, &mut c, 2).await;
+    let part = "a".repeat(3 * 1024 * 1024);
+    for seq in 1..=6 {
+        let name = if seq % 2 == 0 { "thinking" } else { "text" };
+        c.ok(
+            &read,
+            json!({"through":6,"events":[delta(seq,name,&part)],"nextAfter":seq,"done":seq==6}),
+        );
+        if seq != 6 {
+            read = c.call("session.history").await;
+        }
+    }
+    let e = h.frame().await;
+    assert_eq!(e["error"]["code"], -32001);
+    assert_eq!(e["id"], 2);
+    assert_eq!(c.next_method().await, "session.detach");
+    h.barrier(&mut c, 3).await;
+    h.finish().await;
+}

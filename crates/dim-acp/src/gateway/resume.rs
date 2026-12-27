@@ -676,10 +676,69 @@ fn replacement(request: &str, thought: bool, content: Vec<v2::ContentBlock>) -> 
     }
 }
 
-struct Message {
-    request: String,
-    thought: bool,
-    text: String,
+enum ReplayItem {
+    Text {
+        request: String,
+        thought: bool,
+        text: String,
+    },
+    Update(Box<Update>, usize),
+}
+
+#[derive(Default)]
+struct ReplayQueue {
+    items: std::collections::VecDeque<ReplayItem>,
+    bytes: usize,
+}
+
+impl ReplayQueue {
+    fn reserve(&mut self, size: usize) -> Result<(), Error> {
+        self.bytes += size;
+        if self.bytes > crate::FRAME_LIMIT {
+            return Err(Error::new(
+                -32001,
+                "Replayed messages exceed the output frame limit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, request: &str, thought: bool, part: String) -> Result<(), Error> {
+        if part.is_empty() {
+            return Ok(());
+        }
+        self.reserve(part.len())?;
+        for item in &mut self.items {
+            if let ReplayItem::Text {
+                request: id,
+                thought: kind,
+                text,
+            } = item
+                && id == request
+                && *kind == thought
+            {
+                text.push_str(&part);
+                return Ok(());
+            }
+        }
+        self.reserve(request.len())?;
+        self.items.push_back(ReplayItem::Text {
+            request: request.into(),
+            thought,
+            text: part,
+        });
+        Ok(())
+    }
+
+    fn defer(&mut self, update: Update) -> Result<(), Error> {
+        let size = serde_json::to_vec(&update)
+            .map_err(|_| Error::internal_error())?
+            .len();
+        self.reserve(size)?;
+        self.items
+            .push_back(ReplayItem::Update(Box::new(update), size));
+        Ok(())
+    }
 }
 
 struct Publisher {
@@ -734,31 +793,42 @@ impl Publisher {
         }
     }
 
-    async fn messages(
+    async fn flush(
         &self,
         id: &str,
-        branch: &str,
-        messages: &mut Vec<Message>,
-        request: Option<&str>,
+        projection: &Projection,
+        queue: &mut ReplayQueue,
+        at_cut: bool,
     ) -> Result<(), Error> {
-        while let Some(i) = messages
-            .iter()
-            .position(|m| request.is_none_or(|r| r == m.request))
-        {
-            let Message {
-                request,
-                thought,
-                text,
-            } = messages.remove(i);
-            let position = OutputPosition {
-                branch: branch.into(),
-                request: request.clone(),
-                thought,
-                characters: text.chars().count() as u64,
-            };
-            let blocks = vec![v2::ContentBlock::Text(v2::TextContent::new(text))];
-            let update = replacement(&request, thought, blocks);
-            self.emit(id, update, Some(position)).await?;
+        while let Some(item) = queue.items.front() {
+            if !at_cut
+                && let ReplayItem::Text { request, .. } = item
+                && !projection.output_closed(request)
+            {
+                break;
+            }
+            match queue.items.pop_front().unwrap() {
+                ReplayItem::Update(update, size) => {
+                    queue.bytes -= size;
+                    self.emit(id, *update, None).await?;
+                }
+                ReplayItem::Text {
+                    request,
+                    thought,
+                    text,
+                } => {
+                    queue.bytes -= request.len() + text.len();
+                    let position = OutputPosition {
+                        branch: projection.branch.clone(),
+                        request,
+                        thought,
+                        characters: text.chars().count() as u64,
+                    };
+                    let blocks = vec![v2::ContentBlock::Text(v2::TextContent::new(text))];
+                    let update = replacement(&position.request, thought, blocks);
+                    self.emit(id, update, Some(position)).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -771,7 +841,7 @@ impl Publisher {
         head: Option<u64>,
         s: &mut Session,
     ) -> Result<u64, Error> {
-        let mut messages = Vec::<Message>::new();
+        let mut queue = ReplayQueue::default();
         for index in 0..=chain.current() {
             let branch = chain.branch(index);
             s.projection.enter_branch(branch);
@@ -798,38 +868,22 @@ impl Publisher {
                     };
                     if let Some((request, delta, thought)) = fragment {
                         let part = s.projection.committed_text(request, delta, thought);
-                        if part.is_empty() {
-                            continue;
-                        }
-                        if let Some(m) = messages
-                            .iter_mut()
-                            .find(|m| m.request == *request && m.thought == thought)
-                        {
-                            if m.text.len() + part.len() > crate::FRAME_LIMIT {
-                                return Err(Error::new(
-                                    -32001,
-                                    "Session update exceeds the output frame limit",
-                                ));
-                            }
-                            m.text.push_str(&part);
-                        } else {
-                            messages.push(Message {
-                                request: request.clone(),
-                                thought,
-                                text: part,
-                            });
-                        }
+                        queue.append(request, thought, part)?;
                         continue;
                     }
                     step(s.hydrate_v2(rpc, id, &event)).await?;
                     for update in s.project_v2(&event) {
-                        if !matches!(update, Update::StateUpdate(_)) {
+                        if matches!(update, Update::StateUpdate(_)) {
+                            continue;
+                        }
+                        if queue.items.is_empty() {
                             self.emit(id, update, None).await?;
+                        } else {
+                            queue.defer(update)?;
                         }
                     }
-                    if let EventContent::ModelEnd(end) = event.content {
-                        self.messages(id, branch, &mut messages, Some(&end.request_id))
-                            .await?;
+                    if matches!(event.content, EventContent::ModelEnd(_)) {
+                        self.flush(id, &s.projection, &mut queue, false).await?;
                     }
                 }
                 let Some(cursor) = next else {
@@ -838,7 +892,7 @@ impl Publisher {
                 };
                 after = cursor;
             }
-            self.messages(id, branch, &mut messages, None).await?;
+            self.flush(id, &s.projection, &mut queue, true).await?;
             if index != chain.current() {
                 for update in s.leave_ancestor() {
                     self.emit(id, update, None).await?;
