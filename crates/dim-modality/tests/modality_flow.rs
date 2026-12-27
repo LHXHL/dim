@@ -3128,6 +3128,12 @@ async fn the_fifth_task_of_a_category_waits_queued() {
         ["running", "running", "running", "running", "queued"],
         "four run, the fifth waits in submission order"
     );
+    until(
+        &fixture.activity(),
+        "four submissions to the adapter",
+        || fixture.submits() >= 4,
+    )
+    .await;
     assert_eq!(fixture.submits(), 4);
     gate.cancel();
     for id in &ids {
