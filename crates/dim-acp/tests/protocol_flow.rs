@@ -38,6 +38,8 @@ const TERMINAL_ID: &str = "[\"dim\",\"fixture\",\"device\",\"terminal\"]";
 #[derive(Clone, Copy, PartialEq)]
 enum Daemon {
     Answer,
+    V2Auth,
+    V2Close,
     HoldProviders,
     RecordAndReject,
     BeforeFirstPacket {
@@ -87,6 +89,7 @@ async fn start(daemon: Daemon) -> (Harness, Controls) {
 }
 
 async fn greeted(
+    daemon: Daemon,
     instance: &str,
     listener: &UnixListener,
     deadline: Instant,
@@ -98,11 +101,27 @@ async fn greeted(
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let hello = read_frame(&mut read, deadline).await.unwrap();
+    let mut features = FEATURES.to_vec();
+    match daemon {
+        Daemon::V2Auth => {
+            features.retain(|name| !name.starts_with("provider.routes."));
+            features.extend([
+                "account.logout",
+                "account.status",
+                "account.login.browser.begin",
+                "account.login.browser.complete",
+                "account.login.status",
+                "account.login.cancel",
+            ]);
+        }
+        Daemon::V2Close => features.extend(["mcp.temporary.capabilities", "session.delete"]),
+        _ => {}
+    }
     send(
         &mut write,
         json!({"jsonrpc":"2.0","id":hello["id"],"result":{
             "instanceId":instance,"serverVersion":"fixture","protocolVersion":3,
-            "daemonProfile":{"kind":"product"},"features":FEATURES}}),
+            "daemonProfile":{"kind":"product"},"features":features}}),
     )
     .await;
     (read, write)
@@ -137,7 +156,7 @@ async fn start_with(
     let (release, released) = oneshot::channel();
     let (method_sink, methods) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
-        let (mut read, mut write) = greeted("fixture", &listener, deadline).await;
+        let (mut read, mut write) = greeted(daemon, "fixture", &listener, deadline).await;
         if daemon == Daemon::ReconnectStalled {
             drop((read, write));
             let (stream, _) = listener.accept().await.unwrap();
@@ -168,7 +187,7 @@ async fn start_with(
             }
             for _ in 0..reconnects {
                 drop((read, write));
-                (read, write) = greeted(instance, &listener, deadline).await;
+                (read, write) = greeted(daemon, instance, &listener, deadline).await;
             }
             wait_for_native_reader(&mut write).await;
             method_sink.send("consumed".to_owned()).unwrap();
@@ -184,6 +203,11 @@ async fn start_with(
         let mut released = released;
         let mut open = daemon != Daemon::HoldProviders;
         let mut held = Vec::new();
+        let mut signed_in = false;
+        let mut logged_out = false;
+        let mut binding = None;
+        let mut closing = false;
+        let mut requested = false;
         loop {
             tokio::select! {
                 Ok(()) = &mut released, if !open => {
@@ -200,11 +224,82 @@ async fn start_with(
                         held.push(frame["id"].clone());
                         continue;
                     }
+                    if daemon == Daemon::V2Close {
+                        let result = match method {
+                            "session.create" => json!({"sessionId":"session"}),
+                            "session.attach" => json!({"sequence":8,"model":{"providerId":"test","modelId":"model"}}),
+                            "session.history" => json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+                            "session.turn.get" => json!({"branchId":"main","through":8,"turn":null,"output":null}),
+                            "session.mcp_temporary.attach" => {
+                                assert_eq!(frame["params"]["servers"]["fixture"]["url"],"http://127.0.0.1:1/mcp");
+                                binding = Some(frame["params"]["bindingId"].clone());
+                                json!({})
+                            }
+                            "session.mcp_temporary.renew" | "session.detach" => json!({}),
+                            "session.mcp_temporary.detach" => {
+                                assert_eq!(binding.take(), Some(frame["params"]["bindingId"].clone()));
+                                method_sink.send(method.into()).unwrap();
+                                json!({})
+                            }
+                            "session.close" | "session.delete" => {
+                                assert!(binding.is_none());
+                                closing = true;
+                                method_sink.send(method.into()).unwrap();
+                                json!({})
+                            }
+                            "session.list" => json!([]),
+                            other => panic!("unexpected native call {other}"),
+                        };
+                        send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":result})).await;
+                        if method == "session.list" && !requested {
+                            assert!(binding.is_some());
+                            requested = true;
+                            send(&mut write, json!({"jsonrpc":"2.0","method":"approval.request","params":{
+                                "sessionId":"session","branchId":"main","requestId":"approval",
+                                "call":{"name":"exec","input":{"command":"echo test"}},"reason":"Run command?"}})).await;
+                        } else if method == "session.list" && closing {
+                            closing = false;
+                            send(&mut write, json!({"jsonrpc":"2.0","method":"session.event","params":{
+                                "sessionId":"session","branchId":"main","event":{
+                                    "id":"end","sequence":9,"create_at":1,"type":"turn","name":"end",
+                                    "data":{"turn_id":"turn","status":"cancelled","reason":"Session closed"}}}})).await;
+                            send(&mut write, json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).await;
+                        }
+                        continue;
+                    }
                     match method {
+                        "account.login.browser.begin" if daemon == Daemon::V2Auth => {
+                            assert_eq!(frame["params"]["providerId"],"fixture");
+                            if logged_out {
+                                send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32001,"message":"Login refused"}})).await;
+                            } else {
+                                send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{
+                                    "attemptId":"attempt","authorizationUrl":"https://fixture.invalid/login",
+                                    "expiresAt":4102444800000_u64}})).await;
+                                method_sink.send(method.into()).unwrap();
+                            }
+                        }
+                        "account.login.browser.complete" if daemon == Daemon::V2Auth => {
+                            assert_eq!(frame["params"]["attemptId"],"attempt");
+                            assert!(frame["params"]["callbackUrl"].as_str().unwrap().ends_with("/callback?code=fixture"));
+                            signed_in = true;
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
+                        }
+                        "account.login.status" if daemon == Daemon::V2Auth => {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"status":"pending"}})).await;
+                        }
+                        "account.logout" if daemon == Daemon::V2Auth => {
+                            assert!(signed_in);
+                            logged_out = true;
+                            assert_eq!(frame["params"], json!({"providerId":"fixture"}));
+                            signed_in = false;
+                            method_sink.send(method.into()).unwrap();
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
+                        }
                         "account.providers" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":[
                             {"providerId":"fixture","displayName":"Fixture","loginMethods":["browser","device"]}
                         ]})).await,
-                        "account.status" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":{"account":null}})).await,
+                        "account.status" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":{"account":signed_in.then(|| json!({}))}})).await,
                         "provider.routes.list" | "session.list" if daemon == Daemon::DisconnectOnAttach => {
                             method_sink.send(method.to_owned()).unwrap();
                         }
@@ -268,7 +363,11 @@ async fn start_with(
     let gateway = gateway.login(Login {
         directory: "https://fixture.invalid".into(),
         redirect_uri,
-        open_browser: Some(|_| false),
+        open_browser: if daemon == Daemon::V2Auth {
+            Some(|_| true)
+        } else {
+            Some(|_| false)
+        },
         terminal_args: Some(vec!["dimcode".into()]),
     });
     let gateway = if v2 { gateway.protocol_v2() } else { gateway };
@@ -341,6 +440,14 @@ impl Harness {
                 return frame;
             }
         }
+    }
+
+    async fn request(&mut self, id: u64, method: &str, params: Value) {
+        send(
+            &mut self.writer,
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+        .await;
     }
 
     async fn initialize(&mut self, id: u64, params: Value) -> Value {
@@ -884,7 +991,7 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
         );
         assert_eq!(
             reply["result"]["capabilities"],
-            json!({"session":{}}),
+            json!({"session":{},"providers":{}}),
             "{name}: {reply}"
         );
         assert!(
@@ -896,6 +1003,7 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
             harness.initialize(49, again.clone()).await["result"],
             reply["result"]
         );
+        assert_providers_listed(&mut harness, name).await;
         for method in [
             "session/load",
             "session/set_mode",
@@ -1288,5 +1396,129 @@ async fn history_cancellation_during_disconnect_answers_once() {
             assert_eq!(reply["error"]["data"]["code"], "daemon_unavailable");
         }
         assert_connection_failed(harness).await;
+    }
+}
+
+#[tokio::test]
+async fn v2_auth_requires_logout_and_does_not_advertise_unavailable_routes() {
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let (mut harness, mut controls) = start_with(
+        Daemon::V2Auth,
+        true,
+        64 * 1024,
+        format!("http://{address}/callback"),
+    )
+    .await;
+    let init = harness
+        .initialize(
+            1,
+            json!({"protocolVersion":2,"info":{"name":"client","version":"1"}}),
+        )
+        .await;
+    assert_eq!(
+        init["result"]["authMethods"],
+        json!([{"type":"agent","methodId":PROVIDER_ID,"name":"Fixture (browser)"}])
+    );
+    assert!(init["result"]["capabilities"].get("providers").is_none());
+    for method in [
+        "providers/list",
+        "providers/set",
+        "providers/disable",
+        "auth/status",
+        "authenticate",
+    ] {
+        harness.request(2, method, json!({})).await;
+        assert_eq!(harness.reply(2).await["error"]["code"], -32601, "{method}");
+    }
+    harness
+        .request(3, "auth/login", json!({"methodId":"missing"}))
+        .await;
+    assert_eq!(harness.reply(3).await["error"]["code"], -32602);
+    harness
+        .request(4, "auth/login", json!({"methodId":PROVIDER_ID}))
+        .await;
+    assert_eq!(controls.next_method().await, "account.login.browser.begin");
+    let mut callback = tokio::net::TcpStream::connect(address).await.unwrap();
+    callback
+        .write_all(b"GET /callback?code=fixture HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(harness.reply(4).await["result"], json!({}));
+    drop(callback);
+    harness.request(5, "auth/logout", json!({})).await;
+    assert_eq!(harness.reply(5).await["result"], json!({}));
+    assert_eq!(controls.next_method().await, "account.logout");
+    harness
+        .request(6, "auth/login", json!({"methodId":PROVIDER_ID}))
+        .await;
+    assert_eq!(harness.reply(6).await["error"]["code"], -32000);
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and_reply() {
+    for method in ["session/close", "session/delete"] {
+        let (mut harness, mut controls) =
+            start_with(Daemon::V2Close, true, 64 * 1024, String::new()).await;
+        let init = harness
+            .initialize(
+                1,
+                json!({"protocolVersion":2,"info":{"name":"client","version":"1"}}),
+            )
+            .await;
+        assert_eq!(
+            init["result"]["capabilities"]["session"],
+            json!({"delete":{},"mcp":{"http":{},"stdio":{}}})
+        );
+        harness.request(2,"session/new",json!({"cwd":"/tmp","mcpServers":[{"type":"http","name":"fixture","url":"http://127.0.0.1:1/mcp"}]})).await;
+        assert_eq!(harness.reply(2).await["result"]["sessionId"], "session");
+        let session = json!({"sessionId":"session"});
+        for absent in ["tool_call/cancel", "terminal/cancel"] {
+            harness.request(3, absent, session.clone()).await;
+            assert_eq!(harness.reply(3).await["error"]["code"], -32601);
+        }
+        harness.request(4, "session/list", json!({})).await;
+        let mut permission = harness.frame().await;
+        if permission.get("method").is_none() {
+            assert_eq!(permission["id"], 4);
+            permission = harness.frame().await;
+        } else {
+            assert_eq!(harness.frame().await["id"], 4);
+        }
+        assert_eq!(permission["method"], "session/request_permission");
+        harness.request(5, method, session.clone()).await;
+        let cancelled = harness.frame().await;
+        assert_eq!(cancelled["method"], "$/cancel_request");
+        assert_eq!(cancelled["params"]["requestId"], permission["id"]);
+        assert_eq!(controls.next_method().await, "session.mcp_temporary.detach");
+        assert_eq!(controls.next_method().await, method.replace('/', "."));
+        harness.request(6, "session/list", json!({})).await;
+        let mut updated = false;
+        let mut closed = false;
+        let mut listed = false;
+        for _ in 0..3 {
+            let frame = harness.frame().await;
+            if frame["method"] == "session/update" {
+                assert!(!closed);
+                assert_eq!(
+                    frame["params"]["update"],
+                    json!({"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"})
+                );
+                updated = true;
+            } else if frame["id"] == 5 {
+                assert!(updated);
+                assert_eq!(frame["result"], json!({}));
+                closed = true;
+            } else {
+                assert_eq!(frame["id"], 6);
+                listed = true;
+            }
+        }
+        assert!(updated && closed && listed);
+        harness.request(7, "session/list", json!({})).await;
+        assert_eq!(harness.frame().await["id"], 7);
+        harness.finish().await;
     }
 }
