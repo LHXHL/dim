@@ -1258,6 +1258,8 @@ pub struct Submit {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputLookup {
+    #[serde(default)]
+    pub include_ended: bool,
     pub session_id: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch_id: Option<String>,

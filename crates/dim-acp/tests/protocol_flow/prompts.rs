@@ -1,6 +1,13 @@
 use super::*;
 
 impl Controls {
+    async fn unseen(&mut self, branch: &str) {
+        self.directory(branch).await;
+        let lookup = self.call("session.input_lookup").await;
+        assert_eq!(lookup["params"]["includeEnded"], true);
+        self.ok(&lookup, json!({"status":"unknown"}));
+    }
+
     async fn call(&mut self, method: &str) -> Value {
         let f = timeout_at(self.deadline, self.native.recv())
             .await
@@ -105,6 +112,7 @@ impl Harness {
 async fn release_before_submit_reply_wins_request_cancellation_and_stop_without_a_turn() {
     let (mut h, mut c) = open(false).await;
     h.prompt(3, "key").await;
+    c.unseen("main").await;
     let submit = c.call("session.submit").await;
     assert_eq!(submit["params"]["requireDefault"], true);
     let event = input(&submit, "one", 9);
@@ -129,6 +137,7 @@ async fn release_before_submit_reply_wins_request_cancellation_and_stop_without_
     }
     assert_eq!(stop["method"], "session.stop");
     c.ok(&stop, json!({}));
+    c.unseen("main").await;
     let next = c.call("session.submit").await;
     let event = input(&next, "two", 11);
     c.ok(&next, json!({"event":event}));
@@ -145,6 +154,7 @@ async fn release_before_submit_reply_wins_request_cancellation_and_stop_without_
 async fn default_switch_retries_only_once_and_close_failure_unblocks_prompts() {
     let (mut h, mut c) = open(false).await;
     h.prompt(3, "key").await;
+    c.unseen("main").await;
     let submit = c.call("session.submit").await;
     c.reject(&submit, "branch_not_default");
     c.directory("other").await;
@@ -167,6 +177,7 @@ async fn default_switch_retries_only_once_and_close_failure_unblocks_prompts() {
     c.reject(&close, "busy");
     assert_eq!(h.answer(4).await["error"]["code"], -32001);
     h.prompt(5, "after").await;
+    c.unseen("other").await;
     let after = c.call("session.submit").await;
     c.event("other", input(&after, "new", 9));
     c.event("other", terminal("new", 10, "applied"));
@@ -256,6 +267,7 @@ async fn late_stop_and_old_end_do_not_finish_the_following_turn() {
             c.event("main", turn("a", 10, Some("cancelled")));
             assert_eq!(h.state("idle").await["stopReason"], "cancelled");
         }
+        c.unseen("main").await;
         let submit = c.call("session.submit").await;
         let event = input(&submit, "next", 11);
         c.event("main", event.clone());
@@ -281,6 +293,7 @@ async fn submitted_or_held_prompts_reconcile_on_the_original_branch() {
     ] {
         let (mut h, mut c) = open(false).await;
         h.prompt(3, "key").await;
+        c.unseen("main").await;
         let first = c.call("session.submit").await;
         let event = input(&first, "original", 9);
         if held {
@@ -334,6 +347,7 @@ async fn unknown_submission_waits_for_the_same_instance_and_resubmits_only_on_re
     for instance in ["fixture", "replacement"] {
         let (mut h, mut c) = open(false).await;
         h.prompt(3, "key").await;
+        c.unseen("main").await;
         let first = c.call("session.submit").await;
         c.frames.send(json!(instance)).unwrap();
         c.attach("main").await;
@@ -372,6 +386,7 @@ async fn interrupted_withdrawal_distinguishes_deletion_from_release_before_delet
     for applied in [false, true] {
         let (mut h, mut c) = open(false).await;
         h.prompt(3, "key").await;
+        c.unseen("main").await;
         let first = c.call("session.submit").await;
         let event = input(&first, "old", 9);
         c.ok(&first, json!({"event":event}));
@@ -406,6 +421,7 @@ async fn interrupted_withdrawal_distinguishes_deletion_from_release_before_delet
             c.ok(&history, page(10, json!([terminal("old", 10, "deleted")])));
             assert_eq!(h.answer(3).await["error"]["code"], -32800);
             h.prompt(4, "key").await;
+            c.unseen("main").await;
             let retry = c.call("session.submit").await;
             assert_ne!(
                 retry["params"]["submissionId"],
@@ -423,6 +439,7 @@ async fn interrupted_withdrawal_distinguishes_deletion_from_release_before_delet
 async fn retry_during_withdrawal_keeps_the_next_slot_after_a_rejection() {
     let (mut h, mut c) = open(false).await;
     h.prompt(3, "key").await;
+    c.unseen("main").await;
     let first = c.call("session.submit").await;
     c.ok(&first, json!({"event":input(&first,"old",9)}));
     send(
@@ -435,6 +452,7 @@ async fn retry_during_withdrawal_keeps_the_next_slot_after_a_rejection() {
     assert_eq!(withdraw["params"]["inputId"], "old");
     c.ok(&withdraw, json!({"status":"deleted","sequence":10}));
     assert_eq!(h.answer(3).await["error"]["code"], -32800);
+    c.unseen("main").await;
     let retry = c.call("session.submit").await;
     assert_ne!(
         retry["params"]["submissionId"],
@@ -443,6 +461,7 @@ async fn retry_during_withdrawal_keeps_the_next_slot_after_a_rejection() {
     c.reject(&retry, "input_blocked");
     assert_eq!(h.answer(4).await["error"]["code"], -32001);
     h.prompt(5, "key").await;
+    c.unseen("main").await;
     let again = c.call("session.submit").await;
     assert_eq!(
         again["params"]["submissionId"],
@@ -479,6 +498,7 @@ async fn only_v2_requires_receipts_for_ended_branches() {
 async fn release_while_checking_a_withdrawal_does_not_wait_for_an_absent_turn() {
     let (mut h, mut c) = open(false).await;
     h.prompt(3, "key").await;
+    c.unseen("main").await;
     let submitted = c.call("session.submit").await;
     c.ok(&submitted, json!({"event":input(&submitted,"one",9)}));
     h.cancel().await;
@@ -504,6 +524,7 @@ async fn release_while_checking_a_withdrawal_does_not_wait_for_an_absent_turn() 
     assert_eq!(h.answer(3).await["result"]["messageId"], "one");
     h.prompt(4, "later").await;
     c.answer("session.stop", json!({})).await;
+    c.unseen("main").await;
     let next = c.call("session.submit").await;
     c.event("main", input(&submitted, "one", 9));
     c.event("main", terminal("one", 10, "applied"));
@@ -561,6 +582,7 @@ async fn old_branch_deletion_wakes_stop_before_withdraw_reply() {
 async fn interrupted_submission_checks_the_receipt_before_answering() {
     let (mut h, mut c) = open(false).await;
     h.prompt(3, "interrupted").await;
+    c.unseen("main").await;
     let submit = c.call("session.submit").await;
     c.reject(&submit, "operation_interrupted");
     tokio::select! {
@@ -583,6 +605,7 @@ async fn interrupted_submission_checks_the_receipt_before_answering() {
     .await;
     assert_eq!(h.answer(3).await["result"]["messageId"], "written");
     h.prompt(4, "blocked").await;
+    c.unseen("main").await;
     let blocked = c.call("session.submit").await;
     c.reject(&blocked, "input_blocked");
     assert_eq!(
@@ -596,6 +619,7 @@ async fn interrupted_submission_checks_the_receipt_before_answering() {
 async fn new_session_rechecks_an_uncertain_key_before_retrying() {
     let (mut h, mut c) = open(false).await;
     h.prompt(3, "uncertain").await;
+    c.unseen("main").await;
     let submit = c.call("session.submit").await;
     c.reject(&submit, "submission_unknown");
     c.directory("main").await;
@@ -623,6 +647,7 @@ async fn new_session_rechecks_an_uncertain_key_before_retrying() {
     .await;
     assert_eq!(h.answer(4).await["result"]["messageId"], "released");
     h.prompt(5, "fresh").await;
+    c.unseen("main").await;
     let fresh = c.call("session.submit").await;
     c.reject(&fresh, "session_invalid_input");
     assert_eq!(
@@ -1008,5 +1033,65 @@ async fn offline_release_recovers_failure_without_a_turn_start() {
             idle = true;
         }
     }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn old_submit_receipts_include_terminal_events_during_the_read() {
+    for outcome in ["past", "applied", "deleted"] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("busy", 12, None));
+        h.state("running").await;
+        h.prompt(3, "same").await;
+        c.unseen("main").await;
+        let submit = c.call("session.submit").await;
+        let old = input(&submit, "old", 9);
+        c.ok(&submit, json!({"event":old}));
+        c.directory("main").await;
+        c.answer(
+            "session.input_lookup",
+            json!({"status":"accepted","event":old}),
+        )
+        .await;
+        let history = c.call("session.history").await;
+        if outcome == "past" {
+            c.ok(&history, page(12, json!([terminal("old", 10, "applied")])));
+        } else {
+            c.event("main", terminal("old", 13, outcome));
+            c.ok(&history, page(12, json!([])));
+        }
+        let response = h.answer(3).await;
+        if outcome == "deleted" {
+            assert_eq!(response["error"]["code"], -32800);
+        } else {
+            assert_eq!(response["result"]["messageId"], "old");
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn ended_destination_rules_out_a_late_write_on_the_same_instance() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "first").await;
+    let first = c.call("session.submit").await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.attach("other").await;
+    c.answer("session.branches",json!({"defaultBranchId":"other","branches":[{"branchId":"other","state":"open","head":8},{"branchId":"main","state":"ended","head":8}]})).await;
+    for branch in ["other", "main"] {
+        let lookup = c.call("session.input_lookup").await;
+        assert_eq!(lookup["params"]["branchId"], branch);
+        assert_eq!(lookup["params"]["includeEnded"], true);
+        c.ok(&lookup, json!({"status":"unknown"}));
+    }
+    let retry = c.call("session.submit").await;
+    assert_eq!(retry["params"]["branchId"], "other");
+    assert_eq!(
+        retry["params"]["submissionId"],
+        first["params"]["submissionId"]
+    );
+    c.ok(&retry, json!({"event":input(&retry,"new",9)}));
+    c.event("other", terminal("new", 10, "applied"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "new");
     h.finish().await;
 }

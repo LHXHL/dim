@@ -2867,10 +2867,7 @@ impl Gateway {
                         let chain_through = prepared.cursor_through();
                         let chain = (branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
                         let mut session = Session {
-                            v2: prompts::State::new(!matches!(
-                                loading.waiters[0].kind,
-                                Preparation::New
-                            )),
+                            v2: prompts::State::default(),
                             goal: goal::State::new(preparation),
                             cwd: loading.cwd.clone(),
                             grantable: prepared.grantable,

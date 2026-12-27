@@ -452,7 +452,7 @@ impl Connection {
         }
         .await;
         let input = match lookup {
-            Err(_) if ended_head(&session, branch)?.is_some() => {
+            Err(_) if params.include_ended && ended_head(&session, branch)?.is_some() => {
                 let conditions = [
                     ("kind", "input/message"),
                     ("data.submission_id", id.as_str()),

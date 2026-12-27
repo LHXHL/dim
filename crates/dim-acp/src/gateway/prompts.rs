@@ -10,7 +10,6 @@ use v2::ContentBlock as Block;
 pub(super) struct State {
     activity: activity::Activity,
     commands: std::collections::VecDeque<Local>,
-    restored: bool,
     pending: Vec<Pending>,
     keys: HashMap<v2::IdempotencyKey, KeyState>,
     stop: Stop,
@@ -18,7 +17,6 @@ pub(super) struct State {
 enum KeyState {
     Inserted(String),
     NextAttempt(u32),
-    Uncertain(u32),
 }
 #[derive(Default, PartialEq)]
 enum Stop {
@@ -48,6 +46,7 @@ struct Pending {
     stage: Stage,
     early: HashMap<String, bool>,
     redirected: bool,
+    destination: Option<String>,
 }
 impl Pending {
     fn holds(&self, input: &str) -> bool {
@@ -68,7 +67,9 @@ enum Stage {
 enum Check {
     Cold,
     Redirect,
+    Existing,
     Confirm,
+    Disconnected,
     Recover(Option<Instant>),
 }
 pub(crate) enum Action {
@@ -111,6 +112,14 @@ struct Lookup<'a> {
     #[serde(flatten)]
     target: Target<'a>,
     submission_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReceiptQuery<'a> {
+    #[serde(flatten)]
+    lookup: Lookup<'a>,
+    include_ended: bool,
 }
 
 #[derive(Serialize)]
@@ -185,6 +194,7 @@ async fn lookup(
     key: Option<v2::IdempotencyKey>,
     mut n: u32,
     check: Check,
+    destination: Option<String>,
 ) -> Result<Receipt, Error> {
     #[derive(Deserialize)]
     #[serde(tag = "status", rename_all = "lowercase")]
@@ -215,7 +225,13 @@ async fn lookup(
                     submission_id: &sid,
                 };
                 let Found::Accepted { event } = rpc
-                    .typed("session.input_lookup", encode_native(query)?)
+                    .typed(
+                        "session.input_lookup",
+                        encode_native(ReceiptQuery {
+                            lookup: query,
+                            include_ended: true,
+                        })?,
+                    )
                     .await?
                 else {
                     continue;
@@ -254,13 +270,21 @@ async fn lookup(
                     through = Some(page.through);
                 }
             }
+            if matches!(check, Check::Recover(_))
+                && tree.branches.iter().any(|line| {
+                    Some(&line.branch_id) == destination.as_ref() && line.state == "ended"
+                })
+            {
+                return Ok(Receipt::Free(n, sid, tree.default_branch_id));
+            }
             match check {
                 Check::Recover(Some(deadline)) if Instant::now() + RETRY < deadline => {
                     tokio::time::sleep(RETRY).await;
                     continue 'retry;
                 }
-                Check::Recover(Some(_)) => return Err(rpc::unavailable()),
-                Check::Confirm => return Err(submission_unknown(id, &sid)),
+                Check::Recover(Some(_)) | Check::Existing | Check::Confirm => {
+                    return Err(submission_unknown(id, &sid));
+                }
                 _ => return Ok(Receipt::Free(n, sid, tree.default_branch_id)),
             }
         }
@@ -273,14 +297,7 @@ struct SessionId<'a> {
 }
 
 impl State {
-    pub(super) fn new(restored: bool) -> Self {
-        Self {
-            restored,
-            ..Self::default()
-        }
-    }
     fn lost(&mut self, closing: bool) {
-        self.restored = true;
         for local in self.commands.drain(..) {
             local.cancel.cancel();
         }
@@ -292,7 +309,7 @@ impl State {
         for p in &mut self.pending {
             p.stage = match &p.stage {
                 Stage::Sending(claimed) if !claimed.swap(true, Ordering::AcqRel) => Stage::Queued,
-                Stage::Sending(_) => Stage::Checking(Check::Recover(None)),
+                Stage::Sending(_) => Stage::Checking(Check::Disconnected),
                 Stage::Held(..) | Stage::Withdrawing(_) => Stage::Checking(Check::Confirm),
                 Stage::Reading(check) => Stage::Checking(*check),
                 _ => continue,
@@ -301,16 +318,18 @@ impl State {
     }
     pub(super) fn restore(&mut self, same: bool, deadline: Instant) {
         for p in &mut self.pending {
-            if matches!(p.stage, Stage::Checking(Check::Recover(_))) {
+            if matches!(
+                p.stage,
+                Stage::Checking(Check::Disconnected | Check::Recover(Some(_)))
+            ) {
                 p.stage = Stage::Checking(Check::Recover(same.then_some(deadline)));
             }
         }
     }
     fn next_slot(&self, key: Option<&v2::IdempotencyKey>) -> (u32, Stage) {
         match key.and_then(|k| self.keys.get(k)) {
-            Some(KeyState::Uncertain(n)) => (*n, Stage::Checking(Check::Cold)),
-            Some(KeyState::NextAttempt(n)) => (*n, Stage::Queued),
-            None if key.is_some() && self.restored => (0, Stage::Checking(Check::Cold)),
+            Some(KeyState::NextAttempt(n)) => (*n, Stage::Checking(Check::Cold)),
+            None if key.is_some() => (0, Stage::Checking(Check::Cold)),
             _ => (0, Stage::Queued),
         }
     }
@@ -384,12 +403,6 @@ impl State {
                 self.keys.insert(key, KeyState::Inserted(mid.clone()));
             } else if deleted {
                 self.keys.insert(key, KeyState::NextAttempt(p.attempt + 1));
-            } else if matches!(
-                p.stage,
-                Stage::Reading(Check::Confirm | Check::Recover(_) | Check::Redirect)
-                    | Stage::Withdrawing(_)
-            ) {
-                self.keys.insert(key, KeyState::Uncertain(p.attempt));
             }
         }
         for reply in p.replies {
@@ -500,6 +513,7 @@ impl Gateway {
                 done: done.clone(),
                 early: HashMap::new(),
                 redirected: false,
+                destination: None,
                 stage: if waiting { Stage::Waiting } else { stage },
             });
             (token, done)
@@ -614,9 +628,10 @@ impl Gateway {
             if let Stage::Checking(check) = p.stage {
                 let (token, sid, n) = (p.token, p.submission.clone(), p.attempt);
                 let key = p.key.clone();
+                let destination = p.destination.clone();
                 p.stage = Stage::Reading(check);
                 self.spawn(async move {
-                    let result = lookup(&rpc, &id, sid, key, n, check).await;
+                    let result = lookup(&rpc, &id, sid, key, n, check, destination).await;
                     Work::PromptV2(id, Action::Checked(token, result))
                 });
                 return Ok(());
@@ -721,6 +736,7 @@ impl Gateway {
         let config = s.config.clone();
         let cancel = p.cancelled.clone();
         let claimed = Arc::new(AtomicBool::new(false));
+        p.destination = Some(branch.clone());
         p.stage = Stage::Sending(claimed.clone());
         let mcp = self.mcp.clone();
         let managed = self.managed();
@@ -897,6 +913,12 @@ impl Gateway {
                 {
                     let sent = claimed.load(Ordering::Acquire);
                     match result {
+                        Ok(r) if r.event.sequence <= s.projection.through => {
+                            v.bind(i, branch, r.event.id)?;
+                            if let Some(p) = v.pending.get_mut(i).filter(|p| p.token == token) {
+                                p.stage = Stage::Checking(Check::Existing);
+                            }
+                        }
                         Ok(r) => v.bind(i, branch, r.event.id)?,
                         Err(e) if !sent || submission_rejected(&e) => v.finish(i, Err(e), false)?,
                         Err(e)
