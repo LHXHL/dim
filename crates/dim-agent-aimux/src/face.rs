@@ -1,16 +1,16 @@
 use crate::AimuxModels;
 use crate::plugin::ConfiguredConnection;
-use dim_agent_capabilities::auxiliary_model::{self, Collected};
 use dim_agent_capabilities::host::{
     HostError, HostErrorKind, HostFuture, ModelDecisionReply, ModelDecisionRequest,
     ModelFailurePolicy, ModelHost, ModelPortError, ResolveModelConnection,
 };
-use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
-use dim_agent_capabilities::provider_service::{
+use dim_agent_capabilities::model_provider::auxiliary::{self as auxiliary_model, Collected};
+use dim_agent_capabilities::model_provider::service::{
     AdoptStartupFn, AdoptStartupReply, AdoptStartupRequest, CredentialReply, CredentialRequest,
     InvokeMode, InvokeReply, InvokeRequest, MediaRouteReply, MediaRouteRequest, PreferencesRequest,
     ProviderOperations, ResolveRequest, SelectableReply, SelectableRequest,
 };
+use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_types::{ModelId, ModelSelection};
 use std::sync::Arc;
 use std::time::Instant;

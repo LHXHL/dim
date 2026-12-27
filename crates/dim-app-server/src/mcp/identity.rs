@@ -1,4 +1,4 @@
-use dim_agent_capabilities::prompt_state::PromptSnapshot;
+use dim_agent_capabilities::prompt::state::PromptSnapshot;
 use dim_agent_capabilities::tool_registry::ToolRegistry;
 use dim_agent_runtime::Session;
 use dim_agent_types::{McpToolIdentity, ToolDefinition};

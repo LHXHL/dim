@@ -127,6 +127,7 @@ async fn greeted(
         Daemon::Script | Daemon::HoldFirstDetach => {
             features.retain(|name| name.starts_with("session."));
             features.push("mcp.temporary.capabilities");
+            features.extend(["session.methods", "session.turn.get.inputId"]);
         }
         Daemon::V2Auth => {
             features.retain(|name| !name.starts_with("provider.routes."));
@@ -192,7 +193,9 @@ async fn start_with(
                     line=lines.next_line()=>{
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
-                        if frame["method"]=="session.detach" && !std::mem::take(&mut hold_detach) {
+                        if frame["method"]=="session.methods" {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true}]}})).await;
+                        } else if frame["method"]=="session.detach" && !std::mem::take(&mut hold_detach) {
                             let _=method_sink.send("session.detach".into());
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
                         } else {calls.send(frame).unwrap();}

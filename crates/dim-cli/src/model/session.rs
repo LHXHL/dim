@@ -59,7 +59,7 @@ pub struct ExecutionSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuggestionSetting {
     pub revision: String,
-    pub document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig,
+    pub document: dim_agent_capabilities::agent_loop::prompt_suggestion::PromptSuggestionConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -202,7 +202,7 @@ pub enum Command {
         call_id: String,
         inherited: bool,
     },
-    Report(crate::report::Request),
+    Report(crate::projection::report::Request),
     CompactionDetails {
         projection_id: u64,
         targets: std::collections::BTreeSet<crate::model::view::CompactionTarget>,
@@ -260,12 +260,12 @@ pub enum Command {
     },
     AskAnswers {
         session_id: String,
-        call: crate::question::Call,
-        answers: Vec<crate::question::Answer>,
+        call: crate::model::question::Call,
+        answers: Vec<crate::model::question::Answer>,
     },
     AskCancel {
         session_id: String,
-        call: crate::question::Call,
+        call: crate::model::question::Call,
     },
     StopQuestion {
         session_id: String,
@@ -423,7 +423,7 @@ pub enum Command {
         session: Origin,
         report_start: bool,
     },
-    Export(crate::export::Format),
+    Export(crate::commands::export::Format),
     Copy {
         line: String,
         session: Origin,
@@ -434,19 +434,19 @@ pub enum Command {
     },
     Rename(Option<String>),
     Goal {
-        request: crate::goal::Request,
+        request: crate::model::goal::Request,
         line: String,
         session: Origin,
         draft: String,
     },
     Loop {
-        request: crate::loop_view::Request,
+        request: crate::model::loop_view::Request,
         line: String,
         session: Origin,
         draft: String,
     },
     SetPermission {
-        change: crate::permission::PresetSelection,
+        change: crate::args::permission::PresetSelection,
         session: Origin,
         line: String,
     },
@@ -578,6 +578,34 @@ pub enum ManagementAction {
         id: String,
         source: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Entry {
+    pub id: String,
+    pub source: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub file_path: String,
+    pub enabled: bool,
+    pub shadowed_by: Option<String>,
+    #[serde(default = "invocable")]
+    pub user_invocable: bool,
+}
+
+fn invocable() -> bool {
+    true
+}
+
+impl Entry {
+    pub fn can_use(&self) -> bool {
+        self.enabled
+            && self.shadowed_by.is_none()
+            && self.user_invocable
+            && dim_agent_types::skill_token::names_a_token(&self.name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -802,6 +830,15 @@ pub struct RuntimeItem {
     pub version: Option<String>,
     pub status: String,
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChatGptProfile {
+    pub id: String,
+    pub label: String,
+    pub active: bool,
+    pub signed_in: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1129,6 +1166,8 @@ pub enum RenameReply {
     Failed(String),
 }
 
+pub(crate) const DELETE_UNSUPPORTED: &str = "This daemon does not support deleting Sessions";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteReply {
     pub session_id: String,
@@ -1201,12 +1240,12 @@ pub enum Update {
         error: Option<String>,
     },
     Reportable {
-        error: crate::report::Captured,
+        error: crate::projection::report::Captured,
         show_error: bool,
     },
     ReportReply {
         panel: u64,
-        reply: crate::report::Reply,
+        reply: crate::projection::report::Reply,
     },
     Withdrawn(dim_agent_types::UserInput),
     Stopped {
@@ -1230,7 +1269,7 @@ pub enum Update {
     },
     CopyToTerminal(String),
     Exported {
-        format: crate::export::Format,
+        format: crate::commands::export::Format,
         path: std::path::PathBuf,
     },
     DaemonCapabilities {
@@ -1255,8 +1294,8 @@ pub enum Update {
     },
     QuestionReply {
         session_id: String,
-        call: crate::question::Call,
-        reply: crate::question::Reply,
+        call: crate::model::question::Call,
+        reply: crate::model::question::Reply,
     },
     TaskOutput {
         projection_id: u64,
@@ -1283,7 +1322,7 @@ pub enum Update {
         kind: SwitchKind,
         cwd: Option<String>,
     },
-    Skills(Vec<crate::management::skills::Entry>),
+    Skills(Vec<Entry>),
     Sessions {
         id: String,
         paged: bool,
@@ -1308,14 +1347,14 @@ pub enum Update {
         parts: Vec<DraftPart>,
         message: String,
     },
-    Upgrade(crate::update::Offer),
-    UpgradeChecked(Result<Option<crate::update::Offer>, String>),
+    Upgrade(crate::commands::update::Offer),
+    UpgradeChecked(Result<Option<crate::commands::update::Offer>, String>),
     Models {
         query: String,
         after: Option<dim_agent_types::ModelId>,
         result: Result<Vec<ModelList>, String>,
     },
-    EffortChoices(Result<crate::configure::EffortChoices, String>),
+    EffortChoices(Result<crate::client::configure::EffortChoices, String>),
     ModelPolicy(ModelPolicyUpdate),
     Isolation(Result<ExecutionSnapshot, String>),
     IsolationBackend(Result<SandboxBackend, String>),
@@ -1378,7 +1417,7 @@ pub enum Update {
         attempt: u64,
         event: OauthEvent,
     },
-    ChatGptProfiles(Result<Vec<crate::login::ChatGptProfile>, String>),
+    ChatGptProfiles(Result<Vec<ChatGptProfile>, String>),
     ShellProgress {
         run_id: String,
         text: String,

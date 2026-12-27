@@ -1,7 +1,7 @@
 use super::tree::PreparedInput;
 use super::*;
 use crate::agents::{in_field, read_one, running_background_filter, unconsumed_input_filter};
-use crate::tree_protocol as wire;
+use crate::connection::tree_protocol as wire;
 use dim_agent_capabilities::timeline_tree::{ReplaceLine, ReplaceOutcome, TimelineTree};
 use dim_agent_capabilities::workspace_tools::background::unposted_filter;
 use dim_agent_runtime::{
@@ -30,7 +30,7 @@ impl Connection {
             return Err(RpcError::invalid("text and user are mutually exclusive"));
         }
         let session = self.session(rpc, &params.session_id)?;
-        let tree = crate::session_tree::tree(&session)?;
+        let tree = crate::agents::session_tree::tree(&session)?;
         let default_before = tree.directory().default;
         let retry =
             dim_agent_capabilities::timeline_tree::replacement(&tree, &params.submission_id)

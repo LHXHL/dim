@@ -476,6 +476,7 @@ async fn a_stalled_resume_cleanup_allows_another_session_to_prompt_and_cancel() 
                 c.reject(&lookup, "lookup_failed");
             }
             h.prompt(6, "independent").await;
+            c.unseen("main").await;
             let submit = c.call("session.submit").await;
             assert_eq!(submit["params"]["sessionId"], "session");
             let event = input(&submit, "accepted", 9);

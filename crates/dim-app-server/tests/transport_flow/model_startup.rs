@@ -6,12 +6,12 @@ use axum::{
     response::sse::{Event, Sse},
 };
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
     context::model::ProductContextModel,
     context::summary_strategy::ProductSummaryStrategyConfig,
+    defaults::adapters::DefaultPrepareModelPlugin,
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
-    prompt_state::PromptSnapshot,
+    prompt::state::PromptSnapshot,
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
@@ -107,7 +107,7 @@ pub(super) async fn start_configured(
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
-    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
     defaults::install_compaction(
         &mut builder,
         Arc::new(ProductContextModel),
@@ -1546,8 +1546,8 @@ async fn opening_snapshots(
     after: u64,
     through: u64,
 ) -> Vec<Arc<dim_agent_types::AgentEvent>> {
-    use dim_agent_capabilities::environment_clients::CLIENTS;
-    use dim_agent_capabilities::execution_settings::prompt::SNAPSHOT_SOURCE;
+    use dim_agent_capabilities::agent_loop::environment_clients::CLIENTS;
+    use dim_agent_capabilities::agent_loop::execution_prompt::SNAPSHOT_SOURCE;
 
     let events = branch_events(session, "main", after + 1..=through)
         .await
@@ -1584,7 +1584,7 @@ async fn opening_snapshots(
 }
 
 async fn presence_snapshots(session: &dim_agent_runtime::Session) -> usize {
-    use dim_agent_capabilities::environment_clients::CLIENTS;
+    use dim_agent_capabilities::agent_loop::environment_clients::CLIENTS;
 
     let marker = format!("<dim-state source=\"{CLIENTS}\">");
     branch_events(session, "main", ..)
@@ -1603,8 +1603,8 @@ async fn presence_snapshots(session: &dim_agent_runtime::Session) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_line_opens_with_its_identity_input_before_its_environment_snapshots() {
-    use dim_agent_capabilities::environment_clients::CLIENTS;
-    use dim_agent_capabilities::execution_settings::prompt::SNAPSHOT_SOURCE;
+    use dim_agent_capabilities::agent_loop::environment_clients::CLIENTS;
+    use dim_agent_capabilities::agent_loop::execution_prompt::SNAPSHOT_SOURCE;
 
     let home = std::env::temp_dir().join(format!("dim-opening-line-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
@@ -2288,7 +2288,7 @@ fn init_git_repo(dir: &Path) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adopt_startup_retains_releases_cleans_up_and_matches_binding_state() {
     use dim_agent_capabilities::host::ModelPortError;
-    use dim_agent_capabilities::provider_service::{
+    use dim_agent_capabilities::model_provider::service::{
         AdoptStartupAdopted, AdoptStartupRequest, ProviderService as ProviderFace,
         RetainStartupRequest, StartupConnectionInput, StartupInput, StartupTarget,
     };
@@ -2834,12 +2834,16 @@ async fn model_preview_reports_the_permission_policy_that_creation_adopts() {
     );
     let created = native.rpc("session.create", params).await;
     assert_ok(&created);
-    let policy = native
-        .rpc(
-            "session.permission.get",
-            json!({"sessionId":created["result"]["sessionId"],"branchId":"main"}),
-        )
-        .await;
+    let session = json!({"sessionId":created["result"]["sessionId"],"branchId":"main"});
+    let adopted = native.rpc("session.model.get", session.clone()).await;
+    assert_ok(&adopted);
+    let snapshot = &preview["result"]["capabilitySnapshot"];
+    assert!(snapshot.is_object(), "{preview}");
+    assert_eq!(
+        *snapshot,
+        adopted["result"]["configuration"]["capabilitySnapshot"]
+    );
+    let policy = native.rpc("session.permission.get", session).await;
     assert_eq!(
         policy["result"]["policy"], preview["result"]["permissionPolicy"],
         "{policy}"

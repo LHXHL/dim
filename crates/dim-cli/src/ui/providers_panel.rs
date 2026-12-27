@@ -198,7 +198,7 @@ impl ProvidersPanel {
 
     pub fn set_chatgpt_profiles(
         &mut self,
-        result: Result<Vec<crate::login::ChatGptProfile>, String>,
+        result: Result<Vec<crate::model::session::ChatGptProfile>, String>,
     ) -> Effect {
         if let Some(view) = self.oauth.as_mut().filter(|view| view.chatgpt_panel()) {
             return view.set_chatgpt_profiles(result);
@@ -629,7 +629,7 @@ fn build_rows(providers: &[ProviderEntry]) -> Vec<Item> {
                 _ => "not connected",
             }
         });
-        let detail = if provider.id == crate::login::LEGACY_CODEX_ID {
+        let detail = if provider.id == crate::commands::login::LEGACY_CODEX_ID {
             format!("{detail} · {}", t("Legacy"))
         } else {
             detail.to_owned()

@@ -13,16 +13,16 @@ use dim_agent_capabilities::{
         HostError, HostErrorKind, ModalityConnectionHost, ModalityTarget, ModelChunk, ModelHost,
         ModelPortError, ModelProtocol, ProviderConnectionResolver,
     },
-    provider_service::{ProviderService as ProviderFace, SelectableRequest},
+    model_provider::service::{ProviderService as ProviderFace, SelectableRequest},
 };
 use dim_agent_runtime::Names;
 use dim_agent_types::{Message, ModelId, ModelRequest, Role};
 use dim_app_server::{
-    codex_oauth::{
+    provider::codex_oauth::{
         AttemptStatus, BrowserBegin, OAuthError, OpenAICodexOAuthConfig, OpenAICodexOAuthPlugin,
         OpenAICodexOAuthService,
     },
-    grok_oauth::{GrokOAuthPlugin, GrokOAuthService},
+    provider::grok_oauth::{GrokOAuthPlugin, GrokOAuthService},
     provider::{ModelPreferences, ProviderCatalog, ProviderError, ProviderPlugin, ProviderService},
 };
 use futures_util::StreamExt;
@@ -990,7 +990,8 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
     let (root, _, _, codex) = codex(&home, &f.base).await;
     let grok_plugin =
         root.plugin(GrokOAuthPlugin::with_config(&names, 0, config(&f.base, false)).unwrap());
-    let dim = root.plugin(dim_app_server::managed_provider::ManagedProvidersPlugin::new(None));
+    let dim =
+        root.plugin(dim_app_server::provider::managed_provider::ManagedProvidersPlugin::new(None));
     let sqlite = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
         home.join("native.sqlite"),
     ));
@@ -1407,7 +1408,7 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
     wait_for_login(&grok, begin.attempt_id).await;
     assert!(grok.status(&cancel).await.unwrap().authenticated);
     let auxiliary = root
-        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
         .unwrap();
     let sent = f.model_requests.lock().unwrap().len();
     f.model_rejections.store(2, Ordering::SeqCst);
@@ -1633,7 +1634,8 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
     let (restarted, _, _, _) = self::codex(&home, &f.base).await;
     let plugins = [
         restarted.plugin(GrokOAuthPlugin::with_config(&names, 0, config(&f.base, false)).unwrap()),
-        restarted.plugin(dim_app_server::managed_provider::ManagedProvidersPlugin::new(None)),
+        restarted
+            .plugin(dim_app_server::provider::managed_provider::ManagedProvidersPlugin::new(None)),
         restarted.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
             home.join("native.sqlite"),
         )),
@@ -1747,7 +1749,8 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
     let (root, _, _, _) = codex(&home, &f.base).await;
     let grok_plugin =
         root.plugin(GrokOAuthPlugin::with_config(&names, 0, config(&f.base, false)).unwrap());
-    let dim = root.plugin(dim_app_server::managed_provider::ManagedProvidersPlugin::new(None));
+    let dim =
+        root.plugin(dim_app_server::provider::managed_provider::ManagedProvidersPlugin::new(None));
     let sqlite = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
         home.join("native.sqlite"),
     ));
@@ -1759,7 +1762,7 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
     let provider = root.get::<ProviderService>().unwrap();
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let auxiliary = root
-        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
         .unwrap();
     let grok = root.get::<GrokOAuthService>().unwrap();
     let cancel = CancellationToken::new();
@@ -1891,7 +1894,7 @@ async fn login_retains_ts_claim_precedence_and_bounds_pending_attempts() {
 }
 
 async fn invoke_auxiliary(
-    provider: &dim_agent_capabilities::provider_service::ProviderService,
+    provider: &dim_agent_capabilities::model_provider::service::ProviderService,
     model: ModelId,
     request: AuxiliaryRequest,
     cancel: CancellationToken,
@@ -1911,11 +1914,11 @@ async fn invoke_auxiliary(
     }
     let reply = provider
         .invoke(
-            dim_agent_capabilities::provider_service::InvokeRequest {
+            dim_agent_capabilities::model_provider::service::InvokeRequest {
                 request: model_request,
-                mode: dim_agent_capabilities::provider_service::InvokeMode::Once,
+                mode: dim_agent_capabilities::model_provider::service::InvokeMode::Once,
             },
-            dim_agent_capabilities::provider_service::cancelled_on(&cancel),
+            dim_agent_capabilities::model_provider::service::cancelled_on(&cancel),
         )
         .await
         .map_err(|error| dim_agent_capabilities::host::AuxiliaryError {

@@ -34,26 +34,13 @@ export interface ManagedWorktreeView {
 }
 
 /** Process owner for the managed worktree root and its Git operations.
- * `create` builds the worktree and calls `start` with it before releasing the
- * path. `start` creates the Session and answers `{result, discard?}`; `discard`
- * is the callback's own cleanup, awaited before a dropped caller's rollback.
+ * `create(request, start, discard)` builds the worktree and calls `start` with
+ * it before releasing the path. `start` creates the Session and returns its
+ * result directly; `discard` is the separate required third argument invoked
+ * before a dropped caller's rollback.
  * A rejected `start` must delete its Session itself. The owner never deletes a
  * Session, so a disconnected callback leaves its Session and the worktree. */
-export interface ManagedWorktrees {
-  create(
-    request: { source: string; base?: string | null; branch?: string | null },
-    start: (worktree: WorktreeReply) => Promise<{
-      result: unknown;
-      discard?: () => Promise<void>;
-    }>,
-  ): Promise<{ worktree: WorktreeReply; result: unknown }>;
-  list(request: {}): Promise<{ worktrees: ManagedWorktreeView[] }>;
-  pruneSelection(request: { olderThanMs?: number | null; keep?: number | null; force: boolean }): Promise<{
-    candidates: ManagedWorktreeView[];
-    kept: { worktree: ManagedWorktreeView; reason: string }[];
-  }>;
-  remove(request: { taskId: string; force: boolean }): Promise<{ removed: boolean }>;
-}
+export type ManagedWorktrees = import('./branch-services.js').ManagedWorktreesService;
 export interface ModelId { providerId: string; modelId: string }
 export interface ProviderUsage {
   promptTokens: number; completionTokens: number; totalTokens: number;
@@ -173,7 +160,7 @@ export type {
   PermissionState, SessionPermissions, Sessions, SessionsErrorThrown,
   LaunchRequest, LaunchModelRequest, LaunchReply, HistoryRequest, HistoryPage,
   Approval, InputQueue, Wait, BackgroundExec, Questions, ShellSession,
-  WorktreeAssociations, FileStorage, CredentialVariablesHost, ToolHost, ExecShellSettingsHost, ToolchainSourceHost,
+  WorktreeAssociations, FileStorage, CredentialVariables, ToolHost, ExecShellSettingsService, Toolchains,
   HostPlatform, HostInfo, ShellStatus, SandboxBackend, ExecShellRuntime, Os, ShellEdition,
   ShellSource, OutputEncoding, OutputPage, OutputTail, OutputPathReply,
   SpawnRequest, SpawnReply, WaitRequest, WaitReply, TaskRequest, OutputRequest, HostPlatformError,
@@ -192,7 +179,9 @@ export type {
   PromptSettings, PromptText, PromptSettingsError, PromptSettingsErrorThrown,
   PromptSuggestionConfig, PromptSuggestionSettings,
   PromptSuggestionSettingsError, PromptSuggestionSettingsErrorThrown,
+  HookSources, ReadHookSourcesRequest, HookSourcesError, HookSourcesErrorThrown,
   PermissionRules, PermissionRulesReply, PermissionRulesError, PermissionRulesErrorThrown,
+  SessionGrants, SessionGrant, SessionGrantsSnapshot, SessionGrantsError, SessionGrantsErrorThrown,
   CommandRule, CommandMatch, CommandRuleDecision,
   Permission,
   SkillsCatalog, SkillRoot, PluginRoot, SkillsBranch, SkillSummary,
@@ -214,6 +203,7 @@ export type {
   PluginFiles, PluginFileError, PluginFileErrorThrown,
   SessionFiles, StoredSessionFile, SessionFileFailure, SessionFileFailureThrown,
   StoreService, StoreError, StoreErrorThrown,
+  ManagedWorktreesService, WorktreeServiceError, WorktreeServiceErrorThrown,
   DimAccount, AccountError, AccountErrorThrown,
   ProviderService, ModelPortError, ModelPortErrorThrown,
   EventHub, EventHubError, EventHubErrorThrown,
@@ -543,3 +533,33 @@ export type EnvironmentManifest = import('./branch-services.js').EnvironmentMani
 export type EnvManifestService = import('./branch-services.js').EnvManifestService;
 export type EnvironmentWake = import('./branch-services.js').EnvironmentWake;
 export type ExternalTurnSink = import('./branch-services.js').ExternalTurnSink;
+export type {
+  ProcessServices,
+  SessionServices,
+  BranchServices,
+} from './branch-services.js';
+
+export type VisibleProcessServices = import('./branch-services.js').ProcessServices;
+export type VisibleSessionServices =
+  & import('./branch-services.js').ProcessServices
+  & import('./branch-services.js').SessionServices;
+export type VisibleBranchServices =
+  & import('./branch-services.js').ProcessServices
+  & import('./branch-services.js').SessionServices
+  & import('./branch-services.js').BranchServices;
+
+export interface ScopedContext<S> {
+  use<K extends keyof S>(name: K): S[K];
+}
+export type ProcessContext = ScopedContext<VisibleProcessServices>;
+export type SessionContext = ScopedContext<VisibleSessionServices>;
+export type BranchContext = ScopedContext<VisibleBranchServices>;
+
+export interface ScopedPluginSpec<S, C = unknown> {
+  name?: string;
+  inject: readonly (keyof S & string)[];
+  apply(ctx: ScopedContext<S>, config: C): void | (() => unknown) | Promise<void | (() => unknown)>;
+}
+export type ProcessPluginSpec<C = unknown> = ScopedPluginSpec<VisibleProcessServices, C>;
+export type SessionPluginSpec<C = unknown> = ScopedPluginSpec<VisibleSessionServices, C>;
+export type BranchPluginSpec<C = unknown> = ScopedPluginSpec<VisibleBranchServices, C>;

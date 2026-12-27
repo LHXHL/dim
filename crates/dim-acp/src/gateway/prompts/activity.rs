@@ -12,6 +12,7 @@ pub(in crate::gateway) struct Activity {
     background: BTreeSet<String>,
     model: LastModel,
     deferred: Option<Reason>,
+    pub(super) recovered_ends: HashSet<String>,
 }
 
 fn text(value: String) -> Block {
@@ -141,7 +142,15 @@ impl Session {
             return None;
         }
         self.projection.turn = None;
-        let reason = match outcome {
+        if self.v2.pending.iter().any(|p| p.recovering()) {
+            self.v2.activity.recovered_ends.insert(id.to_owned());
+        }
+        let reason = self.turn_reason(id, outcome);
+        self.settle_v2(reason)
+    }
+
+    fn turn_reason(&self, id: &str, outcome: &TurnOutcome) -> Reason {
+        match outcome {
             TurnOutcome::Completed { reason } if reason == "output_limit" => Reason::MaxTokens,
             TurnOutcome::Completed { .. } => Reason::EndTurn,
             TurnOutcome::Cancelled { .. } => Reason::Cancelled,
@@ -150,8 +159,36 @@ impl Session {
                 error,
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
             ),
+        }
+    }
+
+    pub(super) fn recovered_turn(&mut self, read: Result<Box<TurnRead>, Error>) -> Option<Update> {
+        let Ok(read) = read else {
+            return self.settle_v2(failure(
+                "Could not recover the accepted input's turn.",
+                false,
+            ));
         };
-        self.settle_v2(reason)
+        let turn = read.turn?;
+        let id = turn.turn_id;
+        if self.v2.activity.recovered_ends.contains(&id) {
+            return None;
+        }
+        if let Some(outcome) = turn.outcome {
+            if self.projection.turn.as_ref() == Some(&id) {
+                return self.end_v2(&id, &outcome);
+            }
+            self.v2.activity.recovered_ends.insert(id.clone());
+            let reason = self.turn_reason(&id, &outcome);
+            return self.settle_v2(reason);
+        }
+        if !turn.ended && self.projection.turn.is_none() && read.through >= self.projection.through
+        {
+            let active = self.active_v2();
+            self.projection.turn = Some(id);
+            return (!active).then(|| self.snapshot(None));
+        }
+        None
     }
 
     pub(in crate::gateway) fn pending_compactions(&self) -> Option<(u64, HashSet<u64>)> {
@@ -202,8 +239,17 @@ impl Session {
         }
         updates
     }
-    pub(in crate::gateway) fn switch_v2(&mut self) {
+    pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
+        let running =
+            self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         self.v2.activity = Activity::default();
+        if running {
+            return self.settle_v2(failure(
+                "The default branch changed. Work is still running on the previous branch.",
+                false,
+            ));
+        }
+        None
     }
     pub(in crate::gateway) fn progress_v2(&mut self, progress: Progress) -> Option<Update> {
         let (id, delta) = self.projection.progress_text(progress)?;

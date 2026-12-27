@@ -282,7 +282,7 @@ async fn prepare(
         }
     }
     let mut session = Box::new(Session {
-        v2: prompts::State::new(true),
+        v2: prompts::State::default(),
         goal: goal::State::default(),
         grantable: attached.origin.as_deref().is_some_and(|o| o != "internal")
             && attached.parent_session_id.is_none(),
@@ -658,7 +658,6 @@ impl Gateway {
         } = *ready;
         if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
             previous.v2.activity = session.v2.activity;
-            previous.v2.restored = true;
             previous.projection = session.projection;
             previous.config = session.config;
             previous.model_through = session.model_through;

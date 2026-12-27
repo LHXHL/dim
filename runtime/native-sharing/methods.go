@@ -41,18 +41,23 @@ type status struct {
 	Types          []linkTypeStatus `json:"types"`
 }
 
+type routeStatus struct {
+	Address   string `json:"address"`
+	Interface string `json:"interface,omitempty"`
+}
+
 type linkTypeStatus struct {
 	Config json.RawMessage `json:"config,omitempty"`
 	ID     string          `json:"id"`
 	State  string          `json:"state"`
-	Routes []string        `json:"routes"`
+	Routes []routeStatus   `json:"routes"`
 	Error  string          `json:"error,omitempty"`
 }
 
 func (s linkTypeStatus) withConfig(config any) linkTypeStatus {
 	wire, err := json.Marshal(config)
 	if err != nil {
-		return linkTypeStatus{ID: s.ID, State: "unavailable", Routes: []string{}, Error: err.Error()}
+		return linkTypeStatus{ID: s.ID, State: "unavailable", Routes: []routeStatus{}, Error: err.Error()}
 	}
 	s.Config = wire
 	return s
@@ -62,7 +67,10 @@ func (s *status) projectRoutes() {
 	ready := false
 	for _, row := range s.Types {
 		if row.ID == "lan" {
-			s.Addresses = row.Routes
+			s.Addresses = make([]string, 0, len(row.Routes))
+			for _, route := range row.Routes {
+				s.Addresses = append(s.Addresses, route.Address)
+			}
 			s.Error = row.Error
 		}
 		ready = ready || row.State == "ready"

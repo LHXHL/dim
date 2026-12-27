@@ -1,7 +1,7 @@
 use super::ProviderService;
 use crate::{
     methods::{ManagementMethods, SelectionScope},
-    protocol::{Empty, canonical_cwd, optional_non_null},
+    protocol::{Empty, ProviderTarget, canonical_cwd, optional_non_null},
 };
 use dim_agent_capabilities::methods::{
     ErrorData, Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -38,7 +38,7 @@ pub struct UpdateProvider {
 pub struct CreateModel {
     pub provider_id: String,
     pub expected_version: u32,
-    pub model: crate::model_catalog::ModelEntry,
+    pub model: crate::provider::model_catalog::ModelEntry,
     #[serde(default)]
     pub reply: super::UpdateReplyKind,
 }
@@ -73,18 +73,13 @@ pub struct SetEnabledModels {
     pub expected_version: u32,
     pub model_ids: Vec<String>,
 }
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProviderTarget {
-    pub provider_id: String,
-}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditModel {
     pub provider_id: String,
     pub expected_version: u32,
     pub model_id: String,
-    pub edit: crate::model_catalog::ModelEdit,
+    pub edit: crate::provider::model_catalog::ModelEdit,
     #[serde(default)]
     pub reply: super::UpdateReplyKind,
 }

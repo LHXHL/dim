@@ -399,6 +399,16 @@ async fn input_receipts_survive_branch_end() {
     let before = client.rpc("session.input_lookup", lookup(&key)).await;
     assert_eq!(before["result"]["status"], "accepted");
     assert_ok(&client.rpc("session.branch_end", end(id, &child)).await);
+    for opt in [None, Some(false)] {
+        let mut request = lookup(&key);
+        if let Some(value) = opt {
+            request["includeEnded"] = json!(value);
+        }
+        let reply = client.rpc("session.input_lookup", request).await;
+        assert_eq!(error_name(&reply), "branch_ended", "{reply}");
+    }
+    let lookup =
+        |key: &str| json!({"sessionId":id,"branchId":child,"submissionId":key,"includeEnded":true});
     let after = client.rpc("session.input_lookup", lookup(&key)).await;
     assert_eq!(after["result"], before["result"]);
     assert_eq!(

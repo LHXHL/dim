@@ -16,6 +16,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Authorize and enable" => "승인하고 켜기",
         "Enable a connection method first." => "먼저 연결 방식을 켜세요.",
         "No authorized devices" => "승인된 기기 없음",
+        "Lists Dim-account authorizations only; LAN and Tailscale pairings stay under their own method." => {
+            "Dim 계정 승인만 표시합니다. LAN 및 Tailscale 페어링은 각 방식 아래에 남습니다."
+        }
         "Revoke access" => "접근 권한 취소",
         "Device authorization" => "기기 승인",
         "Revoke access?" => "접근 권한을 취소할까요?",

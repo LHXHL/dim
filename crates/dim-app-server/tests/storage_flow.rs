@@ -2619,7 +2619,7 @@ async fn extension_events_keep_their_own_rows_and_restore_unchanged() {
 
 #[tokio::test]
 async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_inputs() {
-    use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
+    use dim_agent_capabilities::agent_loop::input_queue::{InputQueue, Withdrawal};
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -9473,18 +9473,18 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
     }
 
     let stored: serde_json::Value = serde_json::from_str(&read("openai")).unwrap();
-    let entries: Vec<dim_app_server::model_catalog::ModelEntry> = stored["models"]
+    let entries: Vec<dim_app_server::provider::model_catalog::ModelEntry> = stored["models"]
         .as_array()
         .unwrap()
         .iter()
         .chain(stored["userModels"].as_array().unwrap())
         .map(|entry| serde_json::from_value(entry.clone()).unwrap())
         .collect();
-    let bundled = dim_app_server::model_catalog::BundledCatalog::load().unwrap();
+    let bundled = dim_app_server::provider::model_catalog::BundledCatalog::load().unwrap();
     let effective = bundled.effective_models(
-        &dim_app_server::model_catalog::ProviderProjection {
+        &dim_app_server::provider::model_catalog::ProviderProjection {
             provider_id: "openai".into(),
-            source: Some(dim_app_server::model_catalog::ModelSource::Builtin),
+            source: Some(dim_app_server::provider::model_catalog::ModelSource::Builtin),
             models: entries.clone(),
             ..Default::default()
         },

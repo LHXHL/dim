@@ -14,8 +14,8 @@ mod replay;
 static ALLOCATOR: allocation::MeasuredAllocator = allocation::MeasuredAllocator;
 
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     history::{HistoryRenderer, summary_message},
     host::*,
     timeline_tree::TimelineTree,

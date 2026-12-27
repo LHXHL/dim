@@ -1,3 +1,5 @@
+pub(crate) mod port_faces;
+pub mod session_broadcast;
 use crate::history::HistoryEntry;
 use dim_agent_runtime::{AgentError, CAPABILITY_RELOADING, PromptSourceTarget};
 use dim_agent_types::*;
@@ -193,8 +195,8 @@ pub trait LoadPrompt: Send + Sync + 'static {
     ) -> HostFuture<'_, Option<PromptEntry>>;
 }
 
-pub struct EmptyPromptHost;
-impl LoadPrompt for EmptyPromptHost {
+pub struct EmptyPrompt;
+impl LoadPrompt for EmptyPrompt {
     fn load(
         &self,
         target: PromptSourceTarget,
@@ -517,13 +519,13 @@ where
     T::deserialize(deserializer).map(Some)
 }
 impl ModelConnection {
-    pub fn image_destination(&self) -> crate::images::ImageDestination<'_> {
+    pub fn image_destination(&self) -> crate::file_storage::images::ImageDestination<'_> {
         let (protocol, preset) = match self {
             Self::Http(connection) => (Some(connection.protocol), connection.preset.as_deref()),
             Self::Bedrock(_) => (Some(ModelProtocol::Bedrock), None),
             Self::Local => (None, None),
         };
-        crate::images::ImageDestination { protocol, preset }
+        crate::file_storage::images::ImageDestination { protocol, preset }
     }
 }
 
@@ -715,16 +717,16 @@ pub struct CredentialVariablesReply {
     pub variables: std::collections::BTreeSet<String>,
 }
 
-pub struct CredentialVariablesHost(CredentialVariableNames);
+pub struct CredentialVariables(CredentialVariableNames);
 
-impl CredentialVariablesHost {
+impl CredentialVariables {
     pub fn new(variables: CredentialVariableNames) -> Self {
         Self(variables)
     }
 }
 
 #[rutis::service]
-impl CredentialVariablesHost {
+impl CredentialVariables {
     pub fn variables(&self) -> CredentialVariablesReply {
         CredentialVariablesReply {
             variables: (self.0)(),
@@ -992,6 +994,7 @@ pub struct CompactionInput {
     pub delta_tokens: Option<f64>,
     pub provider_budget: Option<ProviderOutputBudgetFacts>,
     pub prior: Option<StrategyDiagnostics>,
+    pub replan_chunk_tokens: Arc<std::sync::OnceLock<f64>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionCut {
@@ -1383,7 +1386,13 @@ pub struct SessionFilePaths {
     pub paths: Vec<PathBuf>,
 }
 
-pub struct SessionFiles(pub Arc<dyn SessionFilesService>);
+pub struct SessionFiles(Arc<dyn SessionFilesService>);
+
+impl AsRef<dyn SessionFilesService> for SessionFiles {
+    fn as_ref(&self) -> &dyn SessionFilesService {
+        self.0.as_ref()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum InputFileError {
@@ -1394,6 +1403,10 @@ pub enum InputFileError {
 }
 
 impl SessionFiles {
+    pub fn new(service: Arc<dyn SessionFilesService>) -> Self {
+        Self(service)
+    }
+
     async fn file_size(
         files: Option<&Self>,
         session: &str,
@@ -1516,10 +1529,10 @@ impl SessionFiles {
             .iter()
             .map(|(media_type, bytes)| (media_type.as_str(), *bytes))
             .collect();
-        crate::images::RequestImageBudget::new(None)
+        crate::file_storage::images::RequestImageBudget::new(None)
             .check_submission(
                 &images,
-                crate::images::ImageDestination {
+                crate::file_storage::images::ImageDestination {
                     protocol: None,
                     preset: None,
                 },

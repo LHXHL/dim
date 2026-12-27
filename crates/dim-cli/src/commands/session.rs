@@ -1,7 +1,7 @@
 use crate::{
     Result,
     client::{Client, RpcError},
-    model::session::RenameReply,
+    model::session::{DELETE_UNSUPPORTED, RenameReply},
     sanitize::safe,
 };
 use serde::Deserialize;
@@ -12,7 +12,6 @@ use std::{
 };
 
 const RENAME_UNSUPPORTED: &str = "This daemon does not support renaming Sessions";
-pub(crate) const DELETE_UNSUPPORTED: &str = "This daemon does not support deleting Sessions";
 const CLEANUP_UNSUPPORTED: &str = "This daemon does not support cleaning up Sessions";
 const TOO_OLD: &str =
     "This App Server is too old to clean up Sessions safely; nothing was deleted.";

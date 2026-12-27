@@ -5,8 +5,8 @@ use super::{
     failed, field, hex, invalid_input, js_len, not_regular, object, refused, resolve_path,
     succeeded,
 };
+use crate::file_storage::images::{self, ImageKind, ImageRefusal, ImageSize, ScaledImage, Sniffed};
 use crate::host::{BLOB_REF_PREFIX, HostError, SessionFileErrorCode, SessionFiles};
-use crate::images::{self, ImageKind, ImageRefusal, ImageSize, ScaledImage, Sniffed};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
     ImageSource, ImageSourceType, JsonObject, ToolContent, ToolContentBlock, ToolResult,
@@ -290,8 +290,7 @@ async fn fetch_session_file_bytes(
         if cancel.is_cancelled() {
             return Err(super::FsHostError::Host(cancelled()));
         }
-        let chunk = match files
-            .0
+        let chunk = match AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
             .read(
                 session_id.to_owned(),
                 file_id.to_owned(),
@@ -338,8 +337,7 @@ async fn fetch_exec_output_bytes(
         if cancel.is_cancelled() {
             return Err(super::FsHostError::Host(cancelled()));
         }
-        let range = match files
-            .0
+        let range = match AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
             .read_output_range(
                 session_id.to_owned(),
                 output_ref.to_owned(),

@@ -468,7 +468,7 @@ impl dim_agent_capabilities::host::ModelDriver for HeldToolLine {
                     as dim_agent_capabilities::host::ModelStream)
             });
         }
-        dim_agent_capabilities::adapters::EchoModel.invoke(request, connection, cancel)
+        dim_agent_capabilities::defaults::adapters::EchoModel.invoke(request, connection, cancel)
     }
 }
 

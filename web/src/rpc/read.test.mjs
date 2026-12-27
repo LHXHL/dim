@@ -367,6 +367,24 @@ test("model-end reads the retry boundary and a steer cancellation", () => {
   assert.equal(plain.event.content.failure.thinkingPartId, undefined)
 })
 
+test("a recovering context rejection does not become a client error", () => {
+  const recovering = readNotification("session.event", {
+    sessionId: "s",
+    branchId: "main",
+    event: event("step", "model-output-end", {
+      turn_id: "t",
+      request_id: "r",
+      status: "failed",
+      error: "The conversation is longer than the model accepts",
+      failure: { kind: "context_too_long", cause: [], attempts: 1, waitedMs: 0 },
+      budget: { inputTokens: 34153, contextWindow: 1000000, requestedMaxTokens: 8000, allowedMaxTokens: 0, ratio: 1 },
+    }, 6),
+  })
+  assert.equal(recovering.event.content.kind, "model-end")
+  assert.equal(recovering.event.content.error, undefined)
+  assert.equal(recovering.event.content.failure, undefined)
+})
+
 test("structured MCP identity is read strictly from v3 projections", () => {
   const mcp = { serverId: "docs", toolName: "lookup/item" }
   const notice = (name, data) => readNotification("session.event", {
@@ -582,7 +600,7 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     data: {
       envs: [
         { target: "box", cwd: "/work", online: false, onDemand: true },
-        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fsHost"] },
+        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fileStorage"] },
       ],
       defaultEnv: "box",
       onDemandEnvs: ["box", "files-box"],
@@ -594,7 +612,7 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     data: {
       envs: [
         { target: "box", cwd: "/work", online: false, onDemand: true, services: [] },
-        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fsHost"] },
+        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fileStorage"] },
       ],
       defaultEnv: "box",
       version: 4,

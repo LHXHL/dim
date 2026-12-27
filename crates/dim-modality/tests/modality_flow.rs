@@ -1,6 +1,6 @@
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
 use dim_agent_capabilities::host::{CancelledFn, ModalityConnection};
-use dim_agent_capabilities::{adapters::MockTools, defaults, host::ToolDriver};
+use dim_agent_capabilities::{defaults, defaults::adapters::MockTools, host::ToolDriver};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::{CatalogCapabilities, ModelId};
 use dim_app_server::{RunningServer, ServerConfig, serve};

@@ -3035,7 +3035,9 @@ async fn an_every_job_keeps_its_first_window_across_a_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn default_profile_with_prompt_sources_skills_and_scheduler_starts_and_recovers_cleanly() {
-    use dim_agent_capabilities::{defaults, history::HistoryRenderer, prompt_sources, skills};
+    use dim_agent_capabilities::{
+        defaults, history::HistoryRenderer, prompt::sources as prompt_sources, skills,
+    };
     use dim_agent_runtime::{AgentBuilder, AgentConfig};
     use dim_app_server::{ServerConfig, serve};
 

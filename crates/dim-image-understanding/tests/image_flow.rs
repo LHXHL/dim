@@ -3,7 +3,7 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
-    provider_service::{
+    model_provider::service::{
         CredentialReply, CredentialRequest, InvokeReply, InvokeRequest, MediaRouteReply,
         MediaRouteRequest, PreferencesRequest, ProviderOperations, ProviderService, ResolveRequest,
         RetainStartupRequest, SelectableReply, SelectableRequest, cancelled_on,
@@ -775,21 +775,19 @@ async fn attach_image(
     media_type: &str,
 ) {
     use base64::Engine;
-    let stored = fixture
-        .server
-        .service::<SessionFiles>()
-        .unwrap()
-        .0
-        .put(
-            session.id().into(),
-            name.into(),
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .unwrap(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let stored = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(
+        &*fixture.server.service::<SessionFiles>().unwrap(),
+    )
+    .put(
+        session.id().into(),
+        name.into(),
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     session
         .line(branch)
         .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
@@ -861,7 +859,7 @@ fn question() -> Value {
     json!({"image":REFERENCE, "question":"What is visible?"})
 }
 fn gif_reference() -> String {
-    dim_agent_capabilities::images::image_reference(&ImageSource {
+    dim_agent_capabilities::file_storage::images::image_reference(&ImageSource {
         source_type: ImageSourceType::Base64,
         media_type: "image/gif".into(),
         data: Some(GIF.into()),
@@ -871,7 +869,7 @@ fn gif_reference() -> String {
     .expect("the GIF fixture has a content reference")
 }
 fn webp_reference() -> String {
-    dim_agent_capabilities::images::image_reference(&ImageSource {
+    dim_agent_capabilities::file_storage::images::image_reference(&ImageSource {
         source_type: ImageSourceType::Base64,
         media_type: "image/webp".into(),
         data: Some(WEBP.into()),
@@ -1309,19 +1307,17 @@ async fn an_empty_file_image_is_a_placeholder_for_a_vision_model() {
     let fixture = Fixture::new().await;
     let session = fixture.session().await;
     configure_model(&session, "main", "alpha", true).await;
-    let stored = fixture
-        .server
-        .service::<SessionFiles>()
-        .unwrap()
-        .0
-        .put(
-            session.id().into(),
-            "empty.png".into(),
-            Vec::new(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let stored = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(
+        &*fixture.server.service::<SessionFiles>().unwrap(),
+    )
+    .put(
+        session.id().into(),
+        "empty.png".into(),
+        Vec::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     session
         .input(
             InputMessageData {
@@ -1986,8 +1982,7 @@ async fn a_restored_image_becomes_known_to_the_image_tool_on_the_same_branch() {
     let png = base64::engine::general_purpose::STANDARD
         .decode(PNG)
         .unwrap();
-    let stored = files
-        .0
+    let stored = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files)
         .put(
             session.id().into(),
             "a.png".into(),
@@ -1999,8 +1994,7 @@ async fn a_restored_image_becomes_known_to_the_image_tool_on_the_same_branch() {
     let gif = base64::engine::general_purpose::STANDARD
         .decode(GIF)
         .unwrap();
-    files
-        .0
+    AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files)
         .put(
             session.id().into(),
             "b.gif".into(),
@@ -2029,8 +2023,7 @@ async fn a_restored_image_becomes_known_to_the_image_tool_on_the_same_branch() {
         .await
         .unwrap();
     idle(&session, "main").await;
-    let b = files
-        .0
+    let b = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files)
         .put(
             session.id().into(),
             "b.gif".into(),
@@ -2104,7 +2097,7 @@ async fn a_restored_image_becomes_known_to_the_image_tool_on_the_same_branch() {
 
 fn stored_reference(bytes: &[u8]) -> String {
     use base64::Engine;
-    dim_agent_capabilities::images::image_reference(&ImageSource {
+    dim_agent_capabilities::file_storage::images::image_reference(&ImageSource {
         source_type: ImageSourceType::Base64,
         media_type: "image/png".into(),
         data: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
@@ -2268,8 +2261,7 @@ async fn stored_png(
         .decode(PNG)
         .unwrap();
     bytes.push(tail);
-    let stored = files
-        .0
+    let stored = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(files)
         .put(
             session.into(),
             name.into(),

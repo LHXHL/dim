@@ -1,4 +1,5 @@
 pub mod host_config;
+pub mod mcp_names;
 
 use crate::host::*;
 use dim_agent_runtime::{
@@ -856,7 +857,7 @@ impl ToolRegistry {
         let sources = registry.sources.lock().unwrap();
         let declared = registry.with_configured(|names| registry.declared(&sources, names));
         let definition = declared.iter().find(|tool| tool.name == name)?.clone();
-        let owners = crate::mcp_names::identity(&definition)
+        let owners = crate::tool_registry::mcp_names::identity(&definition)
             .map(|(server, original)| {
                 sources
                     .current
@@ -865,7 +866,7 @@ impl ToolRegistry {
                         set.tools
                             .iter()
                             .filter(|tool| {
-                                crate::mcp_names::identity(&tool.definition)
+                                crate::tool_registry::mcp_names::identity(&tool.definition)
                                     == Some((server, original))
                             })
                             .map(|tool| (set.key.clone(), tool.definition.name.clone()))
@@ -1617,10 +1618,14 @@ fn temporary_source_key(server: &str) -> Option<String> {
 
 pub(crate) fn minted_for_source(key: &str, server: &str, original: &str) -> Option<String> {
     if key == format!("mcp:{server}") {
-        return Some(crate::mcp_names::mint(server, server, original));
+        return Some(crate::tool_registry::mcp_names::mint(
+            server, server, original,
+        ));
     }
     let (_, display) = temporary_mcp_server(server)?;
-    Some(crate::mcp_names::mint(display, server, original))
+    Some(crate::tool_registry::mcp_names::mint(
+        display, server, original,
+    ))
 }
 
 pub fn valid_tool_name(name: &str) -> bool {

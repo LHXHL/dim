@@ -1,14 +1,23 @@
+pub(crate) mod branch_input;
+pub mod environment_clients;
+pub mod execution_prompt;
+pub mod external_agent;
+pub mod input_queue;
+pub mod narrative;
+pub mod prompt_suggestion;
 pub mod read;
+pub mod steer;
+pub mod wait;
 
 use crate::{
+    agent_loop::steer::REPLACED_BY_STEER,
     context::policy::{CompactionStep, ContextPolicy, configured_request},
     history::{HistoryRenderer, StreamedFold},
     host::{
         CancelledFn, CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost,
         ToolExecutionContext, observe_cell,
     },
-    steer::REPLACED_BY_STEER,
-    tool_binding::ToolBinding,
+    workspace_tools::tool_binding::ToolBinding,
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, LoopPhase,
@@ -243,7 +252,7 @@ struct NativeAgentLoop {
     prompt: Arc<crate::prompt::Prompt>,
     history: Arc<HistoryRenderer>,
     preparation: Arc<crate::context::preparation::ContextPreparation>,
-    guide: Arc<crate::prompt_guide::GuideEntries>,
+    guide: Arc<crate::prompt::guide::GuideEntries>,
     branch: String,
     session_id: String,
     policy: Option<ContextPolicy>,
@@ -254,7 +263,7 @@ struct NativeAgentLoop {
     ctx: Ctx,
     environments: Option<Key<crate::environment::SessionEnvironments>>,
     files: Option<Key<crate::host::SessionFiles>>,
-    staged_files: crate::session_files::RemoteStageCache,
+    staged_files: crate::file_storage::session_files::RemoteStageCache,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
@@ -591,7 +600,10 @@ impl NativeAgentLoop {
         Ok(Some(interrupt.sequence))
     }
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
-        if slot.is_some() || self.compaction.lock().unwrap().running() {
+        if slot.is_some()
+            || self.lifecycle.is_cancelled()
+            || self.compaction.lock().unwrap().running()
+        {
             return Ok(());
         }
         if !self.driven() {
@@ -1682,8 +1694,8 @@ impl NativeAgentLoop {
                 let mut history = prefix.messages(entries);
                 if let Some(environments) = environments {
                     let files = owner.files.as_ref().and_then(|key| owner.ctx.get_at(key));
-                    crate::session_files::stage_for_environment(
-                        crate::session_files::StageContext {
+                    crate::file_storage::session_files::stage_for_environment(
+                        crate::file_storage::session_files::StageContext {
                             ctx: &owner.ctx,
                             timeline: &owner.timeline,
                             through,
@@ -1740,7 +1752,7 @@ impl NativeAgentLoop {
                                     .map_err(|error| AgentError::fault("Loop", error.to_string()))
                             })?;
                         settings.system = Some(owner.guide.compose(
-                            crate::prompt_guide::GuideComposeRequest {
+                            crate::prompt::guide::GuideComposeRequest {
                                 branch: owner.branch.clone(),
                                 base: settings.system,
                             },
@@ -2215,9 +2227,19 @@ impl NativeAgentLoop {
                                 .as_ref()
                                 .is_some_and(|s| s.recovery.is_none())
                         {
-                            let mut source = request.source.clone().expect("checked source");
-                            source.recovery = budget.clone();
-                            self.next_model(turn, Some(source), None, event.sequence)?;
+                            if self.driven() {
+                                self.binding.release(&request.id);
+                                self.next_model(turn, None, None, event.sequence)?;
+                            } else {
+                                let mut source = request.source.clone().expect("checked source");
+                                source.recovery = budget.clone();
+                                if failure.as_deref().is_some_and(|facts| {
+                                    facts.kind == ModelFailureKind::ContextTooLong
+                                }) {
+                                    source.failure_chain = chain;
+                                }
+                                self.next_model(turn, Some(source), None, event.sequence)?;
+                            }
                         } else if continues
                             && !request.started.is_empty()
                             && !turn.continued
@@ -2317,11 +2339,11 @@ impl NativeAgentLoop {
             {
                 if data.results.iter().any(|item| {
                     matches!(
-                        crate::tool_executor::SettlementDisposition::of(
+                        crate::workspace_tools::tool_executor::SettlementDisposition::of(
                             event.tags.as_deref(),
                             &item.call_id
                         ),
-                        Some(crate::tool_executor::SettlementDisposition::Reload)
+                        Some(crate::workspace_tools::tool_executor::SettlementDisposition::Reload)
                     )
                 }) {
                     turn.failed = Some(CAPABILITY_RELOADING.into());
@@ -2350,7 +2372,7 @@ pub struct LoopPlugin {
     preparation: Key<crate::context::preparation::ContextPreparation>,
     context: Key<ContextModelHost>,
     strategy: Key<CompactionStrategyHost>,
-    guide: Key<crate::prompt_guide::GuideEntries>,
+    guide: Key<crate::prompt::guide::GuideEntries>,
     lifecycle: Key<BranchLifecycle>,
     environments: Option<Key<crate::environment::SessionEnvironments>>,
     files: Option<Key<crate::host::SessionFiles>>,
@@ -2440,7 +2462,7 @@ impl DynPlugin for LoopPlugin {
                 ctx: ctx.clone(),
                 environments: self.environments.clone(),
                 files: self.files.clone(),
-                staged_files: crate::session_files::RemoteStageCache::default(),
+                staged_files: crate::file_storage::session_files::RemoteStageCache::default(),
             });
             let owner = native.clone();
             ctx.effect(move || async move {

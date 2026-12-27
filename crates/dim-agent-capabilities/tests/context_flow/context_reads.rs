@@ -2693,7 +2693,7 @@ async fn a_steer_during_the_context_read_ends_the_request_before_it_is_handed_ov
             outcome: ModelOutputOutcome::Cancelled { reason },
             ..
         }) if *request_id == starts[0]
-            && reason == dim_agent_capabilities::steer::REPLACED_BY_STEER)));
+            && reason == dim_agent_capabilities::agent_loop::steer::REPLACED_BY_STEER)));
     let prepared: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.kind {
@@ -4710,7 +4710,7 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
         .unwrap();
     let state = session
         .line("main")
-        .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+        .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -4734,7 +4734,7 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
     assert_eq!(
         session
             .line(&child)
-            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries[&("domain-state".into(), scope)]
@@ -4941,7 +4941,7 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
             );
             let child_snapshot = session
                 .line(&child)
-                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
                 .unwrap()
                 .expect("the child has a prompt state");
             assert_eq!(
@@ -5130,7 +5130,7 @@ async fn a_change_naming_two_inputs_waits_for_both() {
             .unwrap();
         let state = session
             .line(&child)
-            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
             .unwrap()
             .unwrap();
         let sources: Vec<&str> = state
@@ -5255,7 +5255,7 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
         .expect("a v1 checkpoint restores");
     let state = session
         .line("main")
-        .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+        .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
         .unwrap()
         .unwrap();
     assert!(
@@ -5487,7 +5487,7 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
         .unwrap();
     let state = session
         .line(&child)
-        .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+        .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
         .unwrap()
         .unwrap();
     assert!(
@@ -5684,7 +5684,7 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
         .unwrap();
     let state = session
         .line(&child)
-        .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+        .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
         .unwrap()
         .unwrap();
     let bodies: Vec<&str> = state

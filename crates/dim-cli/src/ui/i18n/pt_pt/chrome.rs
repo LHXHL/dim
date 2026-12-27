@@ -16,6 +16,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Authorize and enable" => "Autorizar e ativar",
         "Enable a connection method first." => "Ative primeiro um método de ligação.",
         "No authorized devices" => "Sem dispositivos autorizados",
+        "Lists Dim-account authorizations only; LAN and Tailscale pairings stay under their own method." => {
+            "Lista apenas autorizações da conta Dim; os emparelhamentos LAN e Tailscale ficam no próprio método."
+        }
         "Revoke access" => "Revogar acesso",
         "Device authorization" => "Autorização do dispositivo",
         "Revoke access?" => "Revogar acesso?",

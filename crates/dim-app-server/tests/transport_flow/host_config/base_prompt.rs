@@ -1342,7 +1342,7 @@ async fn main_without_a_text_is_not_reported_current() {
     clear_branch_text(
         &session,
         "main",
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
     )
     .await;
     clear_branch_text(&session, "main", "dim/skills/instructions").await;
@@ -1396,7 +1396,7 @@ async fn an_old_child_text_is_reported_and_repaired() {
     set_branch_text(
         &session,
         &child,
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
         "OLD_BASE",
     )
     .await;
@@ -1404,7 +1404,7 @@ async fn an_old_child_text_is_reported_and_repaired() {
     set_branch_text_at(
         &session,
         &child,
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
         &child,
         "CHILD_SCOPE_BASE",
     )
@@ -1453,7 +1453,7 @@ async fn an_old_child_text_is_reported_and_repaired() {
     set_branch_text_at(
         &session,
         &child,
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
         &child,
         "LATE_CHILD_BASE",
     )
@@ -1627,7 +1627,7 @@ async fn a_revoked_text_is_restored_on_the_next_turn() {
     clear_branch_text(
         &session,
         "main",
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
     )
     .await;
     session.idle("main").await.unwrap();
@@ -2214,7 +2214,7 @@ async fn interleaved_child(refresh: bool) {
     set_branch_text(
         &session,
         &child,
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
         "CHILD_BASE",
     )
     .await;
@@ -2287,7 +2287,7 @@ async fn a_main_text_change_during_the_window_is_current() {
     set_branch_text(
         &session,
         "main",
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
         "MAIN_B",
     )
     .await;
@@ -2323,14 +2323,14 @@ async fn same_body_with_different_entry_versions_is_current() {
     set_branch_text(
         &session,
         "main",
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
         "SAME_BODY",
     )
     .await;
     set_branch_text(
         &session,
         &child,
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
         "SAME_BODY",
     )
     .await;
@@ -2971,7 +2971,7 @@ async fn a_revoked_base_is_restored_when_the_selection_is_empty() {
     clear_branch_text(
         &session,
         "main",
-        dim_agent_capabilities::prompt_sources::BASE,
+        dim_agent_capabilities::prompt::sources::BASE,
     )
     .await;
     session.idle("main").await.unwrap();
