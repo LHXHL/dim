@@ -100,9 +100,7 @@ fn meta(lody: Option<Value>, turn: Option<&str>) -> Option<acp::Meta> {
     if let Some(turn) = turn {
         lody.insert("turnId".into(), json!(turn));
     }
-    let mut meta = acp::Meta::new();
-    meta.insert("lody".into(), Value::Object(lody));
-    Some(meta)
+    Some(crate::protocol::lody(Value::Object(lody)))
 }
 
 fn text_content(text: &str) -> acp::ToolCallContent {
