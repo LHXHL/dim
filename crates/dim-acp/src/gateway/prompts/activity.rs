@@ -1,6 +1,6 @@
 use super::*;
 use dim_agent_types::{ContentBlock, ContextCompactionResult, ExecStatus, markup};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
 
 #[derive(Default)]
@@ -9,7 +9,7 @@ pub(in crate::gateway) struct Activity {
     pub(super) echoed: HashSet<String>,
     pub(super) released: HashSet<String>,
     pub(super) compacting: HashSet<u64>,
-    background: BTreeSet<String>,
+    background: BTreeMap<String, String>,
     model: LastModel,
     deferred: Option<Reason>,
     ended_through: u64,
@@ -194,13 +194,13 @@ impl Session {
         self.projection.turn = turn;
         self.v2.sync_inputs(inputs, &self.config);
         let mut updates = Vec::new();
-        let mut current = BTreeSet::new();
+        let mut current = BTreeMap::new();
         for task in tasks {
             let id = json!(["background", task.task_id]).to_string();
-            if !self.v2.activity.background.contains(&id) {
+            if !self.v2.activity.background.contains_key(&id) {
                 updates.push(started(id.clone(), task.description.clone()));
             }
-            current.insert(id);
+            current.insert(id, task.description.clone());
         }
         if self.v2.activity.background != current || active != self.active_v2() {
             self.v2.activity.background = current;
@@ -234,12 +234,20 @@ impl Session {
             || !self.v2.activity.compacting.is_empty()
             || !self.v2.commands.is_empty()
     }
+    pub(in crate::gateway) fn current_background(&self) -> Vec<Update> {
+        self.v2
+            .activity
+            .background
+            .iter()
+            .map(|(id, title)| started(id.clone(), title.clone()))
+            .collect()
+    }
     pub(in crate::gateway) fn snapshot(&self, reason: Option<Reason>) -> Update {
         let background: Vec<_> = self
             .v2
             .activity
             .background
-            .iter()
+            .keys()
             .map(|id| v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(id.clone())))
             .collect();
         Update::StateUpdate(if self.active_v2() {
@@ -255,7 +263,7 @@ impl Session {
     pub(in crate::gateway) fn leave_ancestor(&mut self) -> Vec<Update> {
         std::mem::take(&mut self.v2.activity)
             .background
-            .into_iter()
+            .into_keys()
             .map(|id| Update::ToolCallUpdate(v2::ToolCallUpdate::new(id).status(Status::Cancelled)))
             .collect()
     }
@@ -362,14 +370,18 @@ impl Session {
             }
             EventContent::ExecStarted(d) => {
                 let id = json!(["background", d.task_id]).to_string();
-                if activity.background.insert(id.clone()) {
+                if activity
+                    .background
+                    .insert(id.clone(), d.description.clone())
+                    .is_none()
+                {
                     updates.push(started(id, d.description.clone()));
                     updates.push(self.snapshot(None));
                 }
             }
             EventContent::ExecEnded(d) => {
                 let id = json!(["background", d.task_id]).to_string();
-                if activity.background.remove(&id) {
+                if activity.background.remove(&id).is_some() {
                     let status = match d.status {
                         ExecStatus::Completed => Status::Completed,
                         ExecStatus::Failed => Status::Failed,

@@ -856,7 +856,7 @@ async fn overflowing_a_live_switch_refreshes_state_and_rechecks_queued_inputs() 
     }
     prompt_and_cancel(&mut h, &mut c).await;
     c.ok(&stalled, json!({"defaultBranchId":"child","branches":[]}));
-    let mut current = json!({"branchId":"child","through":4105,"turn":{"sequence":4105,"turnId":"live","ended":false}});
+    let current = json!({"branchId":"child","through":4105,"turn":{"sequence":4105,"turnId":"live","ended":false}});
     let read = c.call("session.turn.get").await;
     assert_eq!(read["params"]["branchId"], "child");
     c.ok(&read, current.clone());
@@ -896,17 +896,6 @@ async fn overflowing_a_live_switch_refreshes_state_and_rechecks_queued_inputs() 
     )
     .await;
     c.answer("session.attach", json!({"sequence":4107})).await;
-    c.directory("child").await;
-    current["through"] = json!(4107);
-    c.answer("session.turn.get", current).await;
-    c.answer(
-        "session.history",
-        page(
-            4107,
-            json!([message("live", 4106), terminal("live", 4107, "applied")]),
-        ),
-    )
-    .await;
     c.directory("child").await;
     assert_eq!(update(&mut h, "state_update").await, running);
     assert_eq!(h.frame().await["id"], 7);
@@ -1267,4 +1256,41 @@ async fn failed_replay_preserves_the_entire_message_and_appends_each_live_charac
         );
         h.finish().await;
     }
+}
+
+#[tokio::test]
+async fn live_resume_without_history_keeps_input_and_refreshes_each_background_item() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main",json!({"sequence":9,"create_at":1,"type":"exec","name":"started",
+        "data":{"turn_id":"t","request_id":"r","call_id":"call","task_id":"task","description":"build","output_path":""}}));
+    let task = update(&mut h, "tool_call_update").await;
+    h.state("idle").await;
+    for id in [3, 4] {
+        h.request(
+            id,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        c.answer("session.attach", json!({"sequence":9})).await;
+        let tree = c.call("session.branches").await;
+        if id == 3 {
+            c.event("main", message("question", 10));
+            c.event("main", terminal("question", 11, "applied"));
+            c.event("main", turn("other", 12, None));
+        }
+        c.ok(&tree,json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":12,"state":"open"}]}));
+        assert_eq!(update(&mut h, "tool_call_update").await, task);
+        if id == 3 {
+            assert_eq!(
+                update(&mut h, "user_message").await["messageId"],
+                "question"
+            );
+        }
+        let state = update(&mut h, "state_update").await;
+        assert_eq!(state["state"], "running");
+        assert_eq!(state["background"][0]["toolCallId"], task["toolCallId"]);
+        assert_eq!(h.frame().await["id"], id);
+    }
+    h.finish().await;
 }

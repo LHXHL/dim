@@ -117,8 +117,13 @@ impl prompts::State {
 }
 
 pub(crate) struct Ready {
-    snapshot: Snapshot,
+    state: ResumeState,
     attached: Attached,
+}
+
+enum ResumeState {
+    Live(Option<Config>),
+    Snapshot(Snapshot),
 }
 
 pub(crate) struct Snapshot {
@@ -428,13 +433,21 @@ async fn prepare(
     id: &str,
     args: v2::ResumeSessionRequest,
     replay: Option<Replay>,
+    active: Option<String>,
 ) -> Result<Box<Ready>, Error> {
     let cwd = canonical(&args.cwd.into_inner()).await?;
     let attached = step(attach_session(rpc, id, Some(cwd.clone()), None)).await?;
     let tree = directory(rpc, id).await?;
     let branch = default_branch(Some(&tree), &attached);
-    let mut config = branch_config(rpc, id, branch, Some(&attached)).await?;
+    let live = replay.is_none() && active.as_deref() == Some(branch);
     let configuring = !args.config_options.is_empty();
+    if live && !configuring {
+        return Ok(Box::new(Ready {
+            state: ResumeState::Live(None),
+            attached,
+        }));
+    }
+    let mut config = branch_config(rpc, id, branch, Some(&attached)).await?;
     for option in args.config_options {
         if let Some(value) = option.value.as_id() {
             match step(
@@ -451,6 +464,12 @@ async fn prepare(
                 Err(error) => return Err(error),
             }
         }
+    }
+    if live {
+        return Ok(Box::new(Ready {
+            state: ResumeState::Live(Some(config)),
+            attached,
+        }));
     }
     let replay = if let Some(replay) = replay {
         let updated;
@@ -490,7 +509,10 @@ async fn prepare(
     snapshot.session.grantable = attached.origin.as_deref().is_some_and(|o| o != "internal")
         && attached.parent_session_id.is_none();
     snapshot.session.agent_id = attached.agent_id.clone();
-    Ok(Box::new(Ready { snapshot, attached }))
+    Ok(Box::new(Ready {
+        state: ResumeState::Snapshot(snapshot),
+        attached,
+    }))
 }
 
 async fn snapshot(
@@ -919,6 +941,10 @@ impl Gateway {
             },
         );
         let rpc = self.rpc.clone();
+        let active = match self.sessions.get(&id) {
+            Some(Slot::Ready(s)) => Some(s.projection.branch.clone()),
+            _ => None,
+        };
         let replay = args.replay_from.is_some().then(|| Replay {
             outbox: self.outbox.clone(),
             incoming: self.incoming.clone(),
@@ -931,7 +957,7 @@ impl Gateway {
                 _=stop.cancelled()=>Err(rpc::unavailable()),
                 _=cancel.cancelled()=>Err(Error::request_cancelled()),
                 result=async {
-                    let ready=prepare(&rpc,&id,args,replay).await?;
+                    let ready=prepare(&rpc,&id,args,replay,active).await?;
                     step(staged.ensure(&id)).await?;
                     Ok(ready)
                 }=>result,
@@ -1073,27 +1099,39 @@ impl Gateway {
         };
         let retired = self.mcp.replace(&id, staged);
         self.tasks.spawn(retired);
-        let Ready {
-            snapshot:
-                Snapshot {
-                    mut session,
-                    updates,
-                    questions,
-                    ..
-                },
-            attached,
-        } = *ready;
+        let Ready { state, attached } = *ready;
         let mut moved_idle = None;
-        if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
-            if previous.projection.branch != session.projection.branch {
-                moved_idle = previous.switch_v2();
+        let updates = match state {
+            ResumeState::Live(config) => {
+                let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+                    return pending.reply.respond_with_error(self.missing(id));
+                };
+                if let Some(config) = config {
+                    s.config = config;
+                }
+                s.v2.activity.reported = false;
+                s.title_revision = None;
+                s.current_background()
             }
-            previous.adopt(*session, questions);
-            previous.title_revision = None;
-        } else {
-            session.merge_questions(questions);
-            self.sessions.insert(id.clone(), Slot::Ready(session));
-        }
+            ResumeState::Snapshot(Snapshot {
+                mut session,
+                updates,
+                questions,
+                ..
+            }) => {
+                if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
+                    if previous.projection.branch != session.projection.branch {
+                        moved_idle = previous.switch_v2();
+                    }
+                    previous.adopt(*session, questions);
+                    previous.title_revision = None;
+                } else {
+                    session.merge_questions(questions);
+                    self.sessions.insert(id.clone(), Slot::Ready(session));
+                }
+                updates
+            }
+        };
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
