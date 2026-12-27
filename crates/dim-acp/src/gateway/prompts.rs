@@ -1,7 +1,7 @@
 mod activity;
 mod receipts;
 use super::*;
-pub(super) use activity::recover_gap;
+pub(super) use activity::{loaded_message, recover_gap};
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;

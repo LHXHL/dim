@@ -20,6 +20,7 @@ pub(super) struct Pending {
     stop: CancellationToken,
     pub(super) held: Held,
     pub(super) actions: Vec<prompts::Action>,
+    image: Option<Frame>,
     replay: bool,
 }
 
@@ -477,7 +478,7 @@ async fn prepare(
     rpc: &Rpc,
     id: &str,
     args: v2::ResumeSessionRequest,
-    replay: Option<Replay>,
+    replay: Option<Publisher>,
     active: Option<String>,
 ) -> Result<Box<Ready>, Error> {
     let cwd = canonical(&args.cwd.into_inner()).await?;
@@ -567,7 +568,7 @@ async fn snapshot(
     branch: &str,
     cwd: String,
     config: Config,
-    replay: Option<(Replay, Chain, Option<u64>)>,
+    replay: Option<(Publisher, Chain, Option<u64>)>,
 ) -> Result<Snapshot, Error> {
     let mut session = Box::new(Session {
         v2: prompts::State::default(),
@@ -582,6 +583,7 @@ async fn snapshot(
         command: None,
         configuring: false,
         config_delivery: ConfigDelivery::Live,
+        images: Default::default(),
         policy_revision: 0,
         model_through: 0,
         questions: Default::default(),
@@ -624,11 +626,39 @@ async fn snapshot(
 }
 
 #[derive(Clone)]
-pub(crate) struct OutputPosition {
-    pub(super) branch: String,
-    pub(super) request: String,
-    pub(super) thought: bool,
-    pub(super) characters: u64,
+struct OutputPosition {
+    branch: String,
+    request: String,
+    thought: bool,
+    characters: u64,
+}
+
+#[derive(Clone)]
+enum Source {
+    Replay(u64),
+    Image(CancellationToken),
+}
+
+pub(crate) struct Frame {
+    source: Source,
+    position: Option<OutputPosition>,
+    params: Value,
+    size: usize,
+    ack: tokio::sync::oneshot::Sender<Result<Option<Value>, Error>>,
+}
+
+pub(super) struct Images {
+    stop: tokio_util::sync::DropGuard,
+    serial: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for Images {
+    fn default() -> Self {
+        Self {
+            stop: CancellationToken::new().drop_guard(),
+            serial: Default::default(),
+        }
+    }
 }
 
 struct Message {
@@ -637,14 +667,14 @@ struct Message {
     text: String,
 }
 
-struct Replay {
+struct Publisher {
     outbox: Outbox,
     incoming: mpsc::Sender<Incoming>,
     generation: u64,
-    token: u64,
+    source: Source,
 }
 
-impl Replay {
+impl Publisher {
     async fn emit(
         &self,
         id: &str,
@@ -664,8 +694,16 @@ impl Replay {
         }
         loop {
             let (ack, received) = tokio::sync::oneshot::channel();
-            let frame =
-                Work::ReplayFrame(id.into(), self.token, position.clone(), params, size, ack);
+            let frame = Work::Frame(
+                id.into(),
+                Frame {
+                    source: self.source.clone(),
+                    position: position.clone(),
+                    params,
+                    size,
+                    ack,
+                },
+            );
             self.incoming
                 .send(Incoming::Work(self.generation, Box::new(frame)))
                 .await
@@ -674,7 +712,10 @@ impl Replay {
                 return Ok(());
             };
             params = retry;
-            step(self.outbox.drained()).await?;
+            match &self.source {
+                Source::Replay(_) => step(self.outbox.drained()).await?,
+                Source::Image(_) => self.outbox.drained().await?,
+            }
         }
     }
 
@@ -771,7 +812,7 @@ impl Replay {
                         }
                         continue;
                     }
-                    step(s.hydrate_v2(rpc, id, &event, true)).await?;
+                    step(s.hydrate_v2(rpc, id, &event)).await?;
                     for update in s.project_v2(&event) {
                         if !matches!(update, Update::StateUpdate(_)) {
                             self.emit(id, update, None).await?;
@@ -803,6 +844,84 @@ impl Replay {
 }
 
 impl Gateway {
+    fn publisher(&self, source: Source) -> Publisher {
+        Publisher {
+            outbox: self.outbox.clone(),
+            incoming: self.incoming.clone(),
+            generation: self.rpc.generation(),
+            source,
+        }
+    }
+
+    pub(super) fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
+        match &frame.source {
+            Source::Replay(token) => {
+                let Some(pending) = self.resumes.get(id).filter(|p| p.preparing(*token)) else {
+                    return Ok(());
+                };
+                if pending.cancelled() || self.closing.contains_key(id) {
+                    let _ = frame.ack.send(Err(Error::request_cancelled()));
+                    return Ok(());
+                }
+            }
+            Source::Image(stop) => {
+                if stop.is_cancelled() {
+                    return Ok(());
+                }
+                if let Some(pending) = self.resumes.get_mut(id) {
+                    debug_assert!(pending.image.is_none());
+                    pending.image = Some(frame);
+                    return Ok(());
+                }
+            }
+        }
+        let retry = if self.outbox.replay_fits(frame.size) {
+            self.outbox
+                .notify(&self.cx, "session/update", frame.params)?;
+            if let Some(position) = frame.position
+                && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+                && position.branch == s.projection.branch
+            {
+                s.projection.replayed_text(
+                    &position.request,
+                    position.thought,
+                    position.characters,
+                );
+            }
+            None
+        } else {
+            Some(frame.params)
+        };
+        let _ = frame.ack.send(Ok(retry));
+        Ok(())
+    }
+
+    pub(super) fn load_image(&self, id: String, input: String, user: UserInput) {
+        let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
+            return;
+        };
+        let stop = s.images.stop.token().clone();
+        let serial = s.images.serial.clone();
+        let rpc = self.rpc.clone();
+        let publisher = self.publisher(Source::Image(stop.clone()));
+        let shutdown = self.work_stop.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                ()=shutdown.cancelled()=>{},
+                ()=stop.cancelled()=>{},
+                ()=async {
+                    let _permit=serial.lock().await;
+                    if publisher.generation != rpc.generation() {
+                        return;
+                    }
+                    let update=prompts::loaded_message(&rpc,&id,input,user).await;
+                    let _=publisher.emit(&id,update,None).await;
+                }=>{},
+            }
+        });
+    }
+
     pub(super) fn begin_switch(&mut self, id: String, branch: Option<String>) {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
@@ -977,6 +1096,7 @@ impl Gateway {
                 stop: stop.clone(),
                 held: Held::default(),
                 actions: Vec::new(),
+                image: None,
                 replay: args.replay_from.is_some(),
             },
         );
@@ -988,12 +1108,10 @@ impl Gateway {
             }
             _ => None,
         };
-        let replay = args.replay_from.is_some().then(|| Replay {
-            outbox: self.outbox.clone(),
-            incoming: self.incoming.clone(),
-            generation: rpc.generation(),
-            token,
-        });
+        let replay = args
+            .replay_from
+            .is_some()
+            .then(|| self.publisher(Source::Replay(token)));
         self.spawn(async move {
             let result = tokio::select! {
                 biased;
@@ -1071,6 +1189,9 @@ impl Gateway {
             return self.finish_close(id, Ok(()));
         }
         self.release_held(id, pending.held).await?;
+        if let Some(frame) = pending.image {
+            self.deliver_frame(id, frame)?;
+        }
         for action in pending.actions {
             self.action_v2(id.into(), action)?;
         }
@@ -1199,6 +1320,9 @@ impl Gateway {
             self.update_v2(&id, update)?;
         }
         self.release_held(&id, pending.held).await?;
+        if let Some(frame) = pending.image {
+            self.deliver_frame(&id, frame)?;
+        }
         let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
             return pending.reply.respond_with_error(self.missing(id));
         };

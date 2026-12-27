@@ -49,9 +49,10 @@ fn external(user: UserInput) -> Vec<Block> {
             ContentBlock::Image { source } if source.url.is_some() => source
                 .url
                 .map(|url| Block::ResourceLink(v2::ResourceLink::new(source.media_type, url))),
-            ContentBlock::Image { source } => source
-                .data
-                .map(|data| Block::Image(v2::ImageContent::new(data, source.media_type))),
+            ContentBlock::Image { source } => Some(match source.data {
+                Some(data) => Block::Image(v2::ImageContent::new(data, source.media_type)),
+                None => text("[Loading image…]".into()),
+            }),
         })
         .collect()
 }
@@ -81,43 +82,82 @@ impl State {
     }
 }
 
+fn image_input(event: &Event) -> Option<&str> {
+    match &event.content {
+        EventContent::InputApplied(d) => Some(&d.input_id),
+        EventContent::InputConsumed(d) => Some(&d.input_id),
+        _ => None,
+    }
+}
+
+fn stored_image(block: &ContentBlock) -> bool {
+    matches!(block,ContentBlock::Image {source} if source.data.is_none() && source.url.is_none())
+}
+
+async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) -> Result<(), Error> {
+    for block in &mut user.content {
+        if !stored_image(block) {
+            continue;
+        }
+        let ContentBlock::Image { source } = block else {
+            unreachable!()
+        };
+        let data = match source.file_id.as_deref() {
+            Some(file) => image_data(rpc, id, file).await,
+            None => Err(Error::internal_error()),
+        };
+        match data {
+            Ok(data) => source.data = Some(data),
+            Err(e) if replay => return Err(e),
+            Err(_) => {
+                *block = ContentBlock::Text {
+                    text: UNAVAILABLE_IMAGE.into(),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::gateway) async fn loaded_message(
+    rpc: &Rpc,
+    id: &str,
+    input: String,
+    mut user: UserInput,
+) -> Update {
+    let _ = load_images(rpc, id, &mut user, false).await;
+    Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
+}
+
 impl Session {
+    pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, UserInput)> {
+        let input = image_input(event)?;
+        let user = self.projection.inputs.get(input)?;
+        if self.v2.activity.echoed.contains(input)
+            || self.v2.pending.iter().any(|p| {
+                p.input
+                    .as_ref()
+                    .is_some_and(|i| i.id == input && i.origin != Origin::Replacement)
+            })
+        {
+            return None;
+        }
+        user.content
+            .iter()
+            .any(stored_image)
+            .then(|| (input.to_owned(), user.clone()))
+    }
+
     pub(in crate::gateway) async fn hydrate_v2(
         &mut self,
         rpc: &Rpc,
         id: &str,
         event: &Event,
-        replay: bool,
     ) -> Result<(), Error> {
-        let input = match &event.content {
-            EventContent::InputApplied(d) => &d.input_id,
-            EventContent::InputConsumed(d) => &d.input_id,
-            _ => return Ok(()),
-        };
-        if self.v2.pending.iter().any(|p| p.holds(input)) {
-            return Ok(());
-        }
-        if let Some(user) = self.projection.inputs.get_mut(input) {
-            for block in &mut user.content {
-                if let ContentBlock::Image { source } = block
-                    && source.data.is_none()
-                    && source.url.is_none()
-                {
-                    let file = source
-                        .file_id
-                        .as_deref()
-                        .ok_or_else(Error::internal_error)?;
-                    match image_data(rpc, id, file).await {
-                        Ok(data) => source.data = Some(data),
-                        Err(e) if !replay && stored_file_unreadable(&e) => {
-                            *block = ContentBlock::Text {
-                                text: UNAVAILABLE_IMAGE.into(),
-                            };
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
+        if let Some(input) = image_input(event)
+            && let Some(user) = self.projection.inputs.get_mut(input)
+        {
+            load_images(rpc, id, user, true).await?;
         }
         Ok(())
     }

@@ -70,14 +70,7 @@ pub(crate) struct Refreshed {
 
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
-    ReplayFrame(
-        String,
-        u64,
-        Option<resume::OutputPosition>,
-        Value,
-        usize,
-        tokio::sync::oneshot::Sender<Result<Option<Value>, Error>>,
-    ),
+    Frame(String, resume::Frame),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::Snapshot, Error>),
@@ -602,6 +595,7 @@ struct Session {
     agent_id: Option<String>,
     configuring: bool,
     config_delivery: resume::ConfigDelivery,
+    images: resume::Images,
     policy_revision: u64,
     model_through: u64,
     questions: dim_client::question::Pending,
@@ -2749,31 +2743,7 @@ impl Gateway {
             }
         }
         match work {
-            Work::ReplayFrame(id, token, position, params, size, ack) => {
-                if let Some(pending) = self.resumes.get(&id)
-                    && pending.preparing(token)
-                {
-                    let result = if pending.cancelled() || self.closing.contains_key(&id) {
-                        Err(Error::request_cancelled())
-                    } else if self.outbox.replay_fits(size) {
-                        self.outbox.notify(&self.cx, "session/update", params)?;
-                        if let Some(position) = position
-                            && let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
-                            && position.branch == s.projection.branch
-                        {
-                            s.projection.replayed_text(
-                                &position.request,
-                                position.thought,
-                                position.characters,
-                            );
-                        }
-                        Ok(None)
-                    } else {
-                        Ok(Some(params))
-                    };
-                    let _ = ack.send(result);
-                }
-            }
+            Work::Frame(id, frame) => return self.deliver_frame(&id, frame),
             Work::Switched(id, token, result) => return self.switched(id, token, result).await,
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,
@@ -3034,6 +3004,7 @@ impl Gateway {
                             agent_id: prepared.agent_id,
                             configuring: false,
                             config_delivery: resume::ConfigDelivery::Live,
+                            images: Default::default(),
                             policy_revision: 0,
                             model_through: prepared.model_through,
                             questions: dim_client::question::Pending::default(),
@@ -4775,9 +4746,7 @@ impl Gateway {
         );
         if self.protocol == ProtocolVersion::V2 {
             session.projection.through = notice.event.sequence;
-            session
-                .hydrate_v2(&self.rpc, &notice.session_id, &notice.event, false)
-                .await?;
+            let image = session.live_image(&notice.event);
             let updates = session.project_v2(&notice.event);
             for update in updates {
                 if matches!(&update, v2::SessionUpdate::StateUpdate(_)) {
@@ -4795,6 +4764,9 @@ impl Gateway {
             session
                 .v2
                 .event(&notice.session_id, &notice.branch_id, &notice.event)?;
+            if let Some((input, user)) = image {
+                self.load_image(notice.session_id.clone(), input, user);
+            }
             return self.drive_v2(notice.session_id);
         }
         let updates = session.projection.event(&notice.event);

@@ -1424,3 +1424,124 @@ async fn concurrent_configuration_answers_immediately_and_notifies_once_after_re
         h.finish().await;
     }
 }
+
+async fn held_images(count: u64) -> (Harness, Controls) {
+    let (mut h, mut c) = initialized().await;
+    let first = begin(&mut h, &mut c, 2).await;
+    for n in 0..count {
+        let mid = format!("image-{n}");
+        c.event("main", image(&mid, 1 + n * 2));
+        c.event("main", terminal(&mid, 2 + n * 2, "applied"));
+    }
+    c.ok(&first, page(0, json!([])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    for n in 0..count {
+        let message = update(&mut h, "user_message").await;
+        assert_eq!(message["messageId"], format!("image-{n}"));
+        assert_eq!(message["content"][0]["text"], "[Loading image…]");
+    }
+    update(&mut h, "state_update").await;
+    assert_eq!(h.frame().await["id"], 2);
+    (h, c)
+}
+
+#[tokio::test]
+async fn live_image_reads_allow_listing_and_defer_replacements_during_another_replay() {
+    let (mut h, mut c) = held_images(1).await;
+    let read = c.call("attachment.read").await;
+    h.barrier(&mut c, 3).await;
+    let first = begin(&mut h, &mut c, 4).await;
+    c.reject(&read, "storage_failed");
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 5);
+    c.ok(&first, page(2, json!([])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    let mut image = false;
+    let mut state = false;
+    let mut reply = false;
+    while !(image && state && reply) {
+        let frame = h.frame().await;
+        let u = &frame["params"]["update"];
+        match u["sessionUpdate"].as_str() {
+            Some("user_message") => {
+                assert!(!image);
+                assert_eq!(u["messageId"], "image-0");
+                assert_eq!(
+                    u["content"][0]["text"],
+                    "[Image omitted: the stored file could not be read.]"
+                );
+                image = true;
+            }
+            Some("state_update") => state = true,
+            _ => {
+                assert_eq!(frame["id"], 4);
+                reply = true;
+            }
+        }
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn live_images_wait_for_encoded_output_room_and_keep_oversized_placeholders() {
+    let (mut h, mut c) = held_images(6).await;
+    let data = "AAAA".repeat(1_100_000);
+    let mut ids = std::collections::HashSet::new();
+    let mut oversized = None;
+    for i in 0..6 {
+        let read = c.call("attachment.read").await;
+        let id = read["params"]["fileId"].as_str().unwrap().to_owned();
+        assert!(ids.insert(id.clone()));
+        if i == 5 {
+            c.reject(&read, "storage_failed");
+            break;
+        }
+        let blocks = if i == 4 {
+            oversized = Some(id);
+            4
+        } else {
+            1
+        };
+        c.ok(&read, json!({"data":data,"eof":false}));
+        for _ in 1..blocks {
+            c.answer("attachment.read", json!({"data":data,"eof":false}))
+                .await;
+        }
+        c.answer("attachment.read", json!({"data":"","eof":true}))
+            .await;
+        if i == 2 {
+            for _ in 0..2 {
+                let message = update(&mut h, "user_message").await;
+                assert!(ids.remove(message["messageId"].as_str().unwrap()));
+                assert_eq!(
+                    message["content"][0]["data"].as_str().unwrap().len(),
+                    data.len()
+                );
+            }
+        }
+    }
+    for _ in 0..2 {
+        let message = update(&mut h, "user_message").await;
+        assert!(ids.remove(message["messageId"].as_str().unwrap()));
+        assert_eq!(
+            message["content"][0]["data"].as_str().unwrap().len(),
+            data.len()
+        );
+    }
+    let omitted = update(&mut h, "user_message").await;
+    assert!(ids.remove(omitted["messageId"].as_str().unwrap()));
+    assert!(
+        omitted["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("omitted")
+    );
+    assert_eq!(ids.into_iter().next(), oversized);
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
