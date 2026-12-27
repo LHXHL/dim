@@ -104,6 +104,9 @@ impl Pending {
     fn cancel(&mut self, kind: Cancellation) {
         self.cancel = self.cancel.max(kind);
         self.withdraw_failed = None;
+        self.abort_preparation();
+    }
+    fn abort_preparation(&self) {
         if let Stage::Sending(sent, abort) = &self.stage
             && sent.set(false).is_ok()
         {
@@ -303,6 +306,7 @@ impl State {
             local.cancel.cancel();
         }
         while let Some(p) = self.pending.first() {
+            p.abort_preparation();
             let error = if !p.written()
                 && p.input.is_none()
                 && p.key.is_none()

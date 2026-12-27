@@ -2117,3 +2117,57 @@ async fn close_reports_failed_withdrawal_even_with_a_blocked_retry() {
     assert_eq!(h.answer(10).await["result"], json!({}));
     h.finish().await;
 }
+
+#[tokio::test]
+async fn external_close_settles_waiters_but_never_overrides_a_sent_close() {
+    for sent in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        let lookup = if sent {
+            None
+        } else {
+            h.prompt(3, "pending").await;
+            Some(c.call("session.input_lookup").await)
+        };
+        h.request(4, "session/close", json!({"sessionId":"session"}))
+            .await;
+        let close = if sent {
+            Some(c.call("session.close").await)
+        } else {
+            None
+        };
+        h.request(5, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 6).await;
+        c.frames
+            .send(
+                json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}),
+            )
+            .unwrap();
+        if let Some(call) = lookup {
+            assert_eq!(h.answer(3).await["error"]["code"], -32001);
+            c.ok(&call, json!({"status":"unknown"}));
+        }
+        if let Some(call) = close {
+            h.barrier(&mut c, 7).await;
+            c.reject(&call, "operation_interrupted");
+        }
+        for id in [4, 5] {
+            let frame = tokio::time::timeout(Duration::from_secs(3), h.answer(id))
+                .await
+                .unwrap();
+            if sent {
+                assert_eq!(
+                    frame["error"]["data"]["nativeAppError"],
+                    "operation_interrupted"
+                );
+            } else {
+                assert_eq!(frame["result"], json!({}));
+            }
+        }
+        h.request(8, "session/close", json!({"sessionId":"session"}))
+            .await;
+        assert_eq!(h.answer(8).await["result"], json!({}));
+        h.barrier(&mut c, 9).await;
+        h.finish().await;
+    }
+}

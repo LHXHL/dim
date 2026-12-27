@@ -3995,7 +3995,7 @@ impl Gateway {
             if self
                 .closing
                 .get(&closed.session_id)
-                .is_some_and(|close| close.stage == CloseStage::Acknowledged)
+                .is_some_and(|close| close.stage != CloseStage::Sent)
             {
                 self.finish_close(&closed.session_id, Ok(()))?;
             }
