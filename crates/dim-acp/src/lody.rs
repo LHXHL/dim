@@ -47,18 +47,77 @@ impl Declarations {
 pub(crate) struct Controls {
     pub configuration: SessionConfigExpectation,
     pub fork_turn: Option<String>,
+    pub goal: Option<Action>,
 }
-pub(crate) fn controls(method: &str, value: &Value) -> Result<Controls, Error> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct GoalControl {
+    pub session_id: String,
+    pub action: ActionName,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ActionName {
+    Set,
+    Pause,
+    Resume,
+    Clear,
+}
+
+impl ActionName {
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Set => "session.goal.set",
+            Self::Pause => "session.goal.pause",
+            Self::Resume => "session.goal.resume",
+            Self::Clear => "session.goal.clear",
+        }
+    }
+
+    pub fn driving(self) -> bool {
+        matches!(self, Self::Set | Self::Resume)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Action {
+    version: u32,
+    pub action: ActionName,
+    pub objective: Option<String>,
+}
+
+pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Controls, Error> {
     let Some(lody) = value.get("_meta").and_then(|meta| meta.get("lody")) else {
         return Ok(Controls::default());
     };
     let meta = lody.as_object().ok_or_else(Error::invalid_params)?;
-    for field in ["steer", "goalControl", "worktreeProject"] {
+    for field in ["steer", "worktreeProject"] {
         if meta.contains_key(field) {
             return Err(unsupported(field));
         }
     }
     let mut controls = Controls::default();
+    if let Some(value) = meta.get("goalControl") {
+        if !goals || method != "session/prompt" {
+            return Err(unsupported("goalControl"));
+        }
+        let control: Action =
+            serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
+        if control.version != 1
+            || match control.action {
+                ActionName::Set => control
+                    .objective
+                    .as_ref()
+                    .is_none_or(|text| text.trim().is_empty() || text.chars().count() > 4000),
+                _ => value.get("objective").is_some(),
+            }
+        {
+            return Err(Error::invalid_params());
+        }
+        controls.goal = Some(control);
+    }
     if let Some(value) = meta.get("sessionConfig") {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -259,8 +318,15 @@ pub(crate) fn capabilities(
     history_version_two: bool,
     session_title: bool,
     rate_limits: bool,
+    goals: bool,
 ) -> Value {
     let mut value = json!({"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+    if goals {
+        let actions = ["set", "pause", "resume", "clear"];
+        value[crate::protocol::GOAL] = json!({
+            "version":1, "actions":actions, "controlActions":["pause","clear"], "promptActions":actions
+        });
+    }
     if session_title {
         value["sessionTitle"] = json!({"version":1});
     }

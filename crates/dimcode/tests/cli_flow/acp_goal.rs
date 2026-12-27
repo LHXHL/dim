@@ -1,0 +1,873 @@
+use super::*;
+use std::sync::mpsc::{self, Receiver};
+use tokio::sync::oneshot;
+
+fn snapshot(frame: &Value) -> Option<&Value> {
+    let update = &frame["params"]["update"];
+    let goal = update["_meta"]["lody"].get("goal")?;
+    assert_eq!(update["sessionUpdate"], "session_info_update");
+    Some(goal)
+}
+
+fn latest(peer: &Peer) -> &Value {
+    peer.updates
+        .iter()
+        .rev()
+        .find_map(snapshot)
+        .expect("a goal update")
+}
+
+fn open(peer: &mut Peer, home: &Home) -> String {
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    let result = peer.response(2);
+    result["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{result}"))
+        .to_owned()
+}
+
+fn initialize(peer: &mut Peer, declared: bool, enabled: bool) {
+    peer.send(1, "initialize", lody_initialize(declared, false));
+    let response = peer.response(1);
+    assert_eq!(response["result"]["protocolVersion"], 1, "{response}");
+    let goal = response["result"]["agentCapabilities"]["_meta"]["lody"].get("goal");
+    if enabled {
+        let actions = ["set", "pause", "resume", "clear"];
+        assert_eq!(
+            goal,
+            Some(
+                &json!({"version":1,"actions":actions,"promptActions":actions,"controlActions":["pause","clear"]})
+            )
+        );
+    } else {
+        assert_eq!(goal, None);
+    }
+}
+
+fn prompt(peer: &mut Peer, id: i64, session: &str, action: &str) {
+    let mut control = json!({"version":1,"action":action});
+    if action == "set" {
+        control["objective"] = json!("Reach Venus");
+    }
+    peer.send(id,"session/prompt",json!({
+        "sessionId":session,
+        "_meta":{"lody":{"goalControl":control}},
+        "prompt":[{"type":"text","text":"FALLBACK_ONLY"},{"type":"image","mimeType":"image/png","data":"invalid"}]
+    }));
+}
+
+fn cancel(peer: &mut Peer, session: &str) {
+    writeln!(
+        peer.input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})
+    )
+    .unwrap();
+    peer.input.flush().unwrap();
+}
+
+fn expect_stop(peer: &mut Peer, id: i64, reason: &str) {
+    let response = response_within(peer, id, PATIENCE);
+    assert_eq!(response["result"]["stopReason"], reason, "{response}");
+}
+
+fn wait_status(peer: &mut Peer, start: usize, status: &str) {
+    peer.wait_update_after(start, status, &|frame| {
+        snapshot(frame).is_some_and(|goal| goal["status"] == status)
+    });
+}
+
+fn close(peer: Peer) {
+    peer.input.shutdown(Shutdown::Write).unwrap();
+    let remaining = until_eof(peer.output);
+    assert!(
+        remaining.iter().all(|frame| frame.get("id").is_none()),
+        "duplicate response: {remaining:?}"
+    );
+    assert!(wait(peer.child).status.success());
+}
+
+struct Model {
+    requests: Receiver<(Value, oneshot::Sender<String>)>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Model {
+    fn new(home: &Home) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, requests) = mpsc::channel();
+        runtime.spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let Some((_, _, body)) = http_request(&mut stream).await else {
+                        return;
+                    };
+                    let data = if title_request_input(&body).is_some() {
+                        model_frame(json!({"content":"Fixture title"}), json!("stop"))
+                    } else {
+                        let (reply, rx) = oneshot::channel();
+                        if tx.send((body, reply)).is_err() {
+                            return;
+                        }
+                        let Ok(data) = rx.await else {
+                            return;
+                        };
+                        data
+                    };
+                    http_reply(
+                        &mut stream,
+                        "200 OK",
+                        "text/event-stream",
+                        &format!("{data}data: [DONE]\n\n"),
+                        false,
+                    )
+                    .await;
+                });
+            }
+        });
+        fs::write(home.0.join("model.json"),json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string()).unwrap();
+        Self {
+            requests,
+            _runtime: runtime,
+        }
+    }
+
+    fn next(&self, marker: &str) -> oneshot::Sender<String> {
+        let (body, reply) = self.requests.recv_timeout(PATIENCE).expect("model request");
+        let content = body["messages"].to_string();
+        assert!(!content.contains("FALLBACK_ONLY"));
+        assert!(content.contains(marker), "missing {marker}");
+        reply
+    }
+}
+
+fn real(home: &Home, declared: bool) -> Peer {
+    let mut peer = Peer::spawn(
+        home.command()
+            .arg("--model-config")
+            .arg(home.0.join("model.json"))
+            .arg("acp"),
+    );
+    initialize(&mut peer, declared, declared);
+    peer
+}
+
+fn answer(reply: oneshot::Sender<String>, text: &str) {
+    reply
+        .send(
+            model_frame(json!({"role":"assistant","content":text}), Value::Null)
+                + &model_frame(json!({}), json!("stop")),
+        )
+        .unwrap();
+}
+
+#[test]
+fn handshake_requires_both_declarations_and_the_plugin() {
+    let home = Home::new();
+    let _model = Model::new(&home);
+    let mut peer = real(&home, false);
+    let id = open(&mut peer, &home);
+    assert!(peer.command(3, &id, "/goal").contains("No goal"));
+    assert!(peer.command(4, &id, "/goal clear").contains("No goal"));
+    prompt(&mut peer, 5, &id, "set");
+    assert_eq!(
+        peer.response(5)["error"]["data"]["code"],
+        "unsupported_control"
+    );
+    assert!(!peer.updates.iter().any(|frame| snapshot(frame).is_some()));
+    close(peer);
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.hello(METHODS);
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    initialize(&mut peer, true, false);
+    prompt(&mut peer, 2, "session", "set");
+    assert_eq!(
+        peer.response(2)["error"]["data"]["code"],
+        "unsupported_control"
+    );
+    peer.send(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId":"session","action":"clear"}),
+    );
+    assert_eq!(peer.response(3)["error"]["code"], -32601);
+    close(peer);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn one_prompt_owns_continuations_until_the_model_completes_the_goal() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut peer = real(&home, true);
+    let id = open(&mut peer, &home);
+    assert!(latest(&peer).is_null());
+    prompt(&mut peer, 3, &id, "resume");
+    assert_eq!(peer.response(3)["error"]["code"], -32602);
+    prompt(&mut peer, 4, &id, "set");
+    wait_status(&mut peer, 0, "active");
+    answer(model.next("Reach Venus"), "First orbit");
+    let continuation = model.next("continuation");
+    peer.send(
+        5,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"more"}]}),
+    );
+    assert!(peer.response(5)["error"].is_object());
+    let arguments = json!({"status":"completed","summary":"all done"}).to_string();
+    continuation.send(model_frame(json!({"role":"assistant","tool_calls":[{"index":0,"id":"goal-update","type":"function","function":{"name":"goal_update","arguments":arguments}}]}),Value::Null)+&model_frame(json!({}),json!("tool_calls"))).unwrap();
+    answer(model.next("goal_update recorded"), "At Venus");
+    expect_stop(&mut peer, 4, "end_turn");
+    assert_eq!(
+        latest(&peer),
+        &json!({"status":"complete","objective":"Reach Venus"})
+    );
+    assert!(
+        peer.updates
+            .iter()
+            .any(|frame| frame["params"]["update"]["content"]["text"] == "At Venus")
+    );
+    close(peer);
+}
+
+#[test]
+fn running_controls_do_not_end_the_turn_and_cancel_stops_the_model() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut peer = real(&home, true);
+    let id = open(&mut peer, &home);
+    for action in ["set", "resume", "invalid"] {
+        peer.send(
+            3,
+            "_lody/session/goal",
+            json!({"sessionId":id,"action":action}),
+        );
+        assert_eq!(peer.response(3)["error"]["code"], -32602);
+    }
+    for (i, action) in ["pause", "clear"].into_iter().enumerate() {
+        let n = 10 + i as i64 * 2;
+        prompt(&mut peer, n, &id, if i == 0 { "set" } else { "resume" });
+        let held = model.next("Reach Venus");
+        peer.send(
+            n + 1,
+            "_lody/session/goal",
+            json!({"sessionId":id,"action":action}),
+        );
+        let result = peer.response(n + 1);
+        assert_eq!(&result["result"]["goal"], latest(&peer));
+        if i == 0 {
+            assert_eq!(latest(&peer)["status"], "paused");
+        } else {
+            assert!(latest(&peer).is_null());
+        }
+        answer(held, "Done with this turn");
+        expect_stop(&mut peer, n, "end_turn");
+    }
+    peer.send(
+        14,
+        "_lody/session/goal",
+        json!({"sessionId":id,"action":"pause"}),
+    );
+    assert_eq!(peer.response(14)["result"], json!({"goal":null}));
+    prompt(&mut peer, 15, &id, "set");
+    let _held = model.next("Reach Venus");
+    let start = peer.updates.len();
+    cancel(&mut peer, &id);
+    expect_stop(&mut peer, 15, "cancelled");
+    wait_status(&mut peer, start, "paused");
+    assert_eq!(latest(&peer)["lastReason"], "interrupted");
+    close(peer);
+}
+
+#[test]
+fn cancelling_a_held_goal_leaves_the_other_client_running() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut other = real(&home, false);
+    let id = open(&mut other, &home);
+    other.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Other client"}]}),
+    );
+    let held = model.next("Other client");
+    let mut peer = real(&home, true);
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(peer.response(2)["error"].is_null());
+    prompt(&mut peer, 3, &id, "set");
+    wait_status(&mut peer, 0, "active");
+    cancel(&mut peer, &id);
+    expect_stop(&mut peer, 3, "cancelled");
+    wait_status(&mut peer, 0, "paused");
+    answer(held, "Other reply");
+    expect_stop(&mut other, 3, "end_turn");
+    assert!(
+        other
+            .updates
+            .iter()
+            .any(|frame| frame["params"]["update"]["content"]["text"] == "Other reply")
+    );
+    assert!(peer.command(4, &id, "/goal").contains("paused"));
+    assert!(model.requests.try_recv().is_err());
+    close(peer);
+    close(other);
+}
+
+#[test]
+fn new_load_and_resume_refresh_the_goal_after_daemon_restart() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let mut server = OwnedChild::spawn(
+        Command::new(env!("CARGO_BIN_EXE_dimcode"))
+            .args(["app-server", "--unix"])
+            .arg(&endpoint)
+            .args(["--no-ws", "--home"])
+            .arg(home.0.join("rust"))
+            .arg("--model-config")
+            .arg(home.0.join("model.json"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped()),
+    );
+    let stdout = server.0.as_mut().unwrap().stdout.take().unwrap();
+    let line = BufReader::new(stdout).lines().next().unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["unixPath"],
+        json!(endpoint)
+    );
+    let mut peer = real(&home, true);
+    let id = open(&mut peer, &home);
+    assert!(latest(&peer).is_null());
+    prompt(&mut peer, 3, &id, "set");
+    let _held = model.next("Reach Venus");
+    wait_status(&mut peer, 0, "active");
+    peer.close();
+    drop(server);
+    let mut peer = real(&home, true);
+    for (n, method) in [(2, "session/load"), (3, "session/resume")] {
+        peer.updates.clear();
+        peer.send(
+            n,
+            method,
+            json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+        );
+        let response = peer.response(n);
+        assert!(response["error"].is_null(), "{response}");
+        assert_eq!(
+            latest(&peer),
+            &json!({"objective":"Reach Venus","status":"paused","lastReason":"interrupted_reload"})
+        );
+    }
+    prompt(&mut peer, 4, &id, "clear");
+    expect_stop(&mut peer, 4, "end_turn");
+    assert!(latest(&peer).is_null());
+    close(peer);
+}
+
+const GOALS: &[&str] = &[
+    "session.goal.get",
+    "session.goal.set",
+    "session.goal.resume",
+    "session.goal.clear",
+    "session.goal.pause",
+];
+
+fn view(status: &str) -> Value {
+    if status == "clear" {
+        return Value::Null;
+    }
+    let state = match status {
+        "user" | "turn_failed" | "interrupted" => json!({"kind":"paused","reason":status}),
+        _ => json!({"kind":status}),
+    };
+    json!({"objective":"Reach Venus","status":state,"evaluator":false})
+}
+
+fn read(wire: &mut Wire, through: u64, goal: Value) {
+    let get = wire.read("session.goal.get");
+    wire.reply(
+        &get,
+        json!({"branchId":"main","through":through,"goal":goal}),
+    );
+}
+
+fn hello(wire: &mut Wire) {
+    wire.hello(&[METHODS, &["session.methods", "session.goal"]].concat());
+}
+
+fn begin(wire: &mut Wire, status: &str) {
+    hello(wire);
+    wire.created();
+    command_session(wire, GOALS);
+    read(wire, 8, view(status));
+}
+
+fn mock(home: &Home) -> Peer {
+    let mut peer = Peer::start(home);
+    initialize(&mut peer, true, true);
+    assert_eq!(open(&mut peer, home), "session");
+    peer
+}
+
+fn notify(wire: &mut Wire, evt: Value) {
+    wire.notice(
+        "session.event",
+        json!({"sessionId":"session","branchId":"main","event":evt}),
+    );
+}
+
+fn marker(wire: &mut Wire, n: u64, mode: &str) {
+    let block = if mode == "queue" {
+        json!({"type":"raw","text":"<dim-goal kind=\"continuation\">"})
+    } else {
+        json!({"type":"raw","key":"goal:state","text":"state"})
+    };
+    notify(
+        wire,
+        event(
+            n,
+            &format!("goal-{n}"),
+            "input",
+            "message",
+            json!({"mode":mode,"blocks":[block]}),
+        ),
+    );
+}
+
+fn change(wire: &mut Wire, method: &str, sequence: u64) {
+    let request = wire.read(method);
+    assert_eq!(request["params"]["branchId"], "main");
+    if method == "session.goal.set" {
+        assert_eq!(request["params"]["objective"], "Reach Venus");
+    }
+    wire.reply(&request, json!({"sequence":sequence}));
+}
+
+fn start(wire: &mut Wire) {
+    begin(wire, "clear");
+    change(wire, "session.goal.set", 9);
+    read(wire, 9, view("active"));
+}
+
+fn turn(wire: &mut Wire, n: u64) {
+    notify(
+        wire,
+        event(n, "open", "turn", "start", json!({"turn_id":"turn"})),
+    );
+    notify(
+        wire,
+        event(
+            n + 1,
+            "end",
+            "turn",
+            "end",
+            json!({"turn_id":"turn","status":"completed","reason":"end_turn"}),
+        ),
+    );
+    read(wire, n + 1, view("active"));
+}
+
+#[test]
+fn changes_coalesce_and_late_reads_do_not_roll_back_a_control() {
+    let home = Home::new();
+    let (release, ready) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        begin(wire, "clear");
+        marker(wire, 9, "append");
+        let first = wire.read("session.goal.get");
+        marker(wire, 10, "append");
+        marker(wire, 11, "append");
+        wire.reply(
+            &first,
+            json!({"branchId":"main","through":9,"goal":view("active")}),
+        );
+        let follow = wire.read("session.goal.get");
+        change(wire, "session.goal.pause", 12);
+        read(wire, 12, view("user"));
+        ready.recv_timeout(PATIENCE).unwrap();
+        wire.reply(
+            &follow,
+            json!({"branchId":"main","through":11,"goal":view("blocked")}),
+        );
+        marker(wire, 13, "append");
+        read(wire, 13, view("completed"));
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    wait_status(&mut peer, 0, "active");
+    peer.send(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId":"session","action":"pause"}),
+    );
+    assert_eq!(peer.response(3)["result"]["goal"]["lastReason"], "user");
+    release.send(()).unwrap();
+    wait_status(&mut peer, 0, "complete");
+    let statuses: Vec<_> = peer
+        .updates
+        .iter()
+        .filter_map(snapshot)
+        .filter_map(|goal| goal["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["active", "paused", "complete"]);
+    close(peer);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn external_changes_project_every_status_and_explicit_null() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        begin(wire, "clear");
+        for (n, status) in [
+            "active",
+            "turn_failed",
+            "blocked",
+            "completed",
+            "none",
+            "clear",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = n as u64 + 9;
+            marker(wire, n, "append");
+            read(wire, n, view(status));
+        }
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    for (index, status) in ["active", "paused", "blocked", "complete", "paused", "clear"]
+        .into_iter()
+        .enumerate()
+    {
+        while peer.updates.iter().filter_map(snapshot).count() < index + 2 {
+            let from = peer.updates.len();
+            peer.wait_update_after(from, "next goal", &|frame| snapshot(frame).is_some());
+        }
+        let goal = peer
+            .updates
+            .iter()
+            .filter_map(snapshot)
+            .nth(index + 1)
+            .unwrap();
+        if status == "clear" {
+            assert!(goal.is_null());
+        } else {
+            assert_eq!(goal["status"], status);
+        }
+        if index == 1 {
+            assert_eq!(goal["lastReason"], "turn_failed");
+        }
+    }
+    close(peer);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn resume_does_not_finish_from_the_old_paused_snapshot() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        begin(wire, "user");
+        read(wire, 8, view("user"));
+        change(wire, "session.goal.resume", 9);
+        read(wire, 9, view("active"));
+        marker(wire, 10, "append");
+        read(wire, 10, view("completed"));
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    prompt(&mut peer, 3, "session", "resume");
+    expect_stop(&mut peer, 3, "end_turn");
+    assert_eq!(latest(&peer)["status"], "complete");
+    close(peer);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn an_edit_between_turns_keeps_the_prompt_until_pause_or_clear() {
+    for action in ["user", "clear"] {
+        let home = Home::new();
+        let (release, ready) = mpsc::sync_channel(0);
+        let daemon = home.daemon(move |wire| {
+            start(wire);
+            turn(wire, 10);
+            marker(wire, 12, "append");
+            let mut edited = view("active");
+            edited["objective"] = json!("Reach Mars");
+            read(wire, 12, edited);
+            ready.recv_timeout(PATIENCE).unwrap();
+            marker(wire, 13, "append");
+            read(wire, 13, view(action));
+            detached_eof(wire);
+        });
+        let mut peer = mock(&home);
+        prompt(&mut peer, 3, "session", "set");
+        peer.wait_update("edited objective", &|frame| {
+            snapshot(frame).is_some_and(|goal| goal["objective"] == "Reach Mars")
+        });
+        prompt(&mut peer, 4, "session", "set");
+        assert_eq!(peer.response(4)["error"]["data"]["code"], "session_busy");
+        release.send(()).unwrap();
+        expect_stop(&mut peer, 3, "end_turn");
+        if action == "clear" {
+            assert!(latest(&peer).is_null());
+        } else {
+            assert_eq!(latest(&peer)["lastReason"], "user");
+        }
+        close(peer);
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn cancellation_between_turns_stops_and_settles_even_if_the_read_fails() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        start(wire);
+        turn(wire, 10);
+        let mut goal = view("active");
+        goal["objective"] = json!("Next orbit");
+        marker(wire, 12, "append");
+        read(wire, 12, goal);
+        change(wire, "session.stop", 13);
+        reject_read(wire);
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    prompt(&mut peer, 3, "session", "set");
+    peer.wait_update("between turns", &|frame| {
+        snapshot(frame).is_some_and(|goal| goal["objective"] == "Next orbit")
+    });
+    cancel(&mut peer, "session");
+    expect_stop(&mut peer, 3, "cancelled");
+    close(peer);
+    daemon.join().unwrap();
+}
+
+fn reject_read(wire: &mut Wire) {
+    let get = wire.read("session.goal.get");
+    wire.send(json!({"jsonrpc":"2.0","id":get["id"],"error":{"code":-32000,"message":"Goal read failed"}}));
+}
+
+#[test]
+fn a_failed_initial_read_is_unknown_and_a_prompt_read_retries_once() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        hello(wire);
+        wire.created();
+        command_session(wire, GOALS);
+        reject_read(wire);
+        change(wire, "session.goal.set", 9);
+        reject_read(wire);
+        reject_read(wire);
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    assert!(!peer.updates.iter().any(|frame| snapshot(frame).is_some()));
+    prompt(&mut peer, 3, "session", "set");
+    assert!(
+        peer.response(3)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Goal read failed")
+    );
+    close(peer);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn closing_stdin_between_turns_delivers_one_complete_reply() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        start(wire);
+        turn(wire, 10);
+        marker(wire, 12, "append");
+        let mut edited = view("active");
+        edited["objective"] = json!("At the gap");
+        read(wire, 12, edited);
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    prompt(&mut peer, 3, "session", "set");
+    peer.wait_update("between turns", &|frame| {
+        snapshot(frame).is_some_and(|goal| goal["objective"] == "At the gap")
+    });
+    peer.input.shutdown(Shutdown::Write).unwrap();
+    let frames = until_eof(peer.output);
+    let replies: Vec<_> = frames.iter().filter(|frame| frame["id"] == 3).collect();
+    assert_eq!(replies.len(), 1, "{frames:?}");
+    assert_eq!(replies[0]["error"]["data"]["code"], "connection_closing");
+    assert!(wait(peer.child).status.success());
+    daemon.join().unwrap();
+}
+
+fn pending_interruption(applied: bool, stop: bool) {
+    let home = Home::new();
+    let (tx, rx) = mpsc::sync_channel(0);
+    let daemon=home.daemon(move|wire|{
+        start(wire);
+        turn(wire,10);
+        marker(wire,12,"queue");
+        read(wire,12,view("active"));
+        if applied {
+            notify(wire,event(13,"release","input","applied",json!({"input_id":"goal-12","mode":"queue"})));
+        }
+        if stop {
+            notify(wire,event(14,"stop","stop","interrupt",json!({"reason":"stopped elsewhere","scope":"turn"})));
+        }
+        marker(wire,15,"append");
+        read(wire,15,view(if stop{"interrupted"}else{"user"}));
+        rx.recv_timeout(PATIENCE).unwrap();
+        if applied {
+            notify(wire,event(16,"late","turn","start",json!({"turn_id":"late"})));
+            if !stop {
+                wire.notice("session.model.progress",json!({"sessionId":"session","branchId":"main","requestId":"late","text":"Later content","textOffset":0,"thinking":"","thinkingOffset":0}));
+            }
+            notify(wire,event(17,"late-end","turn","end",json!({"turn_id":"late","status":if stop{"cancelled"}else{"completed"},"reason":"end_turn"})));
+        }
+        let submit=wire.read("session.submit");
+        let input=event(18,"next","input","message",json!({"submission_id":submit["params"]["submissionId"],"mode":"queue","user":{"content":[{"type":"text","text":"Next message"}]}}));
+        wire.reply(&submit,json!({"event":input}));
+        notify(wire,input);
+        notify(wire,event(19,"next-turn","turn","start",json!({"turn_id":"next-turn"})));
+        notify(wire,event(20,"consumed","input","consumed",json!({"input_id":"next"})));
+        notify(wire,event(21,"complete","turn","end",json!({"turn_id":"next-turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    prompt(&mut peer, 3, "session", "set");
+    expect_stop(&mut peer, 3, "end_turn");
+    assert_eq!(
+        latest(&peer)["lastReason"],
+        if stop { "interrupted" } else { "user" }
+    );
+    tx.send(()).unwrap();
+    if !stop {
+        peer.wait_update("content after the goal reply", &|frame| {
+            frame["params"]["update"]["content"]["text"] == "Later content"
+        });
+    }
+    peer.send(
+        4,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"Next message"}]}),
+    );
+    expect_stop(&mut peer, 4, "end_turn");
+    close(peer);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn external_stop_after_release_does_not_wait_for_a_cancelled_turn() {
+    pending_interruption(true, true);
+}
+
+#[test]
+fn pause_before_a_late_turn_replies_then_streams_and_accepts_new_work() {
+    pending_interruption(true, false);
+}
+
+#[test]
+fn an_unreleased_input_after_interrupted_compaction_does_not_hold_the_prompt() {
+    pending_interruption(false, true);
+}
+
+#[test]
+fn recovery_rechecks_both_active_and_paused_goals_without_replaying_the_mutation() {
+    for paused in [true, false] {
+        let home = Home::new();
+        let endpoint = home.0.join("rust/daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let (tx, rx) = mpsc::sync_channel(0);
+        let daemon = thread::spawn(move || {
+            let mut wire = accept_native(&listener);
+            start(&mut wire);
+            rx.recv_timeout(PATIENCE).unwrap();
+            drop(wire);
+            let mut wire = accept_native(&listener);
+            hello(&mut wire);
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, json!({}));
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":10,"nextAfter":10,"done":true}),
+            );
+            command_methods(&mut wire, GOALS);
+            read(&mut wire, 10, view(if paused { "user" } else { "active" }));
+            if !paused {
+                rx.recv_timeout(PATIENCE).unwrap();
+                turn(&mut wire, 11);
+                marker(&mut wire, 13, "append");
+                read(&mut wire, 13, view("completed"));
+            }
+            detached_eof(&mut wire);
+        });
+        let mut peer = mock(&home);
+        prompt(&mut peer, 3, "session", "set");
+        wait_status(&mut peer, 0, "active");
+        let start = peer.updates.len();
+        tx.send(()).unwrap();
+        if !paused {
+            wait_status(&mut peer, start, "active");
+            tx.send(()).unwrap();
+        }
+        expect_stop(&mut peer, 3, "end_turn");
+        assert_eq!(
+            latest(&peer)["status"],
+            if paused { "paused" } else { "complete" }
+        );
+        close(peer);
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn cancel_before_set_returns_pauses_then_withdraws_and_stops_if_already_released() {
+    let home = Home::new();
+    let (release, ready) = mpsc::sync_channel(0);
+    let daemon = home.daemon(move |wire| {
+        begin(wire, "clear");
+        let set = wire.read("session.goal.set");
+        marker(wire, 9, "queue");
+        read(wire, 9, view("active"));
+        ready.recv_timeout(PATIENCE).unwrap();
+        wire.reply(&set, json!({"sequence":9}));
+        change(wire, "session.goal.pause", 10);
+        let withdraw = wire.read("session.input.withdraw");
+        assert_eq!(withdraw["params"]["inputId"], "goal-9");
+        wire.reply(&withdraw, json!({"status":"applied","sequence":11}));
+        change(wire, "session.stop", 12);
+        read(wire, 12, view("active"));
+        detached_eof(wire);
+    });
+    let mut peer = mock(&home);
+    prompt(&mut peer, 3, "session", "set");
+    wait_status(&mut peer, 0, "active");
+    cancel(&mut peer, "session");
+    prompt(&mut peer, 4, "session", "set");
+    assert_eq!(peer.response(4)["error"]["data"]["code"], "session_busy");
+    release.send(()).unwrap();
+    expect_stop(&mut peer, 3, "cancelled");
+    close(peer);
+    daemon.join().unwrap();
+}

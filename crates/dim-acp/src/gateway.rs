@@ -2,6 +2,7 @@ use crate::outbox::{Outbox, Reply as Responder};
 use crate::{
     config::Config,
     goal,
+    lody::{ActionName, GoalControl},
     projection::Projection,
     rpc::{self, Native, Rpc},
 };
@@ -10,7 +11,7 @@ use agent_client_protocol::{
     v1::{ConnectionTo, schema as acp},
 };
 use dim_agent_types::{
-    ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PermissionPreset,
+    GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PermissionPreset,
     PreferenceUpdate, ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome,
     UserInput,
 };
@@ -87,10 +88,11 @@ pub(crate) enum Work {
     Submitted {
         id: String,
         submission: String,
-        result: Result<Submitted, Error>,
+        result: Result<Submission, Error>,
         sent: bool,
     },
     Cancelled {
+        goal: Option<GoalRead>,
         id: String,
         submission: Option<String>,
         result: Result<Value, Error>,
@@ -124,7 +126,8 @@ pub(crate) enum Work {
     },
     Goal {
         id: String,
-        result: Result<dim_agent_types::GoalRead, Error>,
+        reply: Option<Responder>,
+        result: Result<GoalRead, Error>,
     },
     RateLimits {
         reply: Option<Responder>,
@@ -151,6 +154,10 @@ pub(crate) struct Created {
     session_id: String,
 }
 
+pub(crate) enum Submission {
+    Input(String),
+    Goal(u64),
+}
 #[derive(Deserialize)]
 pub(crate) struct Submitted {
     event: Event,
@@ -187,7 +194,7 @@ pub(crate) struct SegmentHistory {
 }
 
 pub(crate) struct Prepared {
-    goal: Option<dim_agent_types::GoalRead>,
+    goal: Option<GoalRead>,
     branch: String,
     grantable: bool,
     history: Vec<SegmentHistory>,
@@ -362,6 +369,7 @@ struct Loading {
     previous: Option<Box<Session>>,
 }
 struct Prompt {
+    goal: Option<goal::Run>,
     reply: Responder,
     submission: String,
     input: Option<String>,
@@ -663,6 +671,7 @@ impl Gateway {
                 self.declarations.history,
                 session_title,
                 self.rate_limits_supported(),
+                self.goals(),
             )))
     }
 
@@ -1071,7 +1080,7 @@ impl Gateway {
         if !self.initialized {
             return reply.respond_with_error(Error::invalid_request());
         }
-        let controls = match crate::lody::controls(&request.method, &request.params) {
+        let controls = match crate::lody::controls(&request.method, &request.params, self.goals()) {
             Ok(controls) => controls,
             Err(error) => return reply.respond_with_error(error),
         };
@@ -1535,7 +1544,13 @@ impl Gateway {
                 {
                     return reply.respond_with_error(busy());
                 }
-                if let Some((name, words)) = crate::commands::parse(&request.prompt) {
+                if let Some(control) = &controls.goal {
+                    if !session.config.methods.contains(control.action.method())
+                        || !session.config.methods.contains("session.goal.get")
+                    {
+                        return reply.respond_with_error(crate::lody::unsupported("goalControl"));
+                    }
+                } else if let Some((name, words)) = crate::commands::parse(&request.prompt) {
                     if session.configuring {
                         return reply.respond_with_error(busy());
                     }
@@ -1573,12 +1588,16 @@ impl Gateway {
                     return Ok(());
                 }
                 let source_references = session.config.methods.contains("session.sources");
-                let parts = match crate::content::parse(
-                    request.prompt,
-                    session.config.methods.contains("attachment.put"),
-                ) {
-                    Ok(parts) => parts,
-                    Err(error) => return reply.respond_with_error(error),
+                let parts = if controls.goal.is_some() {
+                    Vec::new()
+                } else {
+                    match crate::content::parse(
+                        request.prompt,
+                        session.config.methods.contains("attachment.put"),
+                    ) {
+                        Ok(parts) => parts,
+                        Err(error) => return reply.respond_with_error(error),
+                    }
                 };
                 let submission = uuid::Uuid::new_v4().to_string();
                 let provider = session
@@ -1593,6 +1612,10 @@ impl Gateway {
                     .collect();
                 let uploading = CancellationToken::new();
                 session.prompt = Some(Prompt {
+                    goal: controls.goal.as_ref().map(|control| goal::Run {
+                        driving: control.action.driving(),
+                        ..Default::default()
+                    }),
                     reply,
                     submission: submission.clone(),
                     input: None,
@@ -1612,9 +1635,17 @@ impl Gateway {
                 self.spawn(async move {
                     let mut sent = false;
                     let result = async {
-                        mcp.ensure(&id).await?;
-                        if let Some(provider) = provider {
-                            crate::auth::ensure(&rpc, &provider, &managed).await?;
+                        if controls.goal.as_ref().is_none_or(|c| c.action.driving()) {
+                            mcp.ensure(&id).await?;
+                            if let Some(provider) = provider {
+                                crate::auth::ensure(&rpc, &provider, &managed).await?;
+                            }
+                        }
+                        if let Some(control) = controls.goal {
+                            let action = control.action;
+                            let change = change_goal(&rpc, &id, &conversation, action,
+                                control.objective);
+                            return change.await.map(Submission::Goal);
                         }
                         let user = tokio::select! {
                             () = uploading.cancelled() => return Err(Error::new(-32800, "Request cancelled before submission")),
@@ -1624,7 +1655,9 @@ impl Gateway {
                         };
                         if uploading.is_cancelled() { return Err(Error::new(-32800, "Request cancelled before submission")); }
                         sent = true;
-                        rpc.typed("session.submit", json!({"sessionId":id,"branchId":conversation,"submissionId":submission,"user":user,"mode":"queue"})).await
+                        let params = json!({"sessionId":id,"branchId":conversation,"submissionId":submission,"user":user,"mode":"queue"});
+                        let submitted: Submitted = rpc.typed("session.submit", params).await?;
+                        Ok(Submission::Input(submitted.event.id))
                     }.await;
                     Work::Submitted { id, submission, result,sent }
                 });
@@ -1864,6 +1897,43 @@ impl Gateway {
 
     fn extension(&mut self, method: &str, value: Value, reply: Responder) -> Result<(), Error> {
         match method {
+            "_lody/session/goal" if self.goals() => {
+                let args: GoalControl = match params(value) {
+                    Ok(args) => args,
+                    Err(error) => return reply.respond_with_error(error),
+                };
+                let id = args.session_id;
+                if id.trim().is_empty() || args.action.driving() {
+                    return reply.respond_with_error(Error::invalid_params());
+                }
+                let session = match self.sessions.get(&id) {
+                    Some(Slot::Ready(session)) if !session.removing => session,
+                    Some(_) => return reply.respond_with_error(busy()),
+                    None => {
+                        return reply.respond_with_error(crate::protocol::session_not_found(id));
+                    }
+                };
+                if !session.config.methods.contains(args.action.method())
+                    || !session.config.methods.contains("session.goal.get")
+                {
+                    return reply.respond_with_error(Error::method_not_found());
+                }
+                let rpc = self.rpc.clone();
+                let branch = session.projection.branch.clone();
+                self.spawn(async move {
+                    let result = async {
+                        change_goal(&rpc, &id, &branch, args.action, None).await?;
+                        read_goal(&rpc, &id, &branch).await
+                    }
+                    .await;
+                    Work::Goal {
+                        id,
+                        reply: Some(reply),
+                        result,
+                    }
+                });
+                Ok(())
+            }
             "_lody/session/history/read" => self.history_read(value, reply),
             "_lody/rate_limits/get" => self.rate_limits_get(value, reply),
             _ => reply.respond_with_error(Error::method_not_found()),
@@ -2067,7 +2137,7 @@ impl Gateway {
         if let Some(prompt) = &mut session.prompt {
             prompt.cancelled = true;
             prompt.uploading.cancel();
-            if prompt.cancelling || prompt.input.is_none() {
+            if prompt.cancelling || prompt.input.is_none() && prompt.goal.is_none() {
                 return Ok(());
             }
         }
@@ -2082,20 +2152,33 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
             return;
         };
-        session.stopping = true;
         let conversation = session.projection.branch.clone();
+        let mut is_goal = false;
         let (submission, input) = match &mut session.prompt {
             Some(prompt) => {
+                let input = if let Some(run) = &prompt.goal {
+                    if !run.can_cancel(session.projection.through) {
+                        return;
+                    }
+                    is_goal = true;
+                    run.pending.clone()
+                } else {
+                    prompt.input.clone()
+                };
                 prompt.cancelling = true;
-                (Some(prompt.submission.clone()), prompt.input.clone())
+                (Some(prompt.submission.clone()), input)
             }
             None => (None, None),
         };
+        session.stopping = true;
         let withdraw = input.is_some();
         let rpc = self.rpc.clone();
         self.spawn(async move {
             let result = async {
                 if withdraw {
+                    if is_goal {
+                        change_goal(&rpc, &id, &conversation, ActionName::Pause, None).await?;
+                    }
                     let value = rpc
                         .call(
                             "session.input.withdraw",
@@ -2113,7 +2196,13 @@ impl Gateway {
                 .await
             }
             .await;
+            let goal = if is_goal {
+                read_goal(&rpc, &id, &conversation).await.ok()
+            } else {
+                None
+            };
             Work::Cancelled {
+                goal,
                 id,
                 submission,
                 result,
@@ -2145,7 +2234,10 @@ impl Gateway {
                     self.authenticating.remove(&provider);
                     return reply.respond_with_error(rpc::unavailable());
                 }
-                Work::Providers { reply, .. }
+                Work::Goal {
+                    reply: Some(reply), ..
+                }
+                | Work::Providers { reply, .. }
                 | Work::Listed { reply, .. }
                 | Work::History { reply, .. }
                 | Work::Removed { reply, .. }
@@ -2159,13 +2251,34 @@ impl Gateway {
             }
         }
         match work {
-            Work::Goal { id, result } => {
-                if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                    session.goal.reading = false;
+            Work::Goal { id, reply, result } => {
+                if let Some(reply) = reply {
+                    let response = result.as_ref().map(crate::lody::goal).map_err(Clone::clone);
                     if let Ok(read) = result {
                         self.goal_read(&id, Some(read))?;
                     }
+                    return reply.respond_with_result(response);
                 }
+                let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
+                    return Ok(());
+                };
+                session.goal.reading = false;
+                if let Err(error) = &result {
+                    let active =
+                        matches!(&session.prompt, Some(p) if p.goal.is_some() && !p.cancelled);
+                    if !active || !self.rpc.ready() {
+                        session.goal.retry = false;
+                        session.goal.dirty = 0;
+                        return Ok(());
+                    }
+                    if session.goal.retry {
+                        let prompt = session.prompt.take().unwrap();
+                        session.goal.retry = false;
+                        return prompt.reply.respond_with_error(error.clone());
+                    }
+                    session.goal.retry = true;
+                }
+                self.goal_read(&id, result.ok())?;
             }
             Work::Providers {
                 reply,
@@ -2341,12 +2454,9 @@ impl Gateway {
                                 && !waiter.reply.cancellation().is_cancelled()
                         });
                         let provider_moved = loading.previous.as_ref().is_some_and(|previous| {
+                            let model = previous.config.model.as_ref();
                             provider_changed(
-                                previous
-                                    .config
-                                    .model
-                                    .as_ref()
-                                    .map(|m| m.provider_id.as_str()),
+                                model.map(|m| m.provider_id.as_str()),
                                 &prepared.config,
                             )
                         });
@@ -2605,18 +2715,21 @@ impl Gateway {
                     .is_some_and(|prompt| prompt.submission == submission)
                 {
                     match result {
-                        Ok(result) => {
+                        Ok(Submission::Goal(sequence)) => {
+                            let prompt = session.prompt.as_mut().unwrap();
+                            prompt.goal.as_mut().unwrap().sequence = Some(sequence);
+                            session.goal.dirty = session.goal.dirty.max(sequence);
+                            self.goal_read(&id, None)?;
+                        }
+                        Ok(Submission::Input(input)) => {
                             let prompt = session.prompt.as_mut().unwrap();
                             if prompt.turn.is_none()
-                                && !prompt.consumed.contains_key(&result.event.id)
-                                && !prompt.deleted.contains(&result.event.id)
+                                && !prompt.consumed.contains_key(&input)
+                                && !prompt.deleted.contains(&input)
                             {
-                                session
-                                    .projection
-                                    .silent_inputs
-                                    .insert(result.event.id.clone());
+                                session.projection.silent_inputs.insert(input.clone());
                             }
-                            if let Some(finish) = prompt.accepted(result.event.id) {
+                            if let Some(finish) = prompt.accepted(input) {
                                 if prompt.cancelling {
                                     prompt.terminal = Some(finish);
                                 } else {
@@ -2692,6 +2805,7 @@ impl Gateway {
                 }
             }
             Work::Cancelled {
+                goal,
                 id,
                 submission,
                 result,
@@ -2707,16 +2821,19 @@ impl Gateway {
                 {
                     let prompt = session.prompt.as_mut().unwrap();
                     prompt.cancelling = false;
-                    if prompt.turn.is_none()
-                        || prompt.terminal.is_some()
-                        || result.is_err()
+                    if result.is_err()
                         || result
                             .as_ref()
                             .is_ok_and(|result| result["status"] == "deleted")
+                        || prompt.goal.is_none()
+                            && (prompt.turn.is_none() || prompt.terminal.is_some())
                     {
                         let prompt = session.prompt.take().unwrap();
                         prompt.reply.respond(cancelled_prompt(result.is_err()))?;
+                    } else if let Some(run) = &mut prompt.goal {
+                        run.stopped = true;
                     }
+                    self.goal_read(&id, goal)?;
                 }
                 self.remove(&id);
             }
@@ -3020,6 +3137,10 @@ impl Gateway {
                     }) => {
                         let moved = session.projection.branch != prepared.branch;
                         session.goal = goal::State::default();
+                        if let Some(run) = session.prompt.as_ref().and_then(|p| p.goal.as_ref()) {
+                            session.goal.dirty = run.sequence.unwrap_or_default();
+                            session.goal.retry = prepared.goal.is_none();
+                        }
                         session.grantable = prepared.grantable;
                         let previous_through = session.projection.through;
                         let before = delivered(Some(&**session), &prepared, false);
@@ -3167,17 +3288,21 @@ impl Gateway {
                             }
                             session.projection.through = prepared.through;
                             if session.prompt.as_ref().is_some_and(|prompt| {
-                                prompt.terminal.is_some() && !prompt.cancelling
+                                prompt.goal.is_none()
+                                    && prompt.terminal.is_some()
+                                    && !prompt.cancelling
                             }) {
                                 let mut prompt = session.prompt.take().unwrap();
                                 prompt
                                     .reply
                                     .respond_with_result(prompt.terminal.take().unwrap())?;
-                            } else if session
-                                .prompt
-                                .as_ref()
-                                .is_some_and(|prompt| prompt.input.is_none())
-                            {
+                            } else if session.prompt.as_ref().is_some_and(|prompt| {
+                                prompt.input.is_none()
+                                    && prompt
+                                        .goal
+                                        .as_ref()
+                                        .is_none_or(|run| run.sequence.is_none() || moved)
+                            }) {
                                 let prompt = session.prompt.take().unwrap();
                                 if prompt.cancelled {
                                     prompt.reply.respond(cancelled_prompt(true))?;
@@ -3602,7 +3727,7 @@ impl Gateway {
                     session
                         .prompt
                         .as_ref()
-                        .filter(|prompt| prompt.input.is_none())
+                        .filter(|prompt| prompt.input.is_none() && prompt.goal.is_none())
                         .map(|prompt| prompt.submission.clone()),
                     session
                         .prompt
@@ -3654,8 +3779,8 @@ impl Gateway {
                             }
                         }
                     }
-                    let prepared =
-                        read_history(&rpc, &id, Some(cwd), None, None, Some(deadline), goals).await?;
+                    let history=read_history(&rpc,&id,Some(cwd),None,None,Some(deadline),goals);
+                    let prepared=history.await?;
                     let input_id = input
                         .as_ref()
                         .map(|event| event.id.clone())
@@ -3750,15 +3875,17 @@ impl Gateway {
             }
             return Ok(());
         }
-        if goal::marked(&notice.event.content)
-            || matches!(notice.event.content, EventContent::InputDeleted(_))
-        {
-            session.goal.dirty = notice.event.sequence;
-        }
+        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
+        session.goal.event(&notice.event, run);
         let mut finish = None;
         if let Some(prompt) = &mut session.prompt {
             prompt.model.event(&notice.event.content, None);
             match &notice.event.content {
+                EventContent::TurnEnd(data) if prompt.goal.is_some() => {
+                    let failure = prompt.model.failure(&data.turn_id, &data.outcome);
+                    prompt.terminal = Some(prompt_outcome(false, &data.outcome, failure));
+                }
+                _ if prompt.goal.is_some() => {}
                 EventContent::Input(data)
                     if data.submission_id.as_deref() == Some(&prompt.submission) =>
                 {
@@ -3965,14 +4092,17 @@ impl Gateway {
         self.declarations.lody && self.rpc.supports("session.goal")
     }
 
-    fn goal_read(
-        &mut self,
-        id: &str,
-        read: Option<dim_agent_types::GoalRead>,
-    ) -> Result<(), Error> {
+    fn goal_read(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
+        let goals = self.goals();
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
         };
+        if !goals || !session.config.methods.contains("session.goal.get") {
+            if let Some(prompt) = session.prompt.take_if(|p| p.goal.is_some()) {
+                return prompt.reply.respond_with_error(Error::method_not_found());
+            }
+            return Ok(());
+        }
         if let Some(read) = read
             && read.branch_id == session.projection.branch
             && session.goal.adopt(read)
@@ -3984,13 +4114,33 @@ impl Gateway {
                 crate::projection::notification(id, update),
             )?;
         }
-        if session.goal.stale() && !session.goal.reading {
+        if let Some(prompt) = &session.prompt
+            && let Some(run) = &prompt.goal
+        {
+            let cancel = prompt.cancelled && !run.stopped && !prompt.cancelling;
+            if cancel && !self.recovering && self.rpc.ready() {
+                self.cancel_input(id.to_owned());
+                return Ok(());
+            }
+            if session.projection.turn.is_none() && run.finished(&session.goal, prompt.cancelled) {
+                let prompt = session.prompt.take().unwrap();
+                if prompt.cancelled {
+                    return prompt.reply.respond(cancelled_prompt(false));
+                }
+                let end = acp::PromptResponse::new(acp::StopReason::EndTurn);
+                return prompt
+                    .reply
+                    .respond_with_result(prompt.terminal.unwrap_or(Ok(end)));
+            }
+        }
+        if (session.goal.stale() || session.goal.retry) && !session.goal.reading {
             session.goal.reading = true;
             let rpc = self.rpc.clone();
             let branch = session.projection.branch.clone();
             let id = id.to_owned();
             self.spawn(async move {
                 Work::Goal {
+                    reply: None,
                     result: read_goal(&rpc, &id, &branch).await,
                     id,
                 }
@@ -4453,18 +4603,45 @@ async fn read_chain_page(
     }
 }
 
-async fn read_goal(rpc: &Rpc, id: &str, branch: &str) -> Result<dim_agent_types::GoalRead, Error> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Query<'a> {
-        session_id: &'a str,
-        branch_id: &'a str,
+async fn change_goal(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    action: ActionName,
+    objective: Option<String>,
+) -> Result<u64, Error> {
+    #[derive(Deserialize)]
+    struct Changed {
+        sequence: u64,
     }
+    if action == ActionName::Resume && read_goal(rpc, id, branch).await?.goal.is_none() {
+        return Err(Error::invalid_params());
+    }
+    let query = GoalQuery {
+        session_id: id,
+        branch_id: branch,
+        objective,
+    };
+    let result: Changed = rpc.typed(action.method(), encode_native(query)?).await?;
+    Ok(result.sequence)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GoalQuery<'a> {
+    session_id: &'a str,
+    branch_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objective: Option<String>,
+}
+
+async fn read_goal(rpc: &Rpc, id: &str, branch: &str) -> Result<GoalRead, Error> {
     rpc.typed(
         "session.goal.get",
-        encode_native(Query {
+        encode_native(GoalQuery {
             session_id: id,
             branch_id: branch,
+            objective: None,
         })?,
     )
     .await
