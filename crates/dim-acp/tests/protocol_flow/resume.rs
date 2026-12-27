@@ -1486,6 +1486,29 @@ async fn live_image_reads_allow_listing_and_defer_replacements_during_another_re
 }
 
 #[tokio::test]
+async fn a_detached_session_drops_image_replacements_even_after_reopening() {
+    let (mut h, mut c) = held_images(1).await;
+    let read = c.call("attachment.read").await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    c.clients(2).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert_eq!(h.frame().await["id"], 3);
+    let first = begin(&mut h, &mut c, 4).await;
+    c.reject(&read, "storage_failed");
+    c.ok(&first, page(2, json!([])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    update(&mut h, "state_update").await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 5);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn live_images_wait_for_encoded_output_room_and_keep_oversized_placeholders() {
     let (mut h, mut c) = held_images(6).await;
     let data = "AAAA".repeat(1_100_000);
