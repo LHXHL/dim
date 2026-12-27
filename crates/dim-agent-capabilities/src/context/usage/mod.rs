@@ -340,6 +340,7 @@ struct Association {
 }
 
 struct RequestCalibration {
+    appended: bool,
     configuration: String,
     compression: Option<String>,
     request_identity: Option<String>,
@@ -556,6 +557,7 @@ fn estimation<'a>(
     local: Option<f64>,
     request_identity: Option<&str>,
     replay_ratio: f64,
+    appended: bool,
 ) -> std::result::Result<(Estimate, &'a CounterConfiguration), ContextOpError> {
     let configuration = match &summary.configuration {
         Some(Configuration::Ready { counter }) => counter,
@@ -591,7 +593,8 @@ fn estimation<'a>(
     let (input, source) = match compatible {
         Some(baseline) => {
             let calibrated = baseline.prompt_tokens + local - baseline.local;
-            if !calibrated.is_finite() || (calibrated <= 0. && local > 0.) {
+            let below_local = appended && calibrated < local;
+            if below_local || !calibrated.is_finite() || (calibrated <= 0. && local > 0.) {
                 (local, BaselineSource::FullEstimate)
             } else {
                 (calibrated, BaselineSource::ProviderBaseline)
@@ -623,7 +626,8 @@ fn reading(
     request_identity: Option<&str>,
     replay_ratio: f64,
 ) -> std::result::Result<UsageRead, ContextOpError> {
-    let (estimate, configuration) = estimation(summary, local, request_identity, replay_ratio)?;
+    let (estimate, configuration) =
+        estimation(summary, local, request_identity, replay_ratio, false)?;
     Ok(UsageRead {
         through,
         context_window: configuration.limits.window,
@@ -1105,6 +1109,7 @@ impl ContextUsage {
             request_local,
             variant.then_some(identity.as_str()),
             replay_ratio,
+            !appended.is_empty(),
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
         let request_identity = variant.then_some(identity);
@@ -1115,6 +1120,7 @@ impl ContextUsage {
             configuration: source.configuration.clone(),
             prompt: source.prompt.clone(),
             calibration: RequestCalibration {
+                appended: !appended.is_empty(),
                 configuration: counter
                     .identity()
                     .map_err(|error| HostError::failed(error.to_string()))?,

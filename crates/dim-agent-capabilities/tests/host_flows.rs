@@ -4264,7 +4264,7 @@ fn tool_image(media_type: &str, data: Option<&str>, url: Option<&str>) -> ToolCo
         source: image_source(media_type, data, url),
     }
 }
-fn stored_png(id: &str) -> ImageSource {
+pub(super) fn stored_png(id: &str) -> ImageSource {
     ImageSource {
         source_type: ImageSourceType::File,
         media_type: "image/png".into(),
@@ -4273,7 +4273,7 @@ fn stored_png(id: &str) -> ImageSource {
         url: None,
     }
 }
-fn sent_parts(request: &ModelRequest) -> Vec<String> {
+pub(super) fn sent_parts(request: &ModelRequest) -> Vec<String> {
     request
         .messages
         .iter()
@@ -4447,7 +4447,7 @@ type SessionFileFuture<'a, T> =
     Pin<Box<dyn Future<Output = std::result::Result<T, SessionFileError>> + Send + 'a>>;
 
 #[derive(Default)]
-struct StoredImages(Mutex<HashMap<(String, String), Vec<u8>>>);
+pub(super) struct StoredImages(Mutex<HashMap<(String, String), Vec<u8>>>);
 
 impl SessionFilesService for StoredImages {
     fn put(

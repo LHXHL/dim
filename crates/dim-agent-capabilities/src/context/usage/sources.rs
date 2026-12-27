@@ -1028,10 +1028,14 @@ impl ContextUsage {
         let Some(Configuration::Ready { counter }) = &summary.configuration else {
             return Ok(());
         };
+        let appended = candidate
+            .as_ref()
+            .is_some_and(|call| call.calibration.appended);
         if let Some(mut calibration) = summary
             .calibration
-            .clone()
-            .filter(|current| current.request_id == request_id)
+            .as_ref()
+            .filter(|current| !appended && current.request_id == request_id)
+            .cloned()
         {
             if calibration.prompt_tokens == prompt_tokens {
                 return Ok(());
@@ -1071,6 +1075,20 @@ impl ContextUsage {
                     .map(|compression| compression.event_id.as_str())
         {
             return Ok(());
+        }
+        if appended {
+            let correction = prompt_tokens - basis.local;
+            if correction <= 0.
+                || summary.calibration.as_ref().is_some_and(|current| {
+                    current.configuration == basis.configuration
+                        && current.compression == basis.compression
+                        && current.prompt_tokens > current.local
+                        && (current.request_identity != basis.request_identity
+                            || current.prompt_tokens - current.local >= correction)
+                })
+            {
+                return Ok(());
+            }
         }
         self.record(
             machine,

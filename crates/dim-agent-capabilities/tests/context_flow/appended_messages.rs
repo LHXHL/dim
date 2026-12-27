@@ -1,4 +1,5 @@
 use super::*;
+use crate::host_flows::{StoredImages, sent_parts, stored_png};
 use dim_agent_capabilities::{
     context::model::ProductContextModel,
     context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
@@ -208,6 +209,11 @@ enum Edit {
     Once,
     Varied,
     RequestId,
+    RecordWithFirstAppend,
+    LargeOnce,
+    ExtensionOnce,
+    MissingTurnInput,
+    Third,
     FixedExtension,
     SampledRecording,
     SameWithExtension,
@@ -265,6 +271,31 @@ impl PrepareContext for Editing {
                     "x".repeat(200 + call * 37),
                 )));
             }
+            Edit::MissingTurnInput => {
+                request.metadata.as_mut().unwrap().turn_input = None;
+                if call == 1 {
+                    request
+                        .messages
+                        .push(Arc::new(Message::text(Role::User, "host context")));
+                }
+            }
+            Edit::LargeOnce | Edit::ExtensionOnce if call == 1 => {
+                if matches!(self.edit, Edit::ExtensionOnce) {
+                    request
+                        .metadata
+                        .get_or_insert_default()
+                        .extensions
+                        .insert("variant".into(), "other".into());
+                }
+                request
+                    .messages
+                    .push(Arc::new(Message::text(Role::User, "z".repeat(24_000))));
+            }
+            Edit::LargeOnce | Edit::ExtensionOnce => {}
+            Edit::Third if call == 2 => request
+                .messages
+                .push(Arc::new(Message::text(Role::User, "host context"))),
+            Edit::Third => {}
             Edit::Once if call == 1 => request
                 .messages
                 .push(Arc::new(Message::text(Role::User, "host context"))),
@@ -278,7 +309,12 @@ impl PrepareContext for Editing {
                     request.messages.push(Arc::new(appended_image()));
                 }
             }
-            Edit::RequestId => {
+            Edit::RecordWithFirstAppend | Edit::RequestId => {
+                if matches!(self.edit, Edit::RecordWithFirstAppend) && call == 0 {
+                    request
+                        .messages
+                        .push(Arc::new(Message::text(Role::User, "host context")));
+                }
                 request
                     .metadata
                     .get_or_insert_default()
@@ -359,7 +395,9 @@ fn session_builder(
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     }
     builder
-        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(ImageTools {
+            large: matches!(edit, Edit::MissingTurnInput),
+        }))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Editing::new(edit))))
         .session_value(Arc::new(ContextModelHost(Some(resolver))));
@@ -546,10 +584,11 @@ impl Fed {
         }
     }
     async fn feed(&mut self, text: String) -> &Turn {
-        self.session
-            .submit(text, InputMode::Queue, "main")
+        self.feed_input(InputMessageData::text(text, Some(InputMode::Queue)))
             .await
-            .unwrap();
+    }
+    async fn feed_input(&mut self, input: InputMessageData) -> &Turn {
+        self.session.input(input, "main").await.unwrap();
         self.session.idle("main").await.unwrap();
         let events = chain_events(&self.session, "main", ..).await.unwrap();
         self.turns
@@ -595,7 +634,10 @@ fn printed(turns: &[Turn]) {
 }
 
 fn assert_provider_delta(turns: &[Turn], index: usize) {
-    let turn = &turns[index];
+    assert_provider_delta_from(&turns[index - 1], &turns[index], index);
+}
+
+fn assert_provider_delta_from(previous: &Turn, turn: &Turn, index: usize) {
     let budget = turn
         .budget
         .as_ref()
@@ -605,13 +647,11 @@ fn assert_provider_delta(turns: &[Turn], index: usize) {
         BaselineSource::ProviderBaseline,
         "turn {index} uses the reported usage: {budget:?}"
     );
-    let previous = &turns[index - 1];
     let reported = previous.usage.expect("the previous request reports usage");
     assert_eq!(
         budget.baseline_prompt_tokens,
         Some(reported),
-        "turn {index} starts from the usage the provider reported for turn {}",
-        index - 1
+        "turn {index} starts from the retained usage"
     );
     let local = turn.local.expect("the request is recorded");
     let previous_local = previous.local.expect("the previous request is recorded");
@@ -722,7 +762,7 @@ async fn appended_messages_of_a_request_that_matches_the_configuration_are_count
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_that_appends_different_lengths_counts_each_one() {
     let driver = Doubling::new();
-    let (agent, session) = session_with(Edit::Varied, driver.clone(), 100_000, 8_000).await;
+    let (agent, session) = image_session(Edit::Varied, driver.clone(), Images::Count(3)).await;
     let mut fed = Fed::new(session);
     for index in 0..5 {
         fed.feed(text(index)).await;
@@ -739,9 +779,13 @@ async fn a_host_that_appends_different_lengths_counts_each_one() {
             BaselineSource::ProviderBaseline
         ]
     );
-    for index in 1..fed.turns.len() {
+    for index in [1, 2, 4] {
         assert_provider_delta(&fed.turns, index);
     }
+    let correction = |t: &Turn| t.usage.unwrap() - t.local.unwrap();
+    assert!(correction(&fed.turns[2]) > 0.);
+    assert!(correction(&fed.turns[2]) < correction(&fed.turns[1]));
+    assert_provider_delta_from(&fed.turns[1], &fed.turns[3], 3);
     assert_eq!(
         fed.usage().await.baseline_source,
         BaselineSource::ProviderBaseline
@@ -861,51 +905,230 @@ async fn appended_messages_and_a_fixed_extension_are_counted_together() {
     agent.close().await.unwrap();
 }
 
+enum Images {
+    TextOnly,
+    Count(u32),
+    Bytes,
+}
+
+async fn image_session(
+    edit: Edit,
+    driver: Arc<dyn ModelDriver>,
+    images: Images,
+) -> (MinimalHost, dim_agent_runtime::Session) {
+    let mut builder = session_builder(
+        edit,
+        Arc::new(ProductContextModel),
+        100_000,
+        8_000,
+        None,
+        None,
+    );
+    let files = Arc::new(StoredImages::default());
+    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    let (agent, session) = start(builder, driver).await;
+    let (max_images, max_request_bytes) = match images {
+        Images::TextOnly => (0, 0),
+        Images::Count(limit) => (limit, 0),
+        Images::Bytes => (0, 4_000_000),
+    };
+    let stored = if matches!(images, Images::Bytes) {
+        &[("history.png", 825_000), ("large.png", 2_250_000)][..]
+    } else {
+        &[("history.png", 3)][..]
+    };
+    for &(name, size) in stored {
+        files
+            .put(
+                session.id().into(),
+                name.into(),
+                vec![1; size],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut model = selection(
+        100_000,
+        8_000,
+        Some(RequestMetadata {
+            session_id: Some(session.id().into()),
+            ..Default::default()
+        }),
+    );
+    if !matches!(images, Images::TextOnly) {
+        let capabilities = &mut model.capability_snapshot.as_mut().unwrap().capabilities;
+        capabilities.vision = true;
+        capabilities.modalities.push("image".into());
+        capabilities.input_limits = Some(ModelInputLimits {
+            max_images: std::num::NonZeroU32::new(max_images),
+            max_request_bytes: std::num::NonZeroU32::new(max_request_bytes),
+        });
+    }
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    (agent, session)
+}
+
+#[derive(Default)]
+struct RoutedCount {
+    sent: std::sync::Mutex<Vec<Vec<String>>>,
+    extra_per_image: f64,
+}
+impl ModelDriver for RoutedCount {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let mut count = local_tokens(&request);
+        if !is_summarizer(&request) {
+            let parts: Vec<_> = sent_parts(&request)
+                .into_iter()
+                .filter(|part| part.starts_with("image:") || part.starts_with("img:"))
+                .collect();
+            count += self.extra_per_image
+                * parts
+                    .iter()
+                    .filter(|part| part.starts_with("image:"))
+                    .count() as f64;
+            self.sent.lock().unwrap().push(parts);
+        }
+        Box::pin(async move { Ok(stream("好", usage(count))) })
+    }
+}
+
+fn history_images(bytes: usize) -> InputMessageData {
+    let mut input = InputMessageData::text("x".repeat(bytes), Some(InputMode::Queue));
+    let image = ContentBlock::Image {
+        source: stored_png("history.png"),
+    };
+    input
+        .user
+        .as_mut()
+        .unwrap()
+        .content
+        .extend(std::iter::repeat_n(image, 3));
+    input
+}
+
+async fn check_replaced_images(images: Images, expected: f64) {
+    let text_only = matches!(images, Images::TextOnly);
+    let driver = Arc::new(RoutedCount::default());
+    let (agent, session) = image_session(Edit::ImagesOnce, driver.clone(), images).await;
+    let mut fed = Fed::new(session);
+    if text_only {
+        fed.feed("x".repeat(128_000)).await;
+    } else {
+        fed.feed_input(history_images(108_800)).await;
+    }
+    fed.feed("x".repeat(120_000)).await;
+    fed.feed("x".repeat(64_000)).await;
+    printed(&fed.turns);
+    let sent = driver.sent.lock().unwrap().clone();
+    println!("routed: {sent:?}");
+    assert!(sent[1][..3].iter().all(|part| part.starts_with("img:")));
+    if text_only {
+        assert_eq!(sent[1].len(), 3);
+    } else {
+        assert_eq!(sent[0], ["image:image/png"; 3]);
+        assert_eq!(sent[1][3..], ["image:image/png"; 3]);
+    }
+    let previous = &fed.turns[1];
+    let third = &fed.turns[2];
+    assert!(previous.local.unwrap() - previous.usage.unwrap() > 4_700.);
+    assert_eq!(third.start, Some(CompactionTrigger::Threshold));
+    assert_eq!(
+        third.budget.as_ref().unwrap().baseline_prompt_tokens,
+        fed.turns[0].usage
+    );
+    assert_eq!(third.result, Some("completed"));
+    assert_eq!(third.estimate(), expected);
+    let mismatched = previous.usage.unwrap() + third.estimate() - previous.local.unwrap();
+    println!("mismatched={mismatched}, corrected={}", third.estimate());
+    assert!(mismatched > 0. && mismatched < 76_000.);
+    agent.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shrinking_append_falls_back_to_the_local_estimate() {
-    let (agent, session) = session_with(Edit::ImagesOnce, Arc::new(Frugal), 100_000, 8_000).await;
+async fn appended_images_sent_as_text_do_not_delay_compaction() {
+    check_replaced_images(Images::TextOnly, 79_273.25).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn appended_images_displacing_history_do_not_delay_compaction() {
+    check_replaced_images(Images::Count(3), 79_272.5).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn appended_images_with_resolved_history_keep_the_usage() {
+    let driver = Arc::new(RoutedCount {
+        extra_per_image: 50.,
+        ..Default::default()
+    });
+    let (agent, session) = image_session(Edit::ImagesOnce, driver.clone(), Images::Count(7)).await;
+    let mut fed = Fed::new(session);
+    fed.feed_input(history_images(2_000)).await;
+    fed.feed(text(1)).await;
+    fed.feed(text(2)).await;
+    assert_eq!(driver.sent.lock().unwrap()[1], ["image:image/png"; 6]);
+    assert_provider_delta(&fed.turns, 2);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_append_ignores_a_discount_on_history_images() {
+    for edit in [Edit::None, Edit::Same] {
+        let (agent, session) =
+            image_session(edit, Arc::new(RoutedCount::default()), Images::TextOnly).await;
+        let mut fed = Fed::new(session);
+        fed.feed_input(history_images(2_000)).await;
+        fed.feed(text(1)).await;
+        fed.feed(text(2)).await;
+        for index in 1..=2 {
+            let previous = &fed.turns[index - 1];
+            assert!(previous.local.unwrap() - previous.usage.unwrap() > 4_700.);
+            if matches!(edit, Edit::None) {
+                assert_provider_delta(&fed.turns, index);
+            } else {
+                assert_eq!(fed.turns[index].source(), BaselineSource::FullEstimate);
+                assert_eq!(fed.turns[index].estimate(), fed.turns[index].local.unwrap());
+            }
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shrinking_append_keeps_the_earlier_baseline() {
+    let (agent, session) =
+        image_session(Edit::ImagesOnce, Arc::new(Frugal), Images::Count(3)).await;
     let mut fed = Fed::new(session);
     for index in 0..4 {
         fed.feed(text(index)).await;
     }
     printed(&fed.turns);
-    assert_provider_delta(&fed.turns, 1);
-    assert!(
-        fed.turns[1].local.unwrap() - fed.turns[0].local.unwrap() >= 4_800.,
-        "the appended images are part of the request that the provider counts at 200 tokens"
-    );
-    let second = &fed.turns[2];
-    assert_eq!(
-        second.ended,
-        Some("completed"),
-        "a non-positive corrected value does not fail the request: {second:?}"
-    );
-    assert_eq!(
-        second.source(),
-        BaselineSource::FullEstimate,
-        "a non-positive corrected value falls back instead of failing: {second:?}"
-    );
-    assert!(
-        fed.turns[1].usage.unwrap() + second.local.unwrap() - fed.turns[1].local.unwrap() <= 0.,
-        "the corrected value would not be positive"
-    );
-    assert_eq!(
-        second.estimate(),
-        second.local.expect("the third request is recorded"),
-        "the fallback is the local estimate of the third request"
-    );
-    let budget = second
-        .budget
-        .as_ref()
-        .expect("the third budget is reported");
-    assert_eq!(
-        budget.baseline_prompt_tokens, None,
-        "the fallback omits the baseline value"
-    );
-    assert_eq!(
-        budget.delta_tokens, None,
-        "the fallback omits the local difference"
-    );
+    let [first, appended, next, _] = fed.turns.as_slice() else {
+        unreachable!()
+    };
+    assert!(appended.local.unwrap() - first.local.unwrap() >= 4_800.);
+    assert_eq!(appended.source(), BaselineSource::FullEstimate);
+    assert_eq!(appended.estimate(), appended.local.unwrap());
+    let budget = appended.budget.as_ref().unwrap();
+    assert_eq!(budget.baseline_prompt_tokens, None);
+    assert_eq!(budget.delta_tokens, None);
+    assert_eq!(next.ended, Some("completed"));
+    assert!(appended.usage.unwrap() + next.local.unwrap() - appended.local.unwrap() <= 0.);
+    assert_provider_delta_from(first, next, 2);
     assert_provider_delta(&fed.turns, 3);
     assert_eq!(
         fed.usage().await.baseline_source,
@@ -934,6 +1157,7 @@ async fn appended_messages_compact_before_the_provider_window() {
         assert_ne!(turn.ended, Some("failed"), "{turn:?}");
     }
     let start = start.expect("the calibrated session compacts");
+    assert_eq!(fed.turns[start].source(), BaselineSource::ProviderBaseline);
     assert_eq!(fed.turns[start].start, Some(CompactionTrigger::Threshold));
     assert_eq!(fed.turns[start].result, Some("completed"));
     assert_eq!(
@@ -996,7 +1220,7 @@ async fn a_request_with_another_counter_algorithm_still_sends_and_recovers() {
     let (agent, session) = start(builder, driver).await;
     let mut fed = Fed::new_with(session, algorithm_tokens);
     for index in 0..4 {
-        fed.feed(text(index)).await;
+        fed.feed(format!("turn-{index}")).await;
     }
     printed(&fed.turns);
     for turn in &fed.turns[..3] {
@@ -1346,4 +1570,268 @@ async fn a_zero_cut_child_with_appends_restores_usage_and_continues() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_positive_cut_child_with_appends_restores_usage_and_continues() {
     restored_child(Edit::Same, false).await;
+}
+
+struct Metered;
+impl ModelDriver for Metered {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let mut count = local_tokens(&request) + 100.;
+        for message in &request.messages {
+            if let MessageContent::Text(text) = &message.content {
+                if text.starts_with('z') {
+                    count -= serde_json::to_vec(message).unwrap().len() as f64 / 4. * 0.75;
+                }
+                if text.starts_with('x') {
+                    count -= text.len() as f64 / 20.;
+                }
+                if text.starts_with('y') {
+                    count += text.len() as f64 / 12.;
+                }
+            }
+        }
+        Box::pin(async move { Ok(stream("好", usage(count.round()))) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_id_keeps_both_directions_of_ordinary_usage_correction() {
+    for edit in [Edit::None, Edit::RequestId, Edit::RecordWithFirstAppend] {
+        let (agent, session) = session_with(edit, Arc::new(Metered), 100_000, 8_000).await;
+        let mut fed = Fed::new(session);
+        fed.feed("a".repeat(128_000)).await;
+        fed.feed("x".repeat(120_000)).await;
+        fed.feed("y".repeat(64_000)).await;
+        printed(&fed.turns);
+        assert!(fed.turns[0].usage.unwrap() > fed.turns[0].local.unwrap());
+        assert!(fed.turns[1].usage.unwrap() < fed.turns[1].local.unwrap());
+        if matches!(edit, Edit::RecordWithFirstAppend) {
+            assert!(fed.turns[2].estimate() >= 73_373.);
+        } else {
+            assert_eq!(
+                fed.turns.iter().map(Turn::estimate).collect::<Vec<_>>(),
+                [33_245.25, 63_359., 73_373.]
+            );
+            assert_provider_delta(&fed.turns, 1);
+            assert_provider_delta(&fed.turns, 2);
+        }
+        assert_eq!(fed.turns[2].start, None);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discounted_text_does_not_delay_compaction_after_the_append_disappears() {
+    let (agent, session) = session_with(Edit::LargeOnce, Arc::new(Metered), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for bytes in [128_000, 120_000, 64_000] {
+        fed.feed("a".repeat(bytes)).await;
+    }
+    printed(&fed.turns);
+    assert!(fed.turns[1].usage.unwrap() < fed.turns[1].local.unwrap());
+    assert_eq!(fed.turns[2].estimate(), 79_373.);
+    assert_eq!(fed.turns[2].result, Some("completed"));
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_with_different_extensions_preserves_a_positive_correction() {
+    let (agent, session) = session_with(Edit::ExtensionOnce, Doubling::new(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for bytes in [100_000, 40_000, 80_000] {
+        fed.feed("a".repeat(bytes)).await;
+    }
+    printed(&fed.turns);
+    let [first, second, third] = fed.turns.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(second.source(), BaselineSource::FullEstimate);
+    assert!(
+        second.usage.unwrap() - second.local.unwrap() > first.usage.unwrap() - first.local.unwrap()
+    );
+    assert_eq!(
+        third.budget.as_ref().unwrap().baseline_prompt_tokens,
+        first.usage
+    );
+    assert!(third.estimate() >= 76_000.);
+    assert_eq!(third.result, Some("completed"));
+    agent.close().await.unwrap();
+}
+
+struct ImageTools {
+    large: bool,
+}
+impl ToolDriver for ImageTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        MockTools.definitions()
+    }
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        let result = if call.id == "call-0" {
+            let mut result = ToolResult::text("");
+            let (name, n) = if self.large {
+                ("large.png", 1)
+            } else {
+                ("history.png", 3)
+            };
+            result.content = ToolContent::Blocks(vec![
+                ToolContentBlock::Image {
+                    source: stored_png(name)
+                };
+                n
+            ]);
+            result
+        } else {
+            ToolResult::text("x".repeat(152_000))
+        };
+        Box::pin(async move { Ok(result) })
+    }
+}
+
+struct ImageCalls {
+    calls: AtomicUsize,
+    tools: usize,
+}
+impl ModelDriver for ImageCalls {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let count = local_tokens(&request);
+        if is_summarizer(&request) {
+            return Box::pin(async { Ok(stream("summary", usage(200.))) });
+        }
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        if index >= self.tools {
+            return Box::pin(async move { Ok(stream("好", usage(count))) });
+        }
+        let call = ToolCall {
+            id: format!("call-{index}"),
+            name: "echo".into(),
+            input: JsonObject::from_iter([("text".into(), "ok".into())]),
+        };
+        let chunks = vec![
+            Ok(ModelChunk::MessageStart {
+                message_id: "reply".into(),
+            }),
+            Ok(ModelChunk::ToolStart {
+                id: call.id.clone(),
+                name: call.name.clone(),
+            }),
+            Ok(ModelChunk::ToolUse(call)),
+            Ok(ModelChunk::Usage(usage(count))),
+            Ok(ModelChunk::MessageStop {
+                message_id: "reply".into(),
+                reason: ModelStopReason::ToolUse,
+            }),
+        ];
+        Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream) })
+    }
+}
+
+async fn byte_limit(edit: Edit, expected: f64) {
+    let missing = matches!(edit, Edit::MissingTurnInput);
+    let driver = Arc::new(ImageCalls {
+        calls: AtomicUsize::new(0),
+        tools: if missing { 2 } else { 1 },
+    });
+    let (agent, session) = image_session(edit, driver, Images::Bytes).await;
+    let mut fed = Fed::new(session);
+    if missing {
+        fed.feed_input(history_images(128_000)).await;
+    } else {
+        let mut input = InputMessageData::text("x".repeat(128_000), Some(InputMode::Queue));
+        input
+            .user
+            .as_mut()
+            .unwrap()
+            .content
+            .push(ContentBlock::Image {
+                source: stored_png("large.png"),
+            });
+        fed.feed_input(input).await;
+        fed.feed("x".repeat(154_000)).await;
+    }
+    printed(&fed.turns);
+    let last = fed.turns.last().unwrap();
+    println!("expected={expected} estimate={}", last.estimate());
+    assert_eq!(last.estimate(), expected);
+    assert_eq!(
+        last.start,
+        (expected >= 76_000.).then_some(CompactionTrigger::Threshold)
+    );
+    assert_eq!(last.result, (expected >= 76_000.).then_some("completed"));
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_appended_every_time_keeps_the_local_floor_when_image_priority_changes() {
+    byte_limit(Edit::Same, 78_185.75).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_appended_after_a_tool_does_not_lower_the_next_estimate() {
+    byte_limit(Edit::Once, 78_175.75).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_append_cannot_reuse_a_negative_correction() {
+    byte_limit(Edit::Third, 78_185.75).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_turn_input_does_not_delay_compaction_after_an_append() {
+    byte_limit(Edit::MissingTurnInput, 77_693.5).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_appends_image_priority_keeps_the_ordinary_correction() {
+    byte_limit(Edit::None, 73_409.5).await;
+}
+
+struct RevisedUsage;
+impl ModelDriver for RevisedUsage {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let count = local_tokens(&request);
+        Box::pin(async move {
+            Ok(Box::pin(
+                stream("好", usage(count + 500.)).chain(futures_util::stream::iter([
+                    Ok(ModelChunk::Usage(usage(count + 2_000.))),
+                    Ok(ModelChunk::Usage(usage(count + 100.))),
+                ])),
+            ) as ModelStream)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_appended_requests_keep_the_highest_report_for_the_same_call() {
+    for (edit, correction) in [(Edit::None, 100.), (Edit::Same, 2_000.)] {
+        let (agent, session) = session_with(edit, Arc::new(RevisedUsage), 100_000, 8_000).await;
+        let mut fed = Fed::new(session);
+        fed.feed(text(0)).await;
+        fed.feed(text(1)).await;
+        printed(&fed.turns);
+        assert_eq!(fed.turns[0].usage, Some(fed.turns[0].local.unwrap() + 100.));
+        assert_eq!(
+            fed.turns[1].estimate(),
+            fed.turns[1].local.unwrap() + correction
+        );
+        agent.close().await.unwrap();
+    }
 }
