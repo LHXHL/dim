@@ -185,13 +185,11 @@ async fn session_configuration_title_listing_close_and_delete() {
     for feature in ["title", "delete", "options"] {
         assert_eq!(capabilities[feature], json!({}), "{init}");
     }
-    for absent in [
-        "resume",
-        "fork",
-        "prompt",
-        "systemPrompt",
-        "additionalDirectories",
-    ] {
+    assert_eq!(
+        capabilities["prompt"],
+        json!({"image":{},"embeddedContext":{}})
+    );
+    for absent in ["resume", "fork", "systemPrompt", "additionalDirectories"] {
         assert!(capabilities.get(absent).is_none(), "{init}");
     }
     assert!(!init.to_string().contains("goalControl"));

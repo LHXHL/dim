@@ -402,6 +402,7 @@ struct EndedTurn {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FailureReason {
     RateLimit,
+    AuthRejected,
 }
 #[derive(Default)]
 struct LastModel {
@@ -439,8 +440,12 @@ fn model_failure(outcome: &ModelOutputOutcome) -> Option<(&str, FailureReason)> 
         return None;
     };
     let failure = failure.as_deref()?;
-    (failure.kind == ModelFailureKind::RateLimited)
-        .then_some((error.as_str(), FailureReason::RateLimit))
+    let reason = match failure.kind {
+        ModelFailureKind::RateLimited => FailureReason::RateLimit,
+        ModelFailureKind::AuthRejected => FailureReason::AuthRejected,
+        _ => return None,
+    };
+    Some((error.as_str(), reason))
 }
 impl Prompt {
     fn accepted(&mut self, input: String) -> Option<Result<acp::PromptResponse, Error>> {
@@ -479,7 +484,7 @@ fn prompt_outcome(
                 Some(FailureReason::RateLimit) => {
                     json!({"code":"turn_failed","errorKind":"rate_limit"})
                 }
-                None => json!({"code":"turn_failed"}),
+                None | Some(FailureReason::AuthRejected) => json!({"code":"turn_failed"}),
             };
             Err(Error::new(-32001, error.clone()).data(data))
         }
@@ -721,7 +726,11 @@ impl Gateway {
                 )
                 .http(v2::McpHttpCapabilities::new())
         });
-        let mut session = v2::SessionCapabilities::new().mcp(mcp);
+        let mut session = v2::SessionCapabilities::new().mcp(mcp).prompt(
+            v2::PromptCapabilities::new()
+                .image(v2::PromptImageCapabilities::new())
+                .embedded_context(v2::PromptEmbeddedContextCapabilities::new()),
+        );
         session.options = self
             .options_supported()
             .then(v2::SessionOptionsCapabilities::new);
@@ -3903,11 +3912,17 @@ impl Gateway {
                 self.event_notice(decode_native::<DisplayNotice>(params)?.into())
                     .await?
             }
-            "session.model.progress" if self.protocol == ProtocolVersion::V1 => {
+            "session.model.progress" => {
                 let progress: Progress = decode_native(params)?;
                 let id = progress.session_id.clone();
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                     if progress.branch_id != session.projection.branch {
+                        return Ok(());
+                    }
+                    if self.protocol == ProtocolVersion::V2 {
+                        if let Some(update) = session.progress_v2(progress) {
+                            self.update_v2(&id, update)?;
+                        }
                         return Ok(());
                     }
                     let updates = session.projection.progress(progress);
@@ -4286,8 +4301,10 @@ impl Gateway {
             return Ok(());
         };
         if self.protocol == ProtocolVersion::V2 {
-            session.v2.event(&notice.branch_id, &notice.event)?;
-            if notice.branch_id != session.projection.branch {
+            if notice.branch_id != session.projection.branch
+                || notice.event.sequence <= session.projection.through
+            {
+                session.v2.event(&notice.branch_id, &notice.event)?;
                 return self.drive_v2(notice.session_id);
             }
         }
@@ -4385,27 +4402,19 @@ impl Gateway {
             if config_update {
                 return self.update_configured(&notice.session_id).await;
             }
-            match &notice.event.content {
-                EventContent::TurnStart(d) => session.projection.turn = Some(d.turn_id.clone()),
-                EventContent::TurnEnd(d)
-                    if session.projection.turn.as_ref() == Some(&d.turn_id) =>
-                {
-                    session.projection.turn = None
-                }
-                _ => {}
-            }
-            self.drive_v2(notice.session_id.clone())?;
-            if let EventContent::TurnEnd(end) = &notice.event.content
-                && matches!(end.outcome, TurnOutcome::Cancelled { .. })
-            {
-                self.update_v2(
-                    &notice.session_id,
-                    v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
-                        v2::IdleStateUpdate::new().stop_reason(v2::StopReason::Cancelled),
-                    )),
+            let updates = session.project_v2(&notice.event);
+            for update in updates {
+                self.outbox.notify(
+                    &self.cx,
+                    "session/update",
+                    encode_native(v2::UpdateSessionNotification::new(
+                        notice.session_id.clone(),
+                        update,
+                    ))?,
                 )?;
             }
-            return Ok(());
+            session.v2.event(&notice.branch_id, &notice.event)?;
+            return self.drive_v2(notice.session_id);
         }
         let updates = session.projection.event(&notice.event);
         let snapshots = session.subagents.event(

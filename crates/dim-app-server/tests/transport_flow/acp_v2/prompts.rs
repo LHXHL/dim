@@ -52,6 +52,18 @@ impl Peer {
             .await
             .unwrap();
     }
+    async fn ended(&mut self, count: usize) {
+        while self
+            .updates
+            .iter()
+            .filter(|u| u.get("stopReason").is_some())
+            .count()
+            < count
+        {
+            let frame = self.read().await;
+            self.update(frame);
+        }
+    }
     async fn accepted(&mut self, request: u64) -> String {
         let frame = self.reply(request).await;
         frame["result"]["messageId"]
@@ -160,6 +172,11 @@ async fn queued_prompts_acknowledge_each_release_in_order() {
     first.send(Ok(())).unwrap();
     assert_eq!(f.peer.accepted(second).await, ids[1]);
     assert_eq!(f.peer.accepted(duplicate).await, ids[1]);
+    assert_eq!(f.peer.updates.last().unwrap()["messageId"], ids[1]);
+    assert_eq!(
+        f.peer.updates.iter().rev().nth(1).unwrap()["stopReason"],
+        "end_turn"
+    );
     let call = f.call().await;
     let retry = f.send("second").await;
     assert_eq!(f.peer.accepted(retry).await, ids[1]);
@@ -167,6 +184,31 @@ async fn queued_prompts_acknowledge_each_release_in_order() {
     assert_eq!(f.peer.accepted(third).await, ids[2]);
     f.call().await.send(Ok(())).unwrap();
     f.session().idle("main").await.unwrap();
+    f.peer.ended(3).await;
+    let flow: Vec<_> = f
+        .peer
+        .updates
+        .iter()
+        .filter_map(|u| match u["sessionUpdate"].as_str()? {
+            "user_message" => Some(u["messageId"].as_str().unwrap()),
+            "state_update" => Some(u["state"].as_str().unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        flow,
+        [
+            ids[0].as_str(),
+            "running",
+            "idle",
+            &ids[1],
+            "running",
+            "idle",
+            &ids[2],
+            "running",
+            "idle"
+        ]
+    );
     f.restart().await;
     let retry = f.send("second").await;
     assert_eq!(f.peer.accepted(retry).await, ids[1]);
@@ -196,6 +238,7 @@ async fn withdrawing_one_request_leaves_the_first_turn_running() {
     assert_ne!(accepted, ids[1]);
     f.call().await.send(Ok(())).unwrap();
     f.session().idle("main").await.unwrap();
+    f.peer.ended(2).await;
     f.restart().await;
     let again = f.send("withdraw").await;
     assert_eq!(f.peer.accepted(again).await, accepted);
@@ -218,6 +261,14 @@ async fn session_cancel_does_not_cover_a_following_retry() {
     assert_ne!(f.peer.accepted(retry).await, ids[1]);
     f.call().await.send(Ok(())).unwrap();
     f.session().idle("main").await.unwrap();
+    f.peer.ended(2).await;
+    let reasons: Vec<_> = f
+        .peer
+        .updates
+        .iter()
+        .filter_map(|u| u["stopReason"].as_str())
+        .collect();
+    assert_eq!(reasons, ["cancelled", "end_turn"]);
     f.finish().await;
 }
 
@@ -250,6 +301,8 @@ async fn close_withdraws_before_unloading() {
     assert_ne!(f.peer.accepted(retry).await, ids[1]);
     f.call().await.send(Ok(())).unwrap();
     f.session().idle("main").await.unwrap();
+    f.peer.ended(1).await;
+    assert!(f.peer.updates.iter().any(|u| u["stopReason"] == "end_turn"));
     f.finish().await;
 }
 
@@ -298,6 +351,135 @@ async fn restart_distinguishes_applied_and_withdrawn_keys_on_an_ended_branch() {
     let new = f.peer.accepted(retry).await;
     assert!(!ids.contains(&new));
     f.session().idle("main").await.unwrap();
+    f.peer.ended(1).await;
     assert_eq!(f.inputs("main", 1).await, [new]);
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inserted_turns_report_one_terminal_reason_including_model_errors() {
+    use dim_agent_capabilities::host::ModelFailureFacts;
+    use dim_agent_types::ModelFailureKind;
+    let mut f = Fixture::start().await;
+    for (key, reason, code) in [
+        ("ok", "end_turn", 0),
+        ("failure", "error", -32603),
+        ("auth", "error", -32000),
+        ("stop", "cancelled", 0),
+    ] {
+        let request = f.send(key).await;
+        let mid = f.peer.accepted(request).await;
+        let mut call = f.call().await;
+        match key {
+            "ok" => call.send(Ok(())).unwrap(),
+            "stop" => {
+                f.peer
+                    .notify("session/cancel", json!({"sessionId":f.id}))
+                    .await;
+                settled("cancelled call", call.closed()).await;
+            }
+            _ => {
+                let mut error = HostError::failed("model rejected this turn");
+                if key == "auth"
+                    && let HostError::Failed { model, .. } = &mut error
+                {
+                    *model = Some(Box::new(ModelFailureFacts {
+                        kind: ModelFailureKind::AuthRejected,
+                        http_rejection: true,
+                        status: Some(401),
+                        ..ModelFailureFacts::unknown(None)
+                    }));
+                }
+                call.send(Err(error)).unwrap();
+            }
+        }
+        f.peer.ended(1).await;
+        f.session().idle("main").await.unwrap();
+        f.peer.ok("session/list", json!({})).await;
+        let updates = std::mem::take(&mut f.peer.updates);
+        let states: Vec<_> = updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "state_update")
+            .collect();
+        assert_eq!(states.len(), 2, "{updates:?}");
+        assert_eq!(states[0]["state"], "running");
+        assert_eq!(states[1]["state"], "idle");
+        assert_eq!(states[1]["stopReason"], reason);
+        assert!(states.iter().all(|u| u["background"] == json!([])));
+        if code != 0 {
+            assert_eq!(states[1]["error"]["code"], code);
+        }
+        let echoes: Vec<_> = updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "user_message")
+            .collect();
+        assert_eq!(echoes.len(), 1);
+        assert_eq!(echoes[0]["messageId"], mid);
+        assert_eq!(echoes[0]["content"][0]["text"], key);
+        if key == "ok" {
+            let text: String = updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+                .filter_map(|u| u["content"]["text"].as_str())
+                .collect();
+            assert!(text.contains(key), "{updates:?}");
+        }
+    }
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_tool_updates_precede_complete_snapshots_across_idle() {
+    use dim_agent_types::{ExecEndedData, ExecStartedData, ExecStatus};
+    let mut f = Fixture::start().await;
+    let call = f.hold().await;
+    let line = f.session().line_of("main").unwrap();
+    let append = |kind: EventKind| line.timeline().append(kind.into()).unwrap();
+    append(EventKind::ExecStarted(ExecStartedData {
+        task_id: "task".into(),
+        description: "build".into(),
+        turn_id: "turn".into(),
+        request_id: "request".into(),
+        call_id: "call".into(),
+        output_path: String::new(),
+        env: None,
+        title: None,
+    }));
+    f.peer
+        .wait_update(|u| u["background"][0]["type"] == "tool_call")
+        .await;
+    call.send(Ok(())).unwrap();
+    f.peer.ended(1).await;
+    append(EventKind::ExecEnded(ExecEndedData {
+        task_id: "task".into(),
+        status: ExecStatus::Completed,
+        result: ToolResult::text("done"),
+    }));
+    f.peer
+        .wait_update(|u| u["state"] == "idle" && u["background"] == json!([]))
+        .await;
+    let flow: Vec<_> = f
+        .peer
+        .updates
+        .iter()
+        .filter(|u| {
+            matches!(
+                u["sessionUpdate"].as_str(),
+                Some("state_update" | "tool_call_update")
+            )
+        })
+        .collect();
+    assert_eq!(flow.len(), 6, "{flow:?}");
+    assert_eq!(flow[0]["state"], "running");
+    assert_eq!(flow[1]["status"], "in_progress");
+    assert_eq!(
+        flow[2]["background"][0]["toolCallId"],
+        flow[1]["toolCallId"]
+    );
+    assert_eq!(flow[3]["stopReason"], "end_turn");
+    assert_eq!(flow[3]["background"], flow[2]["background"]);
+    assert_eq!(flow[4]["status"], "completed");
+    assert_eq!(flow[4]["toolCallId"], flow[1]["toolCallId"]);
+    assert!(flow[5].get("stopReason").is_none());
     f.finish().await;
 }

@@ -1,3 +1,4 @@
+mod activity;
 use super::*;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -5,6 +6,7 @@ use v2::ContentBlock as Block;
 
 #[derive(Default)]
 pub(super) struct State {
+    activity: activity::Activity,
     restored: bool,
     pending: Vec<Pending>,
     keys: HashMap<v2::IdempotencyKey, Result<String, u32>>,
@@ -464,6 +466,13 @@ impl Gateway {
                 });
                 return Ok(());
             }
+            Stop::Withdraw
+                if s.projection.turn.is_none()
+                    && v.activity.compacting.is_empty()
+                    && v.activity.released.is_empty() =>
+            {
+                v.stop = Stop::None
+            }
             Stop::Withdraw => {
                 v.stop = Stop::Sent;
                 let args = encode_native(Target {
@@ -476,7 +485,9 @@ impl Gateway {
                 });
                 return Ok(());
             }
-            Stop::Returned if s.projection.turn.is_none() => v.stop = Stop::None,
+            Stop::Returned if s.projection.turn.is_none() && v.activity.compacting.is_empty() => {
+                v.stop = Stop::None
+            }
             Stop::None => {}
             _ => return Ok(()),
         }
@@ -504,19 +515,8 @@ impl Gateway {
                 if let Some(model) = config.model {
                     crate::auth::ensure(&rpc, &model.provider_id, &managed).await?;
                 }
-                let parts = blocks
-                    .into_iter()
-                    .map(|block| {
-                        let text = match block {
-                            Block::Text(t) => t.text,
-                            Block::ResourceLink(link) => format!("@{}", link.uri),
-                            _ => return Err(crate::protocol::unsupported_content()),
-                        };
-                        Ok(crate::content::Part::Inline(
-                            dim_agent_types::ContentBlock::Text { text },
-                        ))
-                    })
-                    .collect::<Result<_, _>>()?;
+                let parts =
+                    crate::content::parse_v2(blocks, config.methods.contains("attachment.put"))?;
                 crate::content::upload(&rpc, &id, parts, config.methods.contains("session.sources"))
                     .await
             };
@@ -591,6 +591,7 @@ impl Gateway {
                                 && let Some(branch) = default
                                 && branch != s.projection.branch
                             {
+                                v.activity = Default::default();
                                 s.projection.enter_branch(branch);
                                 s.projection.through = 0;
                             }

@@ -296,9 +296,10 @@ async fn start_with(
                                 "call":{"name":"exec","input":{"command":"echo test"}},"reason":"Run command?"}})).await;
                         } else if method == "session.list" && closing {
                             closing = false;
+                            send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":"main","event":{"id":"start","sequence":9,"create_at":1,"type":"turn","name":"start","data":{"turn_id":"turn"}}}})).await;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"session.event","params":{
                                 "sessionId":"session","branchId":"main","event":{
-                                    "id":"end","sequence":9,"create_at":1,"type":"turn","name":"end",
+                                    "id":"end","sequence":10,"create_at":1,"type":"turn","name":"end",
                                     "data":{"turn_id":"turn","status":"cancelled","reason":"Session closed"}}}})).await;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).await;
                         }
@@ -1030,7 +1031,7 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
         );
         assert_eq!(
             reply["result"]["capabilities"],
-            json!({"session":{},"providers":{}}),
+            json!({"session":{"prompt":{"image":{},"embeddedContext":{}}},"providers":{}}),
             "{name}: {reply}"
         );
         assert!(
@@ -1047,7 +1048,6 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
             "session/load",
             "session/set_mode",
             "session/resume",
-            "session/prompt",
             "session/fork",
             "authenticate",
             "auth/login",
@@ -1509,7 +1509,7 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
             .await;
         assert_eq!(
             init["result"]["capabilities"]["session"],
-            json!({"delete":{},"mcp":{"http":{}}})
+            json!({"delete":{},"mcp":{"http":{}},"prompt":{"image":{},"embeddedContext":{}}})
         );
         harness.request(2,"session/new",json!({"cwd":"/tmp","mcpServers":[{"type":"http","name":"fixture","url":"http://127.0.0.1:1/mcp"}]})).await;
         assert_eq!(harness.reply(2).await["result"]["sessionId"], "session");
@@ -1534,16 +1534,25 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
         assert_eq!(controls.next_method().await, "session.mcp_temporary.detach");
         assert_eq!(controls.next_method().await, method.replace('/', "."));
         harness.request(6, "session/list", json!({})).await;
+        let mut running = false;
         let mut updated = false;
         let mut closed = false;
         let mut listed = false;
-        for _ in 0..3 {
+        for _ in 0..4 {
             let frame = harness.frame().await;
             if frame["method"] == "session/update" {
                 assert!(!closed);
+                if !running {
+                    assert_eq!(
+                        frame["params"]["update"],
+                        json!({"sessionUpdate":"state_update","state":"running","background":[]})
+                    );
+                    running = true;
+                    continue;
+                }
                 assert_eq!(
                     frame["params"]["update"],
-                    json!({"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"})
+                    json!({"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":[]})
                 );
                 updated = true;
             } else if frame["id"] == 5 {
