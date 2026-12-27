@@ -3432,13 +3432,15 @@ async fn a_promotion_is_rejected_when_the_receiving_turn_drops_its_skill() {
         )
         .await;
     assert_ok(&pending);
-    assert!(
-        pending["result"]["inputs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|input| input["inputId"] == queued_id),
-        "the rejected promotion dropped the queued input: {pending}"
+    let queued = pending["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|input| input["inputId"] == queued_id)
+        .expect("the rejected promotion dropped the queued input");
+    assert_eq!(
+        queued["applied"], false,
+        "the rejected promotion left a message that had already left the queue: {pending}"
     );
     let held = dim_agent_runtime::testing::branch_events(&promotions.session, "main", ..)
         .await
