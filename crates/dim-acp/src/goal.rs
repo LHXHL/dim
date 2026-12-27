@@ -17,6 +17,7 @@ pub(crate) struct Run {
     trigger: u64,
     inputs: std::collections::HashMap<String, (u64, Input)>,
     pub turn: Option<String>,
+    ended: Option<(String, u64)>,
     pub paused: Option<u64>,
     stopped: Option<Option<String>>,
     pub recovered: bool,
@@ -129,6 +130,11 @@ impl Run {
         .then_some(Cancel::Finish(self.recovered || !self.inputs.is_empty()))
     }
 
+    pub fn suggestion_turn(self) -> Option<String> {
+        let (turn, trigger) = self.ended?;
+        (self.driving && self.sequence == Some(trigger)).then_some(turn)
+    }
+
     pub fn finished(&self, state: &State) -> bool {
         let Some(read) = &state.read else {
             return false;
@@ -197,8 +203,14 @@ impl State {
                 }
                 return;
             }
-            (EventContent::TurnEnd(_), Some(run)) => {
-                run.turn = None;
+            (EventContent::TurnEnd(data), Some(run)) => {
+                run.ended = None;
+                if let Some(turn) = run.turn.take().filter(|id| *id == data.turn_id)
+                    && let Some((trigger, _)) =
+                        run.inputs.values().find(|(_, s)| *s == Input::Consumed)
+                {
+                    run.ended = Some((turn, *trigger));
+                }
                 run.inputs.retain(|_, (_, s)| *s != Input::Consumed);
             }
             (EventContent::InputDeleted(data), run) => {
