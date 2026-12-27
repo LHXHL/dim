@@ -52,7 +52,7 @@ if [[ "$action" == check ]]; then
   (
     cd -- "$repository"
     cargo fmt --all -- --check --config error_on_line_overflow=true
-    cargo clippy --locked -p dim-cli -p dim-app-server -p dim-oauth -p dimcode --all-targets -- -D warnings
+    cargo clippy --locked -p dim-cli -p dim-app-server -p dimcode --all-targets -- -D warnings
   ) >&2
   exit 0
 fi

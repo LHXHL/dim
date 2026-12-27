@@ -379,7 +379,7 @@ async fn invoke(
         }
     }
     if let (Some(config), Some(snapshot)) = (&mut request.config, &request.capability_snapshot) {
-        let allowance = dim_agent_capabilities::context_model::output_allowance(
+        let allowance = dim_agent_capabilities::context::model::output_allowance(
             snapshot.capabilities.context_window,
             snapshot.capabilities.max_output_tokens,
         ) as f64;

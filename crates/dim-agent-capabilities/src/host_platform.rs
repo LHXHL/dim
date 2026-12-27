@@ -894,7 +894,7 @@ pub struct SpawnRequest {
     pub remove_env_prefixes: Vec<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadOutputRequest {
     pub task_id: String,
@@ -904,14 +904,14 @@ pub struct ReadOutputRequest {
     pub limit: Option<u64>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadOutputReply {
     pub data: String,
     pub eof: bool,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StderrTailRequest {
     pub task_id: String,
@@ -919,7 +919,7 @@ pub struct StderrTailRequest {
     pub limit: Option<u64>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StderrTailReply {
     pub data: String,

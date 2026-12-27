@@ -6,7 +6,7 @@ pub use recovery::{
 };
 
 use crate::{
-    context_preparation::ContextPreparation,
+    context::preparation::ContextPreparation,
     host::*,
     output::{Output, StartedCall, closure, consume_output},
 };
@@ -638,7 +638,7 @@ impl NativeModelProvider {
             (Err(HostError::Cancelled(reason)), None)
         } else {
             let result = AssertUnwindSafe(async {
-                crate::context_policy::check_cancel(&cancel)?;
+                crate::context::policy::check_cancel(&cancel)?;
                 let mut resolved = match (self.prepared_connection(&call)?, &self.resolver) {
                     (Some(prepared), _) => prepared,
                     (None, Some(resolver)) => {

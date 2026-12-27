@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use dim_agent_types::{
     CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource,
     McpToolIdentity, ROOT_BRANCH_ID, ToolContent, ToolContentBlock, ToolResult, UserInput, markup,

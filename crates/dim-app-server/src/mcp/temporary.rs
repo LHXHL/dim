@@ -1,11 +1,16 @@
 use super::{
     McpConnection, McpSession,
-    config::{self, McpServerSettings},
+    config::{self, McpServerSettings, McpStdioTarget},
     daemon_environment,
-    server::{McpServer, McpServerError, McpServerPlugin},
+    server::{
+        McpServer, McpServerError, McpServerPlugin, McpStdioPolicy, ResolvedStdioTarget,
+        SessionEnvLookup, resolve_stdio_target,
+    },
     session::{self, contribution},
 };
+use crate::environment::EnvironmentAvailabilityChanged;
 use dim_agent_capabilities::{
+    environment::{SessionEnvironments, wait_for_version_change},
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
     tool_registry::{
         McpBindingOwner, McpToolProvenance, ToolProvider, ToolProviderChanged, ToolRegistry,
@@ -75,10 +80,32 @@ fn failed() -> RpcError {
     )
 }
 fn failed_because(error: &McpServerError) -> RpcError {
-    RpcError::service(
-        "mcp_binding_failed",
-        format!("Temporary MCP server initialization or connection failed: {error}"),
-    )
+    match error {
+        McpServerError::LocalStdioDisabled => {
+            RpcError::service("mcp_local_stdio_disabled", error.to_string())
+        }
+        McpServerError::TargetNotAllowed { .. } => {
+            RpcError::service("mcp_target_not_allowed", error.to_string())
+        }
+        McpServerError::TargetOffline { .. } => {
+            RpcError::service("mcp_target_offline", error.to_string())
+        }
+        other => RpcError::service(
+            "mcp_binding_failed",
+            format!("Temporary MCP server initialization or connection failed: {other}"),
+        ),
+    }
+}
+fn attach_error(error: &McpServerError) -> RpcError {
+    match error {
+        McpServerError::LocalStdioDisabled
+        | McpServerError::TargetNotAllowed { .. }
+        | McpServerError::TargetOffline { .. } => failed_because(error),
+        McpServerError::Configuration(_) => {
+            RpcError::invalid("Invalid temporary MCP configuration")
+        }
+        other => failed_because(other),
+    }
 }
 fn missing() -> RpcError {
     RpcError::service(
@@ -93,21 +120,28 @@ pub(super) struct TemporaryMcp {
     session: InstanceId,
     methods: Key<SessionMethods>,
     config: Key<SessionScope>,
+    environments: Option<Key<SessionEnvironments>>,
     tools: Key<ToolRegistry>,
     lifecycle: Key<SessionLifecycle>,
     mcp: Key<McpSession>,
+    policy: McpStdioPolicy,
 }
 impl TemporaryMcp {
-    pub(super) fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    pub(super) fn new(names: &Names<'_>, policy: McpStdioPolicy) -> rutis::Result<Self> {
         Ok(Self {
             identity: names.key()?,
             files: names.key()?,
             session: names.instance(SESSION_GROUP)?,
             methods: names.key()?,
             config: names.key()?,
+            environments: names
+                .registered::<SessionEnvironments>()
+                .then(|| names.key::<SessionEnvironments>())
+                .transpose()?,
             tools: names.key()?,
             lifecycle: names.key()?,
             mcp: names.key()?,
+            policy,
         })
     }
 }
@@ -209,12 +243,17 @@ impl DynPlugin for TemporaryMcp {
                     rutis::Error::msg(format!("Session description unavailable: {error}"))
                 })?;
             let files = ctx.get_at(&self.files);
+            let environments =
+                SessionEnvLookup::new(ctx.clone(), self.environments.clone(), &config);
+            let policy = self.policy;
             let context = ctx.clone();
-            let (session, tools, lifecycle, mcp) = (
+            let (session, tools, lifecycle, mcp, config_key, environments_key) = (
                 self.session,
                 self.tools.clone(),
                 self.lifecycle.clone(),
                 self.mcp.clone(),
+                self.config.clone(),
+                self.environments.clone(),
             );
             SessionMethods::register_handler(
                 &methods,
@@ -229,13 +268,25 @@ impl DynPlugin for TemporaryMcp {
                 Arc::new(move |call, cancelled, _| {
                     let session_id = identity.session_id.clone();
                     let files = files.clone();
+                    let environments = environments.clone();
                     let MethodCall {
                         method,
                         params,
                         origin,
                     } = call;
                     let caller = origin.caller;
-                    let (bindings, changed, mutation, ctx, cwd, tools, lifecycle, mcp) = (
+                    let (
+                        bindings,
+                        changed,
+                        mutation,
+                        ctx,
+                        cwd,
+                        tools,
+                        lifecycle,
+                        mcp,
+                        config_key,
+                        environments_key,
+                    ) = (
                         bindings.clone(),
                         changed.clone(),
                         mutation.clone(),
@@ -244,6 +295,8 @@ impl DynPlugin for TemporaryMcp {
                         tools.clone(),
                         lifecycle.clone(),
                         mcp.clone(),
+                        config_key.clone(),
+                        environments_key.clone(),
                     );
                     Box::pin(async move {
                         if method.ends_with(".attach") {
@@ -255,15 +308,25 @@ impl DynPlugin for TemporaryMcp {
                                 if name.trim().is_empty() {
                                     return Err(RpcError::invalid("Empty MCP server name"));
                                 }
-                                if let McpServerSettings::Stdio { cwd: directory, .. } =
-                                    configuration
-                                {
-                                    *directory = Some(cwd.clone());
+                                if let Some(target) = configuration.stdio_target() {
+                                    let resolved = resolve_stdio_target(
+                                        &ctx,
+                                        policy,
+                                        Some(&environments),
+                                        target,
+                                    )
+                                    .map_err(|error| attach_error(&error))?;
+                                    if let McpServerSettings::Stdio { cwd: directory, .. } =
+                                        configuration
+                                        && resolved.target.is_local()
+                                    {
+                                        *directory =
+                                            Some(resolved.cwd.unwrap_or_else(|| cwd.clone()));
+                                    }
                                 }
                                 let expanded = temporary_expansion(configuration);
-                                McpServerPlugin::new(name, expanded, Key::of()).map_err(|_| {
-                                    RpcError::invalid("Invalid temporary MCP configuration")
-                                })?;
+                                McpServerPlugin::new(name, expanded, Key::of())
+                                    .map_err(|error| attach_error(&error))?;
                             }
                             let guard = mutation.lock().await;
                             let stale = {
@@ -308,6 +371,9 @@ impl DynPlugin for TemporaryMcp {
                                         id: input.binding_id,
                                         session,
                                         servers: input.servers.clone(),
+                                        policy,
+                                        config: config_key,
+                                        environments: environments_key,
                                         tools,
                                         lifecycle,
                                         mcp,
@@ -397,6 +463,9 @@ struct BindingPlugin {
     id: uuid::Uuid,
     session: InstanceId,
     servers: BTreeMap<String, McpServerSettings>,
+    policy: McpStdioPolicy,
+    config: Key<SessionScope>,
+    environments: Option<Key<SessionEnvironments>>,
     tools: Key<ToolRegistry>,
     lifecycle: Key<SessionLifecycle>,
     mcp: Key<McpSession>,
@@ -409,12 +478,25 @@ impl DynPlugin for BindingPlugin {
         "TemporaryMcpBinding"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tools.erase(), self.lifecycle.erase()]
+        vec![
+            self.config.erase(),
+            self.tools.erase(),
+            self.lifecycle.erase(),
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.tools)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
+            let config = ctx
+                .require_at(&self.config)?
+                .describe()
+                .map_err(|error| {
+                    rutis::Error::msg(format!("Session description unavailable: {error}"))
+                })?
+                .config;
+            let environments =
+                SessionEnvLookup::new(ctx.clone(), self.environments.clone(), &config);
             let stop = ctx.cancellation_token();
             let tasks = TaskTracker::new();
             let (closing, draining) = (stop.clone(), tasks.clone());
@@ -432,12 +514,27 @@ impl DynPlugin for BindingPlugin {
                 elicitation.is_enabled().then(|| elicitation.clone())
             });
             let mut connections = Vec::new();
+            let mut bound_targets: Vec<(Option<McpStdioTarget>, Option<ResolvedStdioTarget>)> =
+                Vec::new();
             for (name, configuration) in &self.servers {
                 let id = format!("temporary:{}:{name}", self.id);
                 let key = Key::<McpServer>::dynamic(id.clone()).instance(self.session);
                 let expanded = temporary_expansion(configuration);
+                let resolved = match expanded.stdio_target() {
+                    Some(target) => Some((
+                        target.cloned(),
+                        resolve_stdio_target(ctx, self.policy, Some(&environments), target)
+                            .map_err(|error| ErrorKind::PluginFailed(error.to_string().into()))?,
+                    )),
+                    None => None,
+                };
+                if let Some((configured, initial)) = resolved {
+                    bound_targets.push((configured, Some(initial)));
+                }
                 let plugin = McpServerPlugin::new(&id, expanded, key.clone())
                     .map_err(|_| ErrorKind::PluginFailed("Invalid temporary MCP server".into()))?
+                    .with_policy(self.policy)
+                    .with_environments(Some(environments.clone()))
                     .with_elicitation(elicitation.clone());
                 let view = ctx.plugin(plugin);
                 (&view).await.map_err(|_| {
@@ -452,12 +549,13 @@ impl DynPlugin for BindingPlugin {
                     Arc::new(McpConnection::temporary(service)),
                 ));
             }
-            let (ready, changed, ctx, session, snapshotter) = (
+            let (ready, changed, ctx, session, snapshotter, policy) = (
                 self.ready.clone(),
                 self.changed.clone(),
                 ctx.clone(),
                 self.session,
                 registry.clone(),
+                self.policy,
             );
             let owner = self.owner.clone();
             let files = self.files.clone();
@@ -466,10 +564,19 @@ impl DynPlugin for BindingPlugin {
                 .unwrap_or_default();
             let session_id = self.session_id.clone();
             tasks.spawn(async move {
+                let (avail_tx, mut avail_rx) = watch::channel(0u64);
+                let avail_sub = ctx
+                    .root_ctx()
+                    .on::<EnvironmentAvailabilityChanged>(move |_, _| {
+                        avail_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+                        async { Ok(None) }
+                    })
+                    .ok();
                 let operation = async {
                     if !lifecycle.activated().await {
                         return Err(failed());
                     }
+                    let session_envs = environments.get();
                     let mut watches: Vec<_> = connections
                         .iter()
                         .map(|(_, _, connection)| {
@@ -478,6 +585,20 @@ impl DynPlugin for BindingPlugin {
                         .collect();
                     let mut previous = None;
                     loop {
+                        let env_version = session_envs.get().version;
+                        let _ = avail_rx.borrow_and_update();
+                        for (configured, expected) in &bound_targets {
+                            let current = resolve_stdio_target(
+                                &ctx,
+                                policy,
+                                Some(&environments),
+                                configured.as_ref(),
+                            )
+                            .map_err(|error| failed_because(&error))?;
+                            if expected.as_ref() != Some(&current) {
+                                return Err(failed());
+                            }
+                        }
                         for (state, tools) in &mut watches {
                             state.borrow_and_update();
                             tools.borrow_and_update();
@@ -535,9 +656,18 @@ impl DynPlugin for BindingPlugin {
                         }
                         let _ = snapshotter.declarations();
                         ready.send_replace(Some(Ok(())));
+                        if session_envs.get().version != env_version {
+                            continue;
+                        }
                         tokio::select! {
                             () = stop.cancelled()=>return Ok(()),
                             () = lifecycle.closing()=>return Ok(()),
+                            result = avail_rx.changed() => {
+                                if result.is_err() {
+                                    return Ok(());
+                                }
+                            },
+                            _ = wait_for_version_change(&session_envs, env_version) => {},
                             _ = select_all(watches.iter_mut().map(|(state, tools)| {
                                 Box::pin(async move {
                                     tokio::select! {
@@ -555,6 +685,9 @@ impl DynPlugin for BindingPlugin {
                     () = lifecycle.closing() => Ok(()),
                     result = &mut operation => result,
                 };
+                if let Some(sub) = avail_sub {
+                    let _ = sub.dispose().await;
+                }
                 stop.cancel();
                 if let Err(error) = result {
                     ready.send_replace(Some(Err(error)));

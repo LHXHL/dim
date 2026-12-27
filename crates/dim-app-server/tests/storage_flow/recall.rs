@@ -6,7 +6,7 @@ use dim_agent_capabilities::{
         HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStream, ToolDriver,
         ToolExecutionContext,
     },
-    recall::{self, testing::Narrative},
+    narrative::recall::{self, testing::Narrative},
 };
 use dim_agent_runtime::SessionLines;
 use futures_util::StreamExt;
@@ -123,7 +123,7 @@ async fn sqlite_recall_verifies_indexed_candidates_and_fallbacks_against_the_sam
             session
                 .input(
                     InputMessageData {
-                        blocks: vec![dim_agent_capabilities::context_block::raw(
+                        blocks: vec![dim_agent_capabilities::context::block::raw(
                             text.to_owned(),
                             None,
                         )],

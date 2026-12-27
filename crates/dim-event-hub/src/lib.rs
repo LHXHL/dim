@@ -11,8 +11,8 @@ mod store;
 mod subscribe;
 mod text;
 
+use dim_agent_capabilities::{ProcessActivity, Sessions, methods::ManagementMethods};
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
-use dim_app_server::{ProcessActivity, Sessions, methods::ManagementMethods};
 pub use face::EventHub;
 use hub::Shared;
 use rutis::Ctx;
@@ -111,7 +111,7 @@ impl DynPlugin for EventHubAdmissionHost {
 }
 
 pub struct EventHubPlugin {
-    files: Key<dim_app_server::plugin_files::PluginFiles>,
+    files: Key<dim_agent_capabilities::file_storage::plugin_files::PluginFiles>,
     sessions: Key<Sessions>,
     parts: Key<PartRegistry>,
     methods: Key<ManagementMethods>,
@@ -191,7 +191,7 @@ impl DynPlugin for EventHubPlugin {
             methods::register_management(&methods, ctx, shared.clone())?;
             {
                 let shared = shared.clone();
-                ctx.listen::<dim_app_server::SessionDeleted>()
+                ctx.listen::<dim_agent_capabilities::SessionDeleted>()
                     .on(move |event, _| {
                         let shared = shared.clone();
                         let session_id = event.session_id.clone();

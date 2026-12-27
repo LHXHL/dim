@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::SessionConfig;
 use dim_agent_types::{Message, ModelId, ModelRequest, ModelSelection, Role};
-use dim_app_server::session_typescript::SessionTypeScriptConfig;
+use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -118,7 +118,7 @@ async fn launch_configured_with(
     dim_agent_capabilities::defaults::install_compaction(
         &mut builder,
         models.clone(),
-        dim_agent_capabilities::summary_strategy::ProductSummaryStrategyConfig::default(),
+        dim_agent_capabilities::context::summary_strategy::ProductSummaryStrategyConfig::default(),
     );
     dim_agent_aimux::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);

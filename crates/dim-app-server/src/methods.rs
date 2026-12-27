@@ -1,11 +1,11 @@
+pub use dim_agent_capabilities::methods::ManagementMethods;
 use dim_agent_capabilities::methods::{
-    Accepted, CallSite, Check, ForeignCallError, ForeignMethodCall, ForeignMethodReply, Handler,
-    MethodDecl, MethodListed, MethodRegistrationError, MethodTable, ReservedMethods, RpcError,
-    SessionMethods, valid_name, within,
+    Accepted, CallSite, Check, MethodListed, MethodRegistrationError, MethodTable, ReservedMethods,
+    RpcError, SessionMethods, WithdrawnLookup, valid_name, within,
 };
 use dim_agent_runtime::Session;
 use rutis::Ctx;
-use rutis::host::{BoxFuture, CtxHost, FiberState, Key, Snapshot};
+use rutis::host::{CtxHost, FiberState, Key, Snapshot};
 use rutis_loader::Loader;
 use rutis_loader::report::EntryStatus;
 use serde::Deserialize;
@@ -20,160 +20,49 @@ pub struct SelectionScope {
     pub cwd: Option<String>,
 }
 
-pub struct ManagementMethods {
-    table: Arc<MethodTable>,
-    loader: Option<Loader>,
-    closing: CancellationToken,
+pub(crate) fn check_namespace(namespace: &str) -> std::result::Result<(), MethodRegistrationError> {
+    if !valid_name(namespace) {
+        return Err(MethodRegistrationError::Invalid {
+            message: "Invalid management namespace".into(),
+        });
+    }
+    if ["hello", "daemon", "agent", "approval", "session"]
+        .iter()
+        .any(|reserved| within(namespace, reserved))
+        || namespace
+            .split('.')
+            .scan(String::new(), |prefix, part| {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(part);
+                Some(crate::protocol::is_builtin_method(prefix))
+            })
+            .any(|reserved| reserved)
+    {
+        return Err(MethodRegistrationError::Reserved {
+            message: "Invalid management namespace".into(),
+        });
+    }
+    Ok(())
 }
 
-impl ManagementMethods {
-    pub(crate) fn check_namespace(
-        namespace: &str,
-    ) -> std::result::Result<(), MethodRegistrationError> {
-        if !valid_name(namespace) {
-            return Err(MethodRegistrationError::Invalid {
-                message: "Invalid management namespace".into(),
-            });
-        }
-        if ["hello", "daemon", "agent", "approval", "session"]
-            .iter()
-            .any(|reserved| within(namespace, reserved))
-            || namespace
-                .split('.')
-                .scan(String::new(), |prefix, part| {
-                    if !prefix.is_empty() {
-                        prefix.push('.');
-                    }
-                    prefix.push_str(part);
-                    Some(crate::protocol::is_builtin_method(prefix))
-                })
-                .any(|reserved| reserved)
-        {
+fn check() -> Check {
+    Arc::new(|namespace, declarations| {
+        check_namespace(namespace)?;
+        if declarations.iter().any(|decl| {
+            crate::protocol::is_builtin_method(&decl.name)
+                || decl
+                    .notifications
+                    .iter()
+                    .any(|name| crate::protocol::is_builtin_notification(name))
+        }) {
             return Err(MethodRegistrationError::Reserved {
-                message: "Invalid management namespace".into(),
+                message: "Invalid management contribution".into(),
             });
         }
         Ok(())
-    }
-
-    fn check() -> Check {
-        Arc::new(|namespace, declarations| {
-            Self::check_namespace(namespace)?;
-            if declarations.iter().any(|decl| {
-                crate::protocol::is_builtin_method(&decl.name)
-                    || decl
-                        .notifications
-                        .iter()
-                        .any(|name| crate::protocol::is_builtin_notification(name))
-            }) {
-                return Err(MethodRegistrationError::Reserved {
-                    message: "Invalid management contribution".into(),
-                });
-            }
-            Ok(())
-        })
-    }
-
-    pub fn register_handler(
-        methods: &Self,
-        ctx: &Ctx,
-        namespace: &str,
-        declarations: Vec<MethodDecl>,
-        handler: Handler,
-    ) -> Result<(), rutis::Error> {
-        if methods.closing.is_cancelled() {
-            return Err(MethodRegistrationError::Closed {
-                message: "Management methods are closed".into(),
-            }
-            .into());
-        }
-        methods
-            .table
-            .register(ctx, namespace, declarations, handler)
-            .map_err(rutis::Error::from)
-    }
-
-    pub fn call(
-        methods: &Self,
-        method: String,
-        params: Value,
-        site: Option<CallSite>,
-        entry_stopping: CancellationToken,
-        progress: impl Fn(Value) + Send + Sync + 'static,
-    ) -> Result<Accepted, RpcError> {
-        if methods.closing.is_cancelled() {
-            return Err(RpcError::reloading());
-        }
-        let loader = &methods.loader;
-        methods
-            .table
-            .call_with_withdrawn(
-                method,
-                params,
-                site,
-                entry_stopping,
-                progress,
-                |row| match (row, loader) {
-                    (Some(row), Some(loader)) => match loader.get(row) {
-                        Some(row) => {
-                            not_active(row.status)?;
-                            Ok(RpcError::unknown_method())
-                        }
-                        None => Err(RpcError::unknown_method()),
-                    },
-                    (None, _) => Err(RpcError::unknown_method()),
-                    (Some(_), None) => Err(RpcError::reloading()),
-                },
-            )
-    }
-}
-
-#[rutis::service]
-impl ManagementMethods {
-    pub fn register(
-        &self,
-        ctx: &Ctx,
-        namespace: String,
-        declarations: Vec<MethodDecl>,
-        call: impl Fn(
-            ForeignMethodCall,
-        )
-            -> BoxFuture<'static, std::result::Result<ForeignMethodReply, ForeignCallError>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> std::result::Result<(), MethodRegistrationError> {
-        if self.closing.is_cancelled() {
-            return Err(MethodRegistrationError::Closed {
-                message: "Management methods are closed".into(),
-            });
-        }
-        self.table
-            .register_foreign(ctx, &namespace, declarations, Arc::new(call))
-    }
-
-    pub async fn cancelled(&self, call_id: String) -> bool {
-        self.table.cancelled(&call_id).await
-    }
-
-    pub fn progress(&self, call_id: String, data: Value) {
-        self.table.progress(&call_id, data);
-    }
-
-    pub fn holds(&self, name: &str) -> bool {
-        self.table.holds(name)
-    }
-
-    pub fn listed(&self) -> Vec<MethodListed> {
-        self.table.listed_summary()
-    }
-
-    pub(crate) fn is_mutating(&self, name: &str) -> bool {
-        self.table
-            .listed_summary()
-            .into_iter()
-            .any(|decl| decl.name == name && decl.mutating)
-    }
+    })
 }
 
 pub struct ManagementMethodsPlugin {
@@ -197,12 +86,24 @@ impl rutis::Plugin for ManagementMethodsPlugin {
         "ManagementMethods"
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
-        let table = Arc::new(MethodTable::new(ManagementMethods::check()));
-        let methods = Arc::new(ManagementMethods {
-            table,
-            loader: ctx.get::<Loader>().map(|loader| (*loader).clone()),
-            closing: ctx.cancellation_token(),
+        let table = Arc::new(MethodTable::new(check()));
+        let loader = ctx.get::<Loader>().map(|loader| (*loader).clone());
+        let withdrawn: WithdrawnLookup = Arc::new(move |row| match (row, &loader) {
+            (Some(row), Some(loader)) => match loader.get(row) {
+                Some(row) => {
+                    not_active(row.status)?;
+                    Ok(RpcError::unknown_method())
+                }
+                None => Err(RpcError::unknown_method()),
+            },
+            (None, _) => Err(RpcError::unknown_method()),
+            (Some(_), None) => Err(RpcError::reloading()),
         });
+        let methods = Arc::new(ManagementMethods::new(
+            table,
+            ctx.cancellation_token(),
+            Some(withdrawn),
+        ));
         ctx.provide_at(self.table.clone(), methods)?;
         Ok(())
     }

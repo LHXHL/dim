@@ -5,7 +5,7 @@ use dim_agent_types::{AgentEvent, ApprovalDecision, BranchSource, EventKind, Mod
 use serde::Serialize;
 use std::sync::Arc;
 
-use crate::mcp_identity::{self, ToolIdentities};
+use crate::mcp::identity::{self as mcp_identity, ToolIdentities};
 use dim_agent_types::{
     ApprovalCallView, ApprovalToolMeta, McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView,
     ToolDefinition, ToolUseStartView, ToolUseView,

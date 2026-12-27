@@ -5,8 +5,8 @@ use crate::{
     store::Subscription,
     text::{digest, stamp},
 };
+use dim_agent_capabilities::{Sessions, SessionsErrorKind};
 use dim_agent_types::{InputBlock, InputMessageData, InputMode, markup::escaped};
-use dim_app_server::{Sessions, SessionsErrorKind};
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
 

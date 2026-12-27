@@ -2,8 +2,9 @@ use crate::{
     adapters::*,
     agent_loop::LoopPlugin,
     approval::ApprovalPlugin,
-    context_methods::ContextMethodsPlugin,
-    context_preparation::ContextPreparationPlugin,
+    context::methods::ContextMethodsPlugin,
+    context::preparation::ContextPreparationPlugin,
+    context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
     history::HistoryRenderer,
     host::*,
     input_queue::InputQueuePlugin,
@@ -12,7 +13,6 @@ use crate::{
     prompt::PromptPlugin,
     prompt_sources::PromptSourcesConfig,
     session_broadcast::{SessionBroadcastEndPlugin, SessionBroadcastPlugin},
-    summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
     timeline_tree::{BranchToolConfig, TimelineTreePlugin, TreeTimelinePlugin},
     tool_binding::ToolBindingPlugin,
     tool_executor::ToolExecutorPlugin,
@@ -135,7 +135,7 @@ fn install_with_prompt_capability_and_branch(
         .require_feature(
             Feature::new("ContextPreparation")
                 .branch("ContextUsage", |names| {
-                    Ok(Box::new(crate::context_usage::ContextUsagePlugin::new(
+                    Ok(Box::new(crate::context::usage::ContextUsagePlugin::new(
                         names,
                     )?))
                 })
@@ -225,13 +225,13 @@ pub fn install_minimal_execution(
                 ))
             })
             .branch("ShellSession", |names| {
-                Ok(Box::new(crate::shell_session::ShellSessionPlugin::session(
-                    names,
-                )?))
+                Ok(Box::new(
+                    crate::shell::session::ShellSessionPlugin::session(names)?,
+                ))
             }),
     );
     tool_host(builder, Arc::new(NoTools));
-    crate::shell_tools::install(builder);
+    crate::shell::tools::install(builder);
     crate::prompt_sources::install(builder);
     crate::skills::install(builder);
 }
@@ -261,8 +261,8 @@ pub fn install_local_execution_with(
     install_with_prompt_capability_and_branch(builder, model, true, branch_text);
     crate::workspace_tools::install(builder, workspace);
     crate::wait::install(builder);
-    crate::recall::install(builder);
-    crate::shell_input::install(builder);
+    crate::narrative::recall::install(builder);
+    crate::shell::input::install(builder);
     crate::prompt_sources::install_with_config(
         builder,
         Arc::new(crate::prompt_sources::local_today),
@@ -271,12 +271,12 @@ pub fn install_local_execution_with(
     );
     builder.require_feature(
         Feature::new("ShellSession").branch("ShellSession", |names| {
-            Ok(Box::new(crate::shell_session::ShellSessionPlugin::session(
-                names,
-            )?))
+            Ok(Box::new(
+                crate::shell::session::ShellSessionPlugin::session(names)?,
+            ))
         }),
     );
-    crate::shell_tools::install(builder);
+    crate::shell::tools::install(builder);
     crate::skills::install(builder);
 }
 

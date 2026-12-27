@@ -9,8 +9,8 @@ pub mod testing;
 
 pub use text::GoalTexts;
 
+use dim_agent_capabilities::settings::{Settings, SourceDeclaration};
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
-use dim_app_server::settings::{Settings, SourceDeclaration};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;

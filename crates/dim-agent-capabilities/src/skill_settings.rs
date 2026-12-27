@@ -124,5 +124,3 @@ pub trait SkillSettings: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<SettingsVersion, SkillSettingsError>>;
 }
-
-pub struct SkillSettingsHost(pub Arc<dyn SkillSettings>);

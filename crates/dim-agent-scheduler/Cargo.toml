@@ -18,7 +18,6 @@ base64 = "0.22"
 dim-agent-runtime.workspace = true
 dim-agent-capabilities.workspace = true
 dim-agent-types.workspace = true
-dim-app-server.workspace = true
 rutis.workspace = true
 rutis-bridge.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -36,10 +35,11 @@ croner = { version = "4", default-features = false, features = ["jiff"] }
 # Flow tests hold a target-gone disable between its read and its write, hold
 # the host's publication, and drive a line through the runtime's flow-test
 # fixture.
-testing = ["dim-app-server/testing", "dim-agent-runtime/testing"]
+testing = ["dim-agent-runtime/testing"]
 
 [dev-dependencies]
 dim-agent-scheduler = { path = ".", features = ["testing"] }
+dim-app-server = { workspace = true, features = ["testing"] }
 rusqlite = "0.41.1"
 tempfile = "3"
 tokio.workspace = true

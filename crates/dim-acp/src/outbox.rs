@@ -1,5 +1,5 @@
 use agent_client_protocol::{
-    Client, ConnectionTo, Error, RequestCancellation, Responder, UntypedMessage,
+    Client, Error, RequestCancellation, Responder, UntypedMessage, v1::ConnectionTo,
 };
 use serde_json::{Value, json};
 use std::{

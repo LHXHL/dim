@@ -202,6 +202,14 @@ fn verify_package_roles(
                     }
                 }
                 Role::HostOrDelivery | Role::LegacyFragmentOrSplit => {
+                    if name == "dim-endpoint"
+                        && !matches!(dep.as_str(), "dim-agent-types" | "dim-agent-capabilities")
+                    {
+                        return Err(format!(
+                            "dim-endpoint may depend only on dim-agent-types or dim-agent-capabilities, not {dep}"
+                        )
+                        .into());
+                    }
                     if name == "dim-app-server" && (dep == "dim-cli" || dep == "dimcode") {
                         return Err(format!("dim-app-server cannot depend on {dep}").into());
                     }
@@ -232,7 +240,38 @@ fn verify_package_roles(
             );
         }
     }
+    if let Some(path) = find_path(crate_deps, "dim-cli", "dim-app-server") {
+        return Err(format!(
+            "dim-cli must not reach dim-app-server via normal dependencies: {}",
+            path.join(" -> ")
+        )
+        .into());
+    }
     Ok(roles)
+}
+
+fn find_path(crate_deps: &ProductDependencies, from: &str, target: &str) -> Option<Vec<String>> {
+    let mut queue = std::collections::VecDeque::from([vec![from.to_owned()]]);
+    let mut seen = BTreeSet::from([from.to_owned()]);
+    while let Some(path) = queue.pop_front() {
+        let current = path.last()?;
+        let Some(deps) = crate_deps.get(current) else {
+            continue;
+        };
+        for dep in deps {
+            if dep == target {
+                let mut found = path;
+                found.push(dep.clone());
+                return Some(found);
+            }
+            if seen.insert(dep.clone()) {
+                let mut next = path.clone();
+                next.push(dep.clone());
+                queue.push_back(next);
+            }
+        }
+    }
+    None
 }
 
 fn product_dependencies(metadata: &CargoMetadata) -> Result<ProductDependencies> {
@@ -541,6 +580,149 @@ mod tests {
 
         deps.insert("unclassified-pkg".into(), BTreeSet::new());
         assert!(verify_package_roles(&boundaries, &deps).is_err());
+    }
+
+    #[test]
+    fn dim_cli_cannot_reach_dim_app_server_via_normal_dependencies() {
+        let boundaries = ModuleBoundaries {
+            package_roles: PackageRoles {
+                host_or_delivery: BTreeSet::from([
+                    "dim-app-server".into(),
+                    "dim-cli".into(),
+                    "dim-migration".into(),
+                ]),
+                ..PackageRoles::default()
+            },
+            ..ModuleBoundaries::default()
+        };
+        let clean = BTreeMap::from([
+            ("dim-app-server".into(), BTreeSet::new()),
+            ("dim-cli".into(), BTreeSet::new()),
+            (
+                "dim-migration".into(),
+                BTreeSet::from(["dim-app-server".into()]),
+            ),
+        ]);
+        verify_package_roles(&boundaries, &clean).unwrap();
+
+        let mut direct = clean.clone();
+        direct
+            .get_mut("dim-cli")
+            .unwrap()
+            .insert("dim-app-server".into());
+        let error = verify_package_roles(&boundaries, &direct)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("dim-cli -> dim-app-server"), "{error}");
+
+        let mut transitive = clean;
+        transitive
+            .get_mut("dim-cli")
+            .unwrap()
+            .insert("dim-migration".into());
+        let error = verify_package_roles(&boundaries, &transitive)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("dim-cli -> dim-migration -> dim-app-server"),
+            "{error}"
+        );
+
+        let metadata = CargoMetadata {
+            workspace_root: Path::new(".").to_path_buf(),
+            packages: vec![
+                json!({
+                    "name": "dim-app-server",
+                    "manifest_path": "./crates/dim-app-server/Cargo.toml",
+                    "dependencies": []
+                }),
+                json!({
+                    "name": "dim-cli",
+                    "manifest_path": "./crates/dim-cli/Cargo.toml",
+                    "dependencies": [
+                        {"name": "dim-app-server", "kind": "dev", "target": null}
+                    ]
+                }),
+                json!({
+                    "name": "dim-migration",
+                    "manifest_path": "./crates/dim-migration/Cargo.toml",
+                    "dependencies": []
+                }),
+            ],
+        };
+        let deps = product_dependencies(&metadata).unwrap();
+        verify_package_roles(&boundaries, &deps).unwrap();
+
+        let metadata = CargoMetadata {
+            workspace_root: Path::new(".").to_path_buf(),
+            packages: vec![
+                json!({
+                    "name": "dim-app-server",
+                    "manifest_path": "./crates/dim-app-server/Cargo.toml",
+                    "dependencies": []
+                }),
+                json!({
+                    "name": "dim-cli",
+                    "manifest_path": "./crates/dim-cli/Cargo.toml",
+                    "dependencies": [
+                        {"name": "dim-migration", "kind": null, "target": "cfg(windows)"}
+                    ]
+                }),
+                json!({
+                    "name": "dim-migration",
+                    "manifest_path": "./crates/dim-migration/Cargo.toml",
+                    "dependencies": [
+                        {"name": "dim-app-server", "kind": null, "target": null}
+                    ]
+                }),
+            ],
+        };
+        let deps = product_dependencies(&metadata).unwrap();
+        let error = verify_package_roles(&boundaries, &deps)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("dim-cli -> dim-migration -> dim-app-server"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn dim_endpoint_depends_only_on_types_or_capabilities() {
+        let boundaries = ModuleBoundaries {
+            package_roles: PackageRoles {
+                foundation: BTreeSet::from([
+                    "dim-agent-types".into(),
+                    "dim-agent-runtime".into(),
+                    "dim-agent-capabilities".into(),
+                ]),
+                host_or_delivery: BTreeSet::from(["dim-app-server".into(), "dim-endpoint".into()]),
+                ..PackageRoles::default()
+            },
+            ..ModuleBoundaries::default()
+        };
+        let allowed = BTreeMap::from([
+            ("dim-agent-types".into(), BTreeSet::new()),
+            ("dim-agent-runtime".into(), BTreeSet::new()),
+            ("dim-agent-capabilities".into(), BTreeSet::new()),
+            ("dim-app-server".into(), BTreeSet::new()),
+            (
+                "dim-endpoint".into(),
+                BTreeSet::from(["dim-agent-types".into(), "dim-agent-capabilities".into()]),
+            ),
+        ]);
+        verify_package_roles(&boundaries, &allowed).unwrap();
+
+        for forbidden in ["dim-agent-runtime", "dim-app-server"] {
+            let mut bad = allowed.clone();
+            bad.get_mut("dim-endpoint")
+                .unwrap()
+                .insert(forbidden.into());
+            let error = verify_package_roles(&boundaries, &bad)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("dim-endpoint may depend only on"), "{error}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use dim_agent_types::{InputMode, JS_MAX_SAFE_INTEGER, JsonObject, UserInput, v1}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub use dim_agent_types::PROTOCOL_VERSION;
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) async fn canonical_cwd(cwd: &str) -> Result<std::path::PathBuf, RpcError> {
@@ -732,14 +732,7 @@ pub struct ModelSelection {
     )]
     pub model_id: Option<String>,
 }
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CreateWorktree {
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub base: Option<String>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub branch: Option<String>,
-}
+pub use dim_agent_capabilities::CreateWorktree;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelPreview {
@@ -2417,15 +2410,7 @@ fn protocol_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
     Ok(value as u32)
 }
 
-pub(crate) fn optional_worktree<'de, D>(deserializer: D) -> Result<Option<CreateWorktree>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-    CreateWorktree::deserialize(serde_json::Value::Object(fields))
-        .map(Some)
-        .map_err(serde::de::Error::custom)
-}
+pub(crate) use dim_agent_capabilities::optional_worktree;
 
 pub(crate) fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where

@@ -24,9 +24,6 @@ use dim_agent_types::{
     AgentEvent, CollaborationOutcome, EventKind, MessageContent, MessagePart, ModelRequest, Role,
     ToolContent, ToolMode,
 };
-use dim_app_server::endpoint::{
-    EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links,
-};
 use dim_app_server::environment::{EnvironmentError, ExecutionEnvironments};
 use dim_app_server::links::{
     LinkRow, archive_filename_for_current_host, lookup_official_plugin, read_links_file,
@@ -34,6 +31,7 @@ use dim_app_server::links::{
 use dim_app_server::{
     CollaborationMembers, MemberCall, MemberError, MemberReply, RunningServer, ServerConfig, serve,
 };
+use dim_endpoint::{EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, FiberView, Key, TypeKey};
 use rutis_bridge::channel::PeerId;
@@ -1522,7 +1520,7 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
 
     let server_b = start_server(&b_base, &b_work, |_| {}).await;
     let b_unix = server_b.unix_path.clone().unwrap();
-    let b_env_sock = dim_app_server::shared_env::env_bridge_endpoint(&b_unix);
+    let b_env_sock = dim_app_server::environment::shared::env_bridge_endpoint(&b_unix);
     let mut client_b = Client::connect(&server_b).await;
 
     let initial_status = client_b
@@ -1717,7 +1715,8 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
         "disconnecting alias must leave primary mount intact"
     );
 
-    let exposure_file = dim_app_server::shared_env::default_exposure_file(&b_base.join("native"));
+    let exposure_file =
+        dim_app_server::environment::shared::default_exposure_file(&b_base.join("native"));
     std::fs::remove_file(&exposure_file).unwrap();
     std::fs::create_dir_all(&exposure_file).unwrap();
     let disable_persist_err = client_b
@@ -1773,8 +1772,10 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
     assert_eq!(persisted_status["result"]["enabled"], true);
     assert_eq!(persisted_status["result"]["target"], "workstation-b");
     assert!(
-        dim_app_server::shared_env::env_bridge_endpoint(restarted_b.unix_path.as_ref().unwrap())
-            .exists(),
+        dim_app_server::environment::shared::env_bridge_endpoint(
+            restarted_b.unix_path.as_ref().unwrap()
+        )
+        .exists(),
         "restarted server must re-bind env-bridge socket from persisted exposure config"
     );
 

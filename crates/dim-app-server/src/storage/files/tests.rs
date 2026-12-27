@@ -661,3 +661,282 @@ async fn an_unowned_file_stays_not_found_and_a_non_file_entry_stays_a_storage_er
     );
     fixture.close().await;
 }
+
+struct MemoryRemoteBlobStore {
+    objects: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+    delete_attempts: Mutex<Vec<String>>,
+    fail_delete_after: Mutex<Option<usize>>,
+}
+
+impl MemoryRemoteBlobStore {
+    fn new() -> Self {
+        Self {
+            objects: Mutex::new(std::collections::BTreeMap::new()),
+            delete_attempts: Mutex::new(Vec::new()),
+            fail_delete_after: Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStore for MemoryRemoteBlobStore {
+    fn kind(&self) -> BlobKind {
+        BlobKind::Remote
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        source: BlobPutSource,
+        _cancel: &CancellationToken,
+    ) -> std::result::Result<u64, BlobError> {
+        let bytes = match source {
+            BlobPutSource::Bytes(bytes) => bytes,
+            BlobPutSource::File { path, .. } => {
+                std::fs::read(path).map_err(|e| BlobError::Storage(e.to_string()))?
+            }
+        };
+        let len = bytes.len() as u64;
+        self.objects.lock().unwrap().insert(key.to_owned(), bytes);
+        Ok(len)
+    }
+
+    async fn head(
+        &self,
+        key: &str,
+        _cancel: &CancellationToken,
+    ) -> std::result::Result<crate::storage::blob::BlobMeta, BlobError> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|bytes| crate::storage::blob::BlobMeta {
+                size: bytes.len() as u64,
+            })
+            .ok_or_else(|| BlobError::Missing(key.to_owned()))
+    }
+
+    async fn get_stream(
+        &self,
+        key: &str,
+        _cancel: &CancellationToken,
+    ) -> std::result::Result<crate::storage::blob::BlobStream, BlobError> {
+        let bytes = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| BlobError::Missing(key.to_owned()))?;
+        let size = bytes.len() as u64;
+        Ok(crate::storage::blob::BlobStream {
+            size,
+            stream: Box::pin(futures_util::stream::iter([Ok(bytes::Bytes::from(bytes))])),
+        })
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: Option<u64>,
+        _cancel: &CancellationToken,
+    ) -> std::result::Result<crate::storage::blob::BlobRange, BlobError> {
+        let bytes = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| BlobError::Missing(key.to_owned()))?;
+        let total_bytes = bytes.len() as u64;
+        let start = (offset as usize).min(bytes.len());
+        let end = match length {
+            Some(len) => start.saturating_add(len as usize).min(bytes.len()),
+            None => bytes.len(),
+        };
+        Ok(crate::storage::blob::BlobRange {
+            bytes: bytes[start..end].to_vec(),
+            total_bytes,
+        })
+    }
+
+    async fn delete(
+        &self,
+        key: &str,
+        _cancel: &CancellationToken,
+    ) -> std::result::Result<(), BlobError> {
+        let attempt = {
+            let mut attempts = self.delete_attempts.lock().unwrap();
+            attempts.push(key.to_owned());
+            attempts.len()
+        };
+        if self
+            .fail_delete_after
+            .lock()
+            .unwrap()
+            .is_some_and(|limit| attempt > limit)
+        {
+            return Err(BlobError::Unavailable("simulated delete timeout".into()));
+        }
+        self.objects.lock().unwrap().remove(key);
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        _cursor: Option<&str>,
+        _cancel: &CancellationToken,
+    ) -> std::result::Result<crate::storage::blob::BlobListPage, BlobError> {
+        let keys = self
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        Ok(crate::storage::blob::BlobListPage {
+            keys,
+            next_cursor: None,
+        })
+    }
+
+    async fn delete_prefix(
+        &self,
+        prefix: &str,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(), BlobError> {
+        let keys: Vec<String> = self
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.delete(&key, cancel).await?;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn failed_delete_keeps_output_blobs_and_partial_post_delete_sweeps() {
+    let fixture = Fixture::new().await;
+    let blob = Arc::new(MemoryRemoteBlobStore::new());
+    let store =
+        SessionStore::with_blob_store(fixture.db.clone(), blob.clone(), fixture.root.clone(), 0);
+    fixture.session("victim").await;
+    fixture.session("retained").await;
+
+    let spill_1 = fixture.home.join("spill-1.log");
+    let spill_2 = fixture.home.join("spill-2.log");
+    let retained_spill = fixture.home.join("retained.log");
+    std::fs::write(&spill_1, b"first spill payload").unwrap();
+    std::fs::write(&spill_2, b"second spill payload").unwrap();
+    std::fs::write(&retained_spill, b"retained payload").unwrap();
+
+    let files = Files::with_blob_store(
+        fixture.db.clone(),
+        blob.clone(),
+        fixture.root.clone(),
+        0,
+        Arc::new(Notify::new()),
+    );
+    let ref_1 = files
+        .store_output(
+            "victim".into(),
+            "task-1.log".into(),
+            spill_1,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ref_2 = files
+        .store_output(
+            "victim".into(),
+            "task-2.log".into(),
+            spill_2,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ref_retained = files
+        .store_output(
+            "retained".into(),
+            "keep.log".into(),
+            retained_spill,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    STOP_AFTER_OUTPUT.lock().unwrap().push("victim".into());
+    assert!(store.delete_session("victim").await.is_err());
+    assert!(
+        blob.delete_attempts.lock().unwrap().is_empty(),
+        "no blob delete may occur before metadata deletion commits"
+    );
+    assert_eq!(
+        files
+            .read_output_range(
+                "victim".into(),
+                ref_1.clone(),
+                0,
+                64,
+                CancellationToken::new()
+            )
+            .await
+            .unwrap()
+            .bytes,
+        b"first spill payload"
+    );
+    assert_eq!(
+        files
+            .read_output_range(
+                "victim".into(),
+                ref_2.clone(),
+                0,
+                64,
+                CancellationToken::new()
+            )
+            .await
+            .unwrap()
+            .bytes,
+        b"second spill payload"
+    );
+
+    *blob.fail_delete_after.lock().unwrap() = Some(1);
+    assert!(store.delete_session("victim").await.unwrap());
+    assert_eq!(blob.delete_attempts.lock().unwrap().len(), 2);
+    assert_eq!(blob.objects.lock().unwrap().len(), 2);
+    assert_eq!(
+        files
+            .read_output_range(
+                "retained".into(),
+                ref_retained.clone(),
+                0,
+                64,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .bytes,
+        b"retained payload"
+    );
+
+    *blob.fail_delete_after.lock().unwrap() = None;
+    assert!(files.sweep().await);
+    let remaining: Vec<String> = blob.objects.lock().unwrap().keys().cloned().collect();
+    assert_eq!(remaining, vec!["exec-output/retained/keep.log"]);
+
+    files.close().await;
+    drop(store);
+    fixture.close().await;
+}

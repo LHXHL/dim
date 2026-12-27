@@ -1,5 +1,6 @@
 use super::{PostgresStorage, db_error};
-use crate::storage::files::{Commit, FileRecords};
+use crate::storage::files::{Commit, FileRecords, RemovableOutputs, parse_output_blob_ref};
+use dim_agent_capabilities::host::BLOB_REF_PREFIX;
 use dim_agent_runtime::Result;
 use std::{
     collections::BTreeSet,
@@ -110,9 +111,17 @@ impl FileRecords for Arc<PostgresStorage> {
         Ok((row.get(0), row.get(1)))
     }
 
-    async fn removable_outputs(&self, session: String, own: PathBuf) -> Result<Vec<PathBuf>> {
+    async fn removable_outputs(
+        &self,
+        session: String,
+        own: Option<PathBuf>,
+    ) -> Result<RemovableOutputs> {
         let client = self.client().await?;
-        let mut candidates = BTreeSet::from([own]);
+        let mut local_candidates = BTreeSet::new();
+        if let Some(own) = own {
+            local_candidates.insert(own);
+        }
+        let mut blob_candidates = BTreeSet::new();
         for row in client
             .query(
                 "SELECT path FROM session_output_owners WHERE session_id=$1",
@@ -122,20 +131,57 @@ impl FileRecords for Arc<PostgresStorage> {
             .map_err(db_error)?
         {
             let path: &str = row.get(0);
-            if let Some(parent) = Path::new(path).parent() {
-                candidates.insert(parent.to_path_buf());
+            if path.starts_with(BLOB_REF_PREFIX) {
+                blob_candidates.insert(path.to_owned());
+            } else if let Some(parent) = Path::new(path).parent() {
+                local_candidates.insert(parent.to_path_buf());
             }
         }
-        let paths: Vec<_> = candidates
+        let local_paths: Vec<_> = local_candidates
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        Ok(client.query(
-            "SELECT candidate FROM unnest($2::text[]) AS candidate WHERE NOT EXISTS (
-                SELECT 1 FROM session_output_owners WHERE session_id<>$1 AND
-                   (path=candidate OR starts_with(lower(path COLLATE \"C\"),lower(candidate COLLATE \"C\") || $3))
-             ) ORDER BY candidate", &[&session, &paths, &std::path::MAIN_SEPARATOR_STR],
-        ).await.map_err(db_error)?.iter().map(|r| PathBuf::from(r.get::<_, &str>(0))).collect())
+        let local_directories = if local_paths.is_empty() {
+            Vec::new()
+        } else {
+            client
+                .query(
+                    "SELECT candidate FROM unnest($2::text[]) AS candidate WHERE NOT EXISTS (
+                        SELECT 1 FROM session_output_owners WHERE session_id<>$1 AND
+                           (path=candidate OR starts_with(lower(path COLLATE \"C\"),lower(candidate COLLATE \"C\") || $3))
+                     ) ORDER BY candidate",
+                    &[&session, &local_paths, &std::path::MAIN_SEPARATOR_STR],
+                )
+                .await
+                .map_err(db_error)?
+                .iter()
+                .map(|r| PathBuf::from(r.get::<_, &str>(0)))
+                .collect()
+        };
+        let blob_refs: Vec<_> = blob_candidates.into_iter().collect();
+        let blob_keys = if blob_refs.is_empty() {
+            Vec::new()
+        } else {
+            client
+                .query(
+                    "SELECT candidate FROM unnest($2::text[]) AS candidate WHERE NOT EXISTS (
+                        SELECT 1 FROM session_output_owners WHERE session_id<>$1 AND path=candidate
+                     ) ORDER BY candidate",
+                    &[&session, &blob_refs],
+                )
+                .await
+                .map_err(db_error)?
+                .iter()
+                .filter_map(|r| {
+                    let raw: &str = r.get(0);
+                    parse_output_blob_ref(raw).map(str::to_owned)
+                })
+                .collect()
+        };
+        Ok(RemovableOutputs {
+            local_directories,
+            blob_keys,
+        })
     }
 
     async fn claim_unowned(&self, generation: String) -> Result<Vec<String>> {
@@ -158,5 +204,9 @@ impl FileRecords for Arc<PostgresStorage> {
     async fn recorded_files(&self, names: Vec<OsString>) -> Result<Vec<bool>> {
         let ids: Vec<_> = names.iter().map(|name| name.to_str()).collect();
         Ok(self.client().await?.query("SELECT EXISTS(SELECT 1 FROM session_files f WHERE f.file_id=n.id) FROM unnest($1::text[]) WITH ORDINALITY n(id,ordinal) ORDER BY n.ordinal", &[&ids]).await.map_err(db_error)?.iter().map(|r| r.get(0)).collect())
+    }
+
+    async fn recorded_outputs(&self, refs: Vec<String>) -> Result<Vec<bool>> {
+        Ok(self.client().await?.query("SELECT EXISTS(SELECT 1 FROM session_output_owners o WHERE o.path=n.path) FROM unnest($1::text[]) WITH ORDINALITY n(path,ordinal) ORDER BY n.ordinal", &[&refs]).await.map_err(db_error)?.iter().map(|r| r.get(0)).collect())
     }
 }

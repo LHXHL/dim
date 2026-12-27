@@ -1,5 +1,5 @@
 use crate::projection::tool_id;
-use agent_client_protocol::{Error, schema::v1 as acp};
+use agent_client_protocol::{Error, v1::schema as acp};
 use dim_agent_types::{
     CollaborationDelivery, CollaborationOutcome, PreferenceUpdate, SessionConfigExpectation,
 };
@@ -118,8 +118,11 @@ pub(crate) fn unsupported(field: &str) -> Error {
         .data(json!({"code":"unsupported_control","field":field}))
 }
 
-pub(crate) fn capabilities(fork: bool) -> Value {
-    let mut value = json!({"sessionHistory":{"version":2},"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+pub(crate) fn capabilities(fork: bool, history_version_two: bool) -> Value {
+    let mut value = json!({"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+    if history_version_two {
+        value["sessionHistory"] = json!({"version":2});
+    }
     if fork {
         value["forkAtTurn"] = json!({"version":1});
     }

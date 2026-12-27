@@ -560,7 +560,7 @@ fn render_compaction(
                     format!(
                         "{} {}",
                         t(compaction_part_label(part.part)),
-                        crate::usage::format_tokens(part.tokens)
+                        crate::wire::usage::format_tokens(part.tokens)
                     )
                 })
                 .collect();

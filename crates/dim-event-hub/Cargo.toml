@@ -17,7 +17,6 @@ path = "tests/event_hub_flow.rs"
 dim-agent-runtime.workspace = true
 dim-agent-capabilities.workspace = true
 dim-agent-types.workspace = true
-dim-app-server.workspace = true
 rutis.workspace = true
 rutis-bridge.workspace = true
 serde = { version = "1", features = ["derive"] }
