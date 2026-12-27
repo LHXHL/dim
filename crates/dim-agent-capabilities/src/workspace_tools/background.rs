@@ -1,6 +1,6 @@
 use super::exec::{background_result, disconnected_background_result, recovered_result};
 use crate::{
-    context_block,
+    context::block as context_block,
     environment::{
         MountTarget, RemoteEnvError, RemotePlatformClient, remote_error_to_platform_error,
     },

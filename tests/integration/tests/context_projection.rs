@@ -1,5 +1,5 @@
 use dim_agent_capabilities::{
-    context_block::{self, raw, retire},
+    context::block::{self as context_block, raw, retire},
     history::project_history,
 };
 use dim_agent_types::*;

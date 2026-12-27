@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::LineCall;
 use sha2::{Digest, Sha256};
 
-use crate::mcp_identity;
+use crate::mcp::identity as mcp_identity;
 
 #[derive(Clone)]
 pub(super) struct Route {

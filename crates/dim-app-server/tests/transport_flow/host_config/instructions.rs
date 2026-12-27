@@ -1843,8 +1843,8 @@ async fn product_with_poll_and_clock(
 async fn product_with_compaction(home: &Path) -> (RunningServer, Client, Arc<Recorder>) {
     use dim_agent_capabilities::{
         adapters::DefaultPrepareModelPlugin,
-        context_methods::ContextMethodsPlugin,
-        context_model::window_facts,
+        context::methods::ContextMethodsPlugin,
+        context::model::window_facts,
         host::{
             CompactionInput, CompactionStrategy, CompactionStrategyHost, ContextModel,
             ContextModelHost, IdentityContext, ModelHost, PrepareContextHost, ResolveContextModel,

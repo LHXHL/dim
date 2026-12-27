@@ -1,55 +1,38 @@
 mod args;
-mod atomic;
 mod attachments;
 mod browser;
 mod client;
 mod clipboard;
+mod commands;
 mod composer;
-mod config;
 mod configure;
 mod devices;
 mod display;
-mod env_command;
 mod export;
 mod goal;
-mod goal_command;
 mod images;
 mod input;
 mod leaf;
 mod locale;
 mod login;
-mod loop_command;
 mod loop_view;
-mod maintenance;
 mod management;
-mod management_command;
 mod mcp;
-mod mcp_command;
 mod member_approval;
 mod modality;
 mod model;
 mod permission;
-mod permission_command;
-mod plugin_command;
 mod plugins;
 mod projection;
-mod prompt_command;
 mod question;
-mod realtime_command;
-mod recording;
 mod report;
 mod sanitize;
 mod session;
-mod session_command;
 mod session_host;
-mod settings_command;
 mod sharing;
 mod ui;
 mod update;
-mod usage;
-mod web_install;
 mod wire;
-mod worktree_command;
 
 use args::{Action, Options};
 use rutis::host::CtxHost;
@@ -1202,7 +1185,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         }
         let executable = crate::update::launch_exe().unwrap_or_default();
         let assets = client::web_assets(&executable, &options.home);
-        return web_install::install(
+        return commands::web_install::install(
             &options.home,
             dim_agent_capabilities::build::VERSION,
             &update::registry(),
@@ -1233,11 +1216,11 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         return Ok(0);
     }
     if let Action::DaemonVacuum { database } = &options.action {
-        maintenance::vacuum(&options, database.as_deref(), locale).await?;
+        commands::maintenance::vacuum(&options, database.as_deref(), locale).await?;
         return Ok(0);
     }
     if let Action::DaemonMigrate { database } = &options.action {
-        maintenance::migrate(&options, database.as_deref(), locale).await?;
+        commands::maintenance::migrate(&options, database.as_deref(), locale).await?;
         return Ok(0);
     }
     let images = images::load(&options.images)?;
@@ -1277,18 +1260,18 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             clear,
         } => {
             let title = if *clear { None } else { title.as_deref() };
-            session_command::rename(&mut client, session_id, title).await?;
+            commands::session::rename(&mut client, session_id, title).await?;
             Ok(0)
         }
         Action::SessionDelete { session_id } => {
-            session_command::delete(&mut client, session_id).await?;
+            commands::session::delete(&mut client, session_id).await?;
             Ok(0)
         }
         Action::SessionCleanup {
             older_than,
             keep,
             yes,
-        } => session_command::cleanup(&mut client, *older_than, *keep, *yes).await,
+        } => commands::session::cleanup(&mut client, *older_than, *keep, *yes).await,
         Action::Login(provider) => login::login(&mut client, &options, provider.as_deref()).await,
         Action::Account(provider) => login::account(&mut client, provider).await,
         Action::Logout(provider) => login::logout(&mut client, provider).await,
@@ -1394,7 +1377,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             Ok(0)
         }
         Action::Plugin { method, params } => {
-            plugin_command::run(&mut client, method, params.clone()).await
+            commands::plugin::run(&mut client, method, params.clone()).await
         }
         Action::Modality(command) => {
             let mut stdout = std::io::stdout();
@@ -1432,12 +1415,12 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             Ok(0)
         }
         Action::McpList => {
-            mcp_command::list(&mut client, options.workspace().as_str()).await?;
+            commands::mcp::list(&mut client, options.workspace().as_str()).await?;
             Ok(0)
         }
         Action::McpLogin(id) => {
             let mut input = input::Input::new()?;
-            mcp_command::sign_in(
+            commands::mcp::sign_in(
                 &mut client,
                 options.workspace().as_str(),
                 &mut input,
@@ -1449,7 +1432,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             .await
         }
         Action::McpLogout(id) => {
-            mcp_command::sign_out(
+            commands::mcp::sign_out(
                 &mut client,
                 options.workspace().as_str(),
                 id,
@@ -1458,7 +1441,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             .await
         }
         Action::McpDisconnect(id) => {
-            mcp_command::disconnect(
+            commands::mcp::disconnect(
                 &mut client,
                 options.workspace().as_str(),
                 id,
@@ -1475,33 +1458,33 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
                 *enabled,
             )
             .await?;
-            mcp_command::print_report(vec![state.sentence()], state.notes);
+            commands::mcp::print_report(vec![state.sentence()], state.notes);
             Ok(0)
         }
         Action::McpImport(import) => {
-            management_command::import(&mut client, &options, import).await
+            commands::management::import(&mut client, &options, import).await
         }
         Action::Management(request) => {
-            management_command::run(&mut client, &options, request).await
+            commands::management::run(&mut client, &options, request).await
         }
         Action::Prompt(command) => {
-            prompt_command::run(&mut client, &options, command.clone()).await
+            commands::prompt::run(&mut client, &options, command.clone()).await
         }
         Action::Settings(command) => {
-            settings_command::run(&mut client, &options, command.clone()).await
+            commands::settings::run(&mut client, &options, command.clone()).await
         }
-        Action::Env(command) => env_command::run(&mut client, &options, command.clone()).await,
+        Action::Env(command) => commands::env::run(&mut client, &options, command.clone()).await,
         Action::ManagementEdit { area, id } => {
-            management_command::edit(&mut client, &options, area.clone(), id.clone()).await
+            commands::management::edit(&mut client, &options, area.clone(), id.clone()).await
         }
         Action::ManagementSet { area, id, path } => {
-            management_command::set(&mut client, &options, area.clone(), id.clone(), path).await
+            commands::management::set(&mut client, &options, area.clone(), id.clone(), path).await
         }
         Action::ManagementAdd { area, path } => {
-            management_command::add(&mut client, &options, area.clone(), path).await
+            commands::management::add(&mut client, &options, area.clone(), path).await
         }
         Action::ManagementStart { area, id, path } => {
-            management_command::start(
+            commands::management::start(
                 &mut client,
                 &options,
                 area.clone(),
@@ -1511,11 +1494,13 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             .await
         }
         Action::WorkflowControl { run_id, action } => {
-            management_command::control(&mut client, run_id, action).await
+            commands::management::control(&mut client, run_id, action).await
         }
-        Action::Recording { enabled } => recording::run(&mut client, &options, *enabled).await,
+        Action::Recording { enabled } => {
+            commands::recording::run(&mut client, &options, *enabled).await
+        }
         Action::Realtime { operation } => {
-            realtime_command::run(
+            commands::realtime::run(
                 &mut client,
                 &options,
                 operation.as_deref().unwrap_or("voice"),
@@ -1527,7 +1512,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             session::chat(&mut client, &options, blocks, images.notes).await
         }
         Action::Worktree(command) => {
-            worktree_command::run(&mut client, command, options.json).await
+            commands::worktree::run(&mut client, command, options.json).await
         }
         Action::Acp { .. }
         | Action::Share(_)

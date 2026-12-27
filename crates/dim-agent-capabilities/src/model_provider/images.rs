@@ -167,7 +167,7 @@ impl ImageRoute<'_> {
         budget: Option<&mut RequestImageBudget>,
         required: bool,
     ) -> Result<Routed, HostError> {
-        crate::context_policy::check_cancel(self.cancel)?;
+        crate::context::policy::check_cancel(self.cancel)?;
         let Some(budget) = budget else {
             return Ok(if source.source_type == ImageSourceType::Base64 {
                 Routed::Text(image_reference_or_placeholder(source))

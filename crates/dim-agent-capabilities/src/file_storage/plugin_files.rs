@@ -2,8 +2,9 @@ use super::{
     Bytes, EntryKind, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RemoveTarget,
     RootRef, UpdateRequest, WriteRequest,
 };
+use dim_agent_runtime::Names;
 use rutis::Ctx;
-use rutis::host::{BoxFuture, CtxHost};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -539,5 +540,44 @@ impl PluginFiles {
 
     pub async fn remove(&self, caller: &Ctx, request: NameRequest) -> Result<(), PluginFileError> {
         Self::remove_with_cancel(self, &caller.cancellation_token(), request).await
+    }
+}
+
+#[derive(Clone)]
+pub struct PluginFilesPlugin {
+    root: usize,
+    storage: Key<FileStorage>,
+}
+
+impl PluginFilesPlugin {
+    pub fn new(names: &Names<'_>, root: usize) -> rutis::Result<Self> {
+        Ok(Self {
+            root,
+            storage: names.key()?,
+        })
+    }
+}
+
+impl DynPlugin for PluginFilesPlugin {
+    fn name(&self) -> &str {
+        "PluginFiles"
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.storage.erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let storage = ctx.require_at(&self.storage)?;
+            let service = Arc::new(PluginFiles::new(storage, self.root));
+            let owner = service.clone();
+            ctx.effect(move || async move {
+                quiesce(&owner).await;
+                Ok(())
+            })?;
+            ctx.provide_as::<PluginFiles>(service)?;
+            Ok(Effect::Done)
+        })
     }
 }

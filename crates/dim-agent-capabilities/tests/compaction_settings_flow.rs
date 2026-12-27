@@ -1,4 +1,4 @@
-use dim_agent_capabilities::compaction_settings::{
+use dim_agent_capabilities::context::compaction_settings::{
     COMPACTION_SOURCE, CompactionContextModel, CompactionSettingsBinding, inject_window,
     overlay_window,
 };
@@ -255,7 +255,7 @@ async fn the_decorator_injects_the_shaped_window() {
     let binding = CompactionSettingsBinding::default();
     binding.set(settings.clone(), source);
     let decorated = CompactionContextModel::new(
-        Arc::new(dim_agent_capabilities::context_model::ProductContextModel),
+        Arc::new(dim_agent_capabilities::context::model::ProductContextModel),
         binding,
     );
     let model = decorated
@@ -270,7 +270,7 @@ async fn the_decorator_injects_the_shaped_window() {
         "config": { "maxTokens": 8192.0 }
     });
     let facts_request: ModelRequest = serde_json::from_value(facts_request).unwrap();
-    let overlaid = dim_agent_capabilities::context_model::window_facts(
+    let overlaid = dim_agent_capabilities::context::model::window_facts(
         128_000,
         8_192.,
         &inject_window(&facts_request, 64_000),
@@ -281,13 +281,13 @@ async fn the_decorator_injects_the_shaped_window() {
         "the decorated resolution shapes the budget like a startup window of the same size"
     );
     let plain =
-        dim_agent_capabilities::context_model::window_facts(128_000, 8_192., &facts_request);
+        dim_agent_capabilities::context::model::window_facts(128_000, 8_192., &facts_request);
     assert!(
         model.compaction_budget() < plain.compaction_budget(),
         "the persisted 64k window shapes below the physical budget"
     );
     let undecorated = CompactionContextModel::new(
-        Arc::new(dim_agent_capabilities::context_model::ProductContextModel),
+        Arc::new(dim_agent_capabilities::context::model::ProductContextModel),
         CompactionSettingsBinding::default(),
     );
     let request: ModelRequest = serde_json::from_value(json!({

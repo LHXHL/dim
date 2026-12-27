@@ -9912,7 +9912,7 @@ async fn missing_permission_state_refuses_a_committed_member_request_without_cre
         let (ctx, timeline) = gate.contexts.lock().unwrap().get(&lead).unwrap().clone();
         let input = InputMessageData {
             submission_id: Some("permission-sampling-gate".into()),
-            blocks: vec![dim_agent_capabilities::context_block::raw(
+            blocks: vec![dim_agent_capabilities::context::block::raw(
                 "Permission sampling gate".into(),
                 None,
             )],

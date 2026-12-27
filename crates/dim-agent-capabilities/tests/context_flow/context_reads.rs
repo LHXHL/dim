@@ -415,7 +415,7 @@ impl TimelineStore for CountContextReads {
 
 #[tokio::test]
 async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_resume() {
-    use dim_agent_capabilities::{context_preparation::ContextPreparation, prompt::Prompt};
+    use dim_agent_capabilities::{context::preparation::ContextPreparation, prompt::Prompt};
     let store = Arc::new(CountContextReads::default());
     let mut profile = builder_with_context(
         Arc::new(EchoModel),
@@ -454,7 +454,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
             .unwrap()
             .usage()
             .await,
-        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
+        Err(dim_agent_capabilities::context::preparation::ContextUsageError::NotReady { .. })
     ));
     session
         .submit("x".repeat(1_200), InputMode::Queue, "main")
@@ -468,7 +468,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
             .unwrap()
             .usage()
             .await,
-        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
+        Err(dim_agent_capabilities::context::preparation::ContextUsageError::NotReady { .. })
     ));
     let first = chain_events(&session, "main", ..).await.unwrap();
     assert_eq!(
@@ -570,7 +570,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
 
 #[tokio::test]
 async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories() {
-    use dim_agent_capabilities::context_preparation::ContextPreparation;
+    use dim_agent_capabilities::context::preparation::ContextPreparation;
     let mut reads = Vec::new();
     for size in [256usize, 2_048] {
         let store = Arc::new(CountContextReads::default());
@@ -818,7 +818,7 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
         let preparation = session
             .line("main")
             .and_then(|line| {
-                line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+                line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
             })
             .unwrap();
         let first = preparation.usage().await.unwrap();
@@ -881,7 +881,7 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
         let usage = restored
             .line("main")
             .and_then(|owner| {
-                owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+                owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
             })
             .unwrap()
             .usage()
@@ -940,14 +940,14 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
         let usage = restored
             .line("main")
             .and_then(|owner| {
-                owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+                owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
             })
             .unwrap()
             .usage()
             .await;
         assert!(matches!(
             usage,
-            Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
+            Err(dim_agent_capabilities::context::preparation::ContextUsageError::NotReady { .. })
         ));
         assert!(
             store.context_pages.lock().unwrap().is_empty(),
@@ -1126,7 +1126,7 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
     let expected = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
@@ -1144,13 +1144,13 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
     let unavailable = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
         .await;
     assert!(
-        matches!(unavailable, Err(dim_agent_capabilities::context_preparation::ContextUsageError::Model { message })
+        matches!(unavailable, Err(dim_agent_capabilities::context::preparation::ContextUsageError::Model { message })
         if message == "counter model unavailable")
     );
     assert!(
@@ -1165,7 +1165,7 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
     let restored = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
@@ -1179,7 +1179,7 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
     session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
@@ -1222,13 +1222,13 @@ async fn unsupported_usage_counter_does_not_fall_back_to_history_projection() {
     let result = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
         .await;
     assert!(
-        matches!(result, Err(dim_agent_capabilities::context_preparation::ContextUsageError::Model { message })
+        matches!(result, Err(dim_agent_capabilities::context::preparation::ContextUsageError::Model { message })
         if message.contains("does not support persistent usage"))
     );
     assert!(
@@ -1352,18 +1352,14 @@ async fn unconfigured_usage_does_not_project_legacy_messages() {
     let preparation = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap();
     store.context_pages.lock().unwrap().clear();
+    use dim_agent_capabilities::context::preparation::ContextUsageError;
     let reply = preparation.usage().await;
     assert!(
-        matches!(
-            reply,
-            Err(
-                dim_agent_capabilities::context_preparation::ContextUsageError::NotConfigured { .. }
-            )
-        ),
+        matches!(reply, Err(ContextUsageError::NotConfigured { .. })),
         "{reply:?}"
     );
     assert!(
@@ -1426,7 +1422,7 @@ async fn usage_reads_the_published_head_while_a_fact_is_in_flight() {
     let preparation = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap();
     let usage = preparation.usage().await;
@@ -1434,7 +1430,7 @@ async fn usage_reads_the_published_head_while_a_fact_is_in_flight() {
     assert!(
         !matches!(
             usage,
-            Err(dim_agent_capabilities::context_preparation::ContextUsageError::Read { .. })
+            Err(dim_agent_capabilities::context::preparation::ContextUsageError::Read { .. })
         ),
         "an in-flight fact made the usage a refused read: {usage:?}"
     );
@@ -3616,7 +3612,7 @@ impl ContextCounter for ObservedCounter {
 
 #[tokio::test]
 async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_state_writes() {
-    use dim_agent_capabilities::context_preparation::ContextPreparation;
+    use dim_agent_capabilities::context::preparation::ContextPreparation;
     let counter = Arc::new(ObservedCounter::default());
     let mut profile = builder_with_usage_resolver(counter.clone());
     let store = Arc::new(CountContextReads::default());
@@ -3672,7 +3668,7 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
         .unwrap();
     assert!(matches!(
         preparation.usage().await,
-        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
+        Err(dim_agent_capabilities::context::preparation::ContextUsageError::NotReady { .. })
     ));
     session
         .submit("bootstrap request".into(), InputMode::Queue, "main")
@@ -3791,7 +3787,7 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
 
 #[tokio::test]
 async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_request() {
-    use dim_agent_capabilities::{context_preparation::ContextPreparation, prompt::Prompt};
+    use dim_agent_capabilities::{context::preparation::ContextPreparation, prompt::Prompt};
     let source = Arc::new(MemoryTimelineStore::default());
     let counter = Arc::new(ObservedCounter::default());
     let mut profile = builder_with_usage_resolver(counter.clone());
@@ -3887,7 +3883,7 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
             .unwrap()
             .usage()
             .await,
-        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
+        Err(dim_agent_capabilities::context::preparation::ContextUsageError::NotReady { .. })
     ));
     assert_eq!(
         counter.messages.load(Ordering::SeqCst),
@@ -3924,7 +3920,7 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
 
 #[tokio::test]
 async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_result_backfill() {
-    use dim_agent_capabilities::{context_preparation::ContextPreparation, prompt::Prompt};
+    use dim_agent_capabilities::{context::preparation::ContextPreparation, prompt::Prompt};
     use serde_json::{Value, json};
     let source = Arc::new(MemoryTimelineStore::default());
     let counter = Arc::new(ObservedCounter::default());
@@ -4147,7 +4143,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             assert!(matches!(
                 value,
                 Err(
-                    dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. }
+                    dim_agent_capabilities::context::preparation::ContextUsageError::NotReady { .. }
                 )
             ));
             assert_eq!(
@@ -4345,7 +4341,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                     .usage()
                     .await,
                 Err(
-                    dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. }
+                    dim_agent_capabilities::context::preparation::ContextUsageError::NotReady { .. }
                 )
             ));
             session
@@ -4384,7 +4380,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
 
 #[tokio::test]
 async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction() {
-    use dim_agent_capabilities::{context_preparation::ContextPreparation, prompt::Prompt};
+    use dim_agent_capabilities::{context::preparation::ContextPreparation, prompt::Prompt};
     let store = Arc::new(MemoryTimelineStore::default());
     let counter = Arc::new(ObservedCounter::default());
     let mut profile = builder_with_usage_resolver(counter.clone());
@@ -4553,7 +4549,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
             .unwrap()
             .usage()
             .await,
-        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
+        Err(dim_agent_capabilities::context::preparation::ContextUsageError::NotReady { .. })
     ));
     session
         .submit("after offline compaction".into(), InputMode::Queue, "main")
@@ -6054,7 +6050,7 @@ fn add_schema_source(builder: &mut AgentBuilder, source: Arc<SchemaSource>) {
 
 #[tokio::test]
 async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
-    use dim_agent_capabilities::context_preparation::ContextPreparation;
+    use dim_agent_capabilities::context::preparation::ContextPreparation;
     use dim_agent_capabilities::tool_registry::ToolSourcesView;
     let counter = Arc::new(ObservedCounter::default());
     let source = SchemaSource::shared();

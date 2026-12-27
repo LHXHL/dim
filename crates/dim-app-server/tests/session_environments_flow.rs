@@ -12,7 +12,7 @@ use dim_agent_capabilities::{
         ModelStream,
     },
     model_provider::ModelProviderPlugin,
-    shell_session::{CallContext, ShellCommandRequest, ShellSession},
+    shell::session::{CallContext, ShellCommandRequest, ShellSession},
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::testing::chain_events;
@@ -656,8 +656,8 @@ async fn launch_server_with_options(
         defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
         dim_agent_capabilities::workspace_tools::install(&mut builder, workspace);
         dim_agent_capabilities::wait::install(&mut builder);
-        dim_agent_capabilities::recall::install(&mut builder);
-        dim_agent_capabilities::shell_input::install(&mut builder);
+        dim_agent_capabilities::narrative::recall::install(&mut builder);
+        dim_agent_capabilities::shell::input::install(&mut builder);
         dim_agent_capabilities::prompt_sources::install_with_clock(
             &mut builder,
             Arc::new(dim_agent_capabilities::prompt_sources::local_today),
@@ -667,11 +667,11 @@ async fn launch_server_with_options(
             "ShellSession",
             |names| {
                 Ok(Box::new(
-                    dim_agent_capabilities::shell_session::ShellSessionPlugin::session(names)?,
+                    dim_agent_capabilities::shell::session::ShellSessionPlugin::session(names)?,
                 ))
             },
         ));
-        dim_agent_capabilities::shell_tools::install(&mut builder);
+        dim_agent_capabilities::shell::tools::install(&mut builder);
         dim_agent_capabilities::skills::install(&mut builder);
     } else {
         defaults::install_local_execution(

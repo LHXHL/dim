@@ -1,18 +1,18 @@
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    context_model::ProductContextModel,
+    context::model::ProductContextModel,
+    context::summary_strategy::ProductSummaryStrategyConfig,
     defaults,
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
     model_provider::ModelProviderPlugin,
     prompt_sources::PromptSourcesConfig,
-    summary_strategy::ProductSummaryStrategyConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, SessionConfig, SessionLines};
 use dim_agent_types::{ModelSelection, ROOT_BRANCH_ID};
 use dim_app_server::{
-    RunningServer, ServerConfig, serve, session_typescript::SessionTypeScriptConfig,
+    RunningServer, ServerConfig, plugin_manager::session_typescript::SessionTypeScriptConfig, serve,
 };
 use rutis::host::{FiberState, InstanceId, PluginId, diagnostics::RuntimeDiagnostics};
 use serde_json::Value;

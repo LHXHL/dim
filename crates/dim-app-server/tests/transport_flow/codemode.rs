@@ -1,8 +1,8 @@
 use super::*;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    context_methods::ContextMethodsPlugin,
-    context_model::window_facts,
+    context::methods::ContextMethodsPlugin,
+    context::model::window_facts,
     host::{
         CompactionStrategy, CompactionStrategyHost, ContextModel, ContextModelHost,
         IdentityContext, ModelChunk, ModelDriver, ModelHost, ModelStopReason, ModelStream,

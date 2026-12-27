@@ -3453,9 +3453,10 @@ mod error_tests {
 #[cfg(test)]
 mod import_tests {
     use super::*;
-    use dim_agent_capabilities::file_storage::FileStoragePlugin;
+    use dim_agent_capabilities::file_storage::{
+        FileStoragePlugin, plugin_files::PluginFilesPlugin,
+    };
     use dim_agent_runtime::{Names, wait_active};
-    use dim_app_server::plugin_files::PluginFilesPlugin;
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 

@@ -1,9 +1,11 @@
 use super::auth::{AuthState, McpAuth, McpAuthError, credential_key, stored_key};
 use super::config::{
-    self, BearerAuth, McpSecretEntry, McpServerSettings, McpSettings, RemoteTransport,
+    self, BearerAuth, McpSecretEntry, McpServerSettings, McpSettings, McpStdioTarget,
+    RemoteTransport,
 };
 use super::discovery::{self, StoreId};
 use super::import::{self, ImportResolution};
+use super::server::McpServerError;
 use super::{McpChange, McpError, McpService, McpSource};
 use crate::{
     methods::{ManagementMethods, SelectionScope},
@@ -153,6 +155,8 @@ struct ConfigurationPatch {
     args: Option<Vec<String>>,
     #[serde(default, deserialize_with = "optional_non_null")]
     cwd: Option<String>,
+    #[serde(default, deserialize_with = "nullable_patch")]
+    target: Option<Option<String>>,
     #[serde(default, deserialize_with = "optional_non_null")]
     url: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -244,6 +248,7 @@ fn configuration_view(
             command,
             args,
             cwd,
+            target,
             env,
             timeout,
             ..
@@ -253,6 +258,9 @@ fn configuration_view(
                 "envNames": env.keys().collect::<Vec<_>>(),
                 "referencedVariables": referenced, "unsetVariables": unset
             });
+            if let Some(target) = target {
+                view["target"] = target.as_str().into();
+            }
             with_timeout(&mut view, timeout);
             Ok(view)
         }
@@ -293,6 +301,7 @@ fn patch_configuration(
             command,
             args,
             cwd,
+            target,
             env,
             timeout,
             ..
@@ -318,6 +327,15 @@ fn patch_configuration(
             if let Some(value) = patch.cwd {
                 *cwd = (!value.is_empty()).then_some(value);
             }
+            if let Some(value) = patch.target {
+                *target = match value {
+                    Some(raw) if !raw.is_empty() => Some(
+                        McpStdioTarget::parse(&raw)
+                            .map_err(|error| RpcError::invalid(error.to_string()))?,
+                    ),
+                    _ => None,
+                };
+            }
             (patch.env, env)
         }
         McpServerSettings::Remote {
@@ -334,6 +352,7 @@ fn patch_configuration(
             if patch.command.is_some()
                 || patch.args.is_some()
                 || patch.cwd.is_some()
+                || patch.target.is_some()
                 || patch.env.is_some()
             {
                 return Err(RpcError::invalid(
@@ -511,6 +530,9 @@ pub(crate) fn error(error: McpError) -> RpcError {
         McpError::Settings(_) => "mcp_settings_read",
         McpError::Auth(McpAuthError::Closed) => return RpcError::reloading(),
         McpError::Auth(error) => error.code(),
+        McpError::Server(McpServerError::LocalStdioDisabled) => "mcp_local_stdio_disabled",
+        McpError::Server(McpServerError::TargetNotAllowed { .. }) => "mcp_target_not_allowed",
+        McpError::Server(McpServerError::TargetOffline { .. }) => "mcp_target_offline",
         _ => "mcp_unavailable",
     };
     RpcError::app(

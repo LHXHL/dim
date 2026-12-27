@@ -4701,7 +4701,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
             let input = timeline
                 .append(
                     EventKind::InputMessage(InputMessageData {
-                        blocks: vec![dim_agent_capabilities::context_block::raw(
+                        blocks: vec![dim_agent_capabilities::context::block::raw(
                             prior_block,
                             Some("state:dim/codemode/core-tools".into()),
                         )],

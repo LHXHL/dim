@@ -4484,7 +4484,7 @@ impl Worker {
                 self.send(Update::Plugins(plugins));
             }
             Command::Plugin(action) => {
-                let (method, params) = crate::plugin_command::call(&action);
+                let (method, params) = crate::commands::plugin::call(&action);
                 let result = self
                     .client
                     .typed::<PluginReply>(method, params)
@@ -4833,9 +4833,12 @@ impl Worker {
     }
 
     async fn rename(&mut self, title: Option<String>) {
-        let reply =
-            crate::session_command::set_title(&mut self.client, &self.session_id, title.as_deref())
-                .await;
+        let reply = crate::commands::session::set_title(
+            &mut self.client,
+            &self.session_id,
+            title.as_deref(),
+        )
+        .await;
         self.send(Update::Renamed(reply));
     }
 
@@ -4867,7 +4870,7 @@ impl Worker {
         }
         match self
             .client
-            .typed::<crate::session_command::Deleted>(
+            .typed::<crate::commands::session::Deleted>(
                 "session.delete",
                 json!({"sessionId": session_id}),
             )
@@ -4879,7 +4882,7 @@ impl Worker {
                 let removal_failed = error
                     .downcast_ref::<client::RpcError>()
                     .is_some_and(|rpc| rpc.code == -32603);
-                let reason = crate::session_command::reason(&error);
+                let reason = crate::commands::session::reason(&error);
                 if removal_failed {
                     DeleteOutcome::ClosedNotRemoved(reason)
                 } else {
@@ -4942,7 +4945,7 @@ impl Worker {
                 .client
                 .send(
                     "session.loop.list",
-                    crate::loop_command::list_request(&self.session_id, &self.focus),
+                    crate::loop_view::list_request(&self.session_id, &self.focus),
                 )
                 .await
                 .ok();
@@ -4958,7 +4961,7 @@ impl Worker {
             self.report(format!("Loop: {NO_SESSION}"), true);
             return;
         }
-        if !crate::loop_command::available(&mut self.client, &self.session_id).await {
+        if !crate::loop_view::available(&mut self.client, &self.session_id).await {
             self.report(crate::loop_view::NOT_AVAILABLE.into(), true);
             return;
         }
@@ -4967,8 +4970,7 @@ impl Worker {
             match request {
                 crate::loop_view::Request::Show => {
                     let loops =
-                        crate::loop_command::list(&mut self.client, &self.session_id, &branch)
-                            .await?;
+                        crate::loop_view::list(&mut self.client, &self.session_id, &branch).await?;
                     Ok::<_, crate::Error>(crate::loop_view::report(&branch, &loops).join("\n"))
                 }
                 crate::loop_view::Request::Start {
@@ -4979,7 +4981,7 @@ impl Worker {
                         .client
                         .rpc(
                             "session.loop.start",
-                            crate::loop_command::start_request(
+                            crate::loop_view::start_request(
                                 &self.session_id,
                                 &branch,
                                 &prompt,
@@ -4996,7 +4998,7 @@ impl Worker {
                 crate::loop_view::Request::Stop(loop_id) => {
                     let loop_id = match loop_id {
                         Some(id) => id,
-                        None => match crate::loop_command::only_live(
+                        None => match crate::loop_view::only_live(
                             &mut self.client,
                             &self.session_id,
                             &branch,
@@ -5634,10 +5636,10 @@ impl Worker {
             Some(_) => return Err("Usage: /settings recording [on|off]".into()),
         };
         let state = match enabled {
-            Some(enabled) => crate::recording::set(&mut self.client, enabled).await?,
-            None => crate::recording::read(&mut self.client).await?,
+            Some(enabled) => crate::commands::recording::set(&mut self.client, enabled).await?,
+            None => crate::commands::recording::read(&mut self.client).await?,
         };
-        Ok(crate::recording::report(&state, &self.options))
+        Ok(crate::commands::recording::report(&state, &self.options))
     }
 
     async fn mcp_login(
@@ -7018,7 +7020,7 @@ impl Worker {
             if !self.loop_stale {
                 let active = result.as_ref().map_or(LoopCount::Unavailable, |reply| {
                     LoopCount::Known(
-                        crate::loop_command::read_loops(reply)
+                        crate::loop_view::read_loops(reply)
                             .filter(crate::loop_view::Loop::is_live)
                             .count(),
                     )

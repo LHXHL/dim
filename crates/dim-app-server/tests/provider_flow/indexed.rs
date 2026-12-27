@@ -1,12 +1,12 @@
 use super::*;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
-    compaction_settings::{CompactionContextModel, CompactionSettingsBinding},
-    context_model::ProductContextModel,
+    context::compaction_settings::{CompactionContextModel, CompactionSettingsBinding},
+    context::model::ProductContextModel,
+    context::summary_strategy::ProductSummaryStrategyConfig,
     defaults,
     history::HistoryRenderer,
     host::{HostFuture, IdentityContext, ModelDriver, ModelStream, PrepareContextHost},
-    summary_strategy::ProductSummaryStrategyConfig,
 };
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, Feature, SessionConfig, SessionLines,
@@ -1754,7 +1754,7 @@ fn replay_send_route(connection: &ModelConnection, model_id: &str) -> bool {
 
 async fn replay_counted(request: Arc<ModelRequest>) -> bool {
     use dim_agent_capabilities::host::ResolveContextModel;
-    let model = dim_agent_capabilities::context_model::ProductContextModel
+    let model = dim_agent_capabilities::context::model::ProductContextModel
         .resolve(request.clone(), CancellationToken::new())
         .await
         .unwrap();

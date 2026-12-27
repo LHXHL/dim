@@ -2990,7 +2990,7 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
     session
         .input(
             InputMessageData {
-                blocks: vec![dim_agent_capabilities::context_block::raw(
+                blocks: vec![dim_agent_capabilities::context::block::raw(
                     "<other/>".into(),
                     None,
                 )],
@@ -3719,7 +3719,7 @@ async fn a_source_input_runs_no_prompt_hook() {
                         text: "continue the goal".into(),
                     }],
                 }),
-                blocks: vec![dim_agent_capabilities::context_block::raw(
+                blocks: vec![dim_agent_capabilities::context::block::raw(
                     "<dim-goal kind=\"continuation\"/>".into(),
                     None,
                 )],
@@ -5508,7 +5508,7 @@ async fn stored_session(env: &Env, id: &str, drafts: Vec<EventDraft>) {
 
 fn queued_follow_up(round: Option<u32>) -> EventDraft {
     let mut draft = EventDraft::new(EventKind::InputMessage(InputMessageData {
-        blocks: vec![dim_agent_capabilities::context_block::raw(
+        blocks: vec![dim_agent_capabilities::context::block::raw(
             "<dim-hooks kind=\"follow-up\">continue</dim-hooks>".into(),
             None,
         )],

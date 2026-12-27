@@ -3,7 +3,7 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::Timeline;
 use dim_agent_runtime::testing::branch_events;
-use dim_app_server::session_typescript::SessionTypeScriptConfig;
+use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
 use std::{path::PathBuf, sync::atomic::AtomicBool};
 use tokio::sync::Notify;
 

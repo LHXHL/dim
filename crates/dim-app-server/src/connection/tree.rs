@@ -1,5 +1,5 @@
 use super::*;
-use crate::mcp_identity::ToolIdentities;
+use crate::mcp::identity::ToolIdentities;
 use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
 use dim_agent_capabilities::host::{InputFileError, SessionFiles, cancelled_on};
@@ -1279,7 +1279,7 @@ const DISPLAY_ANCHOR_KINDS: [&str; 13] = [
 ];
 const HISTORY_TURN_LIMIT: usize = 4096;
 const HISTORY_TURN_BYTES: usize = 4 * 1024 * 1024;
-const REPLY_FRAME_BYTES: usize = crate::outbound::MAX_FRAME_BYTES - 64 * 1024;
+const REPLY_FRAME_BYTES: usize = crate::connection::outbound::MAX_FRAME_BYTES - 64 * 1024;
 const KEYS_PAGE: u64 = 256;
 const KEYS_ENTRY_LIMIT: usize = 1024;
 

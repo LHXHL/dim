@@ -6,6 +6,7 @@ mod attachments_flow;
 mod auto_review_flow;
 #[cfg(unix)]
 mod blob_store_flow;
+mod bridge_filter_mux_flow;
 mod compaction_settings_flow;
 mod e2b_environment_flow;
 mod hooks_settings_flow;
@@ -17,6 +18,8 @@ mod mcp_http_flow;
 #[cfg(unix)]
 mod mcp_oauth_flow;
 mod mcp_session_flow;
+#[cfg(unix)]
+mod mcp_stdio_policy_target_flow;
 mod model_catalog_flow;
 #[cfg(windows)]
 mod named_pipe_flow;

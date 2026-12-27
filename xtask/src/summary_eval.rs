@@ -2,8 +2,11 @@ use crate::app_server;
 use crate::rule::{self, Comparison, Counts, Worse};
 use crate::scenario_eval::text_tokens;
 use dim_agent_capabilities::{
-    context_block,
-    context_model::{ProductContextModel, output_allowance},
+    context::block as context_block,
+    context::model::{ProductContextModel, output_allowance},
+    context::summary_strategy::{
+        LengthSentence, ProductSummaryStrategyConfig, SummaryReasoning, SummaryStrategy, TargetRule,
+    },
     history::{HistoryEntry, summary_message},
     host::{
         CompactionCheckpoint, CompactionCut, CompactionInput, CompactionStrategy, ContextModel,
@@ -11,9 +14,6 @@ use dim_agent_capabilities::{
         ResolveContextModel, StrategyOutcome,
     },
     model_provider::{RecoveryContext, invoke_with_recovery},
-    summary_strategy::{
-        LengthSentence, ProductSummaryStrategyConfig, SummaryReasoning, SummaryStrategy, TargetRule,
-    },
 };
 use dim_agent_types::{
     BaselineSource, CompactionTrigger, Message, MessageContent, MessagePart, ModelConfig, ModelId,
@@ -2558,7 +2558,7 @@ mod tests {
                 "contextWindow": 128_000, "maxOutputTokens": 16_384}
         }))
         .unwrap();
-        let config = dim_agent_capabilities::context_model::adopted_config(Some(&snapshot), None);
+        let config = dim_agent_capabilities::context::model::adopted_config(Some(&snapshot), None);
         ModelSelection {
             provider_id: "fake".into(),
             model_id: "fake".into(),

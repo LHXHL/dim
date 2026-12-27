@@ -177,7 +177,7 @@ impl SessionSkills {
         }
         let list = match project(self.current(), selection) {
             Ok(view) => view.list.clone(),
-            Err(error) => Some(crate::context_block::text(&format!(
+            Err(error) => Some(crate::context::block::text(&format!(
                 "Skills unavailable: {error}"
             ))),
         };
@@ -592,7 +592,7 @@ impl SkillSubmitCheck {
             if cancel.is_cancelled() {
                 return Err(interrupted());
             }
-            if !seen.insert(name.clone()) || already.contains(&crate::context_block::attr(&name)) {
+            if !seen.insert(name.clone()) || already.contains(&crate::context::block::attr(&name)) {
                 continue;
             }
             let skill = match self.skills.find(selection.as_deref(), &name) {
@@ -602,7 +602,7 @@ impl SkillSubmitCheck {
             if !skill.user_invocable {
                 continue;
             }
-            blocks.push(crate::context_block::element(
+            blocks.push(crate::context::block::element(
                 "dim-skill",
                 &[("name", skill.name.as_str())],
                 &skill_text(&skill),
@@ -662,7 +662,7 @@ pub(crate) fn promoted_selection(
         let offered = blocks.iter().all(|name| {
             selection
                 .iter()
-                .any(|selected| crate::context_block::attr(selected) == *name)
+                .any(|selected| crate::context::block::attr(selected) == *name)
         });
         if !offered {
             return Err(AgentError::InputBlocked(
