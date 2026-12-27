@@ -62,7 +62,7 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 }
 
 func TestLANRoutesNameTheInterfaceThatOwnsThem(t *testing.T) {
-	owners := map[string]string{}
+	owners := map[string]map[string]bool{}
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		t.Fatal(err)
@@ -71,12 +71,14 @@ func TestLANRoutesNameTheInterfaceThatOwnsThem(t *testing.T) {
 		addrs, _ := i.Addrs()
 		for _, a := range addrs {
 			if ip, _, err := net.ParseCIDR(a.String()); err == nil {
-				owners[ip.String()] = i.Name
+				if owners[ip.String()] == nil {
+					owners[ip.String()] = map[string]bool{}
+				}
+				owners[ip.String()][i.Name] = true
 			}
 		}
 	}
-	bound := &net.TCPAddr{IP: net.IPv4zero, Port: 7443}
-	routes := addresses(bound)
+	routes := addresses(&net.TCPAddr{IP: net.IPv4zero, Port: 7443})
 	if len(routes) == 0 {
 		t.Skip("no interface publishes a global unicast address")
 	}
@@ -85,12 +87,8 @@ func TestLANRoutesNameTheInterfaceThatOwnsThem(t *testing.T) {
 		if err != nil || port != "7443" {
 			t.Fatalf("route %q is not host:port", route.Address)
 		}
-		owner := owners[host]
-		if owner == "" {
-			t.Fatalf("route %q belongs to no interface", route.Address)
-		}
-		if route.Interface != owner {
-			t.Fatalf("route %q names %q instead of %q", route.Address, route.Interface, owner)
+		if route.Interface == "" || !owners[host][route.Interface] {
+			t.Fatalf("route %q names %q, which owns it: %v", route.Address, route.Interface, owners[host])
 		}
 	}
 	loopback := addresses(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7443})
