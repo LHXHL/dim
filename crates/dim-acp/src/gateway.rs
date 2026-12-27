@@ -3161,7 +3161,7 @@ impl Gateway {
                     return Ok(());
                 };
                 let buffered = std::mem::take(session.recovery.as_mut().unwrap());
-                match *result {
+                let goal = match *result {
                     Ok(RecoveredSession {
                         prepared,
                         input,
@@ -3365,7 +3365,6 @@ impl Gateway {
                                 prompt.reply.respond(cancelled_prompt(true))?;
                             }
                         }
-                        self.goal_read(&id, prepared.goal)?;
                         self.title(&id, title, title_revision, title_source).await?;
                         self.commands(&id)?;
                         if let Some(Slot::Ready(session)) = self.sessions.get(&id) {
@@ -3381,6 +3380,7 @@ impl Gateway {
                         if provider_moved {
                             self.rate_limits_refresh(&id);
                         }
+                        prepared.goal
                     }
                     Err(error) => {
                         if let Some(prompt) = session.prompt.take() {
@@ -3392,11 +3392,13 @@ impl Gateway {
                         }
                         self.sessions.remove(&id);
                         self.release_interactions(&id);
+                        None
                     }
-                }
+                };
                 for (method, params) in buffered {
                     self.notice(method, params).await?;
                 }
+                self.goal_read(&id, goal)?;
                 self.questions(&id);
                 self.finish_recovery();
             }

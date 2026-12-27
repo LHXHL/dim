@@ -1603,6 +1603,135 @@ fn bridge(stream: UnixStream, endpoint: &std::path::Path) {
     });
 }
 
+fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
+    let mut b = Peer::spawn(
+        proxy
+            .command()
+            .arg("--model-config")
+            .arg(home.0.join("model.json"))
+            .arg("acp"),
+    );
+    initialize(&mut b, true, true);
+    b.send(
+        2,
+        "session/load",
+        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+    );
+    let loaded = b.response(2);
+    assert!(loaded["error"].is_null(), "{loaded}");
+    b
+}
+
+#[test]
+fn recovered_goal_waits_for_a_buffered_continuation() {
+    recover_with_newer_snapshot(false);
+}
+
+#[test]
+fn recovered_goal_waits_for_a_buffered_resume_after_idle() {
+    recover_with_newer_snapshot(true);
+}
+
+fn recover_with_newer_snapshot(resume: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, false);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let listener = listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (reading, held) = mpsc::sync_channel(0);
+    let (release, ready) = mpsc::sync_channel(0);
+    let (forwarded, events) = mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        tx.send(stream.try_clone().unwrap()).unwrap();
+        bridge(stream, &endpoint);
+        let stream = listener.accept().unwrap().0;
+        let mut server = UnixStream::connect(endpoint).unwrap();
+        let mut client = stream.try_clone().unwrap();
+        let replies = server.try_clone().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for line in BufReader::new(replies).lines().map_while(Result::ok) {
+                    if writeln!(client, "{line}").is_err() {
+                        break;
+                    }
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let params = &msg["params"];
+                    if let Some(seq) = params["event"]["sequence"]
+                        .as_u64()
+                        .or_else(|| params["item"]["sequence"].as_u64())
+                    {
+                        let _ = forwarded.send(seq);
+                    }
+                }
+                let _ = client.shutdown(Shutdown::Both);
+            });
+            let mut requests = BufReader::new(stream);
+            for line in requests.by_ref().lines().map_while(Result::ok) {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["method"] == "session.goal.get" {
+                    reading.send(()).unwrap();
+                    ready.recv_timeout(PATIENCE).unwrap();
+                    writeln!(server, "{line}").unwrap();
+                    break;
+                }
+                writeln!(server, "{line}").unwrap();
+            }
+            let _ = std::io::copy(&mut requests, &mut server);
+            let _ = server.shutdown(Shutdown::Both);
+        });
+    });
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    let first = model.next("Reach Venus");
+    wait_status(&mut b, 0, "active");
+    rx.recv_timeout(PATIENCE)
+        .unwrap()
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    held.recv_timeout(PATIENCE).unwrap();
+    if resume {
+        native(&model, &mut c, "session.goal.pause", &id, json!({}));
+    }
+    answer(first, "First orbit");
+    if resume {
+        native(&model, &mut c, "session.idle", &id, json!({}));
+        let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(turn["turn"]["ended"], true, "{turn}");
+        native(&model, &mut c, "session.goal.resume", &id, json!({}));
+    }
+    let second = model.next(if resume {
+        "Reach Venus"
+    } else {
+        "continuation"
+    });
+    let pause = native(&model, &mut c, "session.goal.pause", &id, json!({}));
+    let through = pause["sequence"].as_u64().unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while events
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap()
+        < through
+    {}
+    release.send(()).unwrap();
+    wait_status(&mut b, 0, "paused");
+    barrier(&mut b, 4);
+    let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(turn["turn"]["ended"], false, "{turn}");
+    answer(second, "Second orbit");
+    b.wait_update("second turn text before prompt reply", &|f| {
+        f["params"]["update"]["content"]["text"] == "Second orbit"
+    });
+    expect_stop(&mut b, 3, "end_turn");
+    close(b);
+    daemon.join().unwrap();
+    close(host);
+}
+
 #[test]
 fn revision_recovery_gap_does_not_claim_the_continuation_stopped() {
     recovery_gap(false);
@@ -1632,21 +1761,7 @@ fn recovery_gap(replaced: bool) {
         ready.recv_timeout(PATIENCE).unwrap();
         bridge(stream, &endpoint);
     });
-    let mut b = Peer::spawn(
-        proxy
-            .command()
-            .arg("--model-config")
-            .arg(home.0.join("model.json"))
-            .arg("acp"),
-    );
-    initialize(&mut b, true, true);
-    b.send(
-        2,
-        "session/load",
-        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
-    );
-    let loaded = b.response(2);
-    assert!(loaded["error"].is_null(), "{loaded}");
+    let mut b = load_via_proxy(&home, &proxy, &id);
     prompt(&mut b, 3, &id, "set");
     let first = model.next("Reach Venus");
     wait_status(&mut b, 0, "active");
