@@ -2107,16 +2107,13 @@ impl Gateway {
                 }
                 if method == "session.delete" && !self.sessions.contains_key(&id) {
                     self.spawn(async move {
-                        let result = rpc
-                            .call(method, json!({"sessionId":id,"requireInactive":true}))
-                            .await
-                            .and_then(|result| {
-                                if !v2 && result["deleted"] == false {
-                                    Err(crate::protocol::session_not_found(id.clone()))
-                                } else {
-                                    Ok(result)
-                                }
-                            });
+                        let result = Self::delete_inactive(&rpc, &id).await.and_then(|result| {
+                            if !v2 && result["deleted"] == false {
+                                Err(crate::protocol::session_not_found(id.clone()))
+                            } else {
+                                Ok(result)
+                            }
+                        });
                         Work::Removed {
                             id,
                             method,
@@ -3380,7 +3377,11 @@ impl Gateway {
                 if let Some(close) = self.closing.get_mut(&id) {
                     close.stage = CloseStage::Acknowledged;
                     if close.method == "session.close" && result.is_ok() {
-                        self.sessions.remove(&id);
+                        if let Some(Slot::Ready(mut s)) = self.sessions.remove(&id)
+                            && let Some(idle) = s.closed_v2()?
+                        {
+                            self.update_v2(&id, idle)?;
+                        }
                         self.release_interactions(&id);
                     }
                     if result.is_err() || !self.sessions.contains_key(&id) {
@@ -3997,12 +3998,31 @@ impl Gateway {
         Ok(())
     }
 
+    async fn delete_inactive(rpc: &Rpc, id: &str) -> Result<Value, Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Delete<'a> {
+            session_id: &'a str,
+            require_inactive: bool,
+        }
+        rpc.call(
+            "session.delete",
+            encode_native(Delete {
+                session_id: id,
+                require_inactive: true,
+            })?,
+        )
+        .await
+    }
+
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removing = false;
             if std::mem::take(&mut session.switch_dirty) && result.is_err() {
                 session.v2.switching.get_or_insert_default().refresh = true;
                 self.begin_switch(id.to_owned(), None);
+            } else if let Some(update) = session.reopen_v2() {
+                self.update_v2(id, update)?;
             }
         }
         if let Some(close) = self.closing.remove(id) {
@@ -4057,7 +4077,11 @@ impl Gateway {
             self.mcp.forget(&closed.session_id);
             match self.sessions.remove(&closed.session_id) {
                 Some(Slot::Ready(mut session)) => {
-                    session.v2.abandon()?;
+                    if self.protocol == ProtocolVersion::V2
+                        && let Some(idle) = session.closed_v2()?
+                    {
+                        self.update_v2(&closed.session_id, idle)?;
+                    }
                     session.cancel_pending(closed.reason)?;
                     if let Some((method, reply)) = session.pending_remove.take() {
                         if method == "session.close" {
@@ -4078,12 +4102,20 @@ impl Gateway {
                 }
                 None => {}
             }
-            if self
-                .closing
-                .get(&closed.session_id)
-                .is_some_and(|close| close.stage != CloseStage::Sent)
-            {
-                self.finish_close(&closed.session_id, Ok(()))?;
+            let id = closed.session_id;
+            if let Some(close) = self.closing.get_mut(&id) {
+                match close.stage {
+                    CloseStage::Sent => {}
+                    CloseStage::Waiting if close.method == "session.delete" => {
+                        close.stage = CloseStage::Sent;
+                        let rpc = self.rpc.clone();
+                        self.spawn(async move {
+                            let result = Self::delete_inactive(&rpc, &id).await;
+                            Work::Closed { id, result }
+                        });
+                    }
+                    _ => self.finish_close(&id, Ok(()))?,
+                }
             }
             return Ok(());
         }
@@ -4391,6 +4423,9 @@ impl Gateway {
                 self.update_v2(&id, update)?;
             }
             session.stopping = false;
+            if let Some(update) = session.reopen_v2() {
+                self.update_v2(&id, update)?;
+            }
             session.removing = false;
             session.switch_dirty = false;
             session.configuring = false;
@@ -4638,9 +4673,7 @@ impl Gateway {
             && (notice.branch_id != session.projection.branch
                 || notice.event.sequence <= session.projection.through)
         {
-            session
-                .v2
-                .event(&notice.session_id, &notice.branch_id, &notice.event)?;
+            session.v2.event(&notice, &session.projection.branch)?;
             return self.drive_v2(notice.session_id);
         }
         if notice.branch_id != session.projection.branch {
@@ -4759,9 +4792,7 @@ impl Gateway {
                     ))?,
                 )?;
             }
-            session
-                .v2
-                .event(&notice.session_id, &notice.branch_id, &notice.event)?;
+            session.v2.event(&notice, &session.projection.branch)?;
             if let Some((input, user)) = image {
                 self.load_image(notice.session_id.clone(), input, user);
             }

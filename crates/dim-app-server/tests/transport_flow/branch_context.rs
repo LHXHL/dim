@@ -27,7 +27,13 @@ impl ResolveContextModel for Window {
     }
 }
 
-struct KeepsHistory;
+#[derive(Default)]
+pub(super) struct CompactionGate {
+    pub ready: tokio::sync::Notify,
+    pub proceed: tokio::sync::Notify,
+}
+
+struct KeepsHistory(Option<Arc<CompactionGate>>);
 impl CompactionStrategy for KeepsHistory {
     fn name(&self) -> &str {
         "keeps-history"
@@ -35,8 +41,33 @@ impl CompactionStrategy for KeepsHistory {
     fn replacement_size(&self, _: &dyn ContextModel, _: f64) -> f64 {
         0.
     }
-    fn compact(&self, _: CompactionInput, _: CancellationToken) -> HostFuture<'_, StrategyOutcome> {
-        Box::pin(async {
+    fn compact(
+        &self,
+        input: CompactionInput,
+        cancelled: CancellationToken,
+    ) -> HostFuture<'_, StrategyOutcome> {
+        Box::pin(async move {
+            if let Some(gate) = &self.0 {
+                gate.ready.notify_one();
+                tokio::select! {
+                    _ = cancelled.cancelled() => {
+                        return Err(dim_agent_capabilities::host::HostError::Cancelled("stopped".into()));
+                    }
+                    _ = gate.proceed.notified() => {}
+                }
+                return Ok(StrategyOutcome::Completed {
+                    retain_from: input.cut().unwrap().retain_from.clone(),
+                    replacement: vec![dim_agent_capabilities::history::summary_message("short")],
+                    diagnostics: StrategyDiagnostics {
+                        model_call_count: 0,
+                        model_usage: None,
+                        record: CompactionStrategyRecord {
+                            kind: "summary".into(),
+                            details: JsonObject::new(),
+                        },
+                    },
+                });
+            }
             Ok(StrategyOutcome::Skipped {
                 reason: "the fixture keeps every entry".into(),
                 diagnostics: StrategyDiagnostics {
@@ -90,7 +121,10 @@ fn initial_configuration() -> ConfigureUpdate {
     }
 }
 
-fn context_builder(initial: Option<ConfigureUpdate>) -> AgentBuilder {
+fn context_builder(
+    initial: Option<ConfigureUpdate>,
+    gate: Option<Arc<CompactionGate>>,
+) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_with_prompt(&mut builder, Arc::new(InitialSource), initial);
     builder
@@ -99,7 +133,7 @@ fn context_builder(initial: Option<ConfigureUpdate>) -> AgentBuilder {
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Window)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(
-            KeepsHistory,
+            KeepsHistory(gate),
         )))))
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
@@ -115,8 +149,9 @@ fn context_builder(initial: Option<ConfigureUpdate>) -> AgentBuilder {
     builder
 }
 
-async fn launch_context(initial: Option<ConfigureUpdate>) -> RunningServer {
-    let mut builder = context_builder(initial);
+pub(super) async fn launch_context(gate: Option<Arc<CompactionGate>>) -> RunningServer {
+    let persistent = gate.is_some();
+    let mut builder = context_builder(Some(initial_configuration()), gate);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
     )));
@@ -129,6 +164,7 @@ async fn launch_context(initial: Option<ConfigureUpdate>) -> RunningServer {
     let server = serve(
         builder,
         ServerConfig {
+            database_path: persistent.then(|| socket_dir.path().join("temporary.sqlite")),
             unix_path: Some(socket_dir.path().join("server.sock")),
             ..ServerConfig::default()
         },
@@ -237,7 +273,7 @@ fn adopted_system(history: &[Arc<dim_agent_types::AgentEvent>]) -> Vec<&PromptEn
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_line_cut_at_zero_answers_context_usage_and_compacts() {
-    let server = launch_context(Some(initial_configuration())).await;
+    let server = launch_context(None).await;
     let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     let sid = create_session(&mut client).await;
@@ -277,7 +313,7 @@ async fn a_line_cut_at_zero_answers_context_usage_and_compacts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_usage_tells_an_absent_line_from_an_ended_one() {
-    let server = launch_context(Some(initial_configuration())).await;
+    let server = launch_context(None).await;
     let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     let sid = create_session(&mut client).await;
@@ -320,7 +356,9 @@ async fn a_stored_line_without_configuration_adopts_it_on_resume() {
         database_path: Some(directory.join("dimcode.sqlite")),
         ..Default::default()
     };
-    let server = serve(context_builder(None), config.clone()).await.unwrap();
+    let server = serve(context_builder(None, None), config.clone())
+        .await
+        .unwrap();
     let mut client = Client::new_version(&server, true, 3).await;
     let sid = create_session(&mut client).await;
     let line = open_line(&mut client, &sid).await;
@@ -334,7 +372,7 @@ async fn a_stored_line_without_configuration_adopts_it_on_resume() {
     server.shutdown();
     server.join().await.unwrap();
 
-    let server = serve(context_builder(Some(initial_configuration())), config)
+    let server = serve(context_builder(Some(initial_configuration()), None), config)
         .await
         .unwrap();
     let agent = server.agent().unwrap();

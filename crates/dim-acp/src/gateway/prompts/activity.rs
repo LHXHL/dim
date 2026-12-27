@@ -174,7 +174,7 @@ impl Session {
             self.v2.activity.deferred = Some(reason);
             None
         } else {
-            Some(self.snapshot(Some(reason)))
+            self.snapshot(Some(reason))
         }
     }
 
@@ -191,7 +191,7 @@ impl Session {
         let mut updates = Vec::new();
         if !self.active_v2() {
             self.projection.turn = Some(id.into());
-            updates.push(self.snapshot(None));
+            updates.extend(self.snapshot(None));
         }
         self.projection.turn = None;
         let reason = match outcome {
@@ -247,9 +247,9 @@ impl Session {
             self.v2.activity.background = current;
             if active && !self.active_v2() {
                 let reason = self.v2.activity.deferred.take();
-                updates.push(self.snapshot(reason));
+                updates.extend(self.snapshot(reason));
             } else {
-                updates.push(self.snapshot(None));
+                updates.extend(self.snapshot(None));
             }
         }
         updates
@@ -283,7 +283,14 @@ impl Session {
             .map(|(id, title)| started(id.clone(), title.clone()))
             .collect()
     }
-    pub(in crate::gateway) fn snapshot(&self, reason: Option<Reason>) -> Update {
+    pub(in crate::gateway) fn snapshot(&mut self, reason: Option<Reason>) -> Option<Update> {
+        let running = self.active_v2();
+        if let Some(reported) = &mut self.v2.running_at_close {
+            if running || !*reported {
+                return None;
+            }
+            *reported = false;
+        }
         let background: Vec<_> = self
             .v2
             .activity
@@ -291,7 +298,7 @@ impl Session {
             .keys()
             .map(|id| v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(id.clone())))
             .collect();
-        Update::StateUpdate(if self.active_v2() {
+        Some(Update::StateUpdate(if running {
             v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(background))
         } else {
             v2::StateUpdate::Idle(
@@ -299,7 +306,7 @@ impl Session {
                     .stop_reason(reason)
                     .background(background),
             )
-        })
+        }))
     }
     pub(in crate::gateway) fn leave_ancestor(&mut self) -> Vec<Update> {
         std::mem::take(&mut self.v2.activity)
@@ -417,7 +424,7 @@ impl Session {
                     .is_none()
                 {
                     updates.push(started(id, d.description.clone()));
-                    updates.push(self.snapshot(None));
+                    updates.extend(self.snapshot(None));
                 }
             }
             EventContent::ExecEnded(d) => {
@@ -435,7 +442,7 @@ impl Session {
                             .status(status)
                             .content(vec![v2::ToolCallContent::Content(Box::new(content))]),
                     ));
-                    updates.push(self.snapshot(None));
+                    updates.extend(self.snapshot(None));
                 }
             }
             _ => {}
@@ -443,7 +450,7 @@ impl Session {
         if let Some(reason) = settled {
             updates.extend(self.settle_v2(reason));
         } else if !active && self.active_v2() {
-            updates.push(self.snapshot(None));
+            updates.extend(self.snapshot(None));
         }
         updates
     }

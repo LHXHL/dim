@@ -726,6 +726,7 @@ async fn shared_close_ignores_earlier_inputs_and_filters_closed_sessions() {
     })
     .await
     .unwrap();
+    h.state("idle").await;
     assert_eq!(h.frame().await["result"], json!({}));
     h.request(5, "session/list", json!({})).await;
     let list = c.call("session.list").await;
@@ -776,6 +777,7 @@ async fn shared_close_does_not_claim_an_existing_input() {
         })
         .await
         .unwrap();
+        h.state("idle").await;
         assert_eq!(h.frame().await["result"], json!({}));
         h.finish().await;
     }

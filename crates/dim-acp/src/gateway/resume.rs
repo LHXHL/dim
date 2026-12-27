@@ -1117,6 +1117,7 @@ impl Gateway {
                     ..
                 } = snapshot;
                 let configured = s.config.v2_options() != session.config.v2_options();
+                let reopening = s.reopen_v2().is_some();
                 let before = s.snapshot(None);
                 let old = if moved { s.switch_v2() } else { None };
                 s.adopt(*session, questions);
@@ -1124,9 +1125,9 @@ impl Gateway {
                 let current = if old.is_some() {
                     (s.active_v2() || !updates.is_empty()).then_some(current)
                 } else {
-                    (before != current).then_some(current)
+                    (reopening || before != current).then_some(current)
                 };
-                for update in old.into_iter().chain(updates).chain(current) {
+                for update in old.into_iter().chain(updates).chain(current.flatten()) {
                     self.update_v2(&id, update)?;
                 }
                 if configured {
@@ -1300,18 +1301,8 @@ impl Gateway {
                 self.closing.get_mut(id).unwrap().stage = CloseStage::Sent;
                 let id = id.to_owned();
                 let rpc = self.rpc.clone();
-                #[derive(Serialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Delete<'a> {
-                    session_id: &'a str,
-                    require_inactive: bool,
-                }
-                let args = encode_native(Delete {
-                    session_id: &id,
-                    require_inactive: true,
-                })?;
                 self.spawn(async move {
-                    let result = rpc.call("session.delete", args).await;
+                    let result = Self::delete_inactive(&rpc, &id).await;
                     Work::Closed { id, result }
                 });
                 return Ok(());
@@ -1456,15 +1447,20 @@ impl Gateway {
             self.update_v2(&id, update)?;
         }
         self.release_held(&id, pending.held).await?;
-        let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return pending.reply.respond_with_error(self.missing(id));
         };
-        if !s.v2.activity.reported {
-            self.update_v2(&id, s.snapshot(None))?;
-        }
+        let state = if s.v2.activity.reported {
+            None
+        } else {
+            s.snapshot(None)
+        };
         let response = v2::ResumeSessionResponse::new()
             .config_options(s.config.v2_options())
             .available_commands(crate::commands::v2_commands(&s.config));
+        if let Some(update) = state {
+            self.update_v2(&id, update)?;
+        }
         if attached.title_revision > 0 {
             self.title(
                 &id,

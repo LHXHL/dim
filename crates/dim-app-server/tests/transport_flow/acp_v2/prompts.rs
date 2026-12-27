@@ -1101,3 +1101,121 @@ async fn cross_connection_move_after_lookup() {
 async fn cross_connection_move_before_lookup() {
     cross_connection(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_close_preserves_the_pending_delete() {
+    let mut f = Fixture::start().await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    let (paused, release) = dim_acp::lookup_gate::install(f.id.clone());
+    let pending = f.send("pending").await;
+    settled("lookup", paused).await.unwrap();
+    let one = f
+        .peer
+        .send("session/delete", json!({"sessionId":f.id}))
+        .await;
+    let two = f
+        .peer
+        .send("session/delete", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(f.store.rows(&f.id).iter().any(|(_, count)| *count > 0));
+    assert_ok(&native.rpc("session.close", json!({"sessionId":f.id})).await);
+    let prompt = f.peer.reply(pending).await;
+    assert_eq!(f.peer.reply(one).await["result"], json!({}));
+    assert_eq!(f.peer.reply(two).await["result"], json!({}));
+    release.send(()).unwrap();
+    f.peer.ok("session/list", json!({})).await;
+    let rows = f.store.rows(&f.id);
+    assert!(rows.iter().all(|(_, count)| *count == 0), "{rows:?}");
+    assert_eq!(prompt["error"]["code"], -32800);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn joining_manual_compaction_finishes_once_and_allows_more_prompts() {
+    let gate = Arc::new(super::super::branch_context::CompactionGate::default());
+    let server = super::super::branch_context::launch_context(Some(gate.clone())).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let home = temp_dir("acp-compact-");
+    let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    for n in 1..=3 {
+        peer.ok(
+            "session/prompt",
+            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
+        )
+        .await;
+        peer.ended(n).await;
+    }
+    peer.updates.clear();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let args = json!({"sessionId":id,"branchId":"main"});
+    let call = tokio::spawn(async move { native.rpc("session.context.compact", args).await });
+    settled("compaction started", gate.ready.notified()).await;
+    peer.wait_update(|u| u["state"] == "running").await;
+    peer.ok("session/prompt", prompt(id, "/compact")).await;
+    peer.ok("session/list", json!({})).await;
+    gate.proceed.notify_one();
+    assert_eq!(call.await.unwrap()["result"]["status"], "completed");
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::ContextCompact(_)))
+            .count(),
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(3), peer.ended(1))
+        .await
+        .unwrap();
+    peer.notify("session/cancel", json!({"sessionId":id})).await;
+    peer.ok("session/prompt", prompt(id, "later")).await;
+    peer.ended(2).await;
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    let states: Vec<_> = peer
+        .updates
+        .iter()
+        .filter_map(|u| u["state"].as_str())
+        .collect();
+    assert_eq!(states, ["running", "idle", "running", "idle"]);
+    assert!(
+        peer.updates
+            .iter()
+            .filter_map(|u| u.get("stopReason"))
+            .all(|r| r == "end_turn")
+    );
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_during_manual_compaction_reports_a_single_cancelled_end() {
+    let gate = Arc::new(super::super::branch_context::CompactionGate::default());
+    let server = super::super::branch_context::launch_context(Some(gate.clone())).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let home = temp_dir("acp-compact-");
+    let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    peer.ok("session/prompt", prompt(id, "hello")).await;
+    peer.ended(1).await;
+    peer.updates.clear();
+    peer.ok("session/prompt", prompt(id, "/compact")).await;
+    settled("compaction started", gate.ready.notified()).await;
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    let states: Vec<_> = peer
+        .updates
+        .iter()
+        .filter(|u| u["state"].is_string())
+        .collect();
+    assert_eq!(states.len(), 2, "{states:?}");
+    assert_eq!(states[0]["state"], "running");
+    assert_eq!(states[1]["state"], "idle");
+    assert_eq!(states[1]["stopReason"], "cancelled");
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

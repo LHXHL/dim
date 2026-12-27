@@ -137,7 +137,11 @@ async fn greeted(
         | Daemon::Questions => {
             features.retain(|name| name.starts_with("session."));
             features.push("mcp.temporary.capabilities");
-            features.extend(["session.methods", "session.turn.get.inputId"]);
+            features.extend([
+                "session.methods",
+                "session.turn.get.inputId",
+                "session.delete",
+            ]);
             if daemon == Daemon::ResumeConfig {
                 features.extend([
                     "session.permission.get",
@@ -359,12 +363,12 @@ async fn start_with(
                         if method == "session.list" && !requested {
                             assert!(binding.is_some());
                             requested = true;
+                            send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":"main","event":{"id":"start","sequence":9,"create_at":1,"type":"turn","name":"start","data":{"turn_id":"turn"}}}})).await;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"approval.request","params":{
                                 "sessionId":"session","branchId":"main","requestId":"approval",
                                 "call":{"name":"exec","input":{"command":"echo test"}},"reason":"Run command?"}})).await;
                         } else if closing {
                             closing = false;
-                            send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":"main","event":{"id":"start","sequence":9,"create_at":1,"type":"turn","name":"start","data":{"turn_id":"turn"}}}})).await;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"session.event","params":{
                                 "sessionId":"session","branchId":"main","event":{
                                     "id":"end","sequence":10,"create_at":1,"type":"turn","name":"end",
@@ -1589,14 +1593,28 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
             assert_eq!(harness.reply(3).await["error"]["code"], -32601);
         }
         harness.request(4, "session/list", json!({})).await;
-        let mut permission = harness.frame().await;
-        if permission.get("method").is_none() {
-            assert_eq!(permission["id"], 4);
-            permission = harness.frame().await;
-        } else {
-            assert_eq!(harness.frame().await["id"], 4);
+        let mut permission = None;
+        let mut running = false;
+        let mut listed = false;
+        for _ in 0..3 {
+            let frame = harness.frame().await;
+            match frame["method"].as_str() {
+                Some("session/request_permission") => permission = Some(frame),
+                Some("session/update") => {
+                    assert_eq!(
+                        frame["params"]["update"],
+                        json!({"sessionUpdate":"state_update","state":"running","background":[]})
+                    );
+                    running = true;
+                }
+                _ => {
+                    assert_eq!(frame["id"], 4);
+                    listed = true;
+                }
+            }
         }
-        assert_eq!(permission["method"], "session/request_permission");
+        assert!(running && listed);
+        let permission = permission.unwrap();
         harness.request(5, method, session.clone()).await;
         let cancelled = harness.frame().await;
         assert_eq!(cancelled["method"], "$/cancel_request");
@@ -1611,22 +1629,13 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
             }
         );
         harness.request(6, "session/list", json!({})).await;
-        let mut running = false;
         let mut updated = false;
         let mut closed = false;
         let mut listed = false;
-        for _ in 0..4 {
+        for _ in 0..3 {
             let frame = harness.frame().await;
             if frame["method"] == "session/update" {
                 assert!(!closed);
-                if !running {
-                    assert_eq!(
-                        frame["params"]["update"],
-                        json!({"sessionUpdate":"state_update","state":"running","background":[]})
-                    );
-                    running = true;
-                    continue;
-                }
                 assert_eq!(
                     frame["params"]["update"],
                     json!({"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":[]})
