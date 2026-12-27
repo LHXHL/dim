@@ -33,6 +33,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub const LIST: &str = "dim/skills/list";
 pub const INSTRUCTIONS_SOURCE: &str = "dim/skills/instructions";
+pub(crate) const SUBMIT_CHECK: &str = "skills";
 
 type View = Result<Arc<SkillView>, SkillsError>;
 
@@ -232,7 +233,7 @@ impl LoadPrompt for SessionSkills {
                 .registry
                 .upgrade()
                 .ok_or_else(|| HostError::failed("skills unloading"))?;
-            let (selection, _) = crate::host_config::committed_skills(&registry)
+            let selection = crate::host_config::committed_skills(&registry)
                 .map_err(|error| HostError::failed(error.to_string()))?;
             Ok(if target.source == INSTRUCTIONS_SOURCE {
                 self.instructions_entry(selection.as_deref(), target.scope)
@@ -479,7 +480,7 @@ impl DynPlugin for SkillsPlugin {
                 scope,
                 registry: Arc::downgrade(&tools),
             });
-            checks.register(ctx, "skills".to_owned(), move |request, cancelled| {
+            checks.register(ctx, SUBMIT_CHECK.to_owned(), move |request, cancelled| {
                 let check = check.clone();
                 Box::pin(async move { check.check(request, cancelled).await })
             })?;
@@ -539,20 +540,16 @@ impl SkillSubmitCheck {
         request: &SubmitCheckRequest,
     ) -> std::result::Result<Option<Arc<[String]>>, HostError> {
         if request.mode != InputMode::Queue
-            && let Ok(branch) = line_owner::<SkillsBranch>(&self.scope, &request.branch_id)
+            && let Ok(prompt) = line_owner::<Prompt>(&self.scope, &request.branch_id)
+            && let Some(selection) = crate::prompt::pinned_skill_selection(&prompt)
         {
-            return branch
-                .active_selection()
-                .map(|(skills, _)| skills)
-                .map_err(|error| HostError::Cancelled(error.to_string()));
+            return Ok(selection);
         }
         let registry = self
             .registry
             .upgrade()
             .ok_or_else(|| HostError::Cancelled("skills unloading".into()))?;
-        crate::host_config::committed_skills(&registry)
-            .map(|(skills, _)| skills)
-            .map_err(HostError::from_agent)
+        crate::host_config::committed_skills(&registry).map_err(HostError::from_agent)
     }
 
     async fn check(
@@ -640,79 +637,41 @@ fn skill_block_name(index: usize, block: &ContentBlock) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-pub(crate) type SelectionStamp = (Option<String>, crate::host_config::HostSkillsStamp);
-
-type ActiveSelection = (Option<Arc<[String]>>, SelectionStamp);
-
-pub(crate) struct PromotedSkillsCheck {
-    branch: Arc<SkillsBranch>,
-    skills: Option<Arc<[String]>>,
-    stamp: SelectionStamp,
-}
-
-impl PromotedSkillsCheck {
-    pub(crate) fn verify(
-        self,
-        ctx: &Ctx,
-        key: &Key<SkillsBranch>,
-    ) -> dim_agent_runtime::Result<()> {
-        let branch = ctx
-            .get_at(key)
-            .ok_or_else(|| AgentError::Reloading("skills".into()))?;
-        if !Arc::ptr_eq(&self.branch, &branch) {
-            return Err(AgentError::Reloading("skills".into()));
-        }
-        let (skills, stamp) = branch
-            .active_selection()
-            .map_err(|_| AgentError::Reloading("skills".into()))?;
-        let same_turn = self.stamp.0.is_some() && self.stamp.0 == stamp.0;
-        if !((self.skills.is_none() && skills.is_none())
-            || (self.skills == skills && (same_turn || self.stamp.1 == stamp.1)))
-        {
-            return Err(AgentError::InputBlocked(
-                "Active skills changed during submit checks; retry".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn prepare_promoted_skills(
+pub(crate) fn promoted_selection(
     ctx: &Ctx,
     key: &Key<SkillsBranch>,
-    user: &mut UserInput,
-) -> dim_agent_runtime::Result<Option<PromotedSkillsCheck>> {
-    let has_blocks = user
+    user: &UserInput,
+) -> dim_agent_runtime::Result<Option<Arc<[String]>>> {
+    let blocks: Vec<&str> = user
         .content
         .iter()
         .enumerate()
-        .any(|(index, block)| skill_block_name(index, block).is_some());
-    if !has_blocks && referenced(&user.content).is_empty() {
-        return Ok(None);
-    }
-    let branch = ctx
-        .get_at(key)
-        .ok_or_else(|| AgentError::Reloading("skills".into()))?;
-    let (skills, stamp) = branch
-        .active_selection()
+        .filter_map(|(index, block)| skill_block_name(index, block))
+        .collect();
+    let Some(branch) = ctx.get_at(key) else {
+        return if blocks.is_empty() {
+            Ok(None)
+        } else {
+            Err(AgentError::Reloading("skills".into()))
+        };
+    };
+    let selection = branch
+        .selection()
         .map_err(|_| AgentError::Reloading("skills".into()))?;
-    if let Some(selection) = skills.as_deref() {
-        let mut index = 0;
-        user.content.retain(|block| {
-            let keep = skill_block_name(index, block).is_none_or(|name| {
-                selection
-                    .iter()
-                    .any(|selected| crate::context_block::attr(selected) == name)
-            });
-            index += 1;
-            keep
+    if let Some(selection) = &selection {
+        let offered = blocks.iter().all(|name| {
+            selection
+                .iter()
+                .any(|selected| crate::context_block::attr(selected) == *name)
         });
+        if !offered {
+            return Err(AgentError::InputBlocked(
+                "Queued message includes a Skill outside the active selection; leave it queued or edit it"
+                    .into(),
+            ));
+        }
     }
-    Ok(Some(PromotedSkillsCheck {
-        branch,
-        skills,
-        stamp,
-    }))
+    Ok(selection)
 }
 
 fn referenced(content: &[ContentBlock]) -> Vec<String> {
@@ -785,7 +744,6 @@ impl ToolHandler for SkillTool {
                         .ok_or_else(|| HostError::Cancelled("skills unloading".into()))?;
                     crate::host_config::committed_skills(&registry)
                         .map_err(HostError::from_agent)?
-                        .0
                 }
             };
             let skill = match self.skills.find(selection.as_deref(), name) {
@@ -840,27 +798,24 @@ pub struct SkillsBranch {
     registry: Weak<ToolRegistry>,
 }
 impl SkillsBranch {
-    fn active_selection(&self) -> Result<ActiveSelection, SkillsFaceError> {
+    fn selection(&self) -> Result<Option<Arc<[String]>>, SkillsFaceError> {
         let prompt = self.prompt.upgrade().ok_or(SkillsFaceError::Closed)?;
-        let pinned = crate::prompt::pinned_turn_skills(&prompt);
+        if let Some(selection) = crate::prompt::pinned_skill_selection(&prompt) {
+            return Ok(selection);
+        }
         let registry = self.registry.upgrade().ok_or(SkillsFaceError::Closed)?;
-        let (committed, host) =
-            crate::host_config::committed_skills(&registry).map_err(|error| match error {
-                AgentError::Closed(_) | AgentError::Reloading(_) => SkillsFaceError::Closed,
-                error => SkillsFaceError::SkillsUnavailable {
-                    message: error.to_string(),
-                },
-            })?;
-        Ok(match pinned {
-            Some((turn, skills)) => (skills, (Some(turn), host)),
-            None => (committed, (None, host)),
+        crate::host_config::committed_skills(&registry).map_err(|error| match error {
+            AgentError::Closed(_) | AgentError::Reloading(_) => SkillsFaceError::Closed,
+            error => SkillsFaceError::SkillsUnavailable {
+                message: error.to_string(),
+            },
         })
     }
 }
 #[rutis::service]
 impl SkillsBranch {
     pub fn list(&self) -> Result<Vec<SkillSummary>, SkillsFaceError> {
-        let (selection, _) = self.active_selection()?;
+        let selection = self.selection()?;
         Ok(self.skills.list(selection.as_deref())?)
     }
 }

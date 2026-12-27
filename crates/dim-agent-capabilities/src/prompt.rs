@@ -2438,21 +2438,6 @@ fn scope_text(scope: &PromptScope) -> String {
     }
 }
 
-pub(crate) async fn configure_with(
-    prompt: &Prompt,
-    request: PromptConfigure,
-    normalize_skills: bool,
-) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
-    let this = prompt
-        .this
-        .get()
-        .and_then(std::sync::Weak::upgrade)
-        .ok_or_else(|| PromptConfigureError::Closed {
-            message: "Prompt is closed".into(),
-        })?;
-    this.configure_inner(request, normalize_skills).await
-}
-
 pub(crate) fn pin_turn(prompt: &Prompt, turn_id: String, pin: TurnPin) {
     prompt.state.lock().unwrap().turn_pin = Some((turn_id, pin));
 }
@@ -2461,14 +2446,14 @@ pub(crate) fn seed_skills(prompt: &Prompt, skills: Option<Vec<String>>) {
     prompt.state.lock().unwrap().skills = skills.map(Arc::from);
 }
 
-pub(crate) fn pinned_turn_skills(prompt: &Prompt) -> Option<(String, Option<Arc<[String]>>)> {
+pub(crate) fn pinned_skill_selection(prompt: &Prompt) -> Option<Option<Arc<[String]>>> {
     prompt
         .state
         .lock()
         .unwrap()
         .turn_pin
         .as_ref()
-        .map(|(id, pin)| (id.clone(), pin.skills.clone()))
+        .map(|(_, pin)| pin.skills.clone())
 }
 
 pub(crate) fn skill_instructions_text(prompt: &Prompt) -> Result<Option<String>> {
