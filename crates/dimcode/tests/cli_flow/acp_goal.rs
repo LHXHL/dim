@@ -2250,6 +2250,7 @@ fn interruption_after_consumption_is_an_unknown_outcome() {
         ("publication_unknown", false),
     ] {
         let home = Home::new();
+        let (observed, wait) = mpsc::sync_channel(0);
         let (go, ready) = mpsc::sync_channel(0);
         let daemon = home.daemon(move |wire| {
             begin(wire, "clear");
@@ -2272,6 +2273,7 @@ fn interruption_after_consumption_is_an_unknown_outcome() {
             );
             marker(wire, 12, "append");
             read(wire, 12, view("active"));
+            observed.send(()).unwrap();
             ready.recv_timeout(PATIENCE).unwrap();
             wire.send(json!({
                 "jsonrpc":"2.0","id":set["id"],
@@ -2282,6 +2284,7 @@ fn interruption_after_consumption_is_an_unknown_outcome() {
         let mut b = mock(&home);
         prompt(&mut b, 3, "session", "set");
         wait_status(&mut b, 0, "active");
+        wait.recv_timeout(PATIENCE).unwrap();
         if cancelled {
             cancel(&mut b, "session");
             cancel(&mut b, "session");
