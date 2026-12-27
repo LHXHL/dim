@@ -4203,18 +4203,10 @@ impl Gateway {
             if let Some((_, reply)) = session.pending_remove.take() {
                 reply.respond_with_error(rpc::unavailable())?;
             }
-            if self.protocol == ProtocolVersion::V2 {
-                let active = session.active_v2();
-                session.v2.lost(session.removing);
-                if active && !session.active_v2() {
-                    self.update_v2(
-                        &id,
-                        session.snapshot(Some(prompts::activity::failure(
-                            "App Server disconnected",
-                            false,
-                        ))),
-                    )?;
-                }
+            if self.protocol == ProtocolVersion::V2
+                && let Some(update) = session.disconnected_v2()
+            {
+                self.update_v2(&id, update)?;
             }
             session.stopping = false;
             session.removing = false;

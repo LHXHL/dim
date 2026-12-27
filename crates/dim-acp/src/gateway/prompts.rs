@@ -1,4 +1,4 @@
-pub(super) mod activity;
+mod activity;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -227,7 +227,7 @@ impl State {
             ..Self::default()
         }
     }
-    pub(super) fn lost(&mut self, closing: bool) {
+    fn lost(&mut self, closing: bool) {
         self.restored = true;
         for local in self.commands.drain(..) {
             local.cancel.cancel();
@@ -371,6 +371,23 @@ impl State {
         if self.stop != Stop::Sent {
             self.stop = Stop::Withdraw;
         }
+    }
+}
+
+impl Session {
+    pub(super) fn disconnected_v2(&mut self) -> Option<v2::SessionUpdate> {
+        let command = self
+            .v2
+            .commands
+            .front()
+            .map(|local| local.cancel.is_cancelled());
+        self.v2.lost(self.removing);
+        let reason = if command? {
+            v2::StopReason::Cancelled
+        } else {
+            activity::failure("App Server disconnected", false)
+        };
+        self.settle_v2(reason)
     }
 }
 
@@ -737,7 +754,7 @@ impl Gateway {
                         Err(e) => activity::failure(&e.message, false),
                     }
                 };
-                let idle = (!s.active_v2()).then(|| s.snapshot(Some(reason)));
+                let idle = s.settle_v2(reason);
                 for update in output.into_iter().chain(idle) {
                     self.update_v2(&id, update)?;
                 }

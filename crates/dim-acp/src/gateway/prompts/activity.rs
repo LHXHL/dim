@@ -10,6 +10,7 @@ pub(super) struct Activity {
     pub(super) compacting: HashSet<u64>,
     background: BTreeSet<String>,
     model: LastModel,
+    deferred: Option<Reason>,
 }
 
 fn text(value: String) -> Block {
@@ -27,7 +28,7 @@ fn chunk(id: String, delta: String, thought: bool) -> Option<Update> {
     })
 }
 
-pub(in crate::gateway) fn failure(message: &str, auth: bool) -> Reason {
+pub(super) fn failure(message: &str, auth: bool) -> Reason {
     let error = v2::Error::new(if auth { -32000 } else { -32603 }, message)
         .data(json!({"code":"turn_failed"}));
     Reason::Error(v2::ErrorStopReason::new().error(error))
@@ -59,14 +60,27 @@ fn started(id: String, title: String) -> Update {
 }
 
 impl Session {
+    pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {
+        let reason = match (self.v2.activity.deferred.take(), reason) {
+            (Some(previous @ Reason::Error(_)), _) => previous,
+            (_, error @ Reason::Error(_)) => error,
+            (Some(Reason::Cancelled), _) | (_, Reason::Cancelled) => Reason::Cancelled,
+            (Some(Reason::MaxTokens), Reason::EndTurn) => Reason::MaxTokens,
+            (_, reason) => reason,
+        };
+        if self.active_v2() {
+            self.v2.activity.deferred = Some(reason);
+            None
+        } else {
+            Some(self.snapshot(Some(reason)))
+        }
+    }
+
     pub(in crate::gateway) fn end_v2(&mut self, id: &str, outcome: &TurnOutcome) -> Option<Update> {
         if self.projection.turn.as_deref() != Some(id) {
             return None;
         }
         self.projection.turn = None;
-        if self.active_v2() {
-            return None;
-        }
         let reason = match outcome {
             TurnOutcome::Completed { reason } if reason == "output_limit" => Reason::MaxTokens,
             TurnOutcome::Completed { .. } => Reason::EndTurn,
@@ -77,7 +91,7 @@ impl Session {
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
             ),
         };
-        Some(self.snapshot(Some(reason)))
+        self.settle_v2(reason)
     }
 
     pub(in crate::gateway) fn sync_v2(
@@ -107,7 +121,12 @@ impl Session {
         }
         if moved || self.v2.activity.background != current || active != self.active_v2() {
             self.v2.activity.background = current;
-            updates.push(self.snapshot(None));
+            if active && !self.active_v2() {
+                let reason = self.v2.activity.deferred.take();
+                updates.push(self.snapshot(reason));
+            } else {
+                updates.push(self.snapshot(None));
+            }
         }
         updates
     }
@@ -118,12 +137,12 @@ impl Session {
         let (id, delta) = self.projection.progress_text(progress)?;
         chunk(id, delta, false)
     }
-    pub(in crate::gateway) fn active_v2(&self) -> bool {
+    pub(super) fn active_v2(&self) -> bool {
         self.projection.turn.is_some()
             || !self.v2.activity.compacting.is_empty()
             || !self.v2.commands.is_empty()
     }
-    pub(in crate::gateway) fn snapshot(&self, reason: Option<Reason>) -> Update {
+    pub(super) fn snapshot(&self, reason: Option<Reason>) -> Update {
         let background: Vec<_> = self
             .v2
             .activity
@@ -144,7 +163,7 @@ impl Session {
     pub(in crate::gateway) fn project_v2(&mut self, event: &Event) -> Vec<Update> {
         let active = self.active_v2();
         let mut updates = Vec::new();
-        let mut reason = Reason::EndTurn;
+        let mut settled = None;
         let activity = &mut self.v2.activity;
         let projection = &mut self.projection;
         activity
@@ -200,20 +219,21 @@ impl Session {
             EventContent::CompactionStart(_) => {
                 activity.compacting.insert(event.sequence);
             }
-            EventContent::Compaction(d) => {
-                if let Some(start) = d.start {
-                    activity.compacting.remove(&start);
-                }
-                reason = match &d.outcome {
+            EventContent::Compaction(d)
+                if d.start
+                    .is_some_and(|start| activity.compacting.remove(&start)) =>
+            {
+                settled = Some(match &d.outcome {
                     ContextCompactionResult::Cancelled { .. } => Reason::Cancelled,
                     ContextCompactionResult::Failed { error, .. } => failure(error, false),
                     _ => Reason::EndTurn,
-                };
+                });
             }
-            EventContent::CompactionSummary(d) => {
-                if let Some(start) = d.start {
-                    activity.compacting.remove(&start);
-                }
+            EventContent::CompactionSummary(d)
+                if d.start
+                    .is_some_and(|start| activity.compacting.remove(&start)) =>
+            {
+                settled = Some(Reason::EndTurn);
             }
             EventContent::ExecStarted(d) => {
                 let id = json!(["background", d.task_id]).to_string();
@@ -242,8 +262,10 @@ impl Session {
             }
             _ => {}
         }
-        if active != self.active_v2() {
-            updates.push(self.snapshot(Some(reason)));
+        if let Some(reason) = settled {
+            updates.extend(self.settle_v2(reason));
+        } else if !active && self.active_v2() {
+            updates.push(self.snapshot(None));
         }
         updates
     }
