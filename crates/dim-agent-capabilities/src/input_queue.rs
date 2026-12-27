@@ -111,7 +111,7 @@ struct QueueState {
 }
 impl QueueState {
     fn can_release_queue(&self) -> bool {
-        !self.ending && self.turn.is_idle() && self.compactions.is_empty()
+        self.turn.is_idle() && self.compactions.is_empty()
     }
     fn release_next_queue(&mut self) -> Vec<Decision> {
         if !self.can_release_queue() {
@@ -166,6 +166,7 @@ impl QueueState {
             EventKind::ContextCompaction(data) => {
                 if let Some(command) = data.command
                     && self.compactions.remove(&command)
+                    && !self.ending
                 {
                     return self.release_next_queue();
                 }
