@@ -1631,15 +1631,12 @@ async fn repeated_requests_recheck_the_limit_before_replacing_an_offer() {
     );
     suggestion_notice(&mut client, "offer").await;
     held.hold_configuration(&fixture, &id).await;
-    let asked = (id.clone(), turn.clone());
-    let repeat = tokio::spawn(async move { suggest(&mut other, &asked.0, &asked.1).await });
-    held.entered().await;
-    configure(&mut client, json!({"enabled":true,"maxUnused":1})).await;
-    held.release();
-    assert_eq!(
-        repeat.await.unwrap(),
-        json!({"accepted":false,"reason":"throttled"})
-    );
+    let (repeat, ()) = tokio::join!(suggest(&mut other, &id, &turn), async {
+        held.entered().await;
+        configure(&mut client, json!({"enabled":true,"maxUnused":1})).await;
+        held.release();
+    });
+    assert_eq!(repeat, json!({"accepted":false,"reason":"throttled"}));
     assert_eq!(fixture.model.suggestions().len(), 1);
     configure(&mut client, json!({"enabled":false})).await;
     let cleared = suggestion_notice(&mut client, "cleared").await;
