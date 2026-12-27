@@ -899,7 +899,7 @@ impl Connection {
             }
         }
         let SessionRecord {
-            info: record_info,
+            info: mut record_info,
             default_branch: record_default,
             turn_id,
         } = record;
@@ -931,6 +931,11 @@ impl Connection {
         if self.hub.take_attach_failure_before_registration() {
             return Err(RpcError::closed());
         }
+        #[cfg(feature = "testing")]
+        if let Some(hold) = self.hub.take_attach_registration_hold() {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
         let listener_forward = forward.clone();
         let listener = host
             .ctx
@@ -961,6 +966,11 @@ impl Connection {
             None
         };
         let (availability, active) = availability.unzip();
+        if version >= 3
+            && let Some(title) = rpc.index.session_title(&session_id).await
+        {
+            record_info.title = Some(title);
+        }
         let pending = crate::approval::pending(rpc.index.as_ref(), &session_id).await;
         let mut pending_ids = HashSet::with_capacity(pending.len());
         let mut pending_notices = Vec::with_capacity(pending.len());
