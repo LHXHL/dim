@@ -175,11 +175,8 @@ async fn stop(
     methods: &HashSet<String>,
     submitted: &HashSet<String>,
 ) -> Result<(), Error> {
-    let shared = shared(rpc, id).await?;
-    if shared && submitted.is_empty() {
-        return Ok(());
-    }
     let tree = resume::directory(rpc, id).await?;
+    let mut shared_session = shared(rpc, id).await?;
     let open: Vec<_> = tree
         .branches
         .iter()
@@ -189,7 +186,11 @@ async fn stop(
             branch_id: &b.branch_id,
         })
         .collect();
-    if !shared && methods.contains("session.goal.get") && methods.contains("session.goal.pause") {
+    let mut active_goals = Vec::new();
+    if !shared_session
+        && methods.contains("session.goal.get")
+        && methods.contains("session.goal.pause")
+    {
         for target in &open {
             settled(
                 async {
@@ -198,7 +199,7 @@ async fn stop(
                         .goal
                         .is_some_and(|g| g.status == dim_agent_types::GoalViewStatus::Active)
                     {
-                        change_goal(rpc, id, target.branch_id, ActionName::Pause, None).await?;
+                        active_goals.push(target.branch_id);
                     }
                     Ok(())
                 }
@@ -206,10 +207,22 @@ async fn stop(
             )?;
         }
     }
+    if !shared_session {
+        shared_session = shared(rpc, id).await?;
+    }
+    if shared_session {
+        if submitted.is_empty() {
+            return Ok(());
+        }
+    } else {
+        for branch in active_goals {
+            settled(change_goal(rpc, id, branch, ActionName::Pause, None).await)?;
+        }
+    }
     for target in &open {
         settled(
             async {
-                if !shared || consumed(rpc, target, submitted).await? {
+                if !shared_session || consumed(rpc, target, submitted).await? {
                     rpc.call("session.stop", encode_native(target)?).await?;
                 }
                 Ok(())
@@ -217,7 +230,7 @@ async fn stop(
             .await,
         )?;
     }
-    if shared {
+    if shared_session {
         return Ok(());
     }
     for target in &open {

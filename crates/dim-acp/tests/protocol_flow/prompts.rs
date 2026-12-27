@@ -4,13 +4,17 @@ use super::*;
 mod resume;
 
 impl Controls {
-    async fn close_alone(&mut self) {
+    async fn clients(&mut self, count: usize) {
         self.answer(
             "session.list",
-            json!([{"sessionId":"session","attachedClients":1}]),
+            json!([{"sessionId":"session","attachedClients":count}]),
         )
         .await;
+    }
+    async fn close_alone(&mut self) {
         self.directory("main").await;
+        self.clients(1).await;
+        self.clients(1).await;
         for method in ["session.stop", "session.idle", "session.idle"] {
             self.answer(method, json!({})).await;
         }
@@ -212,6 +216,7 @@ async fn default_switch_retries_only_once_and_close_failure_unblocks_prompts() {
     assert_eq!(h.answer(3).await["error"]["code"], -32001);
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
+    c.directory("other").await;
     let close = c.call("session.list").await;
     c.reject(&close, "busy");
     assert_eq!(h.answer(4).await["error"]["code"], -32001);

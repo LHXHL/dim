@@ -632,12 +632,8 @@ async fn failed_background_stop_keeps_the_session_attached_for_retry() {
     for id in [3, 4] {
         h.request(id, "session/close", json!({"sessionId":"session"}))
             .await;
-        c.answer(
-            "session.list",
-            json!([{"sessionId":"session","attachedClients":1}]),
-        )
-        .await;
         c.directory("main").await;
+        c.clients(1).await;
         let goal = (id == 3)
             .then(|| json!({"objective":"finish","status":{"kind":"active"},"evaluator":false}));
         c.answer(
@@ -645,6 +641,7 @@ async fn failed_background_stop_keeps_the_session_attached_for_retry() {
             json!({"branchId":"main","through":8,"goal":goal}),
         )
         .await;
+        c.clients(1).await;
         if id == 3 {
             c.answer("session.goal.pause", json!({"sequence":9})).await;
         }
@@ -702,12 +699,8 @@ async fn shared_close_ignores_earlier_inputs_and_filters_closed_sessions() {
     h.state("running").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
-    c.answer(
-        "session.list",
-        json!([{"sessionId":"session","attachedClients":2}]),
-    )
-    .await;
     c.directory("main").await;
+    c.clients(2).await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":15,
@@ -767,11 +760,8 @@ async fn shared_close_does_not_claim_an_existing_input() {
         h.state("running").await;
         h.request(4, "session/close", json!({"sessionId":"session"}))
             .await;
-        c.answer(
-            "session.list",
-            json!([{"sessionId":"session","attachedClients":2}]),
-        )
-        .await;
+        c.directory("main").await;
+        c.clients(2).await;
         timeout_at(c.deadline, async {
             tokio::select! {
                 method=c.methods.recv()=>assert_eq!(method.as_deref(),Some("session.detach")),
@@ -1057,4 +1047,25 @@ async fn reconnect_recovers_a_compaction_that_began_and_left_the_window_offline(
     c.event("main", compacted(61, 9, "cancelled"));
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     h.finish().await;
+}
+
+#[tokio::test]
+async fn close_rechecks_exclusivity_after_the_directory_and_before_stopping_work() {
+    for late in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        c.directory("main").await;
+        if late {
+            c.clients(1).await;
+        }
+        c.event("main", turn("other", 9, None));
+        c.clients(2).await;
+        tokio::select! {
+            method=c.methods.recv()=>assert_eq!(method.as_deref(),Some("session.detach")),
+            call=c.native.recv()=>panic!("unexpected stop {call:?}"),
+        }
+        assert_eq!(h.answer(3).await["result"], json!({}));
+        h.finish().await;
+    }
 }
