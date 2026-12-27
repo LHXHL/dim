@@ -32,6 +32,7 @@ mod legacy;
 mod numeric;
 mod sources;
 use numeric::{Entry, Numeric, NumericResult, Summary};
+pub(super) use sources::measured_prompt;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -330,7 +331,8 @@ pub(crate) struct ContextUsage {
 }
 
 pub(crate) struct InitialHistory {
-    machine: Machine,
+    through: u64,
+    algorithm: String,
     summary: Summary,
 }
 
@@ -350,7 +352,6 @@ struct Association {
 }
 
 struct RequestCalibration {
-    appended: bool,
     configuration: String,
     compression: Option<String>,
     request_identity: Option<String>,
@@ -445,46 +446,23 @@ fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-const REQUEST_ID_EXTENSION: &str = "requestId";
-
-fn own_extensions(request: &ModelRequest) -> Option<JsonObject> {
-    let extensions = request
+fn own_extensions(request: &ModelRequest) -> Option<&JsonObject> {
+    request
         .metadata
         .as_ref()
-        .map(|metadata| metadata.extensions.clone())?;
-    (!extensions.is_empty()).then_some(extensions)
+        .map(|m| &m.extensions)
+        .filter(|fields| !fields.is_empty())
 }
 
-fn substituted_extensions(request: &ModelRequest, source: &ModelRequest) -> Option<JsonObject> {
-    let mut actual = own_extensions(request).unwrap_or_default();
-    actual.remove(REQUEST_ID_EXTENSION);
-    let mut extensions = JsonObject::new();
-    if let Some(metadata) = &source.metadata {
-        for (key, original) in &metadata.extensions {
-            if key == REQUEST_ID_EXTENSION {
-                extensions.insert(key.clone(), original.clone());
-            } else if let Some(mut value) = actual.remove(key) {
-                if value == *original {
-                    value = original.clone();
-                } else {
-                    value.sort_all_objects();
-                }
-                extensions.insert(key.clone(), value);
-            }
-        }
-    }
-    let mut extra: Vec<_> = actual.into_iter().collect();
-    extra.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for (key, mut value) in extra {
-        value.sort_all_objects();
-        extensions.insert(key, value);
-    }
-    (!extensions.is_empty()).then_some(extensions)
+pub(super) fn counting_extensions(request: &ModelRequest) -> JsonObject {
+    let mut fields = own_extensions(request).cloned().unwrap_or_default();
+    fields.remove("requestId");
+    fields
 }
 
 fn control_identity(
     request: &ModelRequest,
-    extensions: Option<JsonObject>,
+    extensions: Option<&JsonObject>,
     algorithm: &str,
     replays: bool,
 ) -> Result<String> {
@@ -509,7 +487,7 @@ fn control_identity(
 
 fn request_identity(
     request: &ModelRequest,
-    extensions: Option<JsonObject>,
+    extensions: Option<&JsonObject>,
     algorithm: &str,
     replays: bool,
 ) -> Result<String> {
@@ -517,17 +495,6 @@ fn request_identity(
         control_identity(request, extensions, algorithm, replays)?,
         fingerprint(&(&request.system, &request.tools))?,
     ))
-}
-
-fn appended_contribution(
-    counter: &dyn crate::host::ContextCounter,
-    messages: &[Arc<Message>],
-) -> Result<Contribution> {
-    messages
-        .iter()
-        .try_fold(Contribution::default(), |total, message| {
-            add(total, counter.message(message))
-        })
 }
 
 fn request(
@@ -564,10 +531,8 @@ fn request(
 
 fn estimation<'a>(
     summary: &'a Summary,
-    local: Option<f64>,
-    request_identity: Option<&str>,
+    request: Option<(f64, &str)>,
     replay_ratio: f64,
-    appended: bool,
 ) -> std::result::Result<(Estimate, &'a CounterConfiguration), ContextOpError> {
     let configuration = match &summary.configuration {
         Some(Configuration::Ready { counter }) => counter,
@@ -581,8 +546,8 @@ fn estimation<'a>(
         }
         None => return Err(ContextOpError::NotConfigured),
     };
-    let local = match local {
-        Some(local) => local,
+    let local = match request {
+        Some((local, _)) => local,
         None => {
             let plain = summary
                 .local
@@ -593,7 +558,7 @@ fn estimation<'a>(
     let identity = configuration.identity().map_err(ContextOpError::Read)?;
     let compatible = summary.calibration.as_ref().filter(|baseline| {
         baseline.configuration == identity
-            && baseline.request_identity.as_deref() == request_identity
+            && baseline.request_identity.as_deref() == request.map(|(_, identity)| identity)
             && baseline.compression.as_deref()
                 == summary
                     .compression
@@ -601,18 +566,12 @@ fn estimation<'a>(
                     .map(|compression| compression.event_id.as_str())
     });
     let (input, source) = match compatible {
-        Some(baseline) => {
-            let calibrated = baseline.prompt_tokens + local - baseline.local;
-            let below_local = appended && calibrated < local;
-            if below_local || !calibrated.is_finite() || (calibrated <= 0. && local > 0.) {
-                (local, BaselineSource::FullEstimate)
-            } else {
-                (calibrated, BaselineSource::ProviderBaseline)
-            }
-        }
+        Some(baseline) => (
+            baseline.prompt_tokens + local - baseline.local,
+            BaselineSource::ProviderBaseline,
+        ),
         None => (local, BaselineSource::FullEstimate),
     };
-    let used = compatible.filter(|_| source == BaselineSource::ProviderBaseline);
     if !input.is_finite() || input < 0. {
         return Err(ContextOpError::Read(fault(
             "invalid calibrated input estimate",
@@ -622,8 +581,8 @@ fn estimation<'a>(
         Estimate {
             input,
             source,
-            baseline: used.map(|baseline| baseline.prompt_tokens),
-            delta: used.map(|baseline| local - baseline.local),
+            baseline: compatible.map(|baseline| baseline.prompt_tokens),
+            delta: compatible.map(|baseline| local - baseline.local),
         },
         configuration,
     ))
@@ -632,12 +591,10 @@ fn estimation<'a>(
 fn reading(
     through: u64,
     summary: &Summary,
-    local: Option<f64>,
-    request_identity: Option<&str>,
+    request: Option<(f64, &str)>,
     replay_ratio: f64,
 ) -> std::result::Result<UsageRead, ContextOpError> {
-    let (estimate, configuration) =
-        estimation(summary, local, request_identity, replay_ratio, false)?;
+    let (estimate, configuration) = estimation(summary, request, replay_ratio)?;
     Ok(UsageRead {
         through,
         context_window: configuration.limits.window,
@@ -708,54 +665,31 @@ fn history_summary(
 }
 
 impl ContextUsage {
-    #[allow(clippy::too_many_arguments, reason = "cold history inputs")]
     pub(crate) async fn count_initial_history(
         &self,
         through: u64,
-        prefix_len: usize,
         history: &[crate::history::HistoryEntry],
         source: &crate::history::StreamedContext,
         request: &ModelRequest,
         model: &dyn ContextModel,
         cancel: CancellationToken,
     ) -> std::result::Result<Option<(InitialHistory, Estimate)>, HostError> {
-        let _ = self.at(0, cancel.clone()).await;
-        let branches = {
+        let _ = self.at(0, cancel).await;
+        let state = {
             let progress = self.progress.borrow();
             if !progress.needs_history {
                 return Ok(None);
             }
-            progress
-                .state
-                .as_ref()
-                .expect("pending usage state")
-                .branches
-                .clone()
+            progress.state.clone().expect("pending usage state")
         };
         let Some(counter) = model.contribution_counter() else {
             return Ok(None);
         };
-        let machine = tokio::select! {
-            result = self.initialize(through, branches) =>
-                result.map_err(|error| HostError::failed(error.to_string()))?,
-            _ = cancel.cancelled() => return Err(HostError::Cancelled("Usage initialization cancelled".into())),
-        };
-        if !machine
-            .model
-            .as_ref()
-            .and_then(|model| model.contribution_counter())
-            .is_some_and(|configured| {
-                configured.algorithm() == counter.algorithm()
-                    && configured.replays_provider_output() == counter.replays_provider_output()
-            })
-        {
-            return Ok(None);
-        }
         let summary = history_summary(
             history,
             source.compaction.as_deref(),
             source.compaction_cut.as_ref(),
-            &machine.state,
+            &state,
             counter,
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
@@ -765,22 +699,18 @@ impl ContextUsage {
         );
         let input = counter.estimate(
             add(
-                add(
-                    fixed,
-                    total(&summary, counter.replays_provider_output())
-                        .map_err(|error| HostError::failed(error.to_string()))?,
-                )
-                .map_err(|error| HostError::failed(error.to_string()))?,
-                appended_contribution(
-                    counter,
-                    request.messages.get(prefix_len..).unwrap_or_default(),
-                )
-                .map_err(|error| HostError::failed(error.to_string()))?,
+                fixed,
+                total(&summary, counter.replays_provider_output())
+                    .map_err(|error| HostError::failed(error.to_string()))?,
             )
             .map_err(|error| HostError::failed(error.to_string()))?,
         );
         Ok(Some((
-            InitialHistory { machine, summary },
+            InitialHistory {
+                through,
+                algorithm: counter.algorithm().to_owned(),
+                summary,
+            },
             Estimate {
                 input,
                 source: BaselineSource::FullEstimate,
@@ -798,7 +728,7 @@ impl ContextUsage {
         if !self.progress.borrow().needs_history {
             return Ok(false);
         }
-        let through = initial.machine.source_through;
+        let through = initial.through;
         *self.initial_history.lock().unwrap() = Some(initial);
         self.wake.notify_one();
         let mut progress = self.progress.subscribe();
@@ -902,17 +832,11 @@ impl ContextUsage {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "usage proof takes the request and counter"
-    )]
     pub(crate) async fn reference(
         &self,
         source: &ContextPrepareData,
         through: u64,
-        prefix_len: usize,
         request_value: &Arc<ModelRequest>,
-        model: &dyn ContextModel,
         compaction: Option<&str>,
         cancel: CancellationToken,
     ) -> std::result::Result<Option<UsageEvidence>, HostError> {
@@ -1052,39 +976,45 @@ impl ContextUsage {
         else {
             return Ok(None);
         };
-        if active_count != prefix_len as u64 {
+        if active_count != request_value.messages.len() as u64
+            || counting_extensions(request_value) != counting_extensions(&source.request)
+        {
             return Ok(None);
         }
-        let Some(appended) = request_value.messages.get(prefix_len..) else {
-            return Ok(None);
+        let actual = view
+            .model
+            .as_ref()
+            .and_then(|model| model.contribution_counter());
+        let replays = actual.map_or(counter.replays_provider_output, |actual| {
+            actual.replays_provider_output()
+        });
+        let replay_ratio = if replays {
+            actual.map_or(0., |actual| actual.replay_ratio())
+        } else {
+            0.
         };
-        let Some(actual) = model.contribution_counter().filter(|actual| {
-            actual.algorithm() == counter.algorithm
-                && actual.replays_provider_output() == counter.replays_provider_output
-        }) else {
-            return Ok(None);
-        };
-        let replays = actual.replays_provider_output();
-        let replay_ratio = if replays { actual.replay_ratio() } else { 0. };
-        let identity = request_identity(
-            request_value,
-            substituted_extensions(request_value, &source.request),
-            &counter.algorithm,
-            replays,
-        )
-        .map_err(|error| HostError::failed(error.to_string()))?;
-        let variant = identity != counter.request_identity;
-        let request_local = if variant {
-            let actual_control = control_identity(
-                request_value,
-                own_extensions(&source.request),
-                &counter.algorithm,
-                replays,
-            )
+        let extensions = own_extensions(&source.request);
+        let identity = request_identity(request_value, extensions, &counter.algorithm, replays)
             .map_err(|error| HostError::failed(error.to_string()))?;
+        let request_local = if identity == counter.request_identity {
+            None
+        } else {
+            let actual_control =
+                control_identity(request_value, extensions, &counter.algorithm, replays)
+                    .map_err(|error| HostError::failed(error.to_string()))?;
             if counter.control_identity.as_deref() != Some(actual_control.as_str()) {
                 return Ok(None);
             }
+            let model = view
+                .model
+                .as_ref()
+                .ok_or_else(|| HostError::failed("Missing context counter"))?;
+            let Some(actual) = model
+                .contribution_counter()
+                .filter(|actual| actual.algorithm() == counter.algorithm)
+            else {
+                return Ok(None);
+            };
             let cached = self
                 .dynamic_fixed
                 .lock()
@@ -1103,26 +1033,15 @@ impl ContextUsage {
             let contribution = total(&summary, replays)
                 .and_then(|total| subtract(total, counter.fixed))
                 .and_then(|messages| add(messages, fixed))
-                .and_then(|messages| add(messages, appended_contribution(actual, appended)?))
-                .map_err(|error| HostError::failed(error.to_string()))?;
-            Some(actual.estimate(contribution))
-        } else if appended.is_empty() {
-            None
-        } else {
-            let contribution = total(&summary, replays)
-                .and_then(|total| add(total, appended_contribution(actual, appended)?))
                 .map_err(|error| HostError::failed(error.to_string()))?;
             Some(actual.estimate(contribution))
         };
         let (estimate, _) = estimation(
             &summary,
-            request_local,
-            variant.then_some(identity.as_str()),
+            request_local.map(|local| (local, identity.as_str())),
             replay_ratio,
-            !appended.is_empty(),
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
-        let request_identity = variant.then_some(identity);
         self.association.lock().unwrap().prepared = Some(PreparedSource {
             request_id: source.request_id.clone(),
             through,
@@ -1130,7 +1049,6 @@ impl ContextUsage {
             configuration: source.configuration.clone(),
             prompt: source.prompt.clone(),
             calibration: RequestCalibration {
-                appended: !appended.is_empty(),
                 configuration: counter
                     .identity()
                     .map_err(|error| HostError::failed(error.to_string()))?,
@@ -1138,7 +1056,7 @@ impl ContextUsage {
                     .compression
                     .as_ref()
                     .map(|compression| compression.event_id.clone()),
-                request_identity,
+                request_identity: request_local.map(|_| identity),
                 algorithm: counter.algorithm.clone(),
                 local: request_local
                     .or_else(|| {
@@ -1241,7 +1159,7 @@ impl ContextUsage {
                 0.
             };
             if fixed.fixed == counter.fixed {
-                return reading(through, &summary, None, None, replay_ratio);
+                return reading(through, &summary, None, replay_ratio);
             }
             let counter_model = counter_model
                 .ok_or_else(|| ContextOpError::Read(fault("missing additive counter")))?;
@@ -1259,12 +1177,11 @@ impl ContextUsage {
             return reading(
                 through,
                 &summary,
-                Some(local),
-                Some(&fixed.identity),
+                Some((local, &fixed.identity)),
                 replay_ratio,
             );
         }
-        reading(through, &summary, None, None, 0.)
+        reading(through, &summary, None, 0.)
     }
 
     async fn request_position(&self, through: u64) -> Result<Option<u64>> {

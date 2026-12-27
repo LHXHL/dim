@@ -33,7 +33,7 @@ fn elements(value: QueryValue) -> Result<Vec<QueryValue>> {
     Ok(values)
 }
 
-fn measured_prompt(usage: &Usage) -> Option<f64> {
+pub(crate) fn measured_prompt(usage: &Usage) -> Option<f64> {
     (usage.prompt_tokens.is_finite()
         && usage.prompt_tokens > 0.
         && usage.prompt_tokens
@@ -111,12 +111,17 @@ impl ContextUsage {
         loop {
             let initial = self.initial_history.lock().unwrap().take();
             if let Some(initial) = initial.filter(|_| machine.needs_history) {
-                machine = initial.machine;
+                machine = self
+                    .initialize(initial.through, machine.state.branches.clone())
+                    .await?;
                 let counter = machine
                     .model
                     .as_ref()
                     .and_then(|model| model.contribution_counter())
                     .ok_or_else(|| fault("missing initial usage counter"))?;
+                if counter.algorithm() != initial.algorithm {
+                    return Err(fault("initial usage contribution algorithm changed"));
+                }
                 let mut summary = machine.state.summary();
                 summary.join(&initial.summary)?;
                 summary.local = Some(counter.estimate(total(&summary, false)?));
@@ -126,7 +131,7 @@ impl ContextUsage {
                         .append(
                             None,
                             Entry {
-                                at: machine.state.at(machine.source_through),
+                                at: machine.state.at(initial.through),
                                 summary,
                             },
                         )
@@ -135,7 +140,7 @@ impl ContextUsage {
                 machine.needs_history = false;
                 machine.unavailable = None;
                 self.save(&mut machine).await?;
-                covered = machine.source_through;
+                covered = initial.through;
                 self.publish(&machine, covered);
             }
             let wanted = self.wanted.load(Ordering::SeqCst);
@@ -615,7 +620,7 @@ impl ContextUsage {
         }
     }
 
-    pub(super) async fn initialize(&self, through: u64, branches: Vec<String>) -> Result<Machine> {
+    async fn initialize(&self, through: u64, branches: Vec<String>) -> Result<Machine> {
         let mut machine = self.uninitialized(through, branches, false);
         let Some(mut row) = self
             .newest(request(
@@ -1030,16 +1035,10 @@ impl ContextUsage {
         };
         if let Some(mut calibration) = summary
             .calibration
-            .as_ref()
+            .clone()
             .filter(|current| current.request_id == request_id)
-            .cloned()
         {
-            let can_lower = candidate
-                .as_ref()
-                .is_some_and(|call| !call.calibration.appended);
-            if calibration.prompt_tokens == prompt_tokens
-                || (prompt_tokens < calibration.prompt_tokens && !can_lower)
-            {
+            if calibration.prompt_tokens == prompt_tokens {
                 return Ok(());
             }
             calibration.prompt_tokens = prompt_tokens;
@@ -1077,20 +1076,6 @@ impl ContextUsage {
                     .map(|compression| compression.event_id.as_str())
         {
             return Ok(());
-        }
-        if basis.appended {
-            let correction = prompt_tokens - basis.local;
-            if correction <= 0.
-                || summary.calibration.as_ref().is_some_and(|current| {
-                    current.configuration == basis.configuration
-                        && current.compression == basis.compression
-                        && current.prompt_tokens > current.local
-                        && (current.request_identity != basis.request_identity
-                            || current.prompt_tokens - current.local >= correction)
-                })
-            {
-                return Ok(());
-            }
         }
         self.record(
             machine,

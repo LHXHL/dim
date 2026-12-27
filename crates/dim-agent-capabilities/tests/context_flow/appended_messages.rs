@@ -2,6 +2,7 @@ use super::*;
 use crate::host_flows::{StoredImages, sent_parts, stored_png};
 use dim_agent_capabilities::{
     context::model::ProductContextModel,
+    context::preparation::{ContextPreparation, ContextUsageError},
     context::summary_strategy::{
         ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin, TargetRule,
     },
@@ -207,6 +208,7 @@ fn algorithm_tokens(request: &ModelRequest) -> f64 {
 enum Edit {
     None,
     Same,
+    Alternate,
     MatchingTools,
     Once,
     Varied,
@@ -217,10 +219,20 @@ enum Edit {
     ExtensionOnce,
     MissingTurnInput,
     Third,
-    FixedExtension,
+    PlainRoute {
+        fixed: bool,
+    },
     SampledRecording,
     SameWithExtension,
     ImagesOnce,
+    Sizes {
+        system: [usize; 2],
+        suffix: [usize; 2],
+    },
+    System {
+        first: &'static str,
+        append: bool,
+    },
     Route(&'static [&'static str]),
 }
 
@@ -264,7 +276,28 @@ impl PrepareContext for Editing {
         let mut request = (*request).clone();
         match self.edit {
             Edit::None => {}
-            Edit::Same => request
+            Edit::Sizes { system, suffix } => {
+                let i = call.min(1);
+                request.system = Some(Arc::new(SystemPrompt::Text("s".repeat(system[i]))));
+                if suffix[i] > 0 {
+                    request
+                        .messages
+                        .push(Arc::new(Message::text(Role::User, "z".repeat(suffix[i]))));
+                }
+            }
+            Edit::System { first, append } => {
+                let system = if call == 0 { first } else { "B" };
+                request.system = Some(Arc::new(SystemPrompt::Text(format!(
+                    "You are assistant {system} today."
+                ))));
+                if append {
+                    request
+                        .messages
+                        .push(Arc::new(Message::text(Role::User, "host context")));
+                }
+            }
+            Edit::Alternate if call == 1 => {}
+            Edit::Same | Edit::Alternate => request
                 .messages
                 .push(Arc::new(Message::text(Role::User, "host context"))),
             Edit::MatchingTools => {
@@ -347,11 +380,17 @@ impl PrepareContext for Editing {
                     fields.insert((*key).into(), value);
                 }
             }
-            Edit::FixedExtension => {
-                request.metadata.get_or_insert_default().extensions.insert(
-                    "variant".into(),
-                    if call < 2 { "stable" } else { "changed" }.into(),
-                );
+            Edit::PlainRoute { fixed } => {
+                if fixed {
+                    request.system = Some(Arc::new(SystemPrompt::Text("s".repeat(15_200))));
+                }
+                if fixed || call == 1 {
+                    request
+                        .metadata
+                        .get_or_insert_default()
+                        .extensions
+                        .insert("route".into(), "b".into());
+                }
             }
             Edit::SameWithExtension => {
                 request
@@ -608,15 +647,17 @@ impl Fed {
         self.seen = events.len();
         self.turns.last().unwrap()
     }
+    fn preparation(&self) -> Arc<ContextPreparation> {
+        self.session.line("main").unwrap().service().unwrap()
+    }
     async fn usage(&self) -> dim_agent_capabilities::context::preparation::ContextUsage {
-        self.session
-            .line("main")
-            .unwrap()
-            .service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
-            .unwrap()
-            .usage()
-            .await
-            .unwrap()
+        self.preparation().usage().await.unwrap()
+    }
+    async fn assert_usage_not_ready(&self) {
+        assert!(matches!(
+            self.preparation().usage().await,
+            Err(ContextUsageError::NotReady { .. })
+        ));
     }
 }
 
@@ -735,10 +776,7 @@ async fn a_host_that_always_appends_the_same_message_keeps_the_provider_baseline
     for index in 1..fed.turns.len() {
         assert_provider_delta(&fed.turns, index);
     }
-    assert_eq!(
-        fed.usage().await.baseline_source,
-        BaselineSource::ProviderBaseline
-    );
+    fed.assert_usage_not_ready().await;
     agent.close().await.unwrap();
 }
 
@@ -764,10 +802,7 @@ async fn appended_messages_of_a_request_that_matches_the_configuration_are_count
     for index in 1..fed.turns.len() {
         assert_provider_delta(&fed.turns, index);
     }
-    assert_eq!(
-        fed.usage().await.baseline_source,
-        BaselineSource::ProviderBaseline
-    );
+    fed.assert_usage_not_ready().await;
     agent.close().await.unwrap();
 }
 
@@ -791,22 +826,18 @@ async fn a_host_that_appends_different_lengths_counts_each_one() {
             BaselineSource::ProviderBaseline
         ]
     );
-    for index in [1, 2, 4] {
+    for index in 1..fed.turns.len() {
         assert_provider_delta(&fed.turns, index);
     }
     let correction = |t: &Turn| t.usage.unwrap() - t.local.unwrap();
     assert!(correction(&fed.turns[2]) > 0.);
     assert!(correction(&fed.turns[2]) < correction(&fed.turns[1]));
-    assert_provider_delta_from(&fed.turns[1], &fed.turns[3], 3);
-    assert_eq!(
-        fed.usage().await.baseline_source,
-        BaselineSource::ProviderBaseline
-    );
+    fed.assert_usage_not_ready().await;
     agent.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_single_append_still_advances_the_baseline() {
+async fn a_single_append_leaves_the_ordinary_baseline_intact() {
     let driver = Doubling::new();
     let (agent, session) = session_with(Edit::Once, driver.clone(), 100_000, 8_000).await;
     let mut fed = Fed::new(session);
@@ -818,14 +849,15 @@ async fn a_single_append_still_advances_the_baseline() {
         sources,
         [
             BaselineSource::FullEstimate,
-            BaselineSource::ProviderBaseline,
+            BaselineSource::FullEstimate,
             BaselineSource::ProviderBaseline,
             BaselineSource::ProviderBaseline,
             BaselineSource::ProviderBaseline
         ],
-        "the request after the append uses the usage of the appended request, not the one before it"
     );
-    for index in 1..fed.turns.len() {
+    assert_provider_delta_from(&fed.turns[0], &fed.turns[2], 2);
+    assert_eq!(fed.turns[1].estimate(), fed.turns[1].local.unwrap());
+    for index in [3, 4] {
         assert_provider_delta(&fed.turns, index);
     }
     assert_eq!(
@@ -859,35 +891,6 @@ async fn a_recording_id_that_changes_every_request_keeps_the_provider_baseline()
     assert_eq!(
         fed.usage().await.baseline_source,
         BaselineSource::ProviderBaseline
-    );
-    agent.close().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fixed_extension_keeps_the_provider_baseline_until_it_changes() {
-    let driver = Doubling::new();
-    let (agent, session) = session_with(Edit::FixedExtension, driver.clone(), 100_000, 8_000).await;
-    let mut fed = Fed::new(session);
-    for index in 0..4 {
-        fed.feed(text(index)).await;
-    }
-    let sources: Vec<_> = fed.turns.iter().map(Turn::source).collect();
-    assert_eq!(
-        sources,
-        [
-            BaselineSource::FullEstimate,
-            BaselineSource::ProviderBaseline,
-            BaselineSource::FullEstimate,
-            BaselineSource::ProviderBaseline
-        ],
-        "the same extension keeps the baseline; a changed value starts a new one"
-    );
-    assert_provider_delta(&fed.turns, 1);
-    assert_provider_delta(&fed.turns, 3);
-    assert_eq!(
-        fed.usage().await.baseline_source,
-        BaselineSource::FullEstimate,
-        "an idle read cannot know the extensions of the next request"
     );
     agent.close().await.unwrap();
 }
@@ -1093,7 +1096,7 @@ async fn appended_images_with_resolved_history_keep_the_usage() {
     fed.feed(text(1)).await;
     fed.feed(text(2)).await;
     assert_eq!(driver.sent.lock().unwrap()[1], ["image:image/png"; 6]);
-    assert_provider_delta(&fed.turns, 2);
+    assert_provider_delta_from(&fed.turns[0], &fed.turns[2], 2);
     agent.close().await.unwrap();
 }
 
@@ -1235,30 +1238,28 @@ async fn a_request_with_another_counter_algorithm_still_sends_and_recovers() {
         fed.feed(format!("turn-{index}")).await;
     }
     printed(&fed.turns);
-    for turn in &fed.turns[..3] {
+    for turn in &fed.turns {
         assert_eq!(
             turn.ended,
             Some("completed"),
             "a request with another counter still reaches the provider: {turn:?}"
         );
-        assert_eq!(
-            turn.source(),
-            BaselineSource::FullEstimate,
-            "the other counter skips calibration without failing: {turn:?}"
-        );
     }
-    assert_eq!(
-        fed.turns[0].estimate(),
-        fed.turns[0].local.expect("the first request is recorded"),
-        "the first mismatched request is counted locally as a whole"
-    );
+    for index in [0, 2] {
+        assert_eq!(fed.turns[index].source(), BaselineSource::FullEstimate);
+        assert_eq!(fed.turns[index].estimate(), fed.turns[index].local.unwrap());
+    }
+    assert_provider_delta(&fed.turns, 1);
     assert_provider_delta(&fed.turns, 3);
     agent.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn another_counter_algorithm_in_the_middle_keeps_the_earlier_baseline() {
-    let driver = Doubling::new();
+async fn a_different_counter_replaces_the_single_appended_sample() {
+    let driver = Arc::new(Corrections {
+        next: AtomicUsize::new(0),
+        amounts: [10_000.; 3],
+    });
     let metadata: RequestMetadata =
         serde_json::from_value(serde_json::json!({"route": "a"})).unwrap();
     let builder = session_builder(
@@ -1286,37 +1287,12 @@ async fn another_counter_algorithm_in_the_middle_keeps_the_earlier_baseline() {
         .budget
         .as_ref()
         .expect("the third request reports a budget");
-    assert_eq!(
-        budget.baseline_source,
-        BaselineSource::ProviderBaseline,
-        "the third request goes back to the reported usage: {budget:?}"
-    );
-    assert_eq!(
-        budget.baseline_prompt_tokens,
-        Some(fed.turns[0].usage.expect("the first request reports usage")),
-        "the third request keeps the first reported usage across the other algorithm"
-    );
-    assert_eq!(
-        budget.delta_tokens,
-        Some(
-            fed.turns[2].local.expect("the third request is recorded")
-                - fed.turns[0].local.expect("the first request is recorded")
-        ),
-        "the local difference skips the other algorithm's request"
-    );
-    assert_eq!(
-        budget.estimated_input_tokens,
-        fed.turns[0].usage.unwrap() + fed.turns[2].local.unwrap() - fed.turns[0].local.unwrap()
-    );
-    assert!(
-        fed.turns[1].usage.is_some(),
-        "the other algorithm's provider usage is still observed"
-    );
-    assert_ne!(
-        fed.turns[1].usage,
-        Some(budget.baseline_prompt_tokens.unwrap()),
-        "the other algorithm's usage never becomes the baseline"
-    );
+    assert!(fed.turns[0].usage.unwrap() > fed.turns[0].local.unwrap());
+    assert!(fed.turns[1].usage.unwrap() > fed.turns[1].local.unwrap());
+    assert_eq!(budget.baseline_source, BaselineSource::FullEstimate);
+    assert_eq!(budget.baseline_prompt_tokens, None);
+    assert_eq!(budget.delta_tokens, None);
+    assert_eq!(budget.estimated_input_tokens, fed.turns[2].local.unwrap());
     agent.close().await.unwrap();
 }
 
@@ -1404,7 +1380,14 @@ async fn restore_after_a_mismatched_counter_initializes_on_the_first_matching_re
     assert_eq!(fed.feed(text(0)).await.ended, Some("completed"));
     agent.close().await.unwrap();
 
-    let agent = start_agent(builder(&["a"]), Doubling::new()).await;
+    let agent = start_agent(
+        builder(&["a"]),
+        Arc::new(Corrections {
+            next: AtomicUsize::new(0),
+            amounts: [10_000.; 3],
+        }),
+    )
+    .await;
     let session = agent.restore_session(id, Default::default()).await.unwrap();
     let mut fed = Fed::new_with(session, algorithm_tokens);
     assert_eq!(
@@ -1419,7 +1402,7 @@ async fn restore_after_a_mismatched_counter_initializes_on_the_first_matching_re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sampled_recording_and_reordered_extensions_keep_the_baseline() {
     for metadata in [
-        None,
+        Some(serde_json::from_str(r#"{"project":{"name":"p","id":7},"mode":"mode"}"#).unwrap()),
         Some(
             serde_json::from_str(
                 r#"{"requestId":"fixed","project":{"name":"p","id":7},"mode":"mode"}"#,
@@ -1482,8 +1465,7 @@ async fn configure_branch(session: &Session, branch: &str) {
         .unwrap();
 }
 
-async fn branch_usage(session: &Session, branch: &str) -> f64 {
-    use dim_agent_capabilities::context::preparation::ContextPreparation;
+async fn branch_usage(session: &Session, branch: &str, expected: BaselineSource) -> f64 {
     let usage = session
         .line(branch)
         .unwrap()
@@ -1492,7 +1474,7 @@ async fn branch_usage(session: &Session, branch: &str) -> f64 {
         .usage()
         .await
         .unwrap();
-    assert_eq!(usage.baseline_source, BaselineSource::ProviderBaseline);
+    assert_eq!(usage.baseline_source, expected);
     usage.estimated_input_tokens
 }
 
@@ -1535,7 +1517,22 @@ async fn restored_child(edit: Edit, cut_at_zero: bool) {
     configure_branch(&session, &child).await;
     let first = branch_turn(&session, &child, 1).await;
     let second = branch_turn(&session, &child, 2).await;
-    let before = branch_usage(&session, &child).await;
+    assert_provider_delta_from(&first, &second, 1);
+    if matches!(edit, Edit::Same) {
+        assert_eq!(first.source(), BaselineSource::FullEstimate);
+        agent.close().await.unwrap();
+        let agent = start_agent(builder(), Doubling::new()).await;
+        let session = agent.restore_session(id, Default::default()).await.unwrap();
+        let third = branch_turn(&session, &child, 3).await;
+        assert_eq!(third.source(), BaselineSource::FullEstimate);
+        assert_eq!(third.estimate(), third.local.unwrap());
+        let fourth = branch_turn(&session, &child, 4).await;
+        assert_provider_delta_from(&third, &fourth, 3);
+        agent.close().await.unwrap();
+        return;
+    }
+    let idle_source = BaselineSource::ProviderBaseline;
+    let before = branch_usage(&session, &child, idle_source).await;
     let events = dim_agent_runtime::testing::branch_events(&session, &child, ..)
         .await
         .unwrap();
@@ -1556,15 +1553,13 @@ async fn restored_child(edit: Edit, cut_at_zero: bool) {
 
     let agent = start_agent(builder(), Doubling::new()).await;
     let session = agent.restore_session(id, Default::default()).await.unwrap();
-    assert_eq!(branch_usage(&session, &child).await, before);
+    assert_eq!(branch_usage(&session, &child, idle_source).await, before);
     let third = branch_turn(&session, &child, 3).await;
-    let turns = [first, second, third];
-    assert_provider_delta(&turns, 1);
-    assert_provider_delta(&turns, 2);
+    assert_provider_delta_from(&second, &third, 2);
     if cut_at_zero {
         let descendant = fork(&session, &child, session.sequence(&child).unwrap()).await;
         branch_turn(&session, &descendant, 4).await;
-        branch_usage(&session, &descendant).await;
+        branch_usage(&session, &descendant, idle_source).await;
     }
     agent.close().await.unwrap();
 }
@@ -1669,7 +1664,7 @@ async fn an_append_with_different_extensions_preserves_a_positive_correction() {
         third.budget.as_ref().unwrap().baseline_prompt_tokens,
         first.usage
     );
-    assert!(third.estimate() >= 76_000.);
+    assert_eq!(third.estimate(), 82_749.);
     assert_eq!(third.result, Some("completed"));
     agent.close().await.unwrap();
 }
@@ -1832,18 +1827,15 @@ impl ModelDriver for RevisedUsage {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_appended_requests_keep_the_highest_report_for_the_same_call() {
-    for (edit, correction) in [(Edit::None, 100.), (Edit::Same, 2_000.)] {
+async fn the_latest_report_for_the_same_call_wins() {
+    for edit in [Edit::None, Edit::Same] {
         let (agent, session) = session_with(edit, Arc::new(RevisedUsage), 100_000, 8_000).await;
         let mut fed = Fed::new(session);
         fed.feed(text(0)).await;
         fed.feed(text(1)).await;
         printed(&fed.turns);
         assert_eq!(fed.turns[0].usage, Some(fed.turns[0].local.unwrap() + 100.));
-        assert_eq!(
-            fed.turns[1].estimate(),
-            fed.turns[1].local.unwrap() + correction
-        );
+        assert_eq!(fed.turns[1].estimate(), fed.turns[1].local.unwrap() + 100.);
         agent.close().await.unwrap();
     }
 }
@@ -1939,7 +1931,7 @@ async fn overflow_recovery_counts_the_append_and_resends_it_once() {
     assert_eq!(budgets.len(), 2);
     for budget in budgets {
         assert_eq!(budget.baseline_source, BaselineSource::ProviderBaseline);
-        assert_eq!(budget.baseline_prompt_tokens, fed.turns[0].usage);
+        assert_eq!(budget.baseline_prompt_tokens, fed.turns[2].usage);
         assert_eq!(budget.estimated_input_tokens, rejected + 2_000.);
     }
     let [ContextCompactionResult::Completed { diagnostics, .. }] = compactions.as_slice() else {
@@ -2050,13 +2042,17 @@ async fn revised_estimate(edit: Edit, change: TraceChange, reports: [f64; 2], by
     assert_eq!(third.result, Some("completed"));
     assert_eq!(
         third.budget.as_ref().unwrap().baseline_prompt_tokens,
-        Some(reports[0])
+        if matches!(edit, Edit::None) {
+            Some(reports[1])
+        } else {
+            fed.turns[0].usage
+        }
     );
     third.estimate()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interleaved_trace_update_keeps_the_appended_report() {
+async fn interleaved_trace_update_keeps_the_ordinary_baseline() {
     let reports = [71_266.25, 64_766.25];
     let control = revised_estimate(Edit::LargeOnce, TraceChange::None, reports, 64_000).await;
     let updated = revised_estimate(Edit::LargeOnce, TraceChange::Update, reports, 64_000).await;
@@ -2064,7 +2060,7 @@ async fn interleaved_trace_update_keeps_the_appended_report() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interleaved_trace_update_keeps_the_larger_positive_correction() {
+async fn interleaved_trace_update_preserves_the_ordinary_correction() {
     let reports = [71_266., 69_366.];
     let control = revised_estimate(Edit::LargeOnce, TraceChange::None, reports, 48_000).await;
     let updated = revised_estimate(Edit::LargeOnce, TraceChange::Update, reports, 48_000).await;
@@ -2072,7 +2068,7 @@ async fn interleaved_trace_update_keeps_the_larger_positive_correction() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interleaved_trace_update_preserves_the_appended_report_after_restore() {
+async fn interleaved_trace_update_preserves_the_ordinary_sample_after_restore() {
     let restored = revised_estimate(
         Edit::LargeOnce,
         TraceChange::UpdateThenRestore,
@@ -2080,11 +2076,11 @@ async fn interleaved_trace_update_preserves_the_appended_report_after_restore() 
         64_000,
     )
     .await;
-    assert_eq!(restored, 81_273.25);
+    assert_eq!(restored, 80_273.25);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interleaved_trace_update_keeps_the_higher_report_without_an_append() {
+async fn interleaved_trace_update_uses_the_last_report_without_an_append() {
     revised_estimate(
         Edit::None,
         TraceChange::Update,
@@ -2092,4 +2088,627 @@ async fn interleaved_trace_update_keeps_the_higher_report_without_an_append() {
         64_000,
     )
     .await;
+}
+
+const PROMPT_SWITCH: Edit = Edit::System {
+    first: "A",
+    append: true,
+};
+const FIXED_PROMPT: Edit = Edit::System {
+    first: "B",
+    append: true,
+};
+
+async fn changed_settings_turns(edit: Edit, restore: Option<Edit>) -> Vec<Turn> {
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let builder = |edit| {
+        session_builder(
+            edit,
+            Arc::new(ProductContextModel),
+            100_000,
+            8_000,
+            Some(store.clone()),
+            None,
+        )
+    };
+    let driver = Doubling::new();
+    let (mut agent, session) = start(builder(edit), driver.clone()).await;
+    let mut fed = Fed::new(session);
+    fed.feed("a".repeat(40_000)).await;
+    fed.feed("a".repeat(80_000)).await;
+    if let Some(restored_edit) = restore {
+        let id = fed.session.id().to_owned();
+        agent.close().await.unwrap();
+        agent = start_agent(builder(restored_edit), driver.clone()).await;
+        fed.session = agent
+            .restore_session(id, RestoreSessionOptions::default())
+            .await
+            .unwrap();
+    }
+    fed.feed("a".repeat(80_000)).await;
+    if restore.is_some() {
+        fed.feed("go".into()).await;
+    }
+    agent.close().await.unwrap();
+    printed(&fed.turns);
+    let requests = driver.reported();
+    println!(
+        "estimates={:?} sent={requests:?}",
+        fed.turns.iter().map(Turn::estimate).collect::<Vec<_>>()
+    );
+    if restore.is_some() {
+        assert_eq!(requests.len(), 4);
+        return fed.turns;
+    }
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests.iter().all(|count| *count < 100_000.),
+        "{requests:?}"
+    );
+    assert_eq!(fed.turns[2].result, Some("completed"));
+    assert_eq!(fed.turns[2].ended, Some("completed"));
+    fed.turns
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_keep_usage_after_a_system_prompt_switch() {
+    let control = changed_settings_turns(FIXED_PROMPT, None).await;
+    let changed = changed_settings_turns(PROMPT_SWITCH, None).await;
+    assert_eq!(changed[2].estimate(), control[2].estimate());
+    assert_eq!(changed[2].estimate(), 80_450.5);
+    assert_eq!(changed[1].source(), BaselineSource::FullEstimate);
+    assert_eq!(
+        changed[2].budget.as_ref().unwrap().baseline_prompt_tokens,
+        changed[1].usage
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_with_a_smaller_correction_preserve_the_original_baseline() {
+    for (edit, correction, baseline) in [(Edit::None, 26_000., 1), (Edit::ExtensionOnce, 1_000., 0)]
+    {
+        let turns = budget_turns(
+            edit,
+            100_000,
+            [26_000., correction, 26_000.],
+            [100_000, 40_000, 80_000].map(|bytes| "a".repeat(bytes)),
+        )
+        .await;
+        if matches!(edit, Edit::ExtensionOnce) {
+            assert_eq!(turns[1].source(), BaselineSource::FullEstimate);
+        }
+        assert_eq!(
+            turns[1].usage.unwrap() - turns[1].local.unwrap(),
+            correction
+        );
+        assert_eq!(
+            turns[2].budget.as_ref().unwrap().baseline_prompt_tokens,
+            turns[baseline].usage
+        );
+        assert_eq!(turns[2].estimate(), 82_273.25);
+        assert_eq!(turns[2].result, Some("completed"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_without_appends_keep_ordinary_estimates() {
+    let turns = changed_settings_turns(
+        Edit::System {
+            first: "A",
+            append: false,
+        },
+        None,
+    )
+    .await;
+    assert_eq!(
+        turns
+            .iter()
+            .map(|t| (t.estimate(), t.source()))
+            .collect::<Vec<_>>(),
+        [
+            (10_070., BaselineSource::FullEstimate),
+            (30_084., BaselineSource::FullEstimate),
+            (80_430., BaselineSource::ProviderBaseline),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_keep_usage_across_extension_values() {
+    let turns = changed_settings_turns(Edit::Route(&["a", "b", "b"]), None).await;
+    assert_eq!(turns[2].estimate(), 82_807.);
+    assert_eq!(turns[1].source(), BaselineSource::FullEstimate);
+    assert_eq!(
+        turns[2].budget.as_ref().unwrap().baseline_prompt_tokens,
+        turns[1].usage
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_restart_with_a_local_count_after_restore() {
+    let turns = changed_settings_turns(PROMPT_SWITCH, Some(FIXED_PROMPT)).await;
+    assert_eq!(turns[2].estimate(), 50_108.);
+    assert_eq!(turns[2].source(), BaselineSource::FullEstimate);
+    assert_eq!(turns[2].start, None);
+    assert_eq!(turns[2].usage, Some(100_482.));
+    assert_eq!(turns[3].source(), BaselineSource::ProviderBaseline);
+    assert_eq!(
+        turns[3].budget.as_ref().unwrap().baseline_prompt_tokens,
+        turns[2].usage
+    );
+    assert_eq!(turns[3].estimate(), 100_496.5);
+    assert_eq!(turns[3].result, Some("completed"));
+    assert_eq!(turns[3].usage, Some(40_638.));
+}
+
+struct Corrections {
+    next: AtomicUsize,
+    amounts: [f64; 3],
+}
+impl ModelDriver for Corrections {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let count = local_tokens(&request);
+        if is_summarizer(&request) {
+            return Box::pin(async move { Ok(stream("summary", usage(count))) });
+        }
+        let amount = self.amounts[self.next.fetch_add(1, Ordering::SeqCst)];
+        Box::pin(async move { Ok(stream("好", usage(count + amount))) })
+    }
+}
+
+async fn budget_turns(edit: Edit, window: u64, amounts: [f64; 3], input: [String; 3]) -> Vec<Turn> {
+    let driver = Arc::new(Corrections {
+        next: AtomicUsize::new(0),
+        amounts,
+    });
+    let (agent, session) = session_with(
+        edit,
+        driver.clone(),
+        window,
+        if window == 10_000 { 2_000 } else { 8_000 },
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    for text in input {
+        fed.feed(text).await;
+    }
+    printed(&fed.turns);
+    agent.close().await.unwrap();
+    assert_eq!(driver.next.load(Ordering::SeqCst), 3);
+    assert!(
+        fed.turns
+            .iter()
+            .all(|turn| turn.ended == Some("completed") && turn.usage.unwrap() < window as f64)
+    );
+    fed.turns
+}
+
+async fn short_history(edit: Edit, window: u64, extra: f64) -> Vec<Turn> {
+    let turns = budget_turns(
+        edit,
+        window,
+        [extra, 0., 0.],
+        std::array::from_fn(|_| "go".into()),
+    )
+    .await;
+    assert_provider_delta(&turns, 2);
+    if turns[1].source() == BaselineSource::ProviderBaseline {
+        assert_eq!(turns[1].start, Some(CompactionTrigger::Threshold));
+        assert_eq!(turns[1].result, Some("skipped"));
+    }
+    for turn in &turns[1..] {
+        assert_ne!(
+            turn.start,
+            Some(CompactionTrigger::ProviderOutputBudgetExhausted)
+        );
+        assert_ne!(turn.result, Some("completed"));
+        assert_eq!(turn.usage, turn.local);
+    }
+    turns
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_do_not_block_a_new_prompt() {
+    let turns = short_history(
+        Edit::Sizes {
+            system: [15_200, 20_000],
+            suffix: [12; 2],
+        },
+        10_000,
+        3_800.,
+    )
+    .await;
+    assert_eq!(turns[1].source(), BaselineSource::FullEstimate);
+    assert_eq!(turns[1].estimate(), 5_088.5);
+    assert_eq!(turns[1].usage, Some(5_088.5));
+    assert_eq!(turns[2].usage, Some(5_103.));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_do_not_block_a_smaller_append() {
+    let turns = short_history(
+        Edit::Sizes {
+            system: [15_200; 2],
+            suffix: [4_200, 12],
+        },
+        10_000,
+        4_200.,
+    )
+    .await;
+    assert_provider_delta(&turns, 1);
+    assert_eq!(turns[1].estimate(), 8_088.5);
+    assert_eq!(turns[1].usage, Some(3_888.5));
+    assert_eq!(turns[2].usage, Some(3_903.));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_do_not_block_a_smaller_append_in_a_large_window() {
+    let turns = short_history(
+        Edit::Sizes {
+            system: [240_000; 2],
+            suffix: [20_000, 12],
+        },
+        100_000,
+        33_000.,
+    )
+    .await;
+    assert_provider_delta(&turns, 1);
+    assert_eq!(turns[1].estimate(), 93_088.5);
+    assert_eq!(turns[1].usage, Some(60_088.5));
+    assert_eq!(turns[2].usage, Some(60_103.));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_do_not_block_a_first_append_with_stored_usage() {
+    let turns = short_history(
+        Edit::Sizes {
+            system: [15_200; 2],
+            suffix: [0, 4_812],
+        },
+        10_000,
+        3_800.,
+    )
+    .await;
+    assert_eq!(turns[1].source(), BaselineSource::FullEstimate);
+    assert_eq!(turns[1].estimate(), 5_088.5);
+    assert_eq!(turns[1].usage, Some(5_088.5));
+    assert_eq!(turns[2].usage, Some(5_103.));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_settings_leave_the_next_compaction_available() {
+    let turns = budget_turns(
+        Edit::Sizes {
+            system: [44_000, 240_000],
+            suffix: [12; 2],
+        },
+        100_000,
+        [11_000., 10_000., 23_000.],
+        ["go".into(), "a".repeat(24_000), "a".repeat(52_000)],
+    )
+    .await;
+    assert_eq!(turns[1].source(), BaselineSource::FullEstimate);
+    assert_eq!(turns[2].source(), BaselineSource::ProviderBaseline);
+    assert_eq!(turns[1].estimate(), 66_088.);
+    assert_eq!(turns[1].start, None);
+    assert_eq!(turns[2].estimate(), 89_102.);
+    assert_eq!(turns[2].result, Some("completed"));
+    assert_eq!(turns[2].usage, Some(96_159.));
+}
+
+struct ObservedRoutes {
+    counter: super::context_reads::ObservedCounter,
+    window: AtomicUsize,
+}
+impl ResolveContextModel for ObservedRoutes {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        let mut model = self.counter.clone();
+        model.algorithm = Some(algorithm_name(&request));
+        model.window = Some(self.window.load(Ordering::SeqCst) as f64);
+        Box::pin(async move { Ok(Arc::new(model) as Arc<dyn ContextModel>) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn appends_never_initialize_the_ordinary_usage_counter() {
+    for edit in [Edit::Route(&["a", "b", "b"]), PROMPT_SWITCH] {
+        let resolver = Arc::new(ObservedRoutes {
+            counter: Default::default(),
+            window: AtomicUsize::new(100_000),
+        });
+        let builder = session_builder(edit, resolver.clone(), 100_000, 8_000, None, None);
+        let (agent, session) = start(builder, Doubling::new()).await;
+        configure_branch(&session, "main").await;
+        let mut fed = Fed::new(session);
+        fed.assert_usage_not_ready().await;
+        let counter = &resolver.counter;
+        let fixed = counter.fixed.load(Ordering::SeqCst);
+        let start = fed.session.sequence("main").unwrap();
+        for window in [100_000, 100_000, 96_000, 96_000] {
+            resolver.window.store(window, Ordering::SeqCst);
+            let turn = fed.feed("go".into()).await;
+            assert_eq!(turn.ended, Some("completed"));
+            assert_eq!(turn.appended, 1);
+            assert_eq!(turn.budget.as_ref().unwrap().context_window, window as f64);
+            fed.assert_usage_not_ready().await;
+        }
+        let events = dim_agent_runtime::testing::branch_events(&fed.session, "main", start + 1..)
+            .await
+            .unwrap();
+        assert!(!events.iter().any(|event| matches!(
+            &event.kind, EventKind::Extension(data) if data.key() == "context-usage/recovered"
+        )));
+        assert!(counter.full.load(Ordering::SeqCst) >= 4);
+        assert_eq!(counter.fixed.load(Ordering::SeqCst), fixed);
+        assert_eq!(counter.messages.load(Ordering::SeqCst), 0);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_time_route_override_preserves_the_ordinary_sample() {
+    let (agent, session) = session_with(
+        Edit::PlainRoute { fixed: false },
+        Doubling::new(),
+        100_000,
+        8_000,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    for bytes in [100_000, 20_000, 80_000] {
+        assert_eq!(fed.feed("a".repeat(bytes)).await.ended, Some("completed"));
+    }
+    assert_eq!(fed.turns[1].source(), BaselineSource::FullEstimate);
+    let last = &fed.turns[2];
+    assert_eq!(
+        last.budget.as_ref().unwrap().baseline_prompt_tokens,
+        fed.turns[0].usage
+    );
+    assert_eq!(last.estimate(), 77_749.);
+    assert_eq!(last.start, Some(CompactionTrigger::Threshold));
+    assert_eq!(last.result, Some("completed"));
+    assert!(last.usage.unwrap() < 100_000.);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fixed_route_override_without_appends_cannot_force_recovery() {
+    let turns = budget_turns(
+        Edit::PlainRoute { fixed: true },
+        10_000,
+        [4_130., 0., 0.],
+        std::array::from_fn(|_| "aa".into()),
+    )
+    .await;
+    assert_eq!(turns[0].usage, Some(7_994.));
+    assert_eq!(
+        turns.iter().map(Turn::estimate).collect::<Vec<_>>(),
+        [3_864., 3_878.5, 3_893.]
+    );
+    for turn in turns {
+        assert_eq!(turn.source(), BaselineSource::FullEstimate);
+        assert_eq!(turn.start, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_ids_do_not_hide_other_extension_overrides() {
+    let (agent, session) =
+        session_with(Edit::SampledRecording, Doubling::new(), 100_000, 8_000).await;
+    let mut fed = Fed::new(session);
+    for index in 0..5 {
+        let turn = fed.feed(text(index)).await;
+        assert_eq!(turn.source(), BaselineSource::FullEstimate);
+        assert_eq!(turn.estimate(), turn.local.unwrap());
+    }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn appended_usage_follows_a_configured_counter_change() {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+    let builder = session_builder(Edit::Same, Arc::new(Routing), 100_000, 8_000, None, None);
+    let (agent, session) = start(builder, Doubling::new()).await;
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    assert_eq!(fed.feed("go".into()).await.ended, Some("completed"));
+    let prompt = fed
+        .session
+        .line("main")
+        .unwrap()
+        .service::<Prompt>()
+        .unwrap();
+    let mut metadata = RequestMetadata::default();
+    metadata.extensions.insert("route".into(), "b".into());
+    let outcome = prompt
+        .configure(PromptConfigure {
+            model: Some(selection(100_000, 8_000, Some(metadata))),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConfigureOutcome::Adopted);
+    assert_eq!(
+        fed.feed("next".into()).await.source(),
+        BaselineSource::FullEstimate
+    );
+    assert_eq!(fed.feed("again".into()).await.ended, Some("completed"));
+    assert_provider_delta(&fed.turns, 2);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn appended_usage_follows_a_counter_change_on_restore() {
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let builder = |resolver: Arc<dyn ResolveContextModel>| {
+        session_builder(
+            Edit::Same,
+            resolver,
+            100_000,
+            8_000,
+            Some(store.clone()),
+            None,
+        )
+    };
+    let (agent, session) = start(builder(Arc::new(Routing)), Doubling::new()).await;
+    let id = session.id().to_owned();
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    assert_eq!(fed.feed("go".into()).await.ended, Some("completed"));
+    agent.close().await.unwrap();
+
+    let agent = start_agent(builder(Arc::new(ProductContextModel)), Doubling::new()).await;
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
+    let mut fed = Fed::new(session);
+    let first = fed.feed("restored".into()).await;
+    assert_eq!(first.source(), BaselineSource::FullEstimate);
+    assert_eq!(first.estimate(), first.local.unwrap());
+    assert_eq!(fed.feed("again".into()).await.ended, Some("completed"));
+    assert_provider_delta(&fed.turns, 1);
+    agent.close().await.unwrap();
+}
+
+struct LiveWindow(AtomicUsize);
+impl ResolveContextModel for LiveWindow {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        use dim_agent_capabilities::context::compaction_settings::inject_window;
+        let request = match self.0.load(Ordering::SeqCst) {
+            0 => request,
+            window => Arc::new(inject_window(&request, window as u64)),
+        };
+        ProductContextModel.resolve(request, cancel)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn appends_use_the_live_compaction_window_without_reconfiguration() {
+    let window = Arc::new(LiveWindow(AtomicUsize::new(0)));
+    let builder = session_builder(Edit::Same, window.clone(), 100_000, 8_000, None, None);
+    let (agent, session) = start(builder, Doubling::new()).await;
+    let mut fed = Fed::new(session);
+    fed.feed("a".repeat(40_000)).await;
+    window.0.store(96_000, Ordering::SeqCst);
+    let second = fed.feed("a".repeat(80_000)).await;
+    assert_eq!(second.source(), BaselineSource::FullEstimate);
+    assert_eq!(second.estimate(), 31_269.25);
+    assert_eq!(second.usage, Some(62_787.));
+    fed.feed("a".repeat(80_000)).await;
+    let third = &fed.turns[2];
+    assert_eq!(third.source(), BaselineSource::ProviderBaseline);
+    assert_eq!(
+        third.budget.as_ref().unwrap().baseline_prompt_tokens,
+        fed.turns[1].usage
+    );
+    assert_eq!(third.estimate(), 82_801.);
+    assert_eq!(third.start, Some(CompactionTrigger::Threshold));
+    assert_eq!(third.result, Some("completed"));
+    assert_eq!(third.ended, Some("completed"));
+    assert!(third.usage.unwrap() < 100_000.);
+    agent.close().await.unwrap();
+}
+
+struct FailedSecondCall(AtomicUsize);
+impl ModelDriver for FailedSecondCall {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let call = self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            match call {
+                1 => Err(HostError::failed("no usage")),
+                _ => Ok(stream("好", usage(2_790.))),
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_appended_reports_cannot_overwrite_a_new_call() {
+    let mut builder = session_builder(
+        Edit::Same,
+        Arc::new(ProductContextModel),
+        100_000,
+        8_000,
+        None,
+        None,
+    );
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let capture = cell.clone();
+    builder.require_feature(Feature::new("test.raw-timeline").branch(
+        "test.raw-timeline",
+        move |names| {
+            Ok(Box::new(super::manual_compaction::RawTimeline::new(
+                names,
+                capture.clone(),
+            )?))
+        },
+    ));
+    let (agent, session) = start(builder, Arc::new(FailedSecondCall(AtomicUsize::new(0)))).await;
+    let mut fed = Fed::new(session);
+    let first = fed.feed("go".into()).await.budget.clone().unwrap();
+    let report = |tokens| {
+        cell.get()
+            .unwrap()
+            .append(
+                EventKind::ModelUsage(ModelUsageData {
+                    turn_id: first.turn_id.clone(),
+                    request_id: first.request_id.clone(),
+                    usage: usage(tokens),
+                })
+                .into(),
+            )
+            .unwrap();
+    };
+    report(7_000.);
+    report(4_000.);
+    fed.session.idle("main").await.unwrap();
+    fed.seen = chain_events(&fed.session, "main", ..).await.unwrap().len();
+    let failed = fed.feed("next".into()).await;
+    assert_eq!(failed.ended, Some("failed"));
+    assert!(failed.local.is_some());
+    assert_eq!(failed.usage, None);
+    assert_eq!(
+        failed.budget.as_ref().unwrap().baseline_prompt_tokens,
+        Some(4_000.)
+    );
+    let third = fed.feed("again".into()).await;
+    assert_eq!(
+        third.budget.as_ref().unwrap().baseline_prompt_tokens,
+        Some(4_000.)
+    );
+    assert_eq!(third.usage, Some(2_790.));
+    report(9_000.);
+    fed.session.idle("main").await.unwrap();
+    assert_eq!(fed.feed("last".into()).await.ended, Some("completed"));
+    assert_provider_delta(&fed.turns, 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_usage_leaves_the_last_appended_sample_intact() {
+    let turns = budget_turns(
+        Edit::Alternate,
+        100_000,
+        [1_000., 500., 0.],
+        std::array::from_fn(|_| "go".into()),
+    )
+    .await;
+    assert_eq!(turns[1].source(), BaselineSource::FullEstimate);
+    assert_eq!(turns[1].usage.unwrap() - turns[1].local.unwrap(), 500.);
+    assert_provider_delta_from(&turns[0], &turns[2], 2);
+    assert_eq!(turns[2].estimate(), turns[2].local.unwrap() + 1_000.);
 }

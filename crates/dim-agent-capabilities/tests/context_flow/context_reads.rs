@@ -3533,10 +3533,12 @@ async fn a_malformed_compaction_cut_replays_the_segment_and_keeps_the_verdict() 
 }
 
 #[derive(Clone, Default)]
-struct ObservedCounter {
-    fixed: Arc<AtomicUsize>,
-    messages: Arc<AtomicUsize>,
-    full: Arc<AtomicUsize>,
+pub(super) struct ObservedCounter {
+    pub(super) algorithm: Option<&'static str>,
+    pub(super) window: Option<f64>,
+    pub(super) fixed: Arc<AtomicUsize>,
+    pub(super) messages: Arc<AtomicUsize>,
+    pub(super) full: Arc<AtomicUsize>,
     fixed_value: Arc<std::sync::Mutex<(u64, Vec<String>)>>,
 }
 impl ResolveContextModel for ObservedCounter {
@@ -3551,7 +3553,7 @@ impl ResolveContextModel for ObservedCounter {
 }
 impl ContextModel for ObservedCounter {
     fn context_window(&self) -> f64 {
-        32_768.
+        self.window.unwrap_or(32_768.)
     }
     fn output_tokens(&self) -> f64 {
         64.
@@ -3576,7 +3578,7 @@ impl ContextModel for ObservedCounter {
 }
 impl ContextCounter for ObservedCounter {
     fn algorithm(&self) -> &str {
-        "test/observed-additive/v1"
+        self.algorithm.unwrap_or("test/observed-additive/v1")
     }
     fn fixed(
         &self,
