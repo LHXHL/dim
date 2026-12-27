@@ -39,7 +39,11 @@ impl Captured {
     pub fn event(event: &Event) -> Option<Self> {
         let (operation, error) = match &event.content {
             EventContent::ModelEnd(end) => match &end.outcome {
-                ModelOutputOutcome::Failed { error, .. } => (Operation::ModelGeneration, error),
+                ModelOutputOutcome::Failed {
+                    error,
+                    budget: None,
+                    ..
+                } => (Operation::ModelGeneration, error),
                 _ => return None,
             },
             EventContent::BranchCreateFailed(BranchCreateFailedData::Failed { error, .. }) => {

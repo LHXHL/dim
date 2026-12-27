@@ -793,6 +793,7 @@ impl Projection {
                     failure,
                     budget,
                 } = &data.outcome
+                    && budget.is_none()
                 {
                     let plan = presentation
                         .as_ref()
