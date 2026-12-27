@@ -1380,14 +1380,7 @@ async fn restore_after_a_mismatched_counter_initializes_on_the_first_matching_re
     assert_eq!(fed.feed(text(0)).await.ended, Some("completed"));
     agent.close().await.unwrap();
 
-    let agent = start_agent(
-        builder(&["a"]),
-        Arc::new(Corrections {
-            next: AtomicUsize::new(0),
-            amounts: [10_000.; 3],
-        }),
-    )
-    .await;
+    let agent = start_agent(builder(&["a"]), Doubling::new()).await;
     let session = agent.restore_session(id, Default::default()).await.unwrap();
     let mut fed = Fed::new_with(session, algorithm_tokens);
     assert_eq!(
