@@ -34,7 +34,7 @@ struct Fixture {
     store: super::super::deletion::Store,
     model: Arc<Model>,
     calls: mpsc::UnboundedReceiver<Reply>,
-    server: RunningServer,
+    server: Option<RunningServer>,
     peer: Peer,
     id: String,
 }
@@ -88,16 +88,32 @@ impl Fixture {
             store,
             model,
             calls,
-            server,
+            server: Some(server),
             peer,
             id,
         }
     }
+    fn server(&self) -> &RunningServer {
+        self.server.as_ref().unwrap()
+    }
     fn session(&self) -> Session {
-        self.server.agent().unwrap().get_session(&self.id).unwrap()
+        self.server()
+            .agent()
+            .unwrap()
+            .get_session(&self.id)
+            .unwrap()
     }
     async fn restart(&mut self) {
-        let mut peer = Peer::connect(&self.server).await;
+        let server = self.server.take().unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+        let (server, _) =
+            launch_with_model(Arc::new(MockTools), self.model.clone(), self.store.config()).await;
+        self.server = Some(server);
+        self.reconnect().await;
+    }
+    async fn reconnect(&mut self) {
+        let mut peer = Peer::connect(self.server()).await;
         peer.initialize().await;
         std::mem::swap(&mut self.peer, &mut peer);
         peer.finish().await;
@@ -105,15 +121,16 @@ impl Fixture {
     }
     async fn cold_restart(mut self) -> Self {
         self.peer.finish().await;
-        let agent = self.server.agent().unwrap();
+        let server = self.server.as_ref().unwrap();
+        let agent = server.agent().unwrap();
         settled("idle session unloaded", async {
-            while agent.get_session(&self.id).is_some() || self.server.has_session_slot(&self.id) {
-                self.server.unload_idle_sessions().await;
+            while agent.get_session(&self.id).is_some() || server.has_session_slot(&self.id) {
+                server.unload_idle_sessions().await;
                 tokio::task::yield_now().await;
             }
         })
         .await;
-        self.peer = Peer::connect(&self.server).await;
+        self.peer = Peer::connect(server).await;
         self.peer.initialize().await;
         self.attach().await;
         self
@@ -167,8 +184,9 @@ impl Fixture {
     }
     async fn finish(self) {
         self.peer.finish().await;
-        self.server.shutdown();
-        self.server.join().await.unwrap();
+        let server = self.server.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
     }
 }
 
@@ -227,7 +245,7 @@ async fn queued_prompts_acknowledge_each_release_in_order() {
             "idle"
         ]
     );
-    f.restart().await;
+    f.reconnect().await;
     let retry = f.send("second").await;
     assert_eq!(f.peer.accepted(retry).await, ids[1]);
     assert_eq!(f.inputs("main", 3).await, ids);
@@ -257,7 +275,7 @@ async fn withdrawing_one_request_leaves_the_first_turn_running() {
     f.call().await.send(Ok(())).unwrap();
     f.session().idle("main").await.unwrap();
     f.peer.ended(2).await;
-    f.restart().await;
+    f.reconnect().await;
     let again = f.send("withdraw").await;
     assert_eq!(f.peer.accepted(again).await, accepted);
     assert_eq!(f.inputs("main", 3).await.len(), 3);
@@ -328,7 +346,7 @@ async fn close_withdraws_before_unloading() {
 async fn restart_distinguishes_applied_and_withdrawn_keys_on_an_ended_branch() {
     let mut f = Fixture::start().await;
     f.model.1.store(false, Ordering::SeqCst);
-    let mut native = Client::new_version(&f.server, false, 3).await;
+    let mut native = Client::new_version(f.server(), false, 3).await;
     let session = f.session();
     let branch=native.rpc("session.branch_create",json!({"sessionId":f.id,"parentBranchId":"main","at":session.sequence("main").unwrap(),"prompt":"branch"})).await;
     assert_ok(&branch);
