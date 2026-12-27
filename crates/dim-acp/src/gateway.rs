@@ -4377,7 +4377,9 @@ impl Gateway {
             self.recovering = false;
         }
         let goals = self.goals();
-        for (id, cwd, conversation, compactions, submission, accepted_input, turn_id, pending) in sessions {
+        for (id, cwd, conversation, compactions, submission, accepted_input, turn_id, pending) in
+            sessions
+        {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
             self.spawn_generation(generation, async move {
@@ -4416,8 +4418,13 @@ impl Gateway {
                     let kept = conversation == prepared.branch;
                     let retired_compactions = if let Some(active) = compactions.filter(|_| kept) {
                         prompts::recover_compactions(
-                            &rpc, &id, &mut prepared, active, same_instance,
-                        ).await?
+                            &rpc,
+                            &id,
+                            &mut prepared,
+                            active,
+                            same_instance,
+                        )
+                        .await?
                     } else {
                         HashSet::new()
                     };
