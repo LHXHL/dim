@@ -1874,6 +1874,204 @@ impl Peer {
     }
 }
 
+fn queued_replacement_submit(wire: &mut Wire, links: bool) -> (Value, Value) {
+    let mut features = METHODS.to_vec();
+    features.push("session.turn.get.inputId");
+    if links {
+        features.push("session.turn.get.replacedBy");
+    }
+    wire.hello(&features);
+    wire.created();
+    let attach = wire.read("session.attach");
+    wire.reply(&attach, json!({}));
+    let history = wire.read("session.history");
+    wire.reply(
+        &history,
+        json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+    );
+    let submit = wire.read("session.submit");
+    let input = event(
+        9,
+        "original",
+        "input",
+        "message",
+        json!({
+            "submission_id":submit["params"]["submissionId"],
+            "user":submit["params"]["user"],"mode":"queue"
+        }),
+    );
+    (submit, input)
+}
+
+fn prompt_for_queued_replacement(home: &Home) -> Peer {
+    let mut peer = approval_prompt(home);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"original"}]}),
+    );
+    peer
+}
+
+#[test]
+fn acp_queued_replacement_survives_late_submit_and_cancel_racing_another_edit() {
+    let home = Home::new();
+    let daemon =
+        home.daemon(move |wire| {
+            let (submit, input) = queued_replacement_submit(wire, true);
+            session_event(wire, input.clone());
+            for (seq, old, new) in [(10, "original", "second"), (12, "second", "third")] {
+                session_event(
+                    wire,
+                    event(
+                        seq,
+                        new,
+                        "input",
+                        "message",
+                        json!({"user":{"content":[{"type":"text","text":new}]},"mode":"queue"}),
+                    ),
+                );
+                let mut deleted = event(
+                    seq + 1,
+                    "deleted",
+                    "input",
+                    "deleted",
+                    json!({"input_id":old}),
+                );
+                deleted["replacedBy"] = json!(new);
+                session_event(wire, deleted);
+            }
+            wire.reply(&submit, json!({"event":input}));
+            session_event(
+                wire,
+                event(14, "start", "turn", "start", json!({"turn_id":"other"})),
+            );
+            session_event(
+                wire,
+                event(
+                    15,
+                    "text",
+                    "step",
+                    "text",
+                    json!({"turn_id":"other","request_id":"model","delta":"still running"}),
+                ),
+            );
+            let withdraw = wire.read("session.input.withdraw");
+            assert_eq!(withdraw["params"]["inputId"], "third");
+            wire.reply(&withdraw, json!({"status":"notHeld"}));
+            let read = wire.read("session.turn.get");
+            assert_eq!(read["params"]["inputId"], "third");
+            wire.reply(&read,json!({
+            "branchId":"main","through":17,"turn":null,"inputDeleted":true,"replacedBy":"fourth"
+        }));
+            let retry = wire.read("session.input.withdraw");
+            assert_eq!(retry["params"]["inputId"], "fourth");
+            wire.reply(&retry, json!({"status":"deleted","sequence":19}));
+            detached_eof(wire);
+        });
+    let mut peer = prompt_for_queued_replacement(&home);
+    peer.wait_update("edits before cancellation", &|frame| {
+        frame["params"]["update"]["content"]["text"] == "still running"
+    });
+    writeln!(
+        peer.input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session"}})
+    )
+    .unwrap();
+    peer.input.flush().unwrap();
+    assert_eq!(peer.response(3)["result"]["stopReason"], "cancelled");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_queued_replacement_absent_on_withdrawal_and_older_servers_still_cancels() {
+    for links in [false, true] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            let (submit, input) = queued_replacement_submit(wire, links);
+            wire.reply(&submit, json!({"event":input}));
+            session_event(
+                wire,
+                event(
+                    10,
+                    "delete",
+                    "input",
+                    "deleted",
+                    json!({"input_id":"original"}),
+                ),
+            );
+            detached_eof(wire);
+        });
+        let mut peer = prompt_for_queued_replacement(&home);
+        assert_eq!(peer.response(3)["result"]["stopReason"], "cancelled");
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_queued_replacement_recovers_missed_edits_at_the_history_cut_without_resubmitting() {
+    let home = Home::new();
+    let endpoint = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon =
+        thread::spawn(move || {
+            let mut wire = accept_native(&listener);
+            let (submit, input) = queued_replacement_submit(&mut wire, true);
+            drop(wire);
+            let mut wire = accept_native(&listener);
+            let mut features = METHODS.to_vec();
+            features.extend(["session.turn.get.inputId", "session.turn.get.replacedBy"]);
+            wire.hello(&features);
+            let lookup = wire.read("session.input_lookup");
+            assert_eq!(
+                lookup["params"]["submissionId"],
+                submit["params"]["submissionId"]
+            );
+            wire.reply(&lookup, json!({"status":"accepted","event":input}));
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, json!({}));
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":20,"nextAfter":20,"done":true}),
+            );
+            let current = wire.read("session.turn.get");
+            assert!(current["params"].get("inputId").is_none());
+            wire.reply(
+                &current,
+                json!({"branchId":"main","through":20,"turn":null}),
+            );
+            for (old, new) in [("original", "second"), ("second", "third")] {
+                let read = wire.read("session.turn.get");
+                assert_eq!(read["params"]["inputId"], old);
+                assert_eq!(read["params"]["through"], 20);
+                wire.reply(&read,json!({
+                "branchId":"main","through":20,"turn":null,"inputDeleted":true,"replacedBy":new
+            }));
+            }
+            let turn = wire.read("session.turn.get");
+            assert_eq!(turn["params"]["inputId"], "third");
+            assert_eq!(turn["params"]["through"], 20);
+            wire.reply(
+                &turn,
+                json!({"branchId":"main","through":20,"turn":{
+                    "turnId":"owned","sequence":20,"ended":true,
+                    "outcome":{"status":"completed","reason":"output_limit"}
+                }}),
+            );
+            detached_eof(&mut wire);
+        });
+    let mut peer = prompt_for_queued_replacement(&home);
+    let response = peer.response(3);
+    assert_eq!(response["result"]["stopReason"], "max_tokens", "{response}");
+    peer.close();
+    daemon.join().unwrap();
+}
+
 #[test]
 fn acp_stdio_cancels_a_held_input_after_a_late_submit_reply() {
     let home = Home::new();

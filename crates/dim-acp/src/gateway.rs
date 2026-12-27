@@ -171,7 +171,7 @@ const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub(crate) struct RecoveredSession {
     prepared: Prepared,
-    input: Option<Event>,
+    input: Option<String>,
     prompt_turn: Option<TurnRead>,
 }
 
@@ -367,7 +367,7 @@ struct Prompt {
     cancel_uncertain: bool,
     consumed: HashMap<String, String>,
     ended: HashMap<String, EndedTurn>,
-    deleted: HashSet<String>,
+    deleted: HashMap<String, Option<String>>,
     model: LastModel,
 }
 struct EndedTurn {
@@ -418,21 +418,29 @@ fn model_failure(outcome: &ModelOutputOutcome) -> Option<(&str, FailureReason)> 
         .then_some((error.as_str(), FailureReason::RateLimit))
 }
 impl Prompt {
-    fn accepted(&mut self, input: String) -> Option<Result<acp::PromptResponse, Error>> {
-        let deleted = self.deleted.remove(&input);
+    fn accepted(
+        &mut self,
+        mut input: String,
+        projection: &mut Projection,
+    ) -> Option<Result<acp::PromptResponse, Error>> {
+        while let Some(replacement) = self.deleted.remove(&input) {
+            let Some(next) = replacement else {
+                return Some(Ok(cancelled_prompt(false)));
+            };
+            input = next;
+        }
         self.deleted.clear();
         if self.turn.is_none() {
             self.turn = self.consumed.remove(&input);
+        }
+        if self.turn.is_none() {
+            projection.silent_inputs.insert(input.clone());
         }
         self.input = Some(input);
         self.consumed.clear();
         let ended = self.turn.as_ref().and_then(|turn| self.ended.remove(turn));
         self.ended.clear();
-        if deleted {
-            Some(Ok(cancelled_prompt(false)))
-        } else {
-            ended.map(|ended| prompt_outcome(self.cancelled, &ended.outcome, ended.failure))
-        }
+        ended.map(|ended| prompt_outcome(self.cancelled, &ended.outcome, ended.failure))
     }
 }
 fn prompt_outcome(
@@ -1591,7 +1599,7 @@ impl Gateway {
                     cancel_uncertain: false,
                     consumed: HashMap::new(),
                     ended: HashMap::new(),
-                    deleted: HashSet::new(),
+                    deleted: HashMap::new(),
                     model: LastModel::default(),
                 });
                 let conversation = session.projection.branch.clone();
@@ -2078,11 +2086,11 @@ impl Gateway {
             }
             None => (None, None),
         };
-        let withdraw = input.is_some();
         let rpc = self.rpc.clone();
         self.spawn(async move {
             let result = async {
-                if withdraw {
+                let mut target = input;
+                while let Some(input) = target {
                     let value = rpc
                         .call(
                             "session.input.withdraw",
@@ -2090,6 +2098,22 @@ impl Gateway {
                         )
                         .await?;
                     if value["status"] == "deleted" {
+                        return Ok(value);
+                    }
+                    if !rpc.supports("session.turn.get.replacedBy") {
+                        break;
+                    }
+                    let read: TurnRead = rpc
+                        .typed(
+                            "session.turn.get",
+                            json!({"sessionId":id,"branchId":conversation,"inputId":input}),
+                        )
+                        .await?;
+                    if !read.input_deleted {
+                        break;
+                    }
+                    target = read.replaced_by;
+                    if target.is_none() {
                         return Ok(value);
                     }
                 }
@@ -2577,16 +2601,10 @@ impl Gateway {
                     match result {
                         Ok(result) => {
                             let prompt = session.prompt.as_mut().unwrap();
-                            if prompt.turn.is_none()
-                                && !prompt.consumed.contains_key(&result.event.id)
-                                && !prompt.deleted.contains(&result.event.id)
+                            if prompt.input.is_none()
+                                && let Some(finish) =
+                                    prompt.accepted(result.event.id, &mut session.projection)
                             {
-                                session
-                                    .projection
-                                    .silent_inputs
-                                    .insert(result.event.id.clone());
-                            }
-                            if let Some(finish) = prompt.accepted(result.event.id) {
                                 if prompt.cancelling {
                                     prompt.terminal = Some(finish);
                                 } else {
@@ -3040,16 +3058,9 @@ impl Gateway {
                         }
                         if let Some(prompt) = &mut session.prompt
                             && let Some(input) = input
+                            && let Some(finish) = prompt.accepted(input, &mut session.projection)
                         {
-                            if prompt.turn.is_none()
-                                && !prompt.consumed.contains_key(&input.id)
-                                && !prompt.deleted.contains(&input.id)
-                            {
-                                session.projection.silent_inputs.insert(input.id.clone());
-                            }
-                            if let Some(finish) = prompt.accepted(input.id.clone()) {
-                                prompt.terminal = Some(finish);
-                            }
+                            prompt.terminal = Some(finish);
                         }
                         if let Some(prompt) = &mut session.prompt
                             && let Some(read) = prompt_turn
@@ -3593,7 +3604,7 @@ impl Gateway {
             let mcp = self.mcp.clone();
             self.spawn_generation(generation, async move {
                 let result = tokio::time::timeout_at(deadline, async {
-                    let mut input = None;
+                    let mut input = accepted_input;
                     if let Some(submission) = submission {
                         #[derive(Deserialize)]
                         #[serde(tag = "status", rename_all = "lowercase")]
@@ -3609,7 +3620,7 @@ impl Gateway {
                             });
                             match rpc.typed("session.input_lookup", query).await? {
                                 Lookup::Accepted { event } => {
-                                    input = Some(*event);
+                                    input = Some(event.id);
                                     break;
                                 }
                                 Lookup::Unknown
@@ -3623,17 +3634,13 @@ impl Gateway {
                     }
                     let prepared =
                         read_history(&rpc, &id, Some(cwd), None, None, Some(deadline), true).await?;
-                    let input_id = input
-                        .as_ref()
-                        .map(|event| event.id.clone())
-                        .or(accepted_input);
                     let kept = conversation == prepared.branch;
-                    let prompt_turn = if kept && (turn_id.is_some() || input_id.is_some()) {
+                    let prompt_turn = if kept && (turn_id.is_some() || input.is_some()) {
                         let mut query =
                             json!({"sessionId":id,"branchId":prepared.branch.clone(),"through":prepared.through});
                         if let Some(turn) = turn_id {
                             query["turnId"] = json!(turn);
-                        } else if let Some(input) = input_id {
+                        } else if let Some(input) = &input {
                             if !rpc.supports("session.turn.get.inputId") {
                                 return Err(Error::new(
                                     -32001,
@@ -3643,7 +3650,15 @@ impl Gateway {
                             }
                             query["inputId"] = json!(input);
                         }
-                        Some(rpc.typed("session.turn.get", query).await?)
+                        loop {
+                            let read: TurnRead = rpc.typed("session.turn.get", query.clone()).await?;
+                            if read.input_deleted && let Some(next) = read.replaced_by {
+                                query["inputId"] = json!(next);
+                                input = Some(next);
+                            } else {
+                                break Some(read);
+                            }
+                        }
                     } else {
                         None
                     };
@@ -3722,13 +3737,10 @@ impl Gateway {
             prompt.model.event(&notice.event.content, None);
             match &notice.event.content {
                 EventContent::Input(data)
-                    if data.submission_id.as_deref() == Some(&prompt.submission) =>
+                    if prompt.input.is_none()
+                        && data.submission_id.as_deref() == Some(&prompt.submission) =>
                 {
-                    finish = prompt.accepted(notice.event.id.clone());
-                    session
-                        .projection
-                        .silent_inputs
-                        .insert(notice.event.id.clone());
+                    finish = prompt.accepted(notice.event.id.clone(), &mut session.projection);
                 }
                 EventContent::InputConsumed(data)
                     if prompt.input.as_deref() == Some(&data.input_id) =>
@@ -3743,10 +3755,15 @@ impl Gateway {
                 EventContent::InputDeleted(data)
                     if prompt.input.as_deref() == Some(&data.input_id) =>
                 {
-                    finish = Some(Ok(cancelled_prompt(false)))
+                    finish = match &data.replaced_by {
+                        Some(next) => prompt.accepted(next.clone(), &mut session.projection),
+                        None => Some(Ok(cancelled_prompt(false))),
+                    };
                 }
                 EventContent::InputDeleted(data) if prompt.input.is_none() => {
-                    prompt.deleted.insert(data.input_id.clone());
+                    prompt
+                        .deleted
+                        .insert(data.input_id.clone(), data.replaced_by.clone());
                 }
                 EventContent::TurnEnd(data) if prompt.turn.as_deref() == Some(&data.turn_id) => {
                     finish = Some(prompt_outcome(

@@ -86,6 +86,11 @@ impl From<AdoptedModel> for Configuration {
         }
     }
 }
+pub struct DeletedInput {
+    pub input_id: String,
+    pub replaced_by: Option<String>,
+}
+
 pub enum EventContent {
     BranchCreate(BranchCreateData),
     BranchStart(BranchStartData),
@@ -96,7 +101,7 @@ pub enum EventContent {
     Configuration(Configuration),
     Input(InputMessageData),
     InputApplied(InputAppliedData),
-    InputDeleted(InputDeletedData),
+    InputDeleted(DeletedInput),
     TurnEnd(TurnEndData),
     ExecStarted(ExecStartedData),
     ExecEnded(ExecEndedData),
@@ -152,6 +157,8 @@ impl<'de> Deserialize<'de> for Event {
             title: Option<String>,
             r#type: String,
             name: String,
+            #[serde(rename = "replacedBy")]
+            replaced_by: Option<String>,
             data: serde_json::Value,
         }
         let wire = Wire::deserialize(deserializer)?;
@@ -194,9 +201,14 @@ impl<'de> Deserialize<'de> for Event {
             ("input", "applied") => EventContent::InputApplied(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
-            ("input", "deleted") => EventContent::InputDeleted(
-                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
-            ),
+            ("input", "deleted") => {
+                let data: InputDeletedData =
+                    serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?;
+                EventContent::InputDeleted(DeletedInput {
+                    input_id: data.input_id,
+                    replaced_by: wire.replaced_by,
+                })
+            }
             ("turn", "end") => EventContent::TurnEnd(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
@@ -551,6 +563,7 @@ pub struct TurnRead {
     pub output: Option<dim_agent_types::ActiveOutput>,
     #[serde(default)]
     pub input_deleted: bool,
+    pub replaced_by: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
