@@ -36,6 +36,19 @@ use std::{
 use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionId<'a> {
+    session_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Target<'a> {
+    session_id: &'a str,
+    branch_id: &'a str,
+}
+
 pub(crate) enum Incoming {
     Request(UntypedMessage, Box<Responder>),
     Notification(UntypedMessage),
@@ -45,6 +58,7 @@ pub(crate) enum Incoming {
 pub(crate) struct ConfigCursor {
     policy_revision: u64,
     model_through: u64,
+    branch: String,
 }
 
 pub(crate) struct Refreshed {
@@ -64,6 +78,7 @@ pub(crate) enum Work {
     ),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     ResumeCleaned(String, u64),
+    Switched(String, u64, Result<resume::Snapshot, Error>),
     Response {
         reply: Responder,
         result: Result<Value, Error>,
@@ -157,7 +172,7 @@ pub(crate) enum Work {
     },
     Recovered {
         id: String,
-        result: Box<Result<RecoveredSession, Error>>,
+        result: Result<Recovery, Error>,
     },
     Listed {
         reply: Responder,
@@ -197,6 +212,11 @@ pub(crate) struct HistoryPage {
 }
 
 const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
+pub(crate) enum Recovery {
+    Moved(String, Box<Attached>),
+    Continued(Box<RecoveredSession>),
+}
 
 pub(crate) struct RecoveredSession {
     retired_compactions: HashSet<u64>,
@@ -1185,16 +1205,15 @@ impl Gateway {
         );
         self.spawn(async move {
             let result = async {
-                let prepared = read_history(
+                let (attached, directory) = attach_history(
                     &rpc,
                     &id,
                     expected_cwd,
                     expected_config.as_ref(),
                     route_admission,
-                    None,
-                    goals,
                 )
                 .await?;
+                let prepared = read_history(&rpc, &id, attached, directory, None, goals).await?;
                 mcp.ensure(&id).await?;
                 Ok(prepared)
             }
@@ -2148,6 +2167,7 @@ impl Gateway {
                     return reply.respond_with_error(self.missing(id));
                 };
                 if session.configuring
+                    || session.v2.switching.is_some()
                     || session.removing
                     || session.stopping
                     || session.command.is_some()
@@ -2160,6 +2180,7 @@ impl Gateway {
                 let cursor = ConfigCursor {
                     policy_revision: session.policy_revision,
                     model_through: session.model_through,
+                    branch: conversation.clone(),
                 };
                 self.spawn(async move {
                     let result = config
@@ -2686,6 +2707,7 @@ impl Gateway {
                     let _ = ack.send(result);
                 }
             }
+            Work::Switched(id, token, result) => return self.switched(id, token, result).await,
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,
             Work::PromptV2(id, action) => {
@@ -3368,6 +3390,11 @@ impl Gateway {
                     return reply.respond_with_error(self.missing(id));
                 };
                 session.configuring = false;
+                if self.protocol == ProtocolVersion::V2
+                    && cursor.branch != session.projection.branch
+                {
+                    return reply.respond_with_error(busy());
+                }
                 let (mut config, through, error) = match result {
                     Ok(updated) => (updated.config, updated.model_through, None),
                     Err(error) => {
@@ -3563,7 +3590,7 @@ impl Gateway {
                 }
             },
             Work::Recovered { id, result } => {
-                if let Err(error) = &*result
+                if let Err(error) = &result
                     && error
                         .data
                         .as_ref()
@@ -3577,13 +3604,31 @@ impl Gateway {
                     return Ok(());
                 };
                 let buffered = std::mem::take(session.recovery.as_mut().unwrap());
-                let goal = match *result {
-                    Ok(RecoveredSession {
-                        retired_compactions,
-                        prepared,
-                        input,
-                        prompt_turn,
-                    }) => {
+                let goal = match result {
+                    Ok(Recovery::Moved(branch, attached)) => {
+                        session.grantable =
+                            attached.origin.as_deref().is_some_and(|o| o != "internal")
+                                && attached.parent_session_id.is_none();
+                        session.agent_id = attached.agent_id;
+                        session.recovery = Some(buffered);
+                        self.begin_switch(id.clone(), Some(branch));
+                        self.title(
+                            &id,
+                            attached.title,
+                            attached.title_revision,
+                            attached.title_source,
+                        )
+                        .await?;
+                        self.finish_recovery();
+                        return Ok(());
+                    }
+                    Ok(Recovery::Continued(recovered)) => {
+                        let RecoveredSession {
+                            retired_compactions,
+                            prepared,
+                            input,
+                            prompt_turn,
+                        } = *recovered;
                         let moved = session.projection.branch != prepared.branch;
                         if let Some(prompt) = session.prompt.take_if(|p| {
                             p.goal.as_ref().is_some_and(|run| {
@@ -3605,31 +3650,9 @@ impl Gateway {
                             (prepared.branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
                         session.before = before;
                         let v2 = self.protocol == ProtocolVersion::V2;
-                        let previous_through = if moved && v2 {
-                            prepared.through
-                        } else if moved {
-                            0
-                        } else {
-                            previous_through
-                        };
+                        let previous_through = if moved { 0 } else { previous_through };
                         let branch = prepared.branch.clone();
-                        let moved_idle = if moved && v2 {
-                            session.switch_v2()
-                        } else {
-                            None
-                        };
-                        let announced = moved_idle.is_some();
-                        if let Some(update) = moved_idle {
-                            self.outbox.notify(
-                                &self.cx,
-                                "session/update",
-                                encode_native(v2::UpdateSessionNotification::new(
-                                    id.clone(),
-                                    update,
-                                ))?,
-                            )?;
-                        }
-                        if !v2 || moved {
+                        if !v2 {
                             session.projection = Projection::new(
                                 branch.clone(),
                                 session.cwd.clone(),
@@ -3795,7 +3818,6 @@ impl Gateway {
                                     &prepared.tasks,
                                     &prepared.inputs,
                                     prepared.turn,
-                                    moved && !announced,
                                 ) {
                                     self.outbox.notify(
                                         &self.cx,
@@ -4060,6 +4082,7 @@ impl Gateway {
         }
         if let Some(Slot::Ready(session)) = id.and_then(|id| self.sessions.get_mut(id))
             && let Some(buffered) = &mut session.recovery
+            && (session.v2.switching.is_none() || !resume::default_changed(&method, &params))
         {
             if buffered.len() >= 256 {
                 return Err(Error::new(-32001, "Native recovery buffer overflow"));
@@ -4352,7 +4375,7 @@ impl Gateway {
                     id.clone(),
                     session.cwd.clone(),
                     session.projection.branch.clone(),
-                    session.pending_compactions(),
+                    v2.then(|| session.pending_compactions()),
                     session
                         .prompt
                         .as_ref()
@@ -4412,15 +4435,29 @@ impl Gateway {
                             }
                         }
                     }
-                    let history=read_history(&rpc,&id,Some(cwd),None,None,Some(deadline),goals);
-                    let mut prepared = history.await?;
+                    let (mut attached, directory) =
+                        attach_history(&rpc, &id, Some(cwd), None, None).await?;
+                    if v2 {
+                        let branch = resume::default_branch(directory.as_ref(), &attached);
+                        if branch != conversation {
+                            mcp.ensure(&id).await?;
+                            return Ok(Recovery::Moved(branch.to_owned(), Box::new(attached)));
+                        }
+                        if attached.default_branch.as_ref()
+                            .is_some_and(|b| b.branch_id != conversation)
+                        {
+                            attached.default_branch = None;
+                        }
+                    }
+                    let mut prepared =
+                        read_history(&rpc, &id, attached, directory, Some(deadline), goals).await?;
                     let input_id = input
                         .as_ref()
                         .map(|event| event.id.clone())
                         .or(accepted_input);
                     let kept = conversation == prepared.branch;
                     let retired_compactions = if let Some(active) = compactions.filter(|_| kept) {
-                        prompts::recover_compactions(
+                        resume::recover_compactions(
                             &rpc, &id, &mut prepared, active, same_instance,
                         ).await?
                     } else {
@@ -4456,19 +4493,16 @@ impl Gateway {
                         None
                     };
                     mcp.ensure(&id).await?;
-                    Ok(RecoveredSession {
+                    Ok(Recovery::Continued(Box::new(RecoveredSession {
                         retired_compactions,
                         prepared,
                         input,
                         prompt_turn,
-                    })
+                    })))
                 })
                 .await
                 .unwrap_or_else(|_| Err(rpc::unavailable()));
-                Work::Recovered {
-                    id,
-                    result: Box::new(result),
-                }
+                Work::Recovered {id,result}
             });
         }
     }
@@ -4504,6 +4538,21 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) else {
             return Ok(());
         };
+        if self.protocol == ProtocolVersion::V2
+            && notice.branch_id == ROOT_BRANCH_ID
+            && let EventContent::BranchDefault(change) = &notice.event.content
+            && notice.event.sequence > session.v2.root_through
+            && (session.projection.branch != ROOT_BRANCH_ID
+                || notice.event.sequence > session.projection.through)
+        {
+            session.v2.root_through = notice.event.sequence;
+            if !session.removing
+                && (session.projection.branch != change.branch || session.v2.switching.is_some())
+            {
+                self.begin_switch(notice.session_id, Some(change.branch.clone()));
+                return Ok(());
+            }
+        }
         if self.protocol == ProtocolVersion::V2
             && (notice.branch_id != session.projection.branch
                 || notice.event.sequence <= session.projection.through)
@@ -5331,21 +5380,12 @@ async fn read_goal(rpc: &Rpc, id: &str, branch: &str, at: u64) -> Result<GoalRea
     Ok(read)
 }
 
-async fn read_history(
+async fn attach_session(
     rpc: &Rpc,
     id: &str,
     expected_cwd: Option<String>,
     expected_config: Option<&SessionConfigExpectation>,
-    route_admission: Option<OwnedRwLockReadGuard<()>>,
-    ancestor_deadline: Option<tokio::time::Instant>,
-    goals: bool,
-) -> Result<Prepared, Error> {
-    if expected_cwd.is_some() && !rpc.supports("session.attach.expectedCwd") {
-        return Err(
-            Error::new(-32001, "App Server lacks checked Session attachment")
-                .data(json!({"code":"checked_attach_unavailable"})),
-        );
-    }
+) -> Result<Attached, Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Attach<'a> {
@@ -5357,18 +5397,34 @@ async fn read_history(
         #[serde(skip_serializing_if = "Option::is_none")]
         display: Option<bool>,
     }
-    let attached: Attached = rpc
-        .typed(
-            "session.attach",
-            encode_native(Attach {
-                session_id: id,
-                expected_cwd,
-                expected_config,
-                display: (rpc.supports("session.history.display")
-                    && rpc.supports("session.history.detail"))
-                .then_some(true),
-            })?,
-        )
+    rpc.typed(
+        "session.attach",
+        encode_native(Attach {
+            session_id: id,
+            expected_cwd,
+            expected_config,
+            display: (rpc.supports("session.history.display")
+                && rpc.supports("session.history.detail"))
+            .then_some(true),
+        })?,
+    )
+    .await
+}
+
+async fn attach_history(
+    rpc: &Rpc,
+    id: &str,
+    expected_cwd: Option<String>,
+    expected_config: Option<&SessionConfigExpectation>,
+    route_admission: Option<OwnedRwLockReadGuard<()>>,
+) -> Result<(Attached, Option<dim_client::wire::BranchDirectory>), Error> {
+    if expected_cwd.is_some() && !rpc.supports("session.attach.expectedCwd") {
+        return Err(
+            Error::new(-32001, "App Server lacks checked Session attachment")
+                .data(json!({"code":"checked_attach_unavailable"})),
+        );
+    }
+    let attached = attach_session(rpc, id, expected_cwd, expected_config)
         .await
         .map_err(|error| {
             if error
@@ -5390,6 +5446,17 @@ async fn read_history(
     } else {
         None
     };
+    Ok((attached, directory))
+}
+
+async fn read_history(
+    rpc: &Rpc,
+    id: &str,
+    attached: Attached,
+    directory: Option<dim_client::wire::BranchDirectory>,
+    ancestor_deadline: Option<tokio::time::Instant>,
+    goals: bool,
+) -> Result<Prepared, Error> {
     let grantable = attached
         .origin
         .as_deref()

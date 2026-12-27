@@ -1,5 +1,6 @@
 mod activity;
 use super::*;
+use resume::Page;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
@@ -9,10 +10,12 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) activity: activity::Activity,
+    pub(super) switching: Option<u64>,
+    pub(super) root_through: u64,
     commands: std::collections::VecDeque<Local>,
     pending: Vec<Pending>,
     keys: HashMap<v2::IdempotencyKey, KeyState>,
-    submitted: HashSet<String>,
+    pub(super) submitted: HashSet<String>,
     stop: Stop,
 }
 enum KeyState {
@@ -123,12 +126,6 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Target<'a> {
-    pub(super) session_id: &'a str,
-    pub(super) branch_id: &'a str,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct Lookup<'a> {
     #[serde(flatten)]
     target: Target<'a>,
@@ -141,35 +138,6 @@ struct ReceiptQuery<'a> {
     #[serde(flatten)]
     lookup: Lookup<'a>,
     include_ended: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Page<'a> {
-    #[serde(flatten)]
-    target: Target<'a>,
-    after: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    through: Option<u64>,
-}
-
-pub(super) async fn forward(
-    rpc: &Rpc,
-    id: &str,
-    branch: &str,
-    after: u64,
-    through: Option<u64>,
-) -> Result<(dim_client::wire::History, Option<u64>), Error> {
-    Page {
-        target: Target {
-            session_id: id,
-            branch_id: branch,
-        },
-        after,
-        through,
-    }
-    .read(rpc)
-    .await
 }
 
 enum InputEnd {
@@ -197,66 +165,6 @@ impl Page<'_> {
             self.through = Some(page.through);
         }
     }
-
-    async fn read(&self, rpc: &Rpc) -> Result<(dim_client::wire::History, Option<u64>), Error> {
-        let args = encode_native(self)?;
-        let page: dim_client::wire::History =
-            if rpc.supports("session.history.display") && rpc.supports("session.history.detail") {
-                rpc.typed::<DisplayPage>("session.history.display", args)
-                    .await?
-                    .into()
-            } else {
-                rpc.typed("session.history", args).await?
-            };
-        let next = page.next(self.after, self.through).map_err(cursor_error)?;
-        Ok((page, next))
-    }
-}
-
-pub(super) async fn recover_compactions(
-    rpc: &Rpc,
-    session_id: &str,
-    prepared: &mut Prepared,
-    (mut after, mut outstanding): (u64, HashSet<u64>),
-    same_instance: bool,
-) -> Result<HashSet<u64>, Error> {
-    let child = prepared.history.last_mut().expect("a history window");
-    let start = |event: &Event| match &event.content {
-        EventContent::Compaction(end) => end.start,
-        EventContent::CompactionSummary(end) => end.start,
-        _ => None,
-    };
-    for sequence in child.events.iter().filter_map(start) {
-        outstanding.remove(&sequence);
-    }
-    let original = child.events.len();
-    while !outstanding.is_empty() && after < prepared.through {
-        let (page, next) = Page {
-            target: Target {
-                session_id,
-                branch_id: &prepared.branch,
-            },
-            after,
-            through: Some(prepared.through),
-        }
-        .read(rpc)
-        .await?;
-        for raw in page.events {
-            let event = decode_native::<Event>(raw)?;
-            if start(&event).is_some_and(|sequence| outstanding.remove(&sequence)) {
-                child.events.push(event);
-            }
-        }
-        let Some(next) = next else { break };
-        after = next;
-    }
-    if original != child.events.len() {
-        child.events.sort_by_key(|event| event.sequence);
-    }
-    if same_instance {
-        outstanding.clear();
-    }
-    Ok(outstanding)
 }
 
 async fn lookup(
@@ -374,14 +282,9 @@ async fn lookup(
         }
     }
 }
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct SessionId<'a> {
-    pub(super) session_id: &'a str,
-}
-
 impl State {
     fn lost(&mut self, closing: bool) {
+        self.switching = None;
         self.activity.recovered_ends.clear();
         for local in self.commands.drain(..) {
             local.cancel.cancel();
@@ -675,7 +578,7 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
-        if s.recovery.is_some() || !rpc.ready() {
+        if s.recovery.is_some() || s.v2.switching.is_some() || !rpc.ready() {
             return Ok(());
         }
         let v = &mut s.v2;
@@ -775,30 +678,7 @@ impl Gateway {
                     return self.drive_v2(id);
                 }
                 v.stop = Stop::Sent;
-                let method = self.closing[&id].method;
-                let approvals = s.approvals.clone();
-                let mcp = self.mcp.clone();
-                let methods = s.config.methods.clone();
-                let submitted = v.submitted.clone();
-                let args = encode_native(SessionId { session_id: &id })?;
-                self.spawn(async move {
-                    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                        approvals.close();
-                        approvals.wait().await;
-                        let method = if method == "session.close" {
-                            close::stop(&rpc, &id, &methods, &submitted).await?;
-                            "session.detach"
-                        } else {
-                            method
-                        };
-                        mcp.release(&id).await;
-                        rpc.call(method, args).await
-                    })
-                    .await
-                    .unwrap_or_else(|_| Err(Error::new(-32001, "Session close timed out")));
-                    Work::Closed { id, result }
-                });
-                return Ok(());
+                return self.close_v2(id);
             }
             Stop::Withdraw
                 if s.projection.turn.is_none()
@@ -950,7 +830,8 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
-        if s.recovery.is_some() && !matches!(action, Action::Cancel(_)) {
+        if s.recovery.is_some() && s.v2.switching.is_none() && !matches!(action, Action::Cancel(_))
+        {
             return Ok(());
         }
         let v = &mut s.v2;
@@ -1013,28 +894,18 @@ impl Gateway {
                     }
                     match result {
                         Ok(Receipt::Free(n, sid, default)) => {
-                            if check != Check::Confirm
-                                && let Some(branch) = default
-                                && branch != s.projection.branch
-                            {
-                                if let Some(update) = s.switch_v2() {
-                                    self.outbox.notify(
-                                        &self.cx,
-                                        "session/update",
-                                        encode_native(v2::UpdateSessionNotification::new(
-                                            id.clone(),
-                                            update,
-                                        ))?,
-                                    )?;
-                                }
-                                s.projection.enter_branch(branch);
-                                s.projection.through = 0;
-                            }
-                            let p = &mut s.v2.pending[i];
                             p.early.clear();
                             p.attempt = n;
                             p.submission = sid;
                             p.stage = Stage::Queued;
+                            if check != Check::Confirm
+                                && let Some(branch) = default
+                                && branch != s.projection.branch
+                                && s.v2.switching.is_none()
+                            {
+                                self.begin_switch(id, Some(branch));
+                                return Ok(());
+                            }
                         }
                         Ok(Receipt::Pending(n, sid, branch, input, error)) => {
                             if let Some(error) = error

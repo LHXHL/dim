@@ -873,7 +873,7 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
         let mut other = Peer::connect(f.server()).await;
         other.initialize().await;
         other
-            .ok("_test/attach", json!({"sessionId":f.id,"cwd":f.store.0}))
+            .ok("session/resume", json!({"sessionId":f.id,"cwd":f.store.0}))
             .await;
         let original = other.ok("session/prompt", prompt(&f.id, "shared")).await;
         other.ended(1).await;
@@ -1014,4 +1014,40 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "kept");
     peer.finish().await;
     shell.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_default_change_adopts_and_cancels_a_running_child_without_a_prompt() {
+    let mut f = Fixture::start().await;
+    let mut native = Client::new_version(f.server(), false, 3).await;
+    let session = f.session();
+    let created = native.rpc("session.branch_create",json!({
+        "sessionId":f.id,"parentBranchId":"main","at":session.sequence("main").unwrap(),"prompt":"hold"
+    })).await;
+    assert_ok(&created);
+    let child = created["result"]["branch"]["branchId"].as_str().unwrap();
+    let mut call = f.call().await;
+    f.peer.updates.clear();
+    assert_ok(
+        &native
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":f.id,"branchId":child}),
+            )
+            .await,
+    );
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    assert!(
+        !f.peer
+            .updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "user_message")
+    );
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    settled("child model cancelled", call.closed()).await;
+    f.peer.wait_update(|u| u["stopReason"] == "cancelled").await;
+    session.idle(child).await.unwrap();
+    f.finish().await;
 }

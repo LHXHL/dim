@@ -47,6 +47,12 @@ impl Controls {
     async fn directory(&mut self, branch: &str) {
         self.answer("session.branches",json!({"defaultBranchId":branch,"branches":[{"branchId":branch,"head":8,"state":"open"}]})).await;
     }
+    async fn switched(&mut self, branch: &str) {
+        let read = self.call("session.turn.get").await;
+        assert_eq!(read["params"]["branchId"], branch);
+        self.ok(&read,json!({"branchId":branch,"through":8,"turn":{"turnId":"last","sequence":8,"ended":true}}));
+        self.directory(branch).await;
+    }
     async fn attach(&mut self, branch: &str) {
         self.answer(
             "session.attach",
@@ -54,6 +60,10 @@ impl Controls {
         )
         .await;
         self.directory(branch).await;
+        if branch != "main" {
+            self.switched(branch).await;
+            return;
+        }
         self.answer("session.history", page(8, json!([]))).await;
         self.answer(
             "session.turn.get",
@@ -186,6 +196,7 @@ async fn default_switch_retries_only_once_and_close_failure_unblocks_prompts() {
     c.directory("other").await;
     c.answer("session.input_lookup", json!({"status":"unknown"}))
         .await;
+    c.switched("other").await;
     let retry = c.call("session.submit").await;
     assert_eq!(retry["params"]["branchId"], "other");
     assert_eq!(
@@ -941,6 +952,7 @@ async fn switching_away_from_running_work_explains_the_idle_before_the_next_repl
         c.directory("other").await;
         c.answer("session.input_lookup", json!({"status":"unknown"}))
             .await;
+        c.switched("other").await;
         let retry = c.call("session.submit").await;
         if refused {
             c.reject(&retry, "input_blocked");
@@ -1036,6 +1048,10 @@ async fn offline_release_recovers_failure_without_a_turn_start() {
     .await;
     let result = json!({"branchId":"main","through":80,"turn":{"turnId":"offline","sequence":11,"ended":true,"outcome":{"status":"failed","error":"offline failure"}}});
     c.answer("session.turn.get", result.clone()).await;
+    let gap = c.call("session.history").await;
+    assert_eq!(gap["params"]["after"], 8);
+    assert_eq!(gap["params"]["through"], 16);
+    c.ok(&gap, page(16, json!([])));
     c.directory("main").await;
     c.answer(
         "session.input_lookup",

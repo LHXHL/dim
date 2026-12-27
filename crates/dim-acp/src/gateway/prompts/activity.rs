@@ -191,9 +191,8 @@ impl Session {
         None
     }
 
-    pub(in crate::gateway) fn pending_compactions(&self) -> Option<(u64, HashSet<u64>)> {
-        let active = &self.v2.activity.compacting;
-        (!active.is_empty()).then(|| (self.projection.through, active.clone()))
+    pub(in crate::gateway) fn pending_compactions(&self) -> (u64, HashSet<u64>) {
+        (self.projection.through, self.v2.activity.compacting.clone())
     }
     pub(in crate::gateway) fn retire_compactions(
         &mut self,
@@ -214,7 +213,6 @@ impl Session {
         tasks: &[dim_agent_types::PendingExec],
         inputs: &[dim_agent_types::PendingInput],
         turn: Option<String>,
-        moved: bool,
     ) -> Vec<Update> {
         let active = self.active_v2();
         self.projection.turn = turn;
@@ -228,7 +226,7 @@ impl Session {
             }
             current.insert(id);
         }
-        if moved || self.v2.activity.background != current || active != self.active_v2() {
+        if self.v2.activity.background != current || active != self.active_v2() {
             self.v2.activity.background = current;
             if active && !self.active_v2() {
                 let reason = self.v2.activity.deferred.take();
@@ -255,7 +253,7 @@ impl Session {
         let (id, delta) = self.projection.progress_text(progress)?;
         chunk(id, delta, false)
     }
-    pub(super) fn active_v2(&self) -> bool {
+    pub(in crate::gateway) fn active_v2(&self) -> bool {
         self.projection.turn.is_some()
             || !self.v2.activity.compacting.is_empty()
             || !self.v2.commands.is_empty()

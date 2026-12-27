@@ -1,5 +1,4 @@
 use super::*;
-use prompts::{SessionId, Target};
 use resume::Read;
 
 async fn shared(rpc: &Rpc, id: &str) -> Result<bool, Error> {
@@ -67,27 +66,9 @@ async fn consumed(
     let Some(turn) = state.turn.filter(|turn| !turn.ended) else {
         return Ok(false);
     };
-    let mut after = turn.sequence;
-    while after < state.through {
-        let (page, next) = prompts::forward(
-            rpc,
-            target.session_id,
-            target.branch_id,
-            after,
-            Some(state.through),
-        )
-        .await?;
-        for raw in page.events {
-            if let EventContent::InputConsumed(input) = decode_native::<Event>(raw)?.content
-                && submitted.contains(&input.input_id)
-            {
-                return Ok(true);
-            }
-        }
-        let Some(cursor) = next else { break };
-        after = cursor;
-    }
-    Ok(false)
+    resume::scan(rpc,target.session_id,target.branch_id,turn.sequence,state.through,|event| {
+        matches!(event.content,EventContent::InputConsumed(input) if submitted.contains(&input.input_id))
+    }).await
 }
 
 fn settled<T>(result: Result<T, Error>) -> Result<(), Error> {
@@ -188,7 +169,7 @@ async fn shells(rpc: &Rpc, session_id: &str) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) async fn stop(
+async fn stop(
     rpc: &Rpc,
     id: &str,
     methods: &HashSet<String>,
@@ -261,4 +242,37 @@ pub(super) async fn stop(
         settled(rpc.call("session.idle", encode_native(target)?).await)?;
     }
     Ok(())
+}
+
+impl Gateway {
+    pub(super) fn close_v2(&self, id: String) -> Result<(), Error> {
+        let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
+            return Ok(());
+        };
+        let rpc = self.rpc.clone();
+        let method = self.closing[&id].method;
+        let approvals = s.approvals.clone();
+        let mcp = self.mcp.clone();
+        let methods = s.config.methods.clone();
+        let submitted = s.v2.submitted.clone();
+        let args = encode_native(SessionId { session_id: &id })?;
+        self.spawn(async move {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                approvals.close();
+                approvals.wait().await;
+                let method = if method == "session.close" {
+                    stop(&rpc, &id, &methods, &submitted).await?;
+                    "session.detach"
+                } else {
+                    method
+                };
+                mcp.release(&id).await;
+                rpc.call(method, args).await
+            })
+            .await
+            .unwrap_or_else(|_| Err(Error::new(-32001, "Session close timed out")));
+            Work::Closed { id, result }
+        });
+        Ok(())
+    }
 }

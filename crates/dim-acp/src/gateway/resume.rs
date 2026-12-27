@@ -1,6 +1,5 @@
 use super::*;
 use dim_client::wire::BranchDirectory;
-use prompts::SessionId;
 use std::time::Duration;
 use v2::SessionUpdate as Update;
 
@@ -72,9 +71,35 @@ impl Pending {
 }
 
 pub(crate) struct Ready {
+    snapshot: Snapshot,
+    attached: Attached,
+}
+
+pub(crate) struct Snapshot {
     session: Box<Session>,
     updates: Vec<Update>,
-    attached: Attached,
+    default: Option<String>,
+}
+
+pub(super) fn default_changed(method: &str, params: &Value) -> bool {
+    let event = match method {
+        "session.event" => &params["event"],
+        "session.display" => &params["item"],
+        _ => return false,
+    };
+    params["branchId"] == ROOT_BRANCH_ID && event["type"] == "branch" && event["name"] == "default"
+}
+
+impl Session {
+    fn adopt(&mut self, session: Session) {
+        self.v2.activity = session.v2.activity;
+        self.v2.root_through = self.v2.root_through.max(session.v2.root_through);
+        self.projection = session.projection;
+        self.config = session.config;
+        self.model_through = session.model_through;
+        self.question_through = session.question_through;
+        self.questions = session.questions;
+    }
 }
 
 async fn step<T>(future: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
@@ -186,7 +211,7 @@ impl<'a> Read<'a> {
             }
         }
         let updates = if let Some(tasks) = tasks {
-            s.sync_v2(&tasks, &inputs, s.projection.turn.clone(), false)
+            s.sync_v2(&tasks, &inputs, s.projection.turn.clone())
         } else {
             s.v2.sync_inputs(&inputs, &s.config);
             Vec::new()
@@ -207,22 +232,18 @@ impl<'a> Read<'a> {
         }
         self.through = Some(state.through);
         s.projection.through = state.through;
-        let mut after = state.turn.as_ref().map_or(0, |turn| turn.sequence);
+        let after = state.turn.as_ref().map_or(0, |turn| turn.sequence);
         s.projection.turn = state
             .turn
             .filter(|turn| !turn.ended)
             .map(|turn| turn.turn_id);
-        while after < state.through {
-            let (page, next) = step(prompts::forward(
-                rpc,
-                self.session_id,
-                self.branch_id,
-                after,
-                self.through,
-            ))
-            .await?;
-            for raw in page.events {
-                let event: Event = decode_native(raw)?;
+        scan(
+            rpc,
+            self.session_id,
+            self.branch_id,
+            after,
+            state.through,
+            |event| {
                 if matches!(
                     &event.content,
                     EventContent::CompactionStart(_)
@@ -233,15 +254,129 @@ impl<'a> Read<'a> {
                 ) {
                     let _ = s.project_v2(&event);
                 }
-            }
-            let Some(cursor) = next else { break };
-            after = cursor;
-        }
+                false
+            },
+        )
+        .await?;
         if let Some(active) = state.output {
             s.projection.active_output(&active);
         }
         Ok(())
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Page<'a> {
+    #[serde(flatten)]
+    pub(super) target: Target<'a>,
+    pub(super) after: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) through: Option<u64>,
+}
+
+async fn forward(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    after: u64,
+    through: Option<u64>,
+) -> Result<(dim_client::wire::History, Option<u64>), Error> {
+    Page {
+        target: Target {
+            session_id: id,
+            branch_id: branch,
+        },
+        after,
+        through,
+    }
+    .read(rpc)
+    .await
+}
+
+impl Page<'_> {
+    pub(super) async fn read(
+        &self,
+        rpc: &Rpc,
+    ) -> Result<(dim_client::wire::History, Option<u64>), Error> {
+        let args = encode_native(self)?;
+        let page: dim_client::wire::History =
+            if rpc.supports("session.history.display") && rpc.supports("session.history.detail") {
+                rpc.typed::<DisplayPage>("session.history.display", args)
+                    .await?
+                    .into()
+            } else {
+                rpc.typed("session.history", args).await?
+            };
+        let next = page.next(self.after, self.through).map_err(cursor_error)?;
+        Ok((page, next))
+    }
+}
+
+pub(super) async fn scan(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    mut after: u64,
+    through: u64,
+    mut visit: impl FnMut(Event) -> bool,
+) -> Result<bool, Error> {
+    while after < through {
+        let (page, next) = step(forward(rpc, id, branch, after, Some(through))).await?;
+        for raw in page.events {
+            if visit(decode_native(raw)?) {
+                return Ok(true);
+            }
+        }
+        let Some(cursor) = next else { break };
+        after = cursor;
+    }
+    Ok(false)
+}
+
+pub(super) async fn recover_compactions(
+    rpc: &Rpc,
+    id: &str,
+    prepared: &mut Prepared,
+    (after, mut outstanding): (u64, HashSet<u64>),
+    same_instance: bool,
+) -> Result<HashSet<u64>, Error> {
+    let child = prepared.history.last_mut().expect("a history window");
+    let through = child
+        .events
+        .first()
+        .map_or(prepared.through, |event| event.sequence.saturating_sub(1));
+    let start = |event: &Event| match &event.content {
+        EventContent::Compaction(end) => end.start,
+        EventContent::CompactionSummary(end) => end.start,
+        _ => None,
+    };
+    let mut started = HashMap::new();
+    let mut missing = Vec::new();
+    scan(rpc, id, &prepared.branch, after, through, |event| {
+        if let Some(sequence) = start(&event) {
+            started.remove(&sequence);
+            if outstanding.remove(&sequence) {
+                missing.push(event);
+            }
+        } else if same_instance && matches!(event.content, EventContent::CompactionStart(_)) {
+            started.insert(event.sequence, event);
+        }
+        false
+    })
+    .await?;
+    for sequence in child.events.iter().filter_map(start) {
+        outstanding.remove(&sequence);
+    }
+    if !missing.is_empty() || !started.is_empty() {
+        child.events.extend(missing);
+        child.events.extend(started.into_values());
+        child.events.sort_by_key(|event| event.sequence);
+    }
+    if same_instance {
+        outstanding.clear();
+    }
+    Ok(outstanding)
 }
 
 pub(super) async fn directory(rpc: &Rpc, id: &str) -> Result<BranchDirectory, Error> {
@@ -252,53 +387,47 @@ pub(super) async fn directory(rpc: &Rpc, id: &str) -> Result<BranchDirectory, Er
     .await
 }
 
-async fn prepare(
-    rpc: &Rpc,
-    id: &str,
-    args: v2::ResumeSessionRequest,
-    replay: Option<Replay>,
-) -> Result<Box<Ready>, Error> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Attach<'a> {
-        session_id: &'a str,
-        expected_cwd: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        display: Option<bool>,
-    }
-    let cwd = canonical(&args.cwd.into_inner()).await?;
-    let attached: Attached = step(
-        rpc.typed(
-            "session.attach",
-            encode_native(Attach {
-                session_id: id,
-                expected_cwd: &cwd,
-                display: (rpc.supports("session.history.display")
-                    && rpc.supports("session.history.detail"))
-                .then_some(true),
-            })?,
-        ),
-    )
-    .await?;
-    let tree = directory(rpc, id).await?;
-    let branch = tree
-        .default_branch_id
-        .as_deref()
+pub(super) fn default_branch<'a>(
+    tree: Option<&'a BranchDirectory>,
+    attached: &'a Attached,
+) -> &'a str {
+    tree.and_then(|tree| tree.default_branch_id.as_deref())
         .or_else(|| {
             attached
                 .default_branch
                 .as_ref()
                 .map(|b| b.branch_id.as_str())
         })
-        .unwrap_or(ROOT_BRANCH_ID);
-    let model = if branch == ROOT_BRANCH_ID {
+        .unwrap_or(ROOT_BRANCH_ID)
+}
+
+async fn branch_config(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    attached: Option<&Attached>,
+) -> Result<Config, Error> {
+    let model = if let Some(attached) = attached.filter(|_| branch == ROOT_BRANCH_ID) {
         attached.configuration()
     } else if rpc.supports("session.model.get") {
         step(crate::config::adopted(rpc, id, branch, None)).await?.1
     } else {
         None
     };
-    let mut config = step(Config::read(rpc, id, branch, model)).await?;
+    step(Config::read(rpc, id, branch, model)).await
+}
+
+async fn prepare(
+    rpc: &Rpc,
+    id: &str,
+    args: v2::ResumeSessionRequest,
+    replay: Option<Replay>,
+) -> Result<Box<Ready>, Error> {
+    let cwd = canonical(&args.cwd.into_inner()).await?;
+    let attached = step(attach_session(rpc, id, Some(cwd.clone()), None)).await?;
+    let tree = directory(rpc, id).await?;
+    let branch = default_branch(Some(&tree), &attached);
+    let mut config = branch_config(rpc, id, branch, Some(&attached)).await?;
     for option in args.config_options {
         if let Some(value) = option.value.as_id() {
             match step(
@@ -316,15 +445,33 @@ async fn prepare(
             }
         }
     }
+    let replay = replay.map(|replay| (replay, Chain::new(Some(&tree), branch)));
+    let mut snapshot = snapshot(rpc, id, branch, cwd, config, replay).await?;
+    if snapshot.default.as_deref().is_some_and(|b| b != branch) {
+        return Err(busy());
+    }
+    snapshot.session.grantable = attached.origin.as_deref().is_some_and(|o| o != "internal")
+        && attached.parent_session_id.is_none();
+    snapshot.session.agent_id = attached.agent_id.clone();
+    Ok(Box::new(Ready { snapshot, attached }))
+}
+
+async fn snapshot(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    cwd: String,
+    config: Config,
+    replay: Option<(Replay, Chain)>,
+) -> Result<Snapshot, Error> {
     let mut session = Box::new(Session {
         v2: prompts::State::default(),
         goal: goal::State::default(),
-        grantable: attached.origin.as_deref().is_some_and(|o| o != "internal")
-            && attached.parent_session_id.is_none(),
+        grantable: false,
         projection: Projection::new(branch, cwd.clone(), false),
         cwd,
         config,
-        agent_id: attached.agent_id.clone(),
+        agent_id: None,
         prompt: None,
         command: None,
         configuring: false,
@@ -344,8 +491,7 @@ async fn prepare(
         before: None,
     });
     let mut read = Read::new(id, branch);
-    if let Some(replay) = replay {
-        let chain = Chain::new(Some(&tree), branch);
+    if let Some((replay, chain)) = replay {
         if !chain.reaches_root {
             return Err(Error::new(-32603, "Session ancestry is incomplete"));
         }
@@ -364,19 +510,19 @@ async fn prepare(
         }
     }
     let updates = read.pending(rpc, &mut session).await?;
-    if directory(rpc, id)
-        .await?
-        .default_branch_id
-        .as_deref()
-        .is_some_and(|b| b != branch)
+    let verified = directory(rpc, id).await?;
+    if let Some(root) = verified
+        .branches
+        .iter()
+        .find(|b| b.branch_id == ROOT_BRANCH_ID)
     {
-        return Err(busy());
+        session.v2.root_through = root.head;
     }
-    Ok(Box::new(Ready {
+    Ok(Snapshot {
         session,
         updates,
-        attached,
-    }))
+        default: verified.default_branch_id,
+    })
 }
 
 struct Replay {
@@ -428,7 +574,7 @@ impl Replay {
             let mut after = 0;
             let mut through = chain.cut(index);
             loop {
-                let (page, next) = step(prompts::forward(rpc, id, branch, after, through)).await?;
+                let (page, next) = step(forward(rpc, id, branch, after, through)).await?;
                 through = Some(page.through);
                 for raw in page.events {
                     let event: Event = decode_native(raw)?;
@@ -484,6 +630,99 @@ impl Replay {
 }
 
 impl Gateway {
+    pub(super) fn begin_switch(&mut self, id: String, branch: Option<String>) {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        self.next_preparation += 1;
+        let token = self.next_preparation;
+        s.v2.switching = Some(token);
+        s.recovery.get_or_insert_default();
+        let cwd = s.cwd.clone();
+        let rpc = self.rpc.clone();
+        self.spawn(async move {
+            let result = async {
+                let branch = match branch {
+                    Some(branch) => branch,
+                    None => {
+                        tokio::time::sleep(RETRY).await;
+                        directory(&rpc, &id)
+                            .await?
+                            .default_branch_id
+                            .ok_or_else(Error::internal_error)?
+                    }
+                };
+                let config = branch_config(&rpc, &id, &branch, None).await?;
+                snapshot(&rpc, &id, &branch, cwd, config, None).await
+            }
+            .await;
+            Work::Switched(id, token, result)
+        });
+    }
+
+    pub(super) async fn switched(
+        &mut self,
+        id: String,
+        token: u64,
+        result: Result<Snapshot, Error>,
+    ) -> Result<(), Error> {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return Ok(());
+        };
+        if s.v2.switching != Some(token) {
+            return Ok(());
+        }
+        if let Ok(Snapshot {
+            session,
+            updates,
+            default,
+        }) = result
+        {
+            if let Some(branch) = default
+                && branch != session.projection.branch
+                && !s.removing
+            {
+                self.begin_switch(id, Some(branch));
+                return Ok(());
+            }
+            if s.projection.branch != session.projection.branch {
+                let configured = s.config.v2_options() != session.config.v2_options();
+                let before = s.snapshot(None);
+                let old = s.switch_v2();
+                s.adopt(*session);
+                let current = s.snapshot(None);
+                let current = if old.is_some() {
+                    (s.active_v2() || !updates.is_empty()).then_some(current)
+                } else {
+                    (before != current).then_some(current)
+                };
+                for update in old.into_iter().chain(updates).chain(current) {
+                    self.update_v2(&id, update)?;
+                }
+                if configured {
+                    self.update_configured(&id).await?;
+                }
+            }
+        } else if !s.removing {
+            self.begin_switch(id, None);
+            return Ok(());
+        }
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return Ok(());
+        };
+        let buffered = s.recovery.take().unwrap_or_default();
+        for (method, params) in buffered {
+            self.deliver_notice(method, params).await?;
+        }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+            && s.v2.switching == Some(token)
+        {
+            s.v2.switching = None;
+        }
+        self.questions(&id);
+        self.drive_v2(id)
+    }
+
     pub(super) fn resume_v2(
         &mut self,
         mut args: v2::ResumeSessionRequest,
@@ -522,6 +761,7 @@ impl Gateway {
             });
         }
         if matches!(self.sessions.get(&id), Some(Slot::Loading(_)))
+            || matches!(self.sessions.get(&id),Some(Slot::Ready(s)) if s.v2.switching.is_some())
             || !self.sessions.contains_key(&id)
                 && self.sessions.len() + self.resumes.len() + self.creating >= 128
         {
@@ -650,16 +890,10 @@ impl Gateway {
         } else if pending.cancelled() || self.closing.contains_key(&id) {
             Err(Error::request_cancelled())
         } else if pending.replay
-            && pending.held.iter().any(|(method, params)| {
-                let event = match method.as_str() {
-                    "session.event" => &params["event"],
-                    "session.display" => &params["item"],
-                    _ => return false,
-                };
-                params["branchId"] == ROOT_BRANCH_ID
-                    && event["type"] == "branch"
-                    && event["name"] == "default"
-            })
+            && pending
+                .held
+                .iter()
+                .any(|(method, params)| default_changed(method, params))
         {
             Err(busy())
         } else {
@@ -715,17 +949,17 @@ impl Gateway {
         let retired = self.mcp.replace(&id, staged);
         self.tasks.spawn(retired);
         let Ready {
-            session,
-            updates,
+            snapshot: Snapshot {
+                session, updates, ..
+            },
             attached,
         } = *ready;
+        let mut moved_idle = None;
         if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
-            previous.v2.activity = session.v2.activity;
-            previous.projection = session.projection;
-            previous.config = session.config;
-            previous.model_through = session.model_through;
-            previous.question_through = session.question_through;
-            previous.questions = session.questions;
+            if previous.projection.branch != session.projection.branch {
+                moved_idle = previous.switch_v2();
+            }
+            previous.adopt(*session);
             previous.title_revision = None;
         } else {
             self.sessions.insert(id.clone(), Slot::Ready(session));
@@ -733,7 +967,7 @@ impl Gateway {
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
-        for update in updates {
+        for update in moved_idle.into_iter().chain(updates) {
             self.update_v2(&id, update)?;
         }
         for (method, params) in pending.held {
