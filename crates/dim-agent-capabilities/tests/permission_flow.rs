@@ -4597,5 +4597,556 @@ async fn a_withdrawn_advisor_after_no_wait_is_judged_again() {
 }
 
 #[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symlink_swap_while_approval_waits_denies_file_tools_without_persisting_grants() {
+    use dim_agent_capabilities::{
+        approval::DecideError,
+        session_grants::BoundGrantTarget,
+        workspace_tools::{self, WorkspaceToolsConfig},
+    };
+    use dim_agent_types::grant::GrantScope;
+    use std::os::unix::fs::symlink;
+
+    #[derive(Default)]
+    struct RecordingGrants {
+        active: Mutex<Vec<SessionGrant>>,
+        persisted: Mutex<Vec<(GrantScope, BoundGrantTarget)>>,
+    }
+    impl ReadSessionGrants for RecordingGrants {
+        fn grants(&self, _: CancellationToken) -> HostFuture<'_, Vec<SessionGrant>> {
+            let grants = self.active.lock().unwrap().clone();
+            Box::pin(async move { Ok(grants) })
+        }
+        fn persist_grant(&self, scope: GrantScope, target: BoundGrantTarget) -> HostFuture<'_, ()> {
+            self.persisted.lock().unwrap().push((scope, target.clone()));
+            self.active.lock().unwrap().push(SessionGrant {
+                path: target.path,
+                kind: target.kind,
+                mode: target.mode,
+            });
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn wait_for_pending_approval(approval: &Approval) -> ApprovalRequestData {
+        loop {
+            if let Some(request) = approval.pending().into_iter().next() {
+                return request;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let root = temporary_directory("symlink-swap");
+        let work = root.join("work");
+        let outside = root.join("outside");
+        let dir_a = outside.join("dir-a");
+        let dir_b = outside.join("dir-b");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let file_a = outside.join("a.txt");
+        let file_b = outside.join("b.txt");
+        let inside = work.join("inside.txt");
+        std::fs::write(&file_a, "alpha-secret\n").unwrap();
+        std::fs::write(&file_b, "beta-secret\n").unwrap();
+        std::fs::write(&inside, "inside-secret\n").unwrap();
+        std::fs::write(dir_a.join("item-a.txt"), "needle-in-a\n").unwrap();
+        std::fs::write(dir_b.join("item-b.txt"), "needle-in-b\n").unwrap();
+
+        let grants = Arc::new(RecordingGrants::default());
+        let files = TestFiles::new();
+        let platform = testing::current(ShellStatus::Unavailable {
+            code: "PERMISSION_TEST",
+            reason: "The symlink swap flow starts no process".into(),
+        });
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        builder
+            .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+                MemoryTimelineStore::default(),
+            )))
+            .session_value(Arc::new(PermissionRules::empty()))
+            .session_value(Arc::new(SessionGrantsHost(grants.clone())))
+            .process_value(Arc::new(SessionFiles(files)))
+            .process_value(Arc::new(platform));
+        let storage_root = root.clone();
+        builder.plugin(move |_| {
+            Ok(Box::new(
+                dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![
+                    storage_root.clone(),
+                ]),
+            ) as Box<dyn DynPlugin>)
+        });
+        prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+        defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
+        file_access::install(&mut builder);
+        workspace_tools::install(
+            &mut builder,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: root.join("outputs"),
+            },
+        );
+        defaults::mock_model_hosts(&mut builder);
+        let agent = MinimalHost::start(&builder).await.unwrap();
+        let session = agent
+            .create_session(
+                SessionConfig {
+                    cwd: work.to_string_lossy().into_owned(),
+                    tools: Some(vec![
+                        "read".into(),
+                        "write".into(),
+                        "edit".into(),
+                        "glob".into(),
+                        "grep".into(),
+                    ]),
+                    permission_policy: preset(PermissionPreset::WorkspaceWrite),
+                    ..SessionConfig::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
+
+        let read_link = work.join("read-link.txt");
+        symlink(&file_a, &read_link).unwrap();
+        session
+            .submit(
+                format!(
+                    "tool:read {}",
+                    serde_json::json!({ "path": read_link.to_string_lossy() })
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        let req = wait_for_pending_approval(&approval).await;
+        assert!(
+            req.reason.contains(&file_a.display().to_string()),
+            "{}",
+            req.reason
+        );
+        std::fs::remove_file(&read_link).unwrap();
+        symlink(&file_b, &read_link).unwrap();
+        let decided = approval
+            .decide(
+                DecideRequest::new(req.approval_id.clone(), ApprovalDecision::Allow)
+                    .with_grant_scope(GrantScope::Session),
+            )
+            .await;
+        assert_eq!(decided, Err(DecideError::Cancelled));
+        session.idle("main").await.unwrap();
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            !text(&result).contains("beta-secret"),
+            "swapped target must not be read: {}",
+            text(&result)
+        );
+        assert!(
+            text(&result).contains("Approval target changed"),
+            "{}",
+            text(&result)
+        );
+        assert!(
+            grants.persisted.lock().unwrap().is_empty(),
+            "no grant may persist on target drift"
+        );
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ApprovalCancelled(data)
+                if data.approval_id == req.approval_id
+                    && data.reason.contains("Approval target changed")
+        )));
+
+        std::fs::remove_file(&read_link).unwrap();
+        symlink(&file_a, &read_link).unwrap();
+        session
+            .submit(
+                format!(
+                    "tool:read {}",
+                    serde_json::json!({ "path": read_link.to_string_lossy() })
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        let req = wait_for_pending_approval(&approval).await;
+        std::fs::remove_file(&read_link).unwrap();
+        symlink(&inside, &read_link).unwrap();
+        approval
+            .decide(DecideRequest::new(
+                req.approval_id.clone(),
+                ApprovalDecision::Allow,
+            ))
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            !text(&result).contains("inside-secret"),
+            "swapping from outside to workspace must still deny: {}",
+            text(&result)
+        );
+        assert!(
+            text(&result).contains("Approval target changed"),
+            "{}",
+            text(&result)
+        );
+
+        let write_dir = outside.join("write-dir");
+        std::fs::create_dir_all(&write_dir).unwrap();
+        let write_target = write_dir.join("new.txt");
+        let victim_dir = outside.join("victim-dir");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        session
+            .submit(
+                format!(
+                    "tool:write {}",
+                    serde_json::json!({
+                        "path": write_target.to_string_lossy(),
+                        "content": "should-not-land\n"
+                    })
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        let req = wait_for_pending_approval(&approval).await;
+        assert!(
+            req.reason.contains(&write_target.display().to_string()),
+            "{}",
+            req.reason
+        );
+        std::fs::remove_dir(&write_dir).unwrap();
+        symlink(&victim_dir, &write_dir).unwrap();
+        let decided = approval
+            .decide(
+                DecideRequest::new(req.approval_id.clone(), ApprovalDecision::Allow)
+                    .with_grant_scope(GrantScope::Session),
+            )
+            .await;
+        assert_eq!(decided, Err(DecideError::Cancelled));
+        session.idle("main").await.unwrap();
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            !victim_dir.join("new.txt").exists(),
+            "swapped write target must not be created"
+        );
+        assert!(
+            text(&result).contains("Approval target changed"),
+            "{}",
+            text(&result)
+        );
+        assert!(
+            grants.persisted.lock().unwrap().is_empty(),
+            "no grant may persist on write target drift"
+        );
+
+        let edit_a = outside.join("edit-a.txt");
+        let edit_b = outside.join("edit-b.txt");
+        std::fs::write(&edit_a, "before\n").unwrap();
+        std::fs::write(&edit_b, "before\n").unwrap();
+        for path in [&edit_a, &edit_b] {
+            session
+                .submit(
+                    format!(
+                        "tool:read {}",
+                        serde_json::json!({ "path": path.to_string_lossy() })
+                    ),
+                    InputMode::Queue,
+                    "main",
+                )
+                .await
+                .unwrap();
+            let req = wait_for_pending_approval(&approval).await;
+            approval
+                .decide(DecideRequest::new(req.approval_id, ApprovalDecision::Allow))
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+            assert_ne!(last_result(&session, "main").await.is_error, Some(true));
+        }
+        session
+            .submit(
+                format!(
+                    "tool:edit {}",
+                    serde_json::json!({
+                        "path": edit_a.to_string_lossy(),
+                        "edits": [{ "oldText": "before", "newText": "after" }]
+                    })
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        let req = wait_for_pending_approval(&approval).await;
+        std::fs::remove_file(&edit_a).unwrap();
+        symlink(&edit_b, &edit_a).unwrap();
+        let decided = approval
+            .decide(
+                DecideRequest::new(req.approval_id.clone(), ApprovalDecision::Allow)
+                    .with_grant_scope(GrantScope::Session),
+            )
+            .await;
+        assert_eq!(decided, Err(DecideError::Cancelled));
+        session.idle("main").await.unwrap();
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            text(&result).contains("Approval target changed"),
+            "{}",
+            text(&result)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&edit_b).unwrap(),
+            "before\n",
+            "swapped edit target must remain untouched"
+        );
+        assert!(
+            grants.persisted.lock().unwrap().is_empty(),
+            "no grant may persist on edit target drift"
+        );
+
+        let search_link = work.join("search-link");
+        symlink(&dir_a, &search_link).unwrap();
+        for (tool, input) in [
+            (
+                "glob",
+                serde_json::json!({
+                    "path": search_link.to_string_lossy(),
+                    "pattern": "*.txt"
+                }),
+            ),
+            (
+                "grep",
+                serde_json::json!({
+                    "path": search_link.to_string_lossy(),
+                    "pattern": "needle"
+                }),
+            ),
+        ] {
+            let _ = std::fs::remove_file(&search_link);
+            symlink(&dir_a, &search_link).unwrap();
+            session
+                .submit(format!("tool:{tool} {input}"), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            let req = wait_for_pending_approval(&approval).await;
+            std::fs::remove_file(&search_link).unwrap();
+            symlink(&dir_b, &search_link).unwrap();
+            approval
+                .decide(DecideRequest::new(req.approval_id, ApprovalDecision::Allow))
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+            let result = last_result(&session, "main").await;
+            assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
+            assert!(
+                text(&result).contains("Approval target changed"),
+                "{tool}: {}",
+                text(&result)
+            );
+            assert!(
+                !text(&result).contains("item-b.txt") && !text(&result).contains("needle-in-b"),
+                "{tool} must not search swapped directory: {}",
+                text(&result)
+            );
+        }
+
+        let stable_read_link = work.join("stable-read.txt");
+        symlink(&file_a, &stable_read_link).unwrap();
+        session
+            .submit(
+                format!(
+                    "tool:read {}",
+                    serde_json::json!({ "path": stable_read_link.to_string_lossy() })
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        let req = wait_for_pending_approval(&approval).await;
+        approval
+            .decide(
+                DecideRequest::new(req.approval_id, ApprovalDecision::Allow)
+                    .with_grant_scope(GrantScope::Session),
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let result = last_result(&session, "main").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(text(&result).contains("alpha-secret"), "{}", text(&result));
+        assert!(
+            grants
+                .persisted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(scope, target)| {
+                    *scope == GrantScope::Session
+                        && target.path == file_a
+                        && target.kind == GrantKind::File
+                        && target.mode == GrantMode::Read
+                })
+        );
+
+        let stable_write_dir = outside.join("stable-write");
+        std::fs::create_dir_all(&stable_write_dir).unwrap();
+        let stable_write_link = work.join("stable-write-dir");
+        symlink(&stable_write_dir, &stable_write_link).unwrap();
+        session
+            .submit(
+                format!(
+                    "tool:write {}",
+                    serde_json::json!({
+                        "path": stable_write_link.join("ok.txt").to_string_lossy(),
+                        "content": "approved-write\n"
+                    })
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        let req = wait_for_pending_approval(&approval).await;
+        approval
+            .decide(
+                DecideRequest::new(req.approval_id, ApprovalDecision::Allow)
+                    .with_grant_scope(GrantScope::Session),
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let result = last_result(&session, "main").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(stable_write_dir.join("ok.txt")).unwrap(),
+            "approved-write\n"
+        );
+        assert!(
+            grants
+                .persisted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(scope, target)| {
+                    *scope == GrantScope::Session
+                        && target.path == stable_write_dir.join("ok.txt")
+                        && target.kind == GrantKind::File
+                        && target.mode == GrantMode::Write
+                })
+        );
+
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    })
+    .await
+    .expect("symlink swap flow completed");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symlink_swap_during_advisor_allow_denies_the_call() {
+    use std::os::unix::fs::symlink;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = temporary_directory("advisor-symlink-swap");
+        let work = root.join("work");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let file_a = outside.join("a.txt");
+        let file_b = outside.join("b.txt");
+        std::fs::write(&file_a, "alpha").unwrap();
+        std::fs::write(&file_b, "beta").unwrap();
+        let link = work.join("link.txt");
+        symlink(&file_a, &link).unwrap();
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let advisor: Advisor = {
+            let entered = entered.clone();
+            let release = release.clone();
+            Arc::new(move |_| {
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(AdviceReply::Allow)
+                })
+            })
+        };
+        let tools = Arc::new(RiskTools::default());
+        let agent = granted_agent_with_advisors(
+            tools.clone(),
+            TestGrants::new(Vec::new()),
+            TestFiles::new(),
+            testing::current(ShellStatus::Unavailable {
+                code: "PERMISSION_TEST",
+                reason: "The advisor symlink swap flow starts no process".into(),
+            }),
+            None,
+            vec![("swap-allow", advisor)],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config_in(&work, preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        session
+            .submit(
+                format!(
+                    "tool:read {}",
+                    serde_json::json!({ "path": link.to_string_lossy() })
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        entered.notified().await;
+        std::fs::remove_file(&link).unwrap();
+        symlink(&file_b, &link).unwrap();
+        release.notify_one();
+        session.idle("main").await.unwrap();
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            text(&result).contains("Approval target changed"),
+            "{}",
+            text(&result)
+        );
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 0);
+
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    })
+    .await
+    .expect("advisor symlink swap flow completed");
+}
+
+#[cfg(unix)]
 #[path = "permission_flow/worktrees.rs"]
 mod worktrees;

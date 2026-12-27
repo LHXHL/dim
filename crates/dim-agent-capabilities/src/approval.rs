@@ -3,8 +3,8 @@ use crate::{
     host_platform::HostPlatform,
     mcp_names::LegacyAlias,
     permission::{
-        AdmitDecisionRequest, Decision, DecisionError, GrantEligibility, Permission,
-        PermissionState,
+        AdmitDecisionRequest, AdmittedTarget, Decision, DecisionError, GrantEligibility,
+        Permission, PermissionState, target_changed_reason,
     },
     session_broadcast::{AttentionSource, SessionBroadcast, SessionBroadcastEvent},
     session_grants::{BoundGrantTarget, SessionGrantsHost},
@@ -401,6 +401,7 @@ impl Approval {
             self.admit_inner(request, None, None, None, &cancel),
         )
         .await
+        .map(|_| ())
     }
 
     pub async fn prompt(
@@ -584,9 +585,30 @@ impl Approval {
         mcp_owner: Option<McpBindingOwner>,
         pinned_legacy: LegacyAlias,
         cancel: &CancellationToken,
-    ) -> Result<(), AdmitError> {
+    ) -> Result<Option<AdmittedTarget>, AdmitError> {
         self.admit_inner(request, mcp_origin, mcp_owner, Some(pinned_legacy), cancel)
             .await
+    }
+
+    pub(crate) async fn verify_target(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        expected: &AdmittedTarget,
+        pinned: &LegacyAlias,
+        cancel: &CancellationToken,
+    ) -> Result<(), AdmitError> {
+        let judged = self
+            .permission
+            .recheck_call(call, risk, true, cancel, Some(pinned))
+            .await?;
+        if let Decision::Deny { reason } = judged.decision {
+            return Err(AdmitError::Denied { reason });
+        }
+        if let Some(reason) = target_changed_reason(Some(expected), judged.target.as_ref()) {
+            return Err(AdmitError::Denied { reason });
+        }
+        Ok(())
     }
 
     async fn admit_inner(
@@ -596,7 +618,7 @@ impl Approval {
         mcp_owner: Option<McpBindingOwner>,
         pinned: Option<LegacyAlias>,
         cancel: &CancellationToken,
-    ) -> Result<(), AdmitError> {
+    ) -> Result<Option<AdmittedTarget>, AdmitError> {
         if self.inner.lock().unwrap().closed {
             return Err(AdmitError::Closed);
         }
@@ -622,13 +644,14 @@ impl Approval {
             .await?;
         let admission = evaluation.reply;
         let bound_grant = evaluation.grant;
+        let admitted_target = evaluation.target;
         let reason = match admission.decision {
             Decision::Allow if cancel.is_cancelled() => {
                 return Err(AdmitError::Cancelled {
                     reason: CANCELLED.into(),
                 });
             }
-            Decision::Allow => return Ok(()),
+            Decision::Allow => return Ok(admitted_target),
             Decision::Deny { reason } => return Err(AdmitError::Denied { reason }),
             Decision::Ask { reason } => reason,
         };
@@ -758,20 +781,31 @@ impl Approval {
                             reason: AgentError::from(fault).to_string(),
                         })?;
                     self.permission
-                        .judge_call(&checked, risk, cancel, pinned.as_ref())
+                        .recheck_call(
+                            &checked,
+                            risk,
+                            admitted_target.is_some(),
+                            cancel,
+                            pinned.as_ref(),
+                        )
                         .await
-                        .map(|decision| (through, decision))
+                        .map(|judged| (through, judged))
                         .map_err(AdmitError::from)
                 } => {
                     recheck = false;
-                    let (through, decision) = decision?;
-                    let result = match decision {
+                    let (through, judged) = decision?;
+                    let changed = target_changed_reason(
+                        admitted_target.as_ref(),
+                        judged.target.as_ref(),
+                    );
+                    let result = match judged.decision {
                         _ if cancel.is_cancelled() => Err(AdmitError::Cancelled {
                             reason: CANCELLED.into(),
                         }),
+                        Decision::Deny { reason } => Err(AdmitError::Denied { reason }),
+                        _ if let Some(reason) = changed => Err(AdmitError::Denied { reason }),
                         Decision::Allow if !admission.advisor_approval && !human_required => Ok(()),
                         Decision::Allow | Decision::Ask { .. } => continue,
-                        Decision::Deny { reason } => Err(AdmitError::Denied { reason }),
                     };
                     let reason = match &result {
                         Ok(()) => "Approval no longer required by the permission policy".into(),
@@ -840,18 +874,33 @@ impl Approval {
                             }
                         }
                     }
-                    if result.is_ok()
-                        && let Decision::Deny { reason } | Decision::Ask { reason } =
-                            self.permission
-                                .judge_call(&checked, risk, cancel, pinned.as_ref())
-                                .await?
-                    {
-                        return Err(AdmitError::Denied { reason });
+                    if result.is_ok() {
+                        let verified = self
+                            .permission
+                            .recheck_call(
+                                &checked,
+                                risk,
+                                admitted_target.is_some(),
+                                cancel,
+                                pinned.as_ref(),
+                            )
+                            .await?;
+                        if let Decision::Deny { reason } | Decision::Ask { reason } =
+                            verified.decision
+                        {
+                            return Err(AdmitError::Denied { reason });
+                        }
+                        if let Some(reason) = target_changed_reason(
+                            admitted_target.as_ref(),
+                            verified.target.as_ref(),
+                        ) {
+                            return Err(AdmitError::Denied { reason });
+                        }
                     }
                     if cancel.is_cancelled() {
                         return Err(AdmitError::Cancelled { reason: CANCELLED.into() });
                     }
-                    return result;
+                    return result.map(|()| admitted_target);
                 }
             }
         };
@@ -882,10 +931,19 @@ impl Approval {
             })) => {
                 match self
                     .permission
-                    .judge_call(&checked, risk, cancel, pinned.as_ref())
+                    .recheck_call(
+                        &checked,
+                        risk,
+                        admitted_target.is_some(),
+                        cancel,
+                        pinned.as_ref(),
+                    )
                     .await
                 {
-                    Ok(Decision::Deny { reason }) => {
+                    Ok(judged) if matches!(judged.decision, Decision::Deny { .. }) => {
+                        let Decision::Deny { reason } = judged.decision else {
+                            unreachable!("matched deny decision");
+                        };
                         if let Some(commit) = grant {
                             let _ = commit.reply.send(Err(DecideError::Cancelled));
                         }
@@ -901,7 +959,16 @@ impl Approval {
                             reason: CANCELLED.into(),
                         })
                     }
-                    Ok(_) => {
+                    Ok(judged) => {
+                        if let Some(reason) =
+                            target_changed_reason(admitted_target.as_ref(), judged.target.as_ref())
+                        {
+                            if let Some(commit) = grant {
+                                let _ = commit.reply.send(Err(DecideError::Cancelled));
+                            }
+                            self.cancelled(approval_id, &reason);
+                            return Err(AdmitError::Denied { reason });
+                        }
                         if let Some(commit) = grant {
                             match self.persist_bound_grant(commit.scope, commit.target).await {
                                 Ok(()) => {
@@ -921,7 +988,7 @@ impl Approval {
                                 reason: CANCELLED.into(),
                             });
                         }
-                        Ok(())
+                        Ok(admitted_target)
                     }
                     Err(DecisionError::Closed) => {
                         if let Some(commit) = grant {
