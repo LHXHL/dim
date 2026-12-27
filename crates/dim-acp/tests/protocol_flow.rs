@@ -15,6 +15,7 @@ use tokio::{
 const FEATURES: &[&str] = &[
     "session.create",
     "session.attach",
+    "session.attach.expectedCwd",
     "session.detach",
     "session.submit",
     "session.history",
@@ -42,6 +43,7 @@ enum Daemon {
         instance: &'static str,
     },
     ReconnectStalled,
+    DisconnectOnAttach,
 }
 
 struct Controls {
@@ -200,6 +202,10 @@ async fn start_with(
                         ]})).await,
                         "account.status" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":{"account":null}})).await,
                         "provider.routes.list" => send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":[]})).await,
+                        "provider.routes.disable" if daemon == Daemon::DisconnectOnAttach => {
+                            send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":true})).await;
+                        }
+                        "session.attach" if daemon == Daemon::DisconnectOnAttach => break,
                         method if daemon == Daemon::RecordAndReject => {
                             method_sink.send(method.to_owned()).ok();
                             send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32602,"message":"Invalid params"}})).await;
@@ -209,6 +215,7 @@ async fn start_with(
                 }
             }
         }
+        drop(write);
         reader.await.expect("the fixture reader ends cleanly");
     });
     let client = Client::connect(&ConnectionConfig {
@@ -978,4 +985,106 @@ async fn reconnect_expiry_before_the_first_packet_ends_the_gateway() {
     harness.dispose().await;
     harness.root.shutdown().await.unwrap();
     harness.server.await.unwrap();
+}
+
+async fn blocked_failure_reply() -> Harness {
+    let (mut harness, _) = start_with(
+        Daemon::DisconnectOnAttach,
+        false,
+        64,
+        "http://127.0.0.1:9/callback".into(),
+    )
+    .await;
+    let initialized = harness
+        .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    assert_eq!(initialized["result"]["protocolVersion"], 1, "{initialized}");
+    send(
+        &mut harness.writer,
+        json!({"jsonrpc":"2.0","id":2,"method":"providers/disable","params":{"providerId":"fixture"}}),
+    )
+    .await;
+    let disabled = harness.reply(2).await;
+    assert_eq!(disabled["result"], json!({}), "{disabled}");
+    send(
+        &mut harness.writer,
+        json!({"jsonrpc":"2.0","id":3,"method":"session/load",
+            "params":{"sessionId":"session","cwd":"/tmp","mcpServers":[]}}),
+    )
+    .await;
+    let first = timeout_at(harness.deadline, harness.peer.fill_buf())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.len(), 64);
+    harness
+}
+
+async fn assert_connection_failed(mut harness: Harness) {
+    let error = timeout_at(harness.deadline, &mut harness.finished)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("daemon_unavailable"), "{error}");
+    harness.dispose().await;
+    harness.root.shutdown().await.unwrap();
+    harness.server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_eof_preserves_the_failure_reply_and_drain_deadline() {
+    let mut harness = blocked_failure_reply().await;
+    harness.shutdown().await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), &mut harness.finished)
+            .await
+            .is_err(),
+        "client EOF cut short the five-second failure drain"
+    );
+    let replies = harness.read_until_close().await;
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["id"], 3);
+    assert_eq!(replies[0]["error"]["code"], -32001);
+    assert_eq!(replies[0]["error"]["data"]["code"], "daemon_unavailable");
+    assert_connection_failed(harness).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unloading_preserves_the_failure_when_output_is_blocked() {
+    let mut harness = blocked_failure_reply().await;
+    let started = Instant::now();
+    harness.dispose().await;
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_connection_failed(harness).await;
+}
+
+async fn close_during_reconnect(stop_gateway: bool) {
+    let (mut harness, mut controls) = start(Daemon::ReconnectStalled).await;
+    assert_eq!(controls.next_method().await, "reconnecting");
+    let reply = harness
+        .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    assert_eq!(
+        reply["error"]["data"]["code"], "daemon_unavailable",
+        "{reply}"
+    );
+    if stop_gateway {
+        harness.dispose().await;
+    } else {
+        harness.shutdown().await;
+    }
+    assert!(harness.read_until_close().await.is_empty());
+    harness.finish().await;
+    assert_eq!(controls.next_method().await, "closed");
+}
+
+#[tokio::test]
+async fn client_eof_during_reconnect_ends_cleanly() {
+    close_during_reconnect(false).await;
+}
+
+#[tokio::test]
+async fn unloading_during_reconnect_ends_cleanly() {
+    close_during_reconnect(true).await;
 }

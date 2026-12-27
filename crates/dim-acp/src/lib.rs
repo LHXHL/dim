@@ -219,7 +219,10 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
                 agent_client_protocol::on_receive_notification!(),
             )
             .connect_with(client, async move |cx| {
-                let native = self.rpc.subscribe()?;
+                let native = self
+                    .rpc
+                    .subscribe()
+                    .inspect_err(|error| self.outbox.fail(error))?;
                 gateway::Gateway::new(
                     self.rpc,
                     cx,
@@ -235,6 +238,7 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for V1 {
                 )
                 .run(self.messages, native)
                 .await
+                .inspect_err(|error| self.outbox.fail(error))
             })
             .await
     }
@@ -304,8 +308,8 @@ async fn serve(
         tokio::pin!(connection);
         tokio::select! {
             biased;
-            result = &mut connection => result.map_err(Into::into),
             Ok(()) = failed => Err(rpc::unavailable().into()),
+            result = &mut connection => result.map_err(Into::into),
             () = work_stop.cancelled() => drain_connection(&mut connection).await,
             () = stop.cancelled() => {
                 if rpc.waiting_for_subscription() {
@@ -325,7 +329,7 @@ async fn serve(
     native_tasks.close();
     native_tasks.wait().await;
     let _ = tokio::time::timeout(TASK_DRAIN_TIMEOUT, tasks.wait()).await;
-    result
+    outbox.failure().map_or(result, |error| Err(error.into()))
 }
 
 async fn drain_connection(

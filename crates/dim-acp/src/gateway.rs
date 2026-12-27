@@ -2972,7 +2972,7 @@ impl Gateway {
                         .as_ref()
                         .is_some_and(|data| data["code"] == "daemon_unavailable")
                 {
-                    return self.fail_connection().await;
+                    return self.fail_connection();
                 }
                 self.recovering_sessions -= 1;
                 if self.recovering_sessions == 0 {
@@ -3420,7 +3420,8 @@ impl Gateway {
         Ok(())
     }
 
-    async fn fail_connection(&mut self) -> Result<(), Error> {
+    fn fail_connection(&mut self) -> Result<(), Error> {
+        self.outbox.fail(&rpc::unavailable());
         self.recovering = true;
         for (_, interaction) in self.interactions.drain() {
             interaction.token.cancel();
@@ -3456,8 +3457,6 @@ impl Gateway {
                 }
             }
         }
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(5), self.outbox.drained()).await;
         Err(rpc::unavailable())
     }
 
@@ -4007,23 +4006,17 @@ impl Gateway {
                         Some(Incoming::Work(generation, work)) => {
                             for _ in 0..native.len() {
                                 let Ok(message) = native.try_recv() else { break };
-                                if self.handle_native(Some(message)).await? {
-                                    return Ok(());
-                                }
+                                self.handle_native(Some(message)).await?;
                             }
                             self.work(generation, *work).await?;
                         }
                         None => return Ok(()),
                     },
-                    message = native.recv() => {
-                        if self.handle_native(message).await? {
-                            return Ok(());
-                        }
-                    },
+                    message = native.recv() => self.handle_native(message).await?,
                 }
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             () = cx.incoming_closed() => {
                 outbox.close_inflight();
@@ -4036,17 +4029,20 @@ impl Gateway {
                 Ok(())
             }
             result = run => result,
+        };
+        if outbox.failure().is_some() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), outbox.drained()).await;
         }
+        result
     }
 
-    async fn handle_native(&mut self, message: Option<Native>) -> Result<bool, Error> {
+    async fn handle_native(&mut self, message: Option<Native>) -> Result<(), Error> {
         match message {
             Some(Native::Notice { method, params }) => self.notice(method, params).await?,
             Some(Native::Lost)
                 if self.provider_routes_used || self.pending_provider_routes != 0 =>
             {
-                self.fail_connection().await?;
-                return Ok(true);
+                return self.fail_connection();
             }
             Some(Native::Lost) => self.lost()?,
             Some(Native::Restored {
@@ -4058,11 +4054,10 @@ impl Gateway {
             }
             Some(Native::Restored { .. }) => {}
             Some(Native::Closed) | None => {
-                self.fail_connection().await?;
-                return Ok(true);
+                return self.fail_connection();
             }
         }
-        Ok(false)
+        Ok(())
     }
 }
 

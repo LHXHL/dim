@@ -18,6 +18,7 @@ struct Pending {
 #[derive(Default)]
 struct Inflight {
     closing: bool,
+    failure: Option<Error>,
     next: u64,
     responders: HashMap<u64, Arc<Mutex<Option<Responder>>>>,
 }
@@ -57,8 +58,10 @@ impl Outbox {
             + 1;
         let mut pending = self.pending.lock().unwrap();
         if self.failed.is_cancelled() || pending.bytes + size > super::FRAME_LIMIT {
+            let error = overflow();
+            self.fail(&error);
             self.failed.cancel();
-            return Err(overflow());
+            return Err(error);
         }
         pending.bytes += size;
         pending
@@ -67,6 +70,15 @@ impl Outbox {
             .or_default()
             .push_back(size);
         Ok(())
+    }
+    pub(crate) fn fail(&self, error: &Error) {
+        let mut inflight = self.inflight.lock().unwrap();
+        if !inflight.closing {
+            inflight.failure.get_or_insert_with(|| error.clone());
+        }
+    }
+    pub(crate) fn failure(&self) -> Option<Error> {
+        self.inflight.lock().unwrap().failure.clone()
     }
     pub(crate) async fn failed(&self) {
         self.failed.cancelled().await;
