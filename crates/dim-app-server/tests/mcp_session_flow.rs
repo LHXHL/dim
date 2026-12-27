@@ -8318,6 +8318,12 @@ async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
         ] {
             withdrawn_on(&restored, branch, "temporary_mcp_").await;
         }
+        tokio::time::timeout(FLOW_GUARD, async {
+            restored.idle(&configured_branch).await.unwrap();
+            restored.idle(&temporary_branch).await.unwrap();
+        })
+        .await
+        .unwrap();
 
         let minted =
             dim_agent_capabilities::mcp_names::mint(&temporary_id, &temporary_id, "lookup/item");
