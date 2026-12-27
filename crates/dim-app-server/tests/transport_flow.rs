@@ -112,6 +112,9 @@ impl std::io::Write for Capture {
     }
 }
 
+#[path = "transport_flow/acp_v2.rs"]
+mod acp_v2;
+
 #[path = "transport_flow/approval.rs"]
 mod approval;
 #[path = "transport_flow/call_channel.rs"]
