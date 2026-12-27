@@ -1249,3 +1249,332 @@ async fn a_submission_accepted_before_the_move_keeps_its_receipt() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+fn across_branches(session: &str, branch: &str, text: &str) -> Value {
+    json!({
+        "sessionId":session,"branchId":branch,"text":text,"mode":"queue",
+        "submissionId":uuid::Uuid::new_v4().to_string(),"requireDefault":true,"acrossBranches":true
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn across_branches_rechecks_after_a_concurrent_submit_and_default_moves() {
+    let check = Arc::new(TestCheck::default());
+    let (server, agent, _) = launch(check.clone()).await;
+    let mut first = Client::new_version(&server, false, 3).await;
+    let mut second = Client::new_version(&server, false, 3).await;
+    assert!(
+        first
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.input.acrossBranches"))
+    );
+    let (id, session) = create_session(&mut first, &agent).await;
+    let child = open_child(&mut first, &id, "child").await;
+    for (move_before_write, move_back) in [(false, false), (true, false), (true, true)] {
+        if session.default_branch().unwrap() != "main" {
+            switch_default(&mut second, &id, "main").await;
+        }
+        let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+        *check.entered.lock().unwrap() = Some(entered);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *check.gate.lock().unwrap() = Some(gate.clone());
+        let mut request = across_branches(&id, "main", "once");
+        let sent = first.send("session.submit", request.clone()).await;
+        settled("the first connection finishes its initial lookup", async {
+            tokio::select! {
+                entered = started.recv() => entered.unwrap(),
+                reply = first.response(sent) => panic!("submit skipped the gate: {reply}"),
+            }
+        })
+        .await;
+        *check.gate.lock().unwrap() = None;
+        if move_before_write {
+            switch_default(&mut second, &id, &child).await;
+            request["branchId"] = json!(child);
+        }
+        let winner = second.rpc("session.submit", request.clone()).await;
+        assert_ok(&winner);
+        assert_eq!(winner["result"]["inserted"], true);
+        assert_eq!(winner["result"]["branchId"], request["branchId"]);
+        if !move_before_write {
+            switch_default(&mut second, &id, &child).await;
+        } else if move_back {
+            switch_default(&mut second, &id, "main").await;
+        }
+        gate.add_permits(1);
+        let other = first.response(sent).await;
+        assert_ok(&other);
+        assert_eq!(other["result"]["event"], winner["result"]["event"]);
+        assert_eq!(other["result"]["branchId"], request["branchId"]);
+        assert_eq!(other["result"]["inserted"], false);
+        let key = request["submissionId"].as_str().unwrap();
+        assert_eq!(
+            submission_inputs(&session, "main", key).await
+                + submission_inputs(&session, &child, key).await,
+            1
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn across_branches_recovers_before_hooks_and_content_limits() {
+    let check = Arc::new(TestCheck::default());
+    let (server, agent, _) = launch(check.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let (id, session) = create_session(&mut client, &agent).await;
+    let mut request = across_branches(&id, "main", "first");
+    let original = client.rpc("session.submit", request.clone()).await;
+    assert_ok(&original);
+    session.idle("main").await.unwrap();
+    let child = open_child(&mut client, &id, "child").await;
+    switch_default(&mut client, &id, &child).await;
+    request["branchId"] = json!(child);
+    check.set(Answer::Block("refused".into()));
+    let count = check.entries().len();
+    let retry = client.rpc("session.submit", request.clone()).await;
+    assert_ok(&retry);
+    assert_eq!(retry["result"]["event"], original["result"]["event"]);
+    assert_eq!(check.entries().len(), count);
+    let blocked = client
+        .rpc("session.submit", across_branches(&id, &child, "new"))
+        .await;
+    assert_eq!(
+        blocked["error"]["data"]["appError"], "input_blocked",
+        "{blocked}"
+    );
+
+    check.set(Answer::Proceed);
+    request.as_object_mut().unwrap().remove("text");
+    let image = json!({"type":"image","source":{"type":"base64","mediaType":"image/png","data":"aGVsbG8="}});
+    request["user"] = json!({"content":vec![image; 21]});
+    let retry = client.rpc("session.submit", request.clone()).await;
+    assert_ok(&retry);
+    assert_eq!(retry["result"]["event"], original["result"]["event"]);
+    request["submissionId"] = json!(uuid::Uuid::new_v4().to_string());
+    let refused = client.rpc("session.submit", request).await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "At most 20 images may be submitted"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn across_branches_is_explicit_and_branch_local_results_are_unchanged() {
+    let (server, agent, _) = launch(Arc::new(TestCheck::default())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let (id, session) = create_session(&mut client, &agent).await;
+    let mut request = across_branches(&id, "main", "original");
+    let key = request["submissionId"].clone();
+    for fields in [
+        &["requireDefault", "submissionId"][..],
+        &["submissionId"],
+        &["requireDefault"],
+        &["branchId"],
+    ] {
+        let mut invalid = request.clone();
+        for field in fields {
+            invalid.as_object_mut().unwrap().remove(*field);
+        }
+        let reply = client.rpc("session.submit", invalid).await;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    let query = json!({"sessionId":id,"submissionId":key,"acrossBranches":true});
+    assert_eq!(
+        client.rpc("session.input_lookup", query.clone()).await["result"],
+        json!({"status":"unknown"})
+    );
+    request.as_object_mut().unwrap().remove("acrossBranches");
+    let original = client.rpc("session.submit", request.clone()).await;
+    assert_ok(&original);
+    let event = &original["result"]["event"];
+    assert_eq!(original["result"], json!({"event":event}));
+    assert_eq!(
+        client.rpc("session.submit", request.clone()).await["result"],
+        original["result"]
+    );
+    let lookup = |branch: &str| json!({"sessionId":id,"branchId":branch,"submissionId":key});
+    assert_eq!(
+        client.rpc("session.input_lookup", lookup("main")).await["result"],
+        json!({"status":"accepted","event":event})
+    );
+    session.idle("main").await.unwrap();
+    let child = open_child(&mut client, &id, "other").await;
+    assert_eq!(
+        client.rpc("session.input_lookup", lookup(&child)).await["result"],
+        json!({"status":"unknown"})
+    );
+    let stale = client
+        .rpc("session.submit", across_branches(&id, &child, "stale"))
+        .await;
+    assert_eq!(
+        stale["error"]["data"]["appError"], "branch_not_default",
+        "{stale}"
+    );
+    switch_default(&mut client, &id, &child).await;
+    request["branchId"] = json!(child);
+    let duplicate = client.rpc("session.submit", request.clone()).await;
+    assert_ok(&duplicate);
+    assert_ne!(duplicate["result"]["event"]["id"], event["id"]);
+    request["acrossBranches"] = json!(true);
+    for (method, params) in [("session.submit", request), ("session.input_lookup", query)] {
+        let reply = client.rpc(method, params).await;
+        assert_eq!(
+            reply["error"]["data"]["appError"], "submission_ambiguous",
+            "{reply}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn check_receipt(client: &mut Client, request: &Value, event: &Value, state: &str) {
+    let mut expected = json!({
+        "event":event,"branchId":request["branchId"],"inserted":false,"state":state
+    });
+    let retried = client.rpc("session.submit", request.clone()).await;
+    assert_eq!(retried["result"], expected, "{retried}");
+    expected["status"] = json!("accepted");
+    let answer = client
+        .rpc(
+            "session.input_lookup",
+            json!({
+                "sessionId":request["sessionId"], "submissionId":request["submissionId"],
+                "acrossBranches":true
+            }),
+        )
+        .await;
+    assert_eq!(answer["result"], expected, "{answer}");
+}
+
+async fn across_branch_states(config: ServerConfig) {
+    let persistent = config.database_path.is_some();
+    let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with_agent(Arc::new(tools.clone()), config.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":std::env::temp_dir(),"tools":["branch","hold"],
+                "permissionPolicy":{"preset":"full-access"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
+    let child = open_child(&mut client, id, "child").await;
+    session.idle(&child).await.unwrap();
+    switch_default(&mut client, id, &child).await;
+    let mut messages = Vec::new();
+    for text in ["tool:hold {}", "withdraw", "held until end"] {
+        let request = across_branches(id, &child, text);
+        let inserted = client.rpc("session.submit", request.clone()).await;
+        assert_ok(&inserted);
+        let event = inserted["result"]["event"].clone();
+        assert_eq!(
+            inserted["result"],
+            json!({"branchId":child,"inserted":true,"event":event})
+        );
+        if messages.is_empty() {
+            settled("the child is running a held tool", tools.started()).await;
+            check_receipt(&mut client, &request, &event, "released").await;
+        } else {
+            check_receipt(&mut client, &request, &event, "queued").await;
+        }
+        messages.push((request, event));
+    }
+    let withdrawn = client
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId":id,"branchId":child,"inputId":messages[1].1["id"]
+            }),
+        )
+        .await;
+    assert_eq!(withdrawn["result"]["status"], "deleted", "{withdrawn}");
+    check_receipt(&mut client, &messages[1].0, &messages[1].1, "deleted").await;
+    switch_default(&mut client, id, "main").await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":id,"branchId":child}),
+            )
+            .await,
+    );
+    settled("the child has ended", async {
+        while !session.directory().iter().any(|line| {
+            line.info.id == child && line.state == dim_agent_runtime::BranchDirectoryState::Ended
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let legacy = client
+        .rpc(
+            "session.input_lookup",
+            json!({
+                "sessionId":id,"branchId":child,"submissionId":messages[0].0["submissionId"]
+            }),
+        )
+        .await;
+    assert_eq!(
+        legacy["error"]["data"]["appError"], "branch_ended",
+        "{legacy}"
+    );
+    for ((request, event), state) in messages.iter().zip(["released", "deleted", "deleted"]) {
+        check_receipt(&mut client, request, event, state).await;
+    }
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+    if persistent {
+        let (server, _) = launch_with_agent(Arc::new(tools), config).await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        for ((request, event), state) in messages.iter().zip(["released", "deleted", "deleted"]) {
+            let mut retry = request.clone();
+            retry["branchId"] = json!("main");
+            let result = client.rpc("session.submit", retry).await;
+            assert_eq!(result["result"]["event"], *event, "{result}");
+            check_receipt(&mut client, request, event, state).await;
+        }
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn across_branches_reports_states_on_live_and_ended_lines() {
+    across_branch_states(ServerConfig::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_across_branches_recovers_ended_inputs_after_restart() {
+    let store = super::deletion::Store::new();
+    across_branch_states(store.config()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_across_branches_recovers_ended_inputs_after_restart() {
+    let store = super::deletion::Store::new();
+    across_branch_states(ServerConfig {
+        session_postgres_url_file: Some(
+            std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+                .unwrap()
+                .into(),
+        ),
+        ..store.config()
+    })
+    .await;
+}
