@@ -14,38 +14,77 @@ pub(crate) struct State {
 #[derive(Default)]
 pub(crate) struct Run {
     pub sequence: Option<u64>,
-    pub pending: Vec<String>,
+    trigger: u64,
+    inputs: std::collections::HashMap<String, (u64, Input)>,
     pub turn: Option<String>,
-    pub check: Option<u64>,
-    pub stopped: bool,
-    pub driving: bool,
+    pub paused: Option<u64>,
+    stopped: Option<Option<String>>,
+    pub gap: bool,
+    driving: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
+enum Input {
+    Queued,
+    Withdrawing,
+    Applied,
+    Consumed,
+}
+
 pub(crate) enum Cancel {
     Pause,
+    Withdraw(String),
     Stop,
-    Finish,
+    Finish(bool),
 }
 
 impl Run {
-    pub fn cancel(&self, through: u64, turn: Option<&str>) -> Option<Cancel> {
-        let at = self.sequence?;
-        if !self.driving {
-            return Some(Cancel::Finish);
+    pub fn new(driving: bool) -> Self {
+        Self {
+            driving,
+            ..Self::default()
         }
-        if through < self.check.unwrap_or(at) {
+    }
+
+    pub fn accept(&mut self, sequence: u64) {
+        self.sequence = Some(sequence);
+        self.inputs.retain(|_, (at, _)| *at == sequence);
+        if !self.inputs.values().any(|(_, s)| *s == Input::Consumed) {
+            self.turn = None;
+        }
+    }
+
+    pub fn deleted(&mut self, id: &str) {
+        self.inputs.remove(id);
+    }
+
+    pub fn cancel(&mut self, through: u64, turn: Option<&str>) -> Option<Cancel> {
+        let sequence = self.sequence?;
+        if !self.driving {
+            return Some(Cancel::Finish(false));
+        }
+        let finish = Cancel::Finish(self.gap || !self.inputs.is_empty());
+        if let Some(target) = &self.stopped {
+            return (turn.is_none() || turn != target.as_deref()).then_some(finish);
+        }
+        if through < self.paused.unwrap_or(sequence) {
             return None;
         }
-        let own = turn.is_some() && turn == self.turn.as_deref();
-        if self.stopped {
-            return (!own).then_some(Cancel::Finish);
+        let applied = self.inputs.values().any(|(_, s)| *s == Input::Applied);
+        if !self.gap && (self.turn.is_some() || self.paused.is_some() && applied) {
+            self.stopped = Some(turn.map(str::to_owned));
+            return Some(Cancel::Stop);
         }
-        Some(match (own, self.check, turn) {
-            (false, None, _) => Cancel::Pause,
-            (false, Some(_), Some(_)) => Cancel::Finish,
-            _ => Cancel::Stop,
-        })
+        if self.paused.is_none() {
+            return Some(Cancel::Pause);
+        }
+        for (id, (_, status)) in &mut self.inputs {
+            if *status == Input::Queued {
+                *status = Input::Withdrawing;
+                return Some(Cancel::Withdraw(id.clone()));
+            }
+        }
+        (self.gap || self.inputs.is_empty()).then_some(finish)
     }
 
     pub fn finished(&self, state: &State) -> bool {
@@ -84,20 +123,39 @@ impl State {
         match (&event.content, run) {
             (EventContent::Input(data), run) if data.blocks.iter().any(marked) => {
                 if let Some(run) = run.filter(|_| data.effective_mode() == InputMode::Queue) {
-                    run.pending.push(event.id.clone());
+                    let continuation =
+                        data.blocks.iter().any(|InputBlock::Raw { text, .. }| {
+                            text.starts_with("<dim-goal kind=\"continuation\"")
+                        });
+                    if !continuation || run.trigger == 0 {
+                        run.trigger = event.sequence;
+                    }
+                    if run.sequence.is_none_or(|at| at == run.trigger) {
+                        run.inputs
+                            .insert(event.id.clone(), (run.trigger, Input::Queued));
+                    }
                 }
             }
+            (EventContent::InputApplied(data), Some(run)) => {
+                if let Some((_, status)) = run.inputs.get_mut(&data.input_id) {
+                    *status = Input::Applied;
+                }
+                return;
+            }
             (EventContent::InputConsumed(data), Some(run)) => {
-                if let Some(i) = run.pending.iter().position(|id| *id == data.input_id) {
-                    run.pending.remove(i);
+                if let Some((_, status)) = run.inputs.get_mut(&data.input_id) {
+                    *status = Input::Consumed;
                     run.turn = turn.map(str::to_owned);
                 }
                 return;
             }
-            (EventContent::TurnEnd(_), Some(run)) => run.turn = None,
+            (EventContent::TurnEnd(_), Some(run)) => {
+                run.turn = None;
+                run.inputs.retain(|_, (_, s)| *s != Input::Consumed);
+            }
             (EventContent::InputDeleted(data), run) => {
                 if let Some(run) = run {
-                    run.pending.retain(|id| *id != data.input_id);
+                    run.deleted(&data.input_id);
                 }
             }
             _ => return,
