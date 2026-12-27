@@ -2551,19 +2551,28 @@ impl AgentIndex {
             .await
     }
 
+    pub(crate) async fn session_title(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::storage::TitleFields> {
+        self.session_store
+            .as_ref()?
+            .metadata(session_id)
+            .await
+            .ok()
+            .map(Into::into)
+    }
+
     pub(crate) async fn session_record(
         &self,
         host: &AgentHost,
         session: &Session,
         version: u32,
     ) -> dim_agent_runtime::Result<crate::protocol::SessionRecord> {
-        let title = match (&self.session_store, version >= 3) {
-            (_, false) => None,
-            (Some(store), true) => Some(match store.metadata(session.id()).await {
-                Ok(metadata) => metadata.into(),
-                Err(_) => crate::storage::TitleFields::default(),
-            }),
-            (None, true) => Some(crate::storage::TitleFields::default()),
+        let title = if version >= 3 {
+            Some(self.session_title(session.id()).await.unwrap_or_default())
+        } else {
+            None
         };
         let (origin, parent_session_id) = match (&self.session_store, version >= 3) {
             (Some(store), true) => match store.creation_record(session.id()).await {

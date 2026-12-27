@@ -961,3 +961,148 @@ async fn session_title_renames_and_falls_back_to_excerpt_without_provider_servic
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_attach_receives_concurrent_auto_title_and_rename_from_second_client() {
+    let store = Store::new();
+    let (generated, mut generations) = mpsc::unbounded_channel::<Generation>();
+    let mut builder = title_builder("018ec73f-0000-7000-8000-00000000000d");
+    builder.plugin(|names| {
+        Ok(Box::new(dim_app_server::settings::SettingsPlugin::new(
+            names,
+            0,
+            vec![],
+        )?))
+    });
+    builder.plugin({
+        let generator = Arc::new(Generator(generated));
+        move |_| Ok(Box::new(GeneratorPlugin(generator.clone())))
+    });
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(
+                PathBuf::from("/tmp")
+                    .join(format!("dim-title-{}/server.sock", uuid::Uuid::new_v4())),
+            ),
+            product_home: None,
+            file_roots: vec![store.0.clone()],
+            ..store.config()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut second = client(&server).await;
+    let id = create(&mut second, &store.0, true).await;
+    submit(&mut second, &id, "investigate attach title race").await;
+    let (_, release_auto) = tokio::time::timeout(Duration::from_secs(10), generations.recv())
+        .await
+        .expect("automatic title generation starts")
+        .expect("generator channel stays open");
+
+    let mut first = client(&server).await;
+    let hold = server
+        .hold_next_attach_registration()
+        .expect("the ConnectionHub exists");
+    let attach_auto = tokio::spawn({
+        let id = id.clone();
+        async move {
+            let reply = first
+                .rpc("session.attach", json!({"sessionId": id}))
+                .await
+                .unwrap();
+            (first, reply)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.entered.notified())
+        .await
+        .expect("first attach pauses before listener registration");
+    release_auto
+        .send(json!({"kind":"generated","title":"Generated during attach"}))
+        .unwrap();
+    titled(&mut second, &id, "Generated during attach", "auto").await;
+    hold.release.notify_one();
+    let (first, auto_reply) = attach_auto.await.unwrap();
+    assert_eq!(auto_reply["title"], "Generated during attach");
+    assert_eq!(auto_reply["titleSource"], "auto");
+    assert_eq!(auto_reply["titleRevision"], 1);
+    drop(first);
+
+    let mut third = client(&server).await;
+    let hold = server
+        .hold_next_attach_registration()
+        .expect("the ConnectionHub exists");
+    let attach_manual = tokio::spawn({
+        let id = id.clone();
+        async move {
+            let reply = third
+                .rpc("session.attach", json!({"sessionId": id}))
+                .await
+                .unwrap();
+            (third, reply)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.entered.notified())
+        .await
+        .expect("attach pauses before listener registration for manual rename");
+    let renamed = when_served(
+        &mut second,
+        "session.rename",
+        json!({"sessionId": id, "title": "Renamed from second client"}),
+    )
+    .await;
+    assert_eq!(renamed["revision"], 2);
+    titled(&mut second, &id, "Renamed from second client", "manual").await;
+    hold.release.notify_one();
+    let (third, manual_reply) = attach_manual.await.unwrap();
+    assert_eq!(manual_reply["title"], "Renamed from second client");
+    assert_eq!(manual_reply["titleSource"], "manual");
+    assert_eq!(manual_reply["titleRevision"], 2);
+    drop(third);
+
+    let mut fourth = client(&server).await;
+    let hold = server
+        .hold_next_attach_publish()
+        .expect("the ConnectionHub exists");
+    let attach_publish = tokio::spawn({
+        let id = id.clone();
+        async move {
+            let reply = fourth
+                .rpc("session.attach", json!({"sessionId": id}))
+                .await
+                .unwrap();
+            (fourth, reply)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.entered.notified())
+        .await
+        .expect("attach pauses after title read and before publish");
+    let renamed = when_served(
+        &mut second,
+        "session.rename",
+        json!({"sessionId": id, "title": "Renamed after read"}),
+    )
+    .await;
+    assert_eq!(renamed["revision"], 3);
+    titled(&mut second, &id, "Renamed after read", "manual").await;
+    hold.release.notify_one();
+    let (mut fourth, publish_reply) = attach_publish.await.unwrap();
+    assert_eq!(publish_reply["title"], "Renamed from second client");
+    assert_eq!(publish_reply["titleSource"], "manual");
+    assert_eq!(publish_reply["titleRevision"], 2);
+    let converged = titled_by_notice(&mut fourth, &id, |current| {
+        current["title"] == "Renamed after read"
+            && current["titleSource"] == "manual"
+            && current["titleRevision"] == 3
+    })
+    .await;
+    assert_eq!(converged["title"], "Renamed after read");
+    assert_eq!(converged["titleSource"], "manual");
+    assert_eq!(converged["titleRevision"], 3);
+
+    idle(&mut second, &id).await;
+    drop((fourth, second));
+    server.shutdown();
+    server.join().await.unwrap();
+}

@@ -177,11 +177,23 @@ fn listed(reply: &Value, session: &str) -> Value {
         .iter()
         .find(|entry| entry["sessionId"] == session)
         .unwrap_or_else(|| panic!("{session} is listed: {reply}"));
+    title_fields(entry)
+}
+fn title_fields(value: &Value) -> Value {
     json!({
-        "title": entry["title"],
-        "titleSource": entry["titleSource"],
-        "titleRevision": entry["titleRevision"],
+        "title": value["title"],
+        "titleSource": value["titleSource"],
+        "titleRevision": value["titleRevision"],
     })
+}
+fn converged_title(attach_reply: &Value, notices: &[Value]) -> Value {
+    let mut current = title_fields(&attach_reply["result"]);
+    for notice in notices {
+        if notice["titleRevision"].as_u64().unwrap() > current["titleRevision"].as_u64().unwrap() {
+            current = title_fields(notice);
+        }
+    }
+    current
 }
 async fn listed_everywhere(client: &mut Client, session: &str) -> Value {
     let summaries = client.rpc("session.summaries", json!({})).await;
@@ -723,6 +735,165 @@ async fn node_typescript_row_reads_and_sets_the_title_through_store() {
         vec![fields(Some(("From Rust", "manual")), 2)]
     );
     drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_attach_converges_when_title_changes_during_attach() {
+    let store = Store::new();
+    let (server, _, metadata) = serve_titles(&store).await;
+    let mut second = Client::new_version(&server, true, 3).await;
+    let sid = session(&mut second).await;
+    attach(&mut second, &sid).await;
+
+    let mut first = Client::new_version(&server, false, 3).await;
+    let hold = server
+        .hold_next_attach_registration()
+        .expect("the ConnectionHub exists");
+    let pending = first
+        .send("session.attach", json!({"sessionId": sid}))
+        .await;
+    tokio::time::timeout(FLOW_GUARD, hold.entered.notified())
+        .await
+        .expect("attach pauses after reading session_record and before listener registration");
+    assert_eq!(
+        metadata.set(&sid, 0, title("First auto", "auto")).await,
+        ok(json!({"revision": 1}))
+    );
+    assert_eq!(
+        title_notices(&mut second, &sid).await,
+        vec![fields(Some(("First auto", "auto")), 1)]
+    );
+    hold.release.notify_one();
+    let reply = first.response(pending).await;
+    assert_ok(&reply);
+    let notices = title_notices(&mut first, &sid).await;
+    assert_eq!(
+        title_fields(&reply["result"]),
+        fields(Some(("First auto", "auto")), 1)
+    );
+    assert_eq!(
+        converged_title(&reply, &notices),
+        fields(Some(("First auto", "auto")), 1)
+    );
+
+    let mut reattaching = Client::new_version(&server, false, 3).await;
+    let hold = server
+        .hold_next_attach_registration()
+        .expect("the ConnectionHub exists");
+    let pending = reattaching
+        .send("session.attach", json!({"sessionId": sid}))
+        .await;
+    tokio::time::timeout(FLOW_GUARD, hold.entered.notified())
+        .await
+        .expect("attach pauses before listener registration for manual rename");
+    assert_eq!(
+        metadata
+            .set(&sid, 1, title("Manual rename", "manual"))
+            .await,
+        ok(json!({"revision": 2}))
+    );
+    assert_eq!(
+        title_notices(&mut second, &sid).await,
+        vec![fields(Some(("Manual rename", "manual")), 2)]
+    );
+    hold.release.notify_one();
+    let reply = reattaching.response(pending).await;
+    assert_ok(&reply);
+    let notices = title_notices(&mut reattaching, &sid).await;
+    assert_eq!(
+        title_fields(&reply["result"]),
+        fields(Some(("Manual rename", "manual")), 2)
+    );
+    assert_eq!(
+        converged_title(&reply, &notices),
+        fields(Some(("Manual rename", "manual")), 2)
+    );
+
+    let mut publishing = Client::new_version(&server, false, 3).await;
+    let hold = server
+        .hold_next_attach_publish()
+        .expect("the ConnectionHub exists");
+    let pending = publishing
+        .send("session.attach", json!({"sessionId": sid}))
+        .await;
+    tokio::time::timeout(FLOW_GUARD, hold.entered.notified())
+        .await
+        .expect("attach pauses after title read and before sending reply");
+    assert_eq!(
+        metadata
+            .set(&sid, 2, title("Renamed before reply", "manual"))
+            .await,
+        ok(json!({"revision": 3}))
+    );
+    assert_eq!(
+        title_notices(&mut second, &sid).await,
+        vec![fields(Some(("Renamed before reply", "manual")), 3)]
+    );
+    hold.release.notify_one();
+    let reply = publishing.response(pending).await;
+    assert_ok(&reply);
+    assert!(
+        !publishing
+            .notices
+            .iter()
+            .any(|notice| notice["method"] == "session.notice"),
+        "buffered title notices must follow the attach reply: {:?}",
+        publishing.notices
+    );
+    assert_eq!(
+        title_fields(&reply["result"]),
+        fields(Some(("Manual rename", "manual")), 2)
+    );
+    let notices = title_notices(&mut publishing, &sid).await;
+    assert_eq!(
+        notices,
+        vec![fields(Some(("Renamed before reply", "manual")), 3)]
+    );
+    assert_eq!(
+        converged_title(&reply, &notices),
+        fields(Some(("Renamed before reply", "manual")), 3)
+    );
+
+    let mut replaying = Client::new_version(&server, false, 3).await;
+    let hold = server
+        .hold_next_attach_replay()
+        .expect("the ConnectionHub exists");
+    let pending = replaying
+        .send("session.attach", json!({"sessionId": sid}))
+        .await;
+    let reply = replaying.response(pending).await;
+    assert_ok(&reply);
+    tokio::time::timeout(FLOW_GUARD, hold.entered.notified())
+        .await
+        .expect("attach pauses after sending reply and before releasing buffered notices");
+    assert_eq!(
+        metadata
+            .set(&sid, 3, title("Renamed before flush", "manual"))
+            .await,
+        ok(json!({"revision": 4}))
+    );
+    assert_eq!(
+        title_notices(&mut second, &sid).await,
+        vec![fields(Some(("Renamed before flush", "manual")), 4)]
+    );
+    hold.release.notify_one();
+    assert_eq!(
+        title_fields(&reply["result"]),
+        fields(Some(("Renamed before reply", "manual")), 3)
+    );
+    let notices = title_notices(&mut replaying, &sid).await;
+    assert_eq!(
+        notices,
+        vec![fields(Some(("Renamed before flush", "manual")), 4)]
+    );
+    assert_eq!(
+        converged_title(&reply, &notices),
+        fields(Some(("Renamed before flush", "manual")), 4)
+    );
+
+    drop((first, reattaching, publishing, replaying, second));
     server.shutdown();
     server.join().await.unwrap();
 }
