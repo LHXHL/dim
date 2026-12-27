@@ -668,6 +668,14 @@ impl Default for Images {
     }
 }
 
+fn replacement(request: &str, thought: bool, content: Vec<v2::ContentBlock>) -> Update {
+    if thought {
+        Update::AgentThought(v2::AgentThought::new(format!("thought:{request}")).content(content))
+    } else {
+        Update::AgentMessage(v2::AgentMessage::new(request.to_owned()).content(content))
+    }
+}
+
 struct Message {
     request: String,
     thought: bool,
@@ -749,13 +757,7 @@ impl Publisher {
                 characters: text.chars().count() as u64,
             };
             let blocks = vec![v2::ContentBlock::Text(v2::TextContent::new(text))];
-            let update = if thought {
-                Update::AgentThought(
-                    v2::AgentThought::new(format!("thought:{request}")).content(blocks),
-                )
-            } else {
-                Update::AgentMessage(v2::AgentMessage::new(request).content(blocks))
-            };
+            let update = replacement(&request, thought, blocks);
             self.emit(id, update, Some(position)).await?;
         }
         Ok(())
@@ -1285,6 +1287,7 @@ impl Gateway {
         self.tasks.spawn(retired);
         let Ready { state, attached } = *ready;
         let mut moved_idle = None;
+        let mut resets = Vec::new();
         let updates = match state {
             ResumeState::Live(config) => {
                 let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
@@ -1308,6 +1311,15 @@ impl Gateway {
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
                     if previous.projection.branch != session.projection.branch {
                         moved_idle = previous.switch_v2();
+                    } else if pending.replay {
+                        resets.extend(
+                            previous
+                                .projection
+                                .missing_progress(&session.projection)
+                                .map(|(request, thought)| {
+                                    replacement(request, thought, Vec::new())
+                                }),
+                        );
                     }
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
@@ -1322,7 +1334,7 @@ impl Gateway {
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
-        for update in moved_idle.into_iter().chain(updates) {
+        for update in resets.into_iter().chain(moved_idle).chain(updates) {
             self.update_v2(&id, update)?;
         }
         self.release_held(&id, pending.held).await?;

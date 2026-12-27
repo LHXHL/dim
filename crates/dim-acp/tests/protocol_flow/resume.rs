@@ -1634,3 +1634,35 @@ async fn live_resume_rejects_a_default_change_before_reporting_permissions() {
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn replay_resets_progress_that_has_not_been_committed_yet() {
+    let (mut h, mut c) = open(false).await;
+    let progress = || {
+        json!({"jsonrpc":"2.0","method":"session.model.progress","params":{
+            "sessionId":"session","branchId":"main","requestId":"r","text":"A","textOffset":0,"thinking":"","thinkingOffset":0
+        }})
+    };
+    c.event("main", turn("t", 9, None));
+    h.state("running").await;
+    c.frames.send(progress()).unwrap();
+    let start = update(&mut h, "agent_message_chunk").await;
+    assert_eq!(start["messageId"], "r");
+    assert_eq!(start["content"]["text"], "A");
+    let first = begin(&mut h, &mut c, 3).await;
+    c.frames.send(progress()).unwrap();
+    c.ok(&first, page(9, json!([turn("t", 9, None)])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    let reset = update(&mut h, "agent_message").await;
+    assert_eq!(reset["messageId"], "r");
+    assert_eq!(reset["content"], json!([]));
+    assert_eq!(update(&mut h, "agent_message_chunk").await, start);
+    h.state("running").await;
+    assert!(h.frame().await["result"].is_object());
+    c.event("main", delta(10, "text", "AB"));
+    let end = update(&mut h, "agent_message_chunk").await;
+    assert_eq!(end["messageId"], "r");
+    assert_eq!(end["content"]["text"], "B");
+    h.finish().await;
+}
