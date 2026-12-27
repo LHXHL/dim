@@ -483,3 +483,52 @@ async fn background_tool_updates_precede_complete_snapshots_across_idle() {
     assert!(flow[5].get("stopReason").is_none());
     f.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_commands_are_immediate_and_their_keys_expire_on_close() {
+    let mut f = Fixture::start().await;
+    let usage = |id: &str, key: &str| json!({"sessionId":id,"idempotencyKey":key,"prompt":[{"type":"text","text":"/usage"}]});
+    let first = f.peer.send("session/prompt", usage(&f.id, "quota")).await;
+    let mid = f.peer.accepted(first).await;
+    assert_eq!(f.peer.updates.len(), 1);
+    assert_eq!(f.peer.updates[0]["messageId"], mid);
+    f.peer.ended(1).await;
+    let frames = std::mem::take(&mut f.peer.updates);
+    assert_eq!(frames.len(), 4, "{frames:?}");
+    assert_eq!(frames[0]["sessionUpdate"], "user_message");
+    assert_eq!(frames[1]["state"], "running");
+    assert_eq!(frames[2]["sessionUpdate"], "agent_message");
+    assert_eq!(frames[3]["stopReason"], "end_turn");
+    let again = f.peer.ok("session/prompt", usage(&f.id, "quota")).await;
+    assert_eq!(again["messageId"], mid);
+    assert!(f.peer.updates.is_empty());
+    let call = f.hold().await;
+    let queued = f.send("waiting").await;
+    let ids = f.inputs("main", 2).await;
+    let a = f.peer.send("session/prompt", usage(&f.id, "a")).await;
+    let b = f.peer.send("session/prompt", usage(&f.id, "b")).await;
+    assert_ne!(f.peer.accepted(a).await, f.peer.accepted(b).await);
+    while f
+        .peer
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message")
+        .count()
+        < 2
+    {
+        let frame = f.peer.read().await;
+        f.peer.update(frame);
+    }
+    assert!(!f.peer.updates.iter().any(|u| u["state"] == "idle"));
+    call.send(Ok(())).unwrap();
+    assert_eq!(f.peer.accepted(queued).await, ids[1]);
+    f.call().await.send(Ok(())).unwrap();
+    f.peer.ended(2).await;
+    f.peer.ok("session/close", json!({"sessionId":f.id})).await;
+    f.restart().await;
+    let new = f.peer.ok("session/prompt", usage(&f.id, "quota")).await;
+    assert_ne!(new["messageId"], mid);
+    f.peer.ended(1).await;
+    assert_eq!(f.inputs("main", 2).await, ids);
+    f.finish().await;
+}

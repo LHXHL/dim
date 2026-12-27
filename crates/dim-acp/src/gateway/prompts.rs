@@ -7,6 +7,7 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     activity: activity::Activity,
+    commands: std::collections::VecDeque<Local>,
     restored: bool,
     pending: Vec<Pending>,
     keys: HashMap<v2::IdempotencyKey, Result<String, u32>>,
@@ -19,6 +20,13 @@ enum Stop {
     Withdraw,
     Sent,
     Returned,
+}
+
+struct Local {
+    token: Uuid,
+    name: String,
+    words: String,
+    cancel: CancellationToken,
 }
 
 struct Pending {
@@ -51,6 +59,7 @@ enum Check {
 }
 pub(crate) enum Action {
     Cancel(Uuid),
+    Command(Uuid, Result<Option<String>, Error>),
     Stopped(Result<Value, Error>),
     Checked(Uuid, Result<Receipt, Error>),
     Submitted(Uuid, String, Result<Box<Submitted>, Error>),
@@ -279,6 +288,9 @@ impl State {
         Ok(())
     }
     pub(super) fn cancel(&mut self) {
+        for local in &self.commands {
+            local.cancel.cancel();
+        }
         for p in &self.pending {
             p.cancelled.cancel();
         }
@@ -369,6 +381,31 @@ impl Gateway {
             }
         });
         self.drive_v2(id)
+    }
+    fn start_command(&self, id: String) {
+        let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
+            return;
+        };
+        let Some(local) = s.v2.commands.front() else {
+            return;
+        };
+        let (token, name, words, cancel) = (
+            local.token,
+            local.name.clone(),
+            local.words.clone(),
+            local.cancel.clone(),
+        );
+        let config = s.config.clone();
+        let branch = s.projection.branch.clone();
+        let rpc = self.rpc.clone();
+        self.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _=cancel.cancelled()=>Err(Error::request_cancelled()),
+                result=crate::commands::run(&rpc,&id,&branch,&config,&name,&words,&cancel)=>result,
+            };
+            Work::PromptV2(id, Action::Command(token, result))
+        });
     }
     pub(super) fn drive_v2(&mut self, id: String) -> Result<(), Error> {
         let rpc = self.rpc.clone();
@@ -491,6 +528,46 @@ impl Gateway {
             Stop::None => {}
             _ => return Ok(()),
         }
+        if let Some((i, local)) = v.pending.iter().enumerate().find_map(|(i, p)| {
+            let [Block::Text(t)] = p.blocks.as_slice() else {
+                return None;
+            };
+            if !matches!(p.stage, Stage::Queued) {
+                return None;
+            }
+            let (name, words) = crate::commands::parse_text(&t.text)?;
+            Some((
+                i,
+                Local {
+                    token: p.token,
+                    name: name.into(),
+                    words: words.into(),
+                    cancel: CancellationToken::new(),
+                },
+            ))
+        }) {
+            let mid = local.token.to_string();
+            let update = v2::SessionUpdate::UserMessage(
+                v2::UserMessage::new(mid.clone()).content(std::mem::take(&mut v.pending[i].blocks)),
+            );
+            self.outbox.notify(
+                &self.cx,
+                "session/update",
+                encode_native(v2::UpdateSessionNotification::new(id.clone(), update))?,
+            )?;
+            v.finish(i, Ok(mid), false)?;
+            let active = s.active_v2();
+            s.v2.commands.push_back(local);
+            let first = s.v2.commands.len() == 1;
+            if !active {
+                let update = s.snapshot(None);
+                self.update_v2(&id, update)?;
+            }
+            if first {
+                self.start_command(id.clone());
+            }
+            return self.drive_v2(id);
+        }
         let Some(p) = v
             .pending
             .iter_mut()
@@ -566,6 +643,34 @@ impl Gateway {
         let v = &mut s.v2;
         let find = |token| v.pending.iter().position(|p| p.token == token);
         match action {
+            Action::Command(token, result) => {
+                if v.commands.front().is_none_or(|local| local.token != token) {
+                    return Ok(());
+                }
+                let local = v.commands.pop_front().unwrap();
+                let mut output = None;
+                let reason = if local.cancel.is_cancelled() {
+                    v2::StopReason::Cancelled
+                } else {
+                    match result {
+                        Ok(message) => {
+                            output = message.map(|text| {
+                                v2::SessionUpdate::AgentMessage(
+                                    v2::AgentMessage::new(Uuid::new_v4().to_string())
+                                        .content(vec![Block::Text(v2::TextContent::new(text))]),
+                                )
+                            });
+                            v2::StopReason::EndTurn
+                        }
+                        Err(e) => activity::failure(&e.message, false),
+                    }
+                };
+                let idle = (!s.active_v2()).then(|| s.snapshot(Some(reason)));
+                for update in output.into_iter().chain(idle) {
+                    self.update_v2(&id, update)?;
+                }
+                self.start_command(id.clone());
+            }
             Action::Cancel(token) => {
                 if let Some(i) = find(token) {
                     v.pending[i].cancelled.cancel()

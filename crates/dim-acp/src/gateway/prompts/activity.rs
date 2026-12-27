@@ -26,7 +26,7 @@ fn chunk(id: String, delta: String, thought: bool) -> Option<Update> {
     })
 }
 
-fn failure(message: &str, auth: bool) -> Reason {
+pub(super) fn failure(message: &str, auth: bool) -> Reason {
     let error = v2::Error::new(if auth { -32000 } else { -32603 }, message)
         .data(json!({"code":"turn_failed"}));
     Reason::Error(v2::ErrorStopReason::new().error(error))
@@ -54,7 +54,9 @@ impl Session {
         chunk(id, delta, false)
     }
     pub(super) fn active_v2(&self) -> bool {
-        self.projection.turn.is_some() || !self.v2.activity.compacting.is_empty()
+        self.projection.turn.is_some()
+            || !self.v2.activity.compacting.is_empty()
+            || !self.v2.commands.is_empty()
     }
     pub(super) fn snapshot(&self, reason: Option<Reason>) -> Update {
         let background: Vec<_> = self

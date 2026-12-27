@@ -13,7 +13,11 @@ pub(crate) fn parse(prompt: &[acp::ContentBlock]) -> Option<(&str, &str)> {
     let [acp::ContentBlock::Text(text)] = prompt else {
         return None;
     };
-    let text = text.text.trim();
+    parse_text(&text.text)
+}
+
+pub(crate) fn parse_text(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim();
     let (name, words) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     matches!(name, "/compact" | "/usage" | "/goal" | "/loop").then(|| (&name[1..], words.trim()))
 }
