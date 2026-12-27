@@ -8,7 +8,6 @@ pub(crate) mod naming;
 mod new_api;
 pub(crate) mod persistence;
 mod preferences;
-pub(crate) use preferences::expresses_service_tier;
 mod query;
 #[cfg(feature = "testing")]
 pub mod read_work;
