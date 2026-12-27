@@ -1162,3 +1162,42 @@ async fn reconnect_adopts_new_work_even_if_the_default_switches_back() {
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn detach_can_outlive_shutdown_and_retry_after_the_last_client_is_gone() {
+    for retry in [false, true] {
+        let (mut h, mut c) = initialized_with(Daemon::HoldFirstDetach).await;
+        h.request(2, "session/new", json!({"cwd":"/tmp"})).await;
+        c.answer("session.create", json!({"sessionId":"session"}))
+            .await;
+        c.attach("main").await;
+        h.reply(2).await;
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        c.directory("main").await;
+        c.clients(1).await;
+        c.clients(1).await;
+        for method in ["session.stop", "session.idle", "session.idle"] {
+            c.answer(method, json!({})).await;
+        }
+        let detach = c.call("session.detach").await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        h.barrier(&mut c, 4).await;
+        if retry {
+            c.reject(&detach, "failed");
+            assert_eq!(h.answer(3).await["error"]["code"], -32001);
+            h.request(5, "session/close", json!({"sessionId":"session"}))
+                .await;
+            c.directory("main").await;
+            c.clients(0).await;
+            assert_eq!(c.next_method().await, "session.detach");
+            assert_eq!(h.answer(5).await["result"], json!({}));
+        } else {
+            c.ok(&detach, json!({}));
+            assert_eq!(h.answer(3).await["result"], json!({}));
+        }
+        h.finish().await;
+    }
+}

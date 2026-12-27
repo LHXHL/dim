@@ -1,7 +1,7 @@
 use super::*;
 use resume::Read;
 
-async fn shared(rpc: &Rpc, id: &str) -> Result<bool, Error> {
+async fn attached_clients(rpc: &Rpc, id: &str) -> Result<usize, Error> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Record {
@@ -47,8 +47,8 @@ async fn shared(rpc: &Rpc, id: &str) -> Result<bool, Error> {
         rpc.typed("session.list", encode_native(List {})?).await?
     };
     rows.into_iter()
-        .find(|r| r.session_id == id && r.attached_clients > 0)
-        .map(|row| row.attached_clients > 1)
+        .find(|r| r.session_id == id)
+        .map(|row| row.attached_clients)
         .ok_or_else(|| Error::new(-32001, "Session attachment count unavailable"))
 }
 
@@ -176,7 +176,7 @@ async fn stop(
     submitted: &HashSet<String>,
 ) -> Result<(), Error> {
     let tree = resume::directory(rpc, id).await?;
-    let mut shared_session = shared(rpc, id).await?;
+    let mut clients = attached_clients(rpc, id).await?;
     let open: Vec<_> = tree
         .branches
         .iter()
@@ -187,7 +187,7 @@ async fn stop(
         })
         .collect();
     let mut active_goals = Vec::new();
-    if !shared_session
+    if clients == 1
         && methods.contains("session.goal.get")
         && methods.contains("session.goal.pause")
     {
@@ -207,14 +207,14 @@ async fn stop(
             )?;
         }
     }
-    if !shared_session {
-        shared_session = shared(rpc, id).await?;
+    if clients == 1 {
+        clients = attached_clients(rpc, id).await?;
     }
-    if shared_session {
-        if submitted.is_empty() {
-            return Ok(());
-        }
-    } else {
+    let shared_session = clients > 1;
+    if clients == 0 || shared_session && submitted.is_empty() {
+        return Ok(());
+    }
+    if !shared_session {
         for branch in active_goals {
             settled(change_goal(rpc, id, branch, ActionName::Pause, None).await)?;
         }
@@ -270,20 +270,26 @@ impl Gateway {
         let submitted = s.v2.submitted.clone();
         let args = encode_native(SessionId { session_id: &id })?;
         self.spawn(async move {
-            let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let shutdown = async {
                 approvals.close();
                 approvals.wait().await;
-                let method = if method == "session.close" {
+                if method == "session.close" {
                     stop(&rpc, &id, &methods, &submitted).await?;
-                    "session.detach"
-                } else {
-                    method
-                };
+                }
                 mcp.release(&id).await;
-                rpc.call(method, args).await
-            })
-            .await
-            .unwrap_or_else(|_| Err(Error::new(-32001, "Session close timed out")));
+                if method == "session.close" {
+                    Ok(None)
+                } else {
+                    rpc.call(method, args.clone()).await.map(Some)
+                }
+            };
+            let result =
+                match tokio::time::timeout(std::time::Duration::from_secs(30), shutdown).await {
+                    Err(_) => Err(Error::new(-32001, "Session close timed out")),
+                    Ok(Err(e)) => Err(e),
+                    Ok(Ok(Some(value))) => Ok(value),
+                    Ok(Ok(None)) => rpc.call("session.detach", args).await,
+                };
             Work::Closed { id, result }
         });
         Ok(())
