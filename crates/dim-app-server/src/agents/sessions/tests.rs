@@ -531,7 +531,9 @@ async fn sessions_face_matches_its_typed_rust_binding() {
     .await
     .unwrap();
     let sessions = server.root.get::<Sessions>().unwrap();
-    let binding_defaults = sessions.permission_defaults(Empty {}).await;
+    let binding_defaults = sessions
+        .permission_defaults(dim_agent_capabilities::Empty {})
+        .await;
     let wire_defaults: Value =
         call_service(&server.root, "sessions", "permissionDefaults", (json!({}),))
             .await

@@ -1,10 +1,10 @@
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
-    context_model::ProductContextModel,
+    context::model::ProductContextModel,
+    context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
     defaults,
     history::HistoryRenderer,
     host::*,
-    summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
 };
 use dim_agent_runtime::*;
 use dim_agent_types::*;

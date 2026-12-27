@@ -18,7 +18,7 @@ use crate::environment::{MountTarget, RemoteEnvError, RemoteFsClient};
 use crate::file_storage::{
     WorkspaceBoundary, WorkspaceEditRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
 };
-use crate::host::HostError;
+use crate::host::{HostError, SessionFiles};
 use dim_agent_types::{JsonObject, ToolCall, ToolDefinition, ToolEffect, ToolResult};
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -473,6 +473,7 @@ pub struct FileExecutionEnv<'a> {
     pub target: &'a MountTarget,
     pub cwd: &'a Path,
     pub remote_host: Option<FsHost>,
+    pub session_files: Option<&'a SessionFiles>,
     pub session_id: &'a str,
     pub show_env: bool,
     pub on_demand: bool,
@@ -482,6 +483,7 @@ pub(crate) struct FileEnv<'a> {
     pub(crate) target: &'a MountTarget,
     pub(crate) cwd: &'a Path,
     pub(crate) host: Option<FsHost>,
+    pub(crate) session_files: Option<&'a SessionFiles>,
     pub(crate) boundary: Option<WorkspaceBoundary>,
     pub(crate) session_id: &'a str,
     pub(crate) show_env: bool,
@@ -647,6 +649,7 @@ impl FileTools {
                 target: &MountTarget::Local,
                 cwd: &self.cwd,
                 remote_host: None,
+                session_files: None,
                 session_id: "",
                 show_env: false,
                 on_demand: false,
@@ -683,6 +686,7 @@ impl FileTools {
             target: request.target,
             cwd: request.cwd,
             host,
+            session_files: request.session_files,
             boundary,
             session_id: request.session_id,
             show_env: request.show_env,

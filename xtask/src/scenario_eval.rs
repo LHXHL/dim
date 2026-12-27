@@ -4,7 +4,7 @@ use crate::summary_eval::{
     Completion, Configuration, Judgement, Verdict, complete_detailed, parse_judgements,
 };
 use dim_agent_capabilities::{
-    context_model::{output_allowance, window_facts},
+    context::model::{output_allowance, window_facts},
     host::{
         HostFuture, ModelHost, ModelStopReason, ProviderConnectionResolver, ResolveContextModel,
         ToolExecutionContext,

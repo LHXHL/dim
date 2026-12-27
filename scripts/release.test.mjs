@@ -1213,7 +1213,7 @@ test('stages the Web workspace as one native archive and npm package with its pr
   const manifest=JSON.parse(readFileSync(path.join(output,'release-manifest.json')));
   assert.equal(manifest.platform,'web');
   assert.equal(manifest.version,version);
-  const protocol=Number(readFileSync(path.join(root,'crates/dim-app-server/src/protocol.rs'),'utf8').match(/PROTOCOL_VERSION: u32 = (\d+)/)[1]);
+  const protocol=Number(readFileSync(path.join(root,'crates/dim-agent-types/src/lib.rs'),'utf8').match(/PROTOCOL_VERSION: u32 = (\d+)/)[1]);
   assert.equal(manifest.protocolVersion,protocol);
   assert.deepEqual(Object.keys(manifest.files).sort(),['LICENSE','NOTICE','web/THIRD-PARTY-NOTICES.txt','web/assets/app-1.js','web/dimcode-web.json','web/index.html']);
   assert.deepEqual(manifest.npmPackages.map(({name,file})=>[name,file]),[['dimcode-web',`dimcode-web-${version}.tgz`]]);

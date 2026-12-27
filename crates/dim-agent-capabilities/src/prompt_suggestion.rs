@@ -86,6 +86,41 @@ impl PromptSuggestionSettings {
     pub fn new(read: Arc<dyn PromptSuggestionSettingsRead>) -> Self {
         Self(read)
     }
+
+    pub fn from_settings(
+        settings: Arc<crate::settings::Settings>,
+        source: crate::settings::SourceId,
+    ) -> Self {
+        struct SettingsSuggestionRead {
+            settings: Arc<crate::settings::Settings>,
+            source: crate::settings::SourceId,
+        }
+        impl PromptSuggestionSettingsRead for SettingsSuggestionRead {
+            fn read(&self, cancel: CancellationToken) -> HostFuture<'_, PromptSuggestionConfig> {
+                Box::pin(async move {
+                    let document = self
+                        .settings
+                        .read(
+                            crate::settings::ReadSettings {
+                                source: self.source.clone(),
+                                scope: crate::settings::SettingsScope::User,
+                            },
+                            cancelled_on(&cancel),
+                        )
+                        .await
+                        .map_err(|error| match error {
+                            crate::settings::SettingsFaceError::Cancelled => {
+                                HostError::Cancelled(error.to_string())
+                            }
+                            error => HostError::failed(error.to_string()),
+                        })?;
+                    serde_json::from_value(document)
+                        .map_err(|error| HostError::failed(error.to_string()))
+                })
+            }
+        }
+        Self(Arc::new(SettingsSuggestionRead { settings, source }))
+    }
 }
 
 impl dim_agent_runtime::PublicService for PromptSuggestionSettings {}
@@ -278,7 +313,7 @@ pub fn last_user_text(request: &ModelRequest) -> Option<String> {
             MessageContent::Text(text) => Some(text.clone()),
             MessageContent::Parts(parts) => part_text(parts),
         }
-        .filter(|text| !crate::context_block::is_state_or_rule(text))
+        .filter(|text| !crate::context::block::is_state_or_rule(text))
     })
 }
 
@@ -1013,7 +1048,7 @@ impl Part {
         let Ok(Some(reply)) = reply else {
             return false;
         };
-        let Ok(usage) = serde_json::from_value::<crate::context_preparation::ContextUsage>(reply)
+        let Ok(usage) = serde_json::from_value::<crate::context::preparation::ContextUsage>(reply)
         else {
             return false;
         };

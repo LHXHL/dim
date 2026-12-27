@@ -1,15 +1,14 @@
 use crate::{
     methods::ManagementMethods,
     protocol::{Empty, canonical_cwd},
-    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
+    settings::{Settings, SettingsError, SettingsFaceError, SettingsScope, SourceDeclaration},
     storage::SessionStore,
 };
 use dim_agent_capabilities::{
     file_storage::FileStorage,
-    host::{HostError, HostFuture},
     host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
-    permission::{PermissionRules, ReadCommandRules},
+    permission::PermissionRules,
     session_grants::{
         GrantRemovalTargets, resolve_grant_path_with_home, resolve_grant_removal_targets,
         select_grant_removal_target,
@@ -24,7 +23,6 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
-use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -32,9 +30,9 @@ pub(crate) struct PermissionSettings {
     #[serde(default)]
     command_rules: Vec<CommandRule>,
 }
-impl BusinessDocument for PermissionSettings {
-    const NAMESPACE: &'static str = "permission";
-    const USER_FILE: &'static str = "permission.json";
+const SOURCE: &str = "permission";
+
+impl PermissionSettings {
     fn validate(&self) -> crate::settings::Result<()> {
         for rule in &self.command_rules {
             if rule.command.split_whitespace().next().is_none() {
@@ -50,6 +48,33 @@ impl BusinessDocument for PermissionSettings {
     }
 }
 
+fn check_permission_settings(value: &serde_json::Value) -> Result<(), &'static str> {
+    let settings: PermissionSettings =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid permission settings")?;
+    settings
+        .validate()
+        .map_err(|error| error.reason().unwrap_or("invalid permission settings"))
+}
+
+fn permission_declaration() -> SourceDeclaration {
+    SourceDeclaration {
+        source: SOURCE.into(),
+        user_file: "permission.json".into(),
+        project_file: None,
+        schema: serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "commandRules": {
+                    "type": "array",
+                    "default": []
+                }
+            }
+        }),
+        user_only: Vec::new(),
+    }
+}
+
 pub fn install(builder: &mut AgentBuilder) {
     crate::register_names(builder.catalog_mut());
     builder.require_feature(
@@ -58,27 +83,6 @@ pub fn install(builder: &mut AgentBuilder) {
                 Ok(Box::new(PermissionRulesSession::new(names)?))
             }),
     );
-}
-
-struct SettingsRules(Arc<Settings>);
-impl ReadCommandRules for SettingsRules {
-    fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
-        Box::pin(async move {
-            match crate::settings::read_typed::<PermissionSettings>(
-                &self.0,
-                SettingsScope::User,
-                &cancel,
-            )
-            .await
-            {
-                Ok(snapshot) => Ok(snapshot.document.command_rules),
-                Err(SettingsError::Cancelled) => {
-                    Err(HostError::Cancelled("command rules read cancelled".into()))
-                }
-                Err(error) => Err(HostError::failed(error.to_string())),
-            }
-        })
-    }
 }
 
 struct PermissionRulesSession {
@@ -103,7 +107,7 @@ impl DynPlugin for PermissionRulesSession {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            let rules = Arc::new(PermissionRules::new(Arc::new(SettingsRules(settings))));
+            let rules = Arc::new(PermissionRules::from_settings(settings, SOURCE.into()));
             ctx.provide_at(self.rules.clone(), rules)?;
             Ok(Effect::Done)
         })
@@ -152,11 +156,11 @@ struct RemoveWorkspaceGrant {
     path: String,
 }
 
-fn error(error: SettingsError) -> RpcError {
+fn error(error: SettingsFaceError) -> RpcError {
     let kind = match &error {
-        SettingsError::Closed => return RpcError::reloading(),
-        SettingsError::Cancelled => "operation_interrupted",
-        SettingsError::Conflict => "permission_rules_conflict",
+        SettingsFaceError::Closed => return RpcError::reloading(),
+        SettingsFaceError::Cancelled => "operation_interrupted",
+        SettingsFaceError::Conflict => "permission_rules_conflict",
         _ => "permission_rules_failed",
     };
     RpcError::app(-32000, kind, error.to_string())
@@ -277,7 +281,12 @@ impl DynPlugin for PermissionRulesPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            crate::settings::register_typed::<PermissionSettings>(&settings, ctx)?;
+            crate::settings::register_private_checked(
+                &settings,
+                ctx,
+                permission_declaration(),
+                check_permission_settings,
+            )?;
             ManagementMethods::register_handler(
                 &methods,
                 ctx,
@@ -299,16 +308,26 @@ impl DynPlugin for PermissionRulesPlugin {
                         match method.as_str() {
                             "permission.rules" => {
                                 let _: Empty = params(value)?;
-                                let snapshot = crate::settings::read_typed::<PermissionSettings>(
+                                let snapshot = crate::settings::read_private(
                                     &settings,
+                                    SOURCE,
                                     SettingsScope::User,
                                     &stopping,
                                 )
                                 .await
+                                .map_err(SettingsFaceError::from)
                                 .map_err(error)?;
+                                let document: PermissionSettings =
+                                    serde_json::from_value(snapshot.document).map_err(|err| {
+                                        RpcError::app(
+                                            -32000,
+                                            "permission_rules_failed",
+                                            err.to_string(),
+                                        )
+                                    })?;
                                 reply(RulesView {
                                     revision: snapshot.revision,
-                                    command_rules: snapshot.document.command_rules,
+                                    command_rules: document.command_rules,
                                 })
                             }
                             "permission.set_rules" => {
@@ -319,14 +338,23 @@ impl DynPlugin for PermissionRulesPlugin {
                                 if let Err(SettingsError::Invalid(reason)) = document.validate() {
                                     return Err(RpcError::invalid(reason));
                                 }
-                                let snapshot = crate::settings::replace_typed(
+                                let value = serde_json::to_value(&document).map_err(|err| {
+                                    RpcError::app(
+                                        -32000,
+                                        "permission_rules_failed",
+                                        err.to_string(),
+                                    )
+                                })?;
+                                let snapshot = crate::settings::replace_private(
                                     &settings,
+                                    SOURCE,
                                     SettingsScope::User,
                                     &p.expected_revision,
-                                    document,
+                                    value,
                                     &stopping,
                                 )
                                 .await
+                                .map_err(SettingsFaceError::from)
                                 .map_err(error)?;
                                 reply(Revision {
                                     revision: snapshot.revision,

@@ -1,0 +1,12 @@
+pub(crate) mod env;
+pub(crate) mod maintenance;
+pub(crate) mod management;
+pub(crate) mod mcp;
+pub(crate) mod plugin;
+pub(crate) mod prompt;
+pub(crate) mod realtime;
+pub(crate) mod recording;
+pub(crate) mod session;
+pub(crate) mod settings;
+pub(crate) mod web_install;
+pub(crate) mod worktree;

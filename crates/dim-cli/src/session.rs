@@ -8,11 +8,11 @@ use crate::{
     composer::{self, Draft},
     configure,
     display::Display,
-    export, goal_command,
+    export,
     input::Input,
-    loop_command, mcp,
+    mcp,
     model::session::RenameReply,
-    permission, permission_command,
+    permission,
     question::line::Questions,
 };
 use dim_agent_types::{
@@ -33,6 +33,9 @@ enum Submission {
 
 pub use dim_client::wire::History;
 
+mod goal;
+mod loops;
+mod permissions;
 mod window;
 
 #[derive(Deserialize)]
@@ -606,7 +609,7 @@ pub async fn chat(
                         .as_deref()
                         .unwrap_or_else(|| options.workspace().as_str());
                     let result =
-                        crate::mcp_command::command(client, cwd, reader, &session_id, text).await;
+                        crate::commands::mcp::command(client, cwd, reader, &session_id, text).await;
                     #[cfg(unix)]
                     {
                         interrupts = tokio::signal::unix::signal(
@@ -637,7 +640,7 @@ pub async fn chat(
                 }
                 Some("/approvals" | "/permissions" | "/approval") => {
                     let text = text.as_deref().expect("plain approvals command");
-                    if let Err(error) = permission_command::command(
+                    if let Err(error) = permissions::command(
                         client,
                         reader,
                         &mut interrupts,
@@ -656,7 +659,7 @@ pub async fn chat(
                 }
                 Some("/goal") => {
                     let text = text.as_deref().expect("plain goal command");
-                    if let Err(error) = goal_command::command(
+                    if let Err(error) = goal::command(
                         client,
                         &session_id,
                         &conversation,
@@ -673,7 +676,7 @@ pub async fn chat(
                 }
                 Some("/loop") => {
                     let text = text.as_deref().expect("plain loop command");
-                    if let Err(error) = loop_command::command(
+                    if let Err(error) = loops::command(
                         client,
                         &session_id,
                         &conversation,
@@ -744,7 +747,7 @@ pub async fn chat(
                         draft.clear();
                         continue;
                     }
-                    let reply = crate::session_command::set_title(
+                    let reply = crate::commands::session::set_title(
                         client,
                         &session_id,
                         (title != "--clear").then_some(title),

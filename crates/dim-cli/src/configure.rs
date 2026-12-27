@@ -1,3 +1,6 @@
+pub(crate) mod atomic;
+pub(crate) mod config;
+
 use crate::{
     Result,
     client::Client,
@@ -8,11 +11,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub(crate) fn saved_tool_mode(home: &std::path::Path) -> Option<String> {
-    crate::config::read(home, "tool_mode").and_then(|value| value.as_str().map(str::to_owned))
+    config::read(home, "tool_mode").and_then(|value| value.as_str().map(str::to_owned))
 }
 
 pub(crate) fn save_tool_mode(home: &std::path::Path, mode: &str) -> Option<String> {
-    crate::config::write(home, "tool_mode", mode.into())
+    config::write(home, "tool_mode", mode.into())
 }
 
 #[derive(Deserialize)]

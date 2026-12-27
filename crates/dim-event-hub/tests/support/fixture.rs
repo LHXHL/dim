@@ -3,7 +3,7 @@
     reason = "shared EventHub test fixture keeps unused helper hooks"
 )]
 use super::wait_for;
-use dim_agent_capabilities::file_storage::FileStoragePlugin;
+use dim_agent_capabilities::file_storage::{FileStoragePlugin, plugin_files::PluginFilesPlugin};
 use dim_agent_capabilities::host::{
     SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService, StoredSessionFile,
 };
@@ -12,7 +12,7 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig, InputWrite, Names, PartRegist
 use dim_agent_types::{AgentEvent, EventKind, InputMessageData, InputMode};
 use dim_app_server::{
     CallRequest, DefaultBranchReply, ExistsReply, SessionRequest, Sessions, SessionsError,
-    SessionsTestBackend, plugin_files::PluginFilesPlugin,
+    SessionsTestBackend,
 };
 use dim_event_hub::{
     DeclareRequest, EventHub, EventHubError, EventHubPlugin, InstanceState, TypeDeclaration,
@@ -581,9 +581,9 @@ impl Fixture {
         root.provide_as::<dim_app_server::ProcessActivity>(Arc::default())
             .unwrap();
         let sessions = FakeSessions::default();
-        root.provide_as::<Sessions>(Arc::new(Sessions::from_test_backend(Arc::new(
-            sessions.clone(),
-        ))))
+        root.provide_as::<Sessions>(Arc::new(dim_app_server::sessions_from_test_backend(
+            Arc::new(sessions.clone()),
+        )))
         .unwrap();
         let producer = Arc::new(ProducerState::default());
         let state = Arc::new(InstanceState::default());
@@ -815,9 +815,9 @@ impl LoaderFixture {
             root.plugin(FileStoragePlugin::new(vec![path.clone()]));
             root.provide_as::<dim_app_server::ProcessActivity>(Arc::default())
                 .map_err(dim_agent_runtime::AgentError::from)?;
-            root.provide_as::<Sessions>(Arc::new(Sessions::from_test_backend(Arc::new(
-                fake.clone(),
-            ))))
+            root.provide_as::<Sessions>(Arc::new(dim_app_server::sessions_from_test_backend(
+                Arc::new(fake.clone()),
+            )))
             .map_err(dim_agent_runtime::AgentError::from)?;
             if let Some(session_files) = session_files {
                 root.provide_as::<SessionFiles>(Arc::new(SessionFiles(session_files)))

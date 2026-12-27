@@ -6,6 +6,46 @@ use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{SessionScope, TimelineLifecycle};
 use dim_app_server::mcp::config::McpSettings;
 use dim_app_server::settings::{Settings, SettingsScope};
+
+async fn read_mcp_settings(
+    settings: &Settings,
+    scope: SettingsScope,
+    cancel: &CancellationToken,
+) -> dim_app_server::settings::SettingsSnapshot<McpSettings> {
+    let snapshot =
+        dim_app_server::settings::read_private(settings, McpSettings::NAMESPACE, scope, cancel)
+            .await
+            .unwrap();
+    let document = serde_json::from_value(snapshot.document).unwrap();
+    dim_app_server::settings::SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    }
+}
+async fn replace_mcp_settings(
+    settings: &Settings,
+    scope: SettingsScope,
+    expected_revision: &str,
+    document: McpSettings,
+    cancel: &CancellationToken,
+) -> dim_app_server::settings::SettingsSnapshot<McpSettings> {
+    let snapshot = dim_app_server::settings::replace_private(
+        settings,
+        McpSettings::NAMESPACE,
+        scope,
+        expected_revision,
+        serde_json::to_value(document).unwrap(),
+        cancel,
+    )
+    .await
+    .unwrap();
+    let document = serde_json::from_value(snapshot.document).unwrap();
+    dim_app_server::settings::SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    }
+}
+
 use rutis::host::CtxHost;
 use std::sync::Weak;
 use tokio::sync::Notify;
@@ -1362,9 +1402,7 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
-    let missing = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-        .await
-        .unwrap();
+    let missing = read_mcp_settings(&settings, scope, &cancel).await;
     assert_eq!(missing.revision, "missing");
     assert_ok(
         &client
@@ -1375,18 +1413,15 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
         testing::root_held(&files, root),
         "the other Session still uses the project"
     );
-    let written = dim_app_server::settings::replace_typed(
+    let written = replace_mcp_settings(
         &settings,
         scope,
         &missing.revision,
         McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
         &cancel,
     )
-    .await
-    .unwrap();
-    let read = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-        .await
-        .unwrap();
+    .await;
+    let read = read_mcp_settings(&settings, scope, &cancel).await;
     assert!(
         read.document == written.document,
         "the second Session read back the document it wrote"
@@ -1427,23 +1462,17 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
-    let missing = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-        .await
-        .unwrap();
-    dim_app_server::settings::replace_typed(
+    let missing = read_mcp_settings(&settings, scope, &cancel).await;
+    replace_mcp_settings(
         &settings,
         scope,
         &missing.revision,
         McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
         &cancel,
     )
-    .await
-    .unwrap();
+    .await;
     assert_ne!(
-        dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-            .await
-            .unwrap()
-            .revision,
+        read_mcp_settings(&settings, scope, &cancel).await.revision,
         "missing",
         "the first directory holds the written document"
     );
@@ -1462,27 +1491,21 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         Some(root),
         "the registration kept the authorization and its index"
     );
-    let replaced = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-        .await
-        .unwrap();
+    let replaced = read_mcp_settings(&settings, scope, &cancel).await;
     assert_eq!(
         replaced.revision, "missing",
         "the root serves the replacement directory, which holds no document"
     );
-    dim_app_server::settings::replace_typed(
+    replace_mcp_settings(
         &settings,
         scope,
         &replaced.revision,
         McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
         &cancel,
     )
-    .await
-    .unwrap();
+    .await;
     assert_ne!(
-        dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-            .await
-            .unwrap()
-            .revision,
+        read_mcp_settings(&settings, scope, &cancel).await.revision,
         "missing",
         "the replacement directory holds the document written through the root"
     );

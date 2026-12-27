@@ -1852,7 +1852,7 @@ async fn a_replacement_never_reports_the_line_it_replaced_to_recall() {
     let (server, agent) = launch_with(
         Arc::new(MockTools),
         store.config(),
-        dim_agent_capabilities::recall::install,
+        dim_agent_capabilities::narrative::recall::install,
     )
     .await;
     let mut client = Client::new_version(&server, false, 3).await;
@@ -2604,7 +2604,7 @@ async fn a_replacement_keeps_its_own_unfinished_turn_out_of_recall() {
     let (server, agent) = launch_with(
         Arc::new(MockTools),
         store.config(),
-        dim_agent_capabilities::recall::install,
+        dim_agent_capabilities::narrative::recall::install,
     )
     .await;
     let mut client = Client::new_version(&server, false, 3).await;

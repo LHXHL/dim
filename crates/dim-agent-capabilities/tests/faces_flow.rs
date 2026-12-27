@@ -2,7 +2,7 @@ use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::{AgentLoop, LoopOperationError},
     approval::{AdmitRequest, Approval},
-    context_preparation::{ContextPreparation, ContextUsage, ContextUsageError},
+    context::preparation::{ContextPreparation, ContextUsage, ContextUsageError},
     defaults,
     host::*,
     input_queue::{InputQueue, InputUpdateRequest, PendingRequest},

@@ -1,12 +1,10 @@
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
-use crate::settings::{
-    ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceDeclaration, SourceId,
-};
+use crate::settings::{Settings, SourceDeclaration};
 use dim_agent_capabilities::execution_settings::{
-    ExecutionSettings, ExecutionSettingsError, ExecutionSettingsRead, SOURCE, Switches,
+    ExecutionSettings, ExecutionSettingsError, SOURCE,
 };
-use dim_agent_capabilities::host::{HostError, HostFuture, cancelled_on};
+use dim_agent_capabilities::host::cancelled_on;
 use dim_agent_capabilities::host_platform::{
     HostPlatform, HostPlatformError, SandboxBackend, SandboxBackendRequest,
 };
@@ -18,7 +16,6 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 
 pub struct ExecutionSettingsPlugin {
     settings: Key<Settings>,
@@ -71,40 +68,11 @@ impl DynPlugin for ExecutionSettingsPlugin {
                     user_only: Vec::new(),
                 },
             )?;
-            let owner = Arc::new(ExecutionSettingsOwner {
-                settings: settings.clone(),
-                source,
-            });
-            ctx.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::new(owner)))?;
+            ctx.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::from_settings(
+                settings, source,
+            )))?;
             dim_agent_capabilities::execution_settings::prompt::register_parts(ctx, &parts)?;
             Ok(Effect::Done)
-        })
-    }
-}
-
-struct ExecutionSettingsOwner {
-    settings: Arc<Settings>,
-    source: SourceId,
-}
-
-impl ExecutionSettingsRead for ExecutionSettingsOwner {
-    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches> {
-        Box::pin(async move {
-            let document = self
-                .settings
-                .read(
-                    ReadSettings {
-                        source: self.source.clone(),
-                        scope: SettingsScope::User,
-                    },
-                    cancelled_on(&cancel),
-                )
-                .await
-                .map_err(|error| match error {
-                    SettingsFaceError::Cancelled => HostError::Cancelled(error.to_string()),
-                    error => HostError::failed(error.to_string()),
-                })?;
-            serde_json::from_value(document).map_err(|error| HostError::failed(error.to_string()))
         })
     }
 }
@@ -226,6 +194,8 @@ impl DynPlugin for ExecutionBackendPlugin {
 mod tests {
     use super::*;
     use crate::methods::ManagementMethodsPlugin;
+    use dim_agent_capabilities::execution_settings::{ExecutionSettingsRead, Switches};
+    use dim_agent_capabilities::host::HostFuture;
     use dim_agent_capabilities::host_platform::{HostFacts, ShellStatus, testing};
     use dim_agent_runtime::wait_active;
     use rutis::Ctx;
@@ -234,6 +204,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
 
     struct ToggleNetwork(Arc<AtomicBool>);
 

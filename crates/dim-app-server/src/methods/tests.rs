@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_capabilities::methods::{Handler, Interruption, MethodCall};
+use dim_agent_capabilities::methods::{Handler, Interruption, MethodCall, MethodDecl};
 use dim_agent_runtime::{Modules, Names, names::register, register_part, wait_active};
 use rutis::Plugin;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -554,7 +554,7 @@ fn both_checks_refuse_a_built_in_notification_name() {
             ..decl(name, Interruption::Drain)
         }]
     };
-    let error = ManagementMethods::check()(
+    let error = check()(
         "management",
         &with("management.read", "management.progress"),
     )
@@ -564,7 +564,7 @@ fn both_checks_refuse_a_built_in_notification_name() {
             .to_string()
             .contains("Invalid management contribution")
     );
-    ManagementMethods::check()("management", &with("management.read", "management.changed"))
+    check()("management", &with("management.read", "management.changed"))
         .expect("a name of its own is fine");
 
     let reserved = reserved_for_sessions();

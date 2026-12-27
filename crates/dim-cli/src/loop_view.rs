@@ -1,5 +1,5 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Request {
+pub(crate) enum Request {
     Show,
     Start {
         prompt: String,
@@ -9,7 +9,7 @@ pub enum Request {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Interval(pub u64);
+pub(crate) struct Interval(pub u64);
 
 impl Interval {
     pub fn parse(token: &str) -> Option<Self> {
@@ -22,7 +22,7 @@ impl Interval {
     }
 }
 
-pub fn request(words: &str) -> Option<Request> {
+pub(crate) fn request(words: &str) -> Option<Request> {
     let words = words.trim();
     if words.is_empty() {
         return Some(Request::Show);
@@ -60,7 +60,7 @@ pub fn request(words: &str) -> Option<Request> {
     })
 }
 
-pub fn cadence_text(every_seconds: Option<u64>) -> String {
+pub(crate) fn cadence_text(every_seconds: Option<u64>) -> String {
     match every_seconds {
         None => "self-paced".into(),
         Some(seconds) if seconds % 86_400 == 0 => {
@@ -73,12 +73,12 @@ pub fn cadence_text(every_seconds: Option<u64>) -> String {
     }
 }
 
-pub const USAGE: &str = "Usage: /loop [PROMPT | INTERVAL PROMPT | stop [ID]]";
+pub(crate) const USAGE: &str = "Usage: /loop [PROMPT | INTERVAL PROMPT | stop [ID]]";
 
-pub const NOT_AVAILABLE: &str = "Loops are not available on this daemon.";
+pub(crate) const NOT_AVAILABLE: &str = "Loops are not available on this daemon.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Loop {
+pub(crate) struct Loop {
     pub loop_id: String,
     pub state: String,
     pub round: u64,
@@ -111,7 +111,7 @@ impl Loop {
     }
 }
 
-pub fn report(branch: &str, loops: &[Loop]) -> Vec<String> {
+pub(crate) fn report(branch: &str, loops: &[Loop]) -> Vec<String> {
     let mut lines = vec![USAGE.to_owned()];
     if loops.is_empty() {
         lines.push(format!("No loop on {branch}."));
@@ -137,6 +137,88 @@ pub fn report(branch: &str, loops: &[Loop]) -> Vec<String> {
     }
     lines
 }
+
+pub(crate) fn start_request(
+    session_id: &str,
+    branch_id: &str,
+    prompt: &str,
+    every_seconds: Option<u64>,
+) -> serde_json::Value {
+    let mut request = serde_json::json!({
+        "sessionId": session_id,
+        "branchId": branch_id,
+        "prompt": prompt,
+    });
+    if let Some(seconds) = every_seconds {
+        request["everySeconds"] = serde_json::json!(seconds);
+    }
+    request
+}
+
+pub(crate) async fn list(
+    client: &mut crate::client::Client,
+    session_id: &str,
+    branch_id: &str,
+) -> crate::Result<Vec<Loop>> {
+    let reply = client
+        .rpc("session.loop.list", list_request(session_id, branch_id))
+        .await?;
+    Ok(read_loops(&reply).collect())
+}
+
+pub(crate) fn list_request(session_id: &str, branch_id: &str) -> serde_json::Value {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params<'a> {
+        session_id: &'a str,
+        branch_id: &'a str,
+    }
+    serde_json::json!(Params {
+        session_id,
+        branch_id
+    })
+}
+
+pub(crate) fn read_loops(reply: &serde_json::Value) -> impl Iterator<Item = Loop> {
+    reply["loops"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Loop::from_wire)
+}
+
+pub(crate) async fn only_live(
+    client: &mut crate::client::Client,
+    session_id: &str,
+    branch_id: &str,
+) -> crate::Result<Option<String>> {
+    let live: Vec<Loop> = list(client, session_id, branch_id)
+        .await?
+        .into_iter()
+        .filter(Loop::is_live)
+        .collect();
+    Ok((live.len() == 1).then(|| live[0].loop_id.clone()))
+}
+
+pub(crate) async fn available(client: &mut crate::client::Client, session_id: &str) -> bool {
+    if !client.offers("session.methods") {
+        return true;
+    }
+    match client
+        .typed::<dim_client::wire::MethodTable>(
+            "session.methods",
+            serde_json::json!({"sessionId": session_id}),
+        )
+        .await
+    {
+        Ok(table) => table
+            .methods
+            .iter()
+            .any(|decl| decl.name == "session.loop.start"),
+        Err(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +361,49 @@ mod tests {
         assert_eq!(
             lines[5],
             "aef waiting round 2 next 2026-11-13T10:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn a_start_request_carries_the_interval_only_when_one_is_named() {
+        let fixed = super::start_request("s1", "main", "check the deploy", Some(300));
+        assert_eq!(
+            fixed,
+            serde_json::json!({
+                "sessionId": "s1",
+                "branchId": "main",
+                "prompt": "check the deploy",
+                "everySeconds": 300,
+            })
+        );
+
+        let self_paced = super::start_request("s1", "main", "check the deploy", None);
+        assert_eq!(
+            self_paced,
+            serde_json::json!({
+                "sessionId": "s1",
+                "branchId": "main",
+                "prompt": "check the deploy",
+            })
+        );
+        assert!(
+            self_paced.get("everySeconds").is_none(),
+            "a self-paced start names no interval at all"
+        );
+    }
+
+    #[test]
+    fn the_parsed_interval_reaches_the_request() {
+        let Some(super::Request::Start {
+            prompt,
+            every_seconds,
+        }) = super::request("5m check the deploy")
+        else {
+            panic!("the interval form parses");
+        };
+        assert_eq!(
+            super::start_request("s1", "main", &prompt, every_seconds)["everySeconds"],
+            serde_json::json!(300)
         );
     }
 }

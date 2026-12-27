@@ -1,59 +1,28 @@
 use super::{SessionStore, timeline::SessionBackend};
 use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
-use dim_agent_runtime::AgentError;
+pub use dim_agent_capabilities::{MetadataError, SessionMetadata, Title, TitleSource};
 use rusqlite::{
     Connection, OptionalExtension, TransactionBehavior, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef},
 };
 use rutis::Ctx;
 use rutis::host::CtxHost;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use tokio_util::task::TaskTracker;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TitleSource {
-    Auto,
-    Manual,
-}
-impl TitleSource {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Manual => "manual",
-        }
-    }
-    pub(super) fn from_stored(value: &str) -> Option<Self> {
-        match value {
-            "auto" => Some(Self::Auto),
-            "manual" => Some(Self::Manual),
-            _ => None,
-        }
-    }
-}
-impl ToSql for TitleSource {
+struct StoredTitleSource(TitleSource);
+impl ToSql for StoredTitleSource {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(self.as_str().into())
+        Ok(self.0.as_str().into())
     }
 }
-impl FromSql for TitleSource {
+impl FromSql for StoredTitleSource {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        Self::from_stored(value.as_str()?).ok_or(FromSqlError::InvalidType)
+        TitleSource::from_stored(value.as_str()?)
+            .map(StoredTitleSource)
+            .ok_or(FromSqlError::InvalidType)
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Title {
-    pub text: String,
-    pub source: TitleSource,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SessionMetadata {
-    pub revision: u64,
-    pub title: Option<Title>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -77,25 +46,8 @@ impl From<SessionMetadata> for TitleFields {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MetadataError {
-    #[error("the title revision changed")]
-    Conflict,
-    #[error("the Session is not stored")]
-    NotFound,
-    #[error("{0}")]
-    Storage(String),
-}
-impl From<AgentError> for MetadataError {
-    fn from(error: AgentError) -> Self {
-        Self::Storage(error.to_string())
-    }
-}
-impl From<rusqlite::Error> for MetadataError {
-    fn from(error: rusqlite::Error) -> Self {
-        Self::Storage(error.to_string())
-    }
+fn sql_error(error: rusqlite::Error) -> MetadataError {
+    MetadataError::Storage(error.to_string())
 }
 
 #[derive(Clone)]
@@ -217,12 +169,13 @@ pub(super) fn decode(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<
         })
         .transpose()?;
     let text: Option<String> = row.get(first + 1)?;
-    let source: Option<TitleSource> = row.get(first + 2)?;
+    let source: Option<StoredTitleSource> = row.get(first + 2)?;
     Ok(SessionMetadata {
         revision: revision.unwrap_or(0),
-        title: text
-            .zip(source)
-            .map(|(text, source)| Title { text, source }),
+        title: text.zip(source).map(|(text, source)| Title {
+            text,
+            source: source.0,
+        }),
     })
 }
 fn read(connection: &Connection, session_id: &str) -> Result<SessionMetadata, MetadataError> {
@@ -233,7 +186,8 @@ fn read(connection: &Connection, session_id: &str) -> Result<SessionMetadata, Me
             [session_id],
             |row| decode(row, 0),
         )
-        .optional()?
+        .optional()
+        .map_err(sql_error)?
         .ok_or(MetadataError::NotFound)
 }
 fn write(
@@ -242,7 +196,9 @@ fn write(
     expected_revision: u64,
     title: Option<&Title>,
 ) -> Result<u64, MetadataError> {
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
     if read(&tx, session_id)?.revision != expected_revision {
         return Err(MetadataError::Conflict);
     }
@@ -255,10 +211,11 @@ fn write(
             session_id,
             i64::try_from(revision).map_err(|error| MetadataError::Storage(error.to_string()))?,
             title.map(|title| &title.text),
-            title.map(|title| title.source),
+            title.map(|title| StoredTitleSource(title.source)),
         ],
-    )?;
-    tx.commit()?;
+    )
+    .map_err(sql_error)?;
+    tx.commit().map_err(sql_error)?;
     Ok(revision)
 }
 

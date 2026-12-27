@@ -18,7 +18,7 @@ use dim_agent_capabilities::{
     permission::PermissionRules,
     prompt_settings::PromptSettings,
     prompt_sources,
-    skill_settings::{SkillSettings, SkillSettingsHost},
+    skill_settings::SkillSettings,
     skills::{self, MemorySkillSettings, SkillsCatalogPlugin, SkillsManagement},
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -874,13 +874,18 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             }),
         );
     }
-    builder.plugin(|names| Ok(Box::new(SkillsCatalogPlugin::new(names)?)));
+    let skill_settings = settings.clone();
+    builder.plugin(move |names| {
+        Ok(Box::new(SkillsCatalogPlugin::with_settings(
+            names,
+            skill_settings.clone(),
+        )?))
+    });
     let clients = options.clients.clone();
     let execution = options.execution.clone();
     let prompt_settings = options.prompt_settings.clone();
     let agent = MinimalHost::start_with(&builder, move |root, _| {
         root.provide_as::<HostPlatform>(Arc::new(host))?;
-        root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(settings)))?;
         if let Some(prompt_settings) = prompt_settings {
             root.provide_as::<PromptSettings>(prompt_settings)?;
         }

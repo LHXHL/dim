@@ -5,8 +5,8 @@ use crate::run_archive::{
 };
 use crate::script_definition::ScriptDefinition;
 use crate::script_definition::{MAX_PROMPT_BYTES, json_depth_within};
+use dim_agent_capabilities::SessionRef;
 use dim_agent_types::{ModelId, PermissionPolicy};
-use dim_app_server::SessionRef;
 use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Function, Object, Promise, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

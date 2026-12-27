@@ -5282,7 +5282,7 @@ async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_ret
                 mode: Some(InputMode::Append),
                 blocks: [state, branch]
                     .into_iter()
-                    .map(|text| dim_agent_capabilities::context_block::raw(text.into(), None))
+                    .map(|text| dim_agent_capabilities::context::block::raw(text.into(), None))
                     .collect(),
                 ..Default::default()
             },
@@ -5355,7 +5355,7 @@ async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_ret
         .input(
             InputMessageData {
                 mode: Some(InputMode::Queue),
-                blocks: vec![dim_agent_capabilities::context_block::raw(
+                blocks: vec![dim_agent_capabilities::context::block::raw(
                     "background completion".into(),
                     None,
                 )],
@@ -5953,7 +5953,7 @@ async fn tool_result_estimates(with_image: bool) -> Vec<f64> {
         );
     defaults::install_compaction(
         &mut builder,
-        Arc::new(dim_agent_capabilities::context_model::ProductContextModel),
+        Arc::new(dim_agent_capabilities::context::model::ProductContextModel),
         Default::default(),
     );
     defaults::install(&mut builder);

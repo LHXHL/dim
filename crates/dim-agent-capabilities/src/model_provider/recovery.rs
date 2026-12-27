@@ -1,4 +1,4 @@
-use crate::{context_policy::check_cancel, host::*};
+use crate::{context::policy::check_cancel, host::*};
 use dim_agent_types::{FailureChain, ModelFailureKind, ModelRequest};
 use std::{
     sync::Arc,
