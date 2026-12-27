@@ -73,6 +73,9 @@ fn terminal(id: &str, seq: u64, name: &str) -> Value {
     json!({"id":format!("event-{seq}"),"sequence":seq,"create_at":1,"type":"input","name":name,"data":{"input_id":id}})
 }
 async fn open(restored: bool) -> (Harness, Controls) {
+    open_session(restored, "session").await
+}
+async fn open_session(restored: bool, id: &str) -> (Harness, Controls) {
     let (mut h, mut c) = start_with(Daemon::Script, true, 64 * 1024, String::new()).await;
     let init = h
         .initialize(
@@ -82,20 +85,15 @@ async fn open(restored: bool) -> (Harness, Controls) {
         .await;
     assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
     if restored {
-        h.request(
-            2,
-            "_test/attach",
-            json!({"sessionId":"session","cwd":"/tmp"}),
-        )
-        .await;
+        h.request(2, "_test/attach", json!({"sessionId":id,"cwd":"/tmp"}))
+            .await;
     } else {
         h.request(2, "session/new", json!({"cwd":"/tmp"})).await;
-        c.answer("session.create", json!({"sessionId":"session"}))
-            .await;
+        c.answer("session.create", json!({"sessionId":id})).await;
     }
     c.attach("main").await;
     let opened = h.reply(2).await;
-    assert_eq!(opened["result"]["sessionId"], "session", "{opened}");
+    assert_eq!(opened["result"]["sessionId"], id, "{opened}");
     (h, c)
 }
 impl Harness {
@@ -2297,6 +2295,45 @@ async fn closing_filters_new_work_until_the_native_result() {
             assert_eq!(frame["id"], 4, "{frame}");
             assert_eq!(frame["result"], json!({}));
         }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn known_absence_before_submission_is_a_cancellation() {
+    for action in ["external", "session/close", "session/cancel"] {
+        let (mut h, mut c) = open_session(false, "preparing").await;
+        let (paused, release) = dim_acp::lookup_gate::install("preparing".into());
+        h.request(3, "session/prompt", json!({"sessionId":"preparing","idempotencyKey":"new","prompt":[{"type":"text","text":"hello"}]})).await;
+        c.unseen().await;
+        timeout_at(c.deadline, paused).await.unwrap().unwrap();
+        let params = json!({"sessionId":"preparing"});
+        let closed = json!({"jsonrpc":"2.0","method":"session.closed","params":params});
+        match action {
+            "external" => c.frames.send(closed.clone()).unwrap(),
+            "session/cancel" => {
+                send(
+                    &mut h.writer,
+                    json!({"jsonrpc":"2.0","method":action,"params":params}),
+                )
+                .await
+            }
+            _ => h.request(4, action, params).await,
+        }
+        if action != "external" {
+            h.barrier(&mut c, 5).await;
+            release.send(()).unwrap();
+        }
+        tokio::select! {
+            reply = h.answer(3) => assert_eq!(reply["error"]["code"], -32800, "{reply}"),
+            call = c.native.recv(), if action!="session/close" => panic!("unexpected operation after cancellation: {call:?}"),
+        }
+        if action == "session/close" {
+            c.answer("session.close", json!({})).await;
+            c.frames.send(closed).unwrap();
+            assert_eq!(h.answer(4).await["result"], json!({}));
+        }
+        h.barrier(&mut c, 6).await;
         h.finish().await;
     }
 }

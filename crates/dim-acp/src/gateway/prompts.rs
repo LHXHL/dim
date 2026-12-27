@@ -83,9 +83,15 @@ struct Operation {
     id: Uuid,
     _cancel: tokio_util::sync::DropGuard,
 }
+#[derive(Default)]
+struct Preparation {
+    sent: OnceLock<bool>,
+    missing: OnceLock<()>,
+    abort: CancellationToken,
+}
 enum Stage {
     Queued,
-    Sending(Arc<OnceLock<bool>>, CancellationToken),
+    Sending(Arc<Preparation>),
     Reading(Operation),
     Held,
     Retry(Uuid),
@@ -108,14 +114,18 @@ impl Pending {
         self.abort_preparation();
     }
     fn abort_preparation(&self) {
-        if let Stage::Sending(sent, abort) = &self.stage
-            && sent.set(false).is_ok()
+        if let Stage::Sending(prep) = &self.stage
+            && prep.sent.set(false).is_ok()
         {
-            abort.cancel();
+            prep.abort.cancel();
         }
     }
     fn written(&self) -> bool {
-        self.sent || matches!(&self.stage, Stage::Sending(sent, _) if sent.get() == Some(&true))
+        self.sent || matches!(&self.stage, Stage::Sending(prep) if prep.sent.get() == Some(&true))
+    }
+    fn known_absent(&self) -> bool {
+        !self.written()
+            && matches!(&self.stage, Stage::Sending(prep) if prep.missing.get().is_some())
     }
     fn operation(&self) -> Option<Uuid> {
         match &self.stage {
@@ -184,9 +194,9 @@ impl State {
             self.stop = Stop::Withdraw;
         }
         for p in &mut self.pending {
-            if let Stage::Sending(sent, abort) = &p.stage {
-                p.sent |= *sent.get_or_init(|| false);
-                abort.cancel();
+            if let Stage::Sending(prep) = &p.stage {
+                p.sent |= *prep.sent.get_or_init(|| false);
+                prep.abort.cancel();
             }
             p.stage = if let Some(input) = &mut p.input {
                 p.withdraw_failed = None;
@@ -243,7 +253,7 @@ impl State {
             EventContent::Input(d) => {
                 if let Some(sid) = &d.submission_id
                     && let Some(i) = self.pending.iter().position(|p| {
-                        matches!(&p.stage, Stage::Sending(sent, _) if sent.get() == Some(&true))
+                        matches!(&p.stage, Stage::Sending(prep) if prep.sent.get() == Some(&true))
                             && p.sid(session) == *sid
                     })
                 {
@@ -308,10 +318,11 @@ impl State {
         }
         while let Some(p) = self.pending.first() {
             p.abort_preparation();
-            let error = if !p.written()
-                && p.input.is_none()
-                && p.key.is_none()
-                && p.cancel != Cancellation::None
+            let error = if p.known_absent()
+                || (!p.written()
+                    && p.input.is_none()
+                    && p.key.is_none()
+                    && p.cancel != Cancellation::None)
             {
                 Error::request_cancelled()
             } else {
@@ -644,16 +655,19 @@ impl Gateway {
             let redirected = p.redirected;
             let blocks = p.blocks.clone();
             let config = s.config.clone();
-            let abort = CancellationToken::new();
-            let sent = Arc::new(OnceLock::new());
-            p.stage = Stage::Sending(sent.clone(), abort.clone());
+            let prep = Arc::new(Preparation::default());
+            p.stage = Stage::Sending(prep.clone());
             let managed = self.managed();
             let mcp = self.mcp.clone();
             self.spawn(async move {
                 let result = async {
                     if check {
                         let found = receipts::lookup_after_reload(&rpc, &id, &sid).await?;
-                        if !matches!(found, Delivery::Missing) || abort.is_cancelled() {
+                        if !matches!(found, Delivery::Missing) {
+                            return Ok(found);
+                        }
+                        let _ = prep.missing.set(());
+                        if prep.abort.is_cancelled() {
                             return Ok(found);
                         }
                         #[cfg(feature = "testing")]
@@ -683,14 +697,14 @@ impl Gateway {
                     };
                     let user = tokio::select! {
                         biased;
-                        _ = abort.cancelled() => return Ok(Delivery::Aborted),
+                        _ = prep.abort.cancelled() => return Ok(Delivery::Aborted),
                         user = prepare => match user {
                             Ok(user) => user,
                             Err(e) => return Ok(Delivery::Rejected(e)),
                         },
                     };
 
-                    submit(&rpc, &id, &sid, &branch, user, &sent, redirected).await
+                    submit(&rpc, &id, &sid, &branch, user, &prep.sent, redirected).await
                 }
                 .await;
                 Work::PromptV2(id, Action::Delivered(token, result))
@@ -790,6 +804,9 @@ impl Gateway {
                 p.sent = p.written();
                 let cancelled = p.cancel != Cancellation::None;
                 match result {
+                    _ if cancelled && p.known_absent() => {
+                        v.finish(i, Err(Error::request_cancelled()))?
+                    }
                     Err(e) | Ok(Delivery::Rejected(e)) if !degradable(&e) => return Ok(()),
                     Ok(Delivery::Rejected(e)) => v.finish(i, Err(e))?,
                     Ok(Delivery::Aborted) => p.stage = Stage::Queued,

@@ -694,7 +694,7 @@ async fn external_close_preserves_the_pending_delete() {
     f.peer.ok("session/list", json!({})).await;
     let rows = f.store.rows(&f.id);
     assert!(rows.iter().all(|(_, count)| *count == 0), "{rows:?}");
-    assert!(prompt["error"].is_object());
+    assert_eq!(prompt["error"]["code"], -32800);
     f.finish().await;
 }
 
