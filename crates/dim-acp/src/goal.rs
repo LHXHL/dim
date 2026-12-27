@@ -19,7 +19,7 @@ pub(crate) struct Run {
     pub turn: Option<String>,
     pub paused: Option<u64>,
     stopped: Option<Option<String>>,
-    pub gap: bool,
+    pub recovered: bool,
     driving: bool,
 }
 
@@ -63,15 +63,17 @@ impl Run {
         if !self.driving {
             return Some(Cancel::Finish(false));
         }
-        let finish = Cancel::Finish(self.gap || !self.inputs.is_empty());
         if let Some(target) = &self.stopped {
-            return (turn.is_none() || turn != target.as_deref()).then_some(finish);
+            return (turn.is_none() || turn != target.as_deref())
+                .then_some(Cancel::Finish(!self.inputs.is_empty()));
         }
-        if through < self.paused.unwrap_or(sequence) {
+        if !self.recovered && through < self.paused.unwrap_or(sequence) {
             return None;
         }
         let applied = self.inputs.values().any(|(_, s)| *s == Input::Applied);
-        if !self.gap && (self.turn.is_some() || self.paused.is_some() && applied) {
+        if turn.is_some() && self.turn.as_deref() == turn
+            || !self.recovered && self.paused.is_some() && applied
+        {
             self.stopped = Some(turn.map(str::to_owned));
             return Some(Cancel::Stop);
         }
@@ -84,7 +86,7 @@ impl Run {
                 return Some(Cancel::Withdraw(id.clone()));
             }
         }
-        (self.gap || self.inputs.is_empty()).then_some(finish)
+        (self.recovered || self.inputs.is_empty()).then_some(Cancel::Finish(self.recovered))
     }
 
     pub fn finished(&self, state: &State) -> bool {
@@ -122,7 +124,9 @@ impl State {
     pub fn event(&mut self, event: &Event, run: Option<&mut Run>, turn: Option<&str>) {
         match (&event.content, run) {
             (EventContent::Input(data), run) if data.blocks.iter().any(marked) => {
-                if let Some(run) = run.filter(|_| data.effective_mode() == InputMode::Queue) {
+                if let Some(run) =
+                    run.filter(|r| !r.recovered && data.effective_mode() == InputMode::Queue)
+                {
                     let continuation =
                         data.blocks.iter().any(|InputBlock::Raw { text, .. }| {
                             text.starts_with("<dim-goal kind=\"continuation\"")

@@ -3167,14 +3167,6 @@ impl Gateway {
                         }
                         self.next_preparation += 1;
                         session.goal = goal::State::new(self.next_preparation);
-                        if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut()) {
-                            let next = session.projection.through + 1;
-                            if prepared.child_low.is_some_and(|low| low > next) {
-                                run.gap = run.turn.is_none() || run.turn != prepared.turn;
-                            }
-                            session.goal.dirty = run.sequence.unwrap_or_default();
-                            session.goal.retry = prepared.goal.is_none();
-                        }
                         session.grantable = prepared.grantable;
                         let previous_through = session.projection.through;
                         let before = delivered(Some(&**session), &prepared, false);
@@ -3269,6 +3261,15 @@ impl Gateway {
                                 Some(Err(submission_unknown(&id, &prompt.submission)));
                         }
                         session.projection.enter_branch(branch.clone());
+                        if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut()) {
+                            run.recovered = true;
+                            if run.turn != prepared.turn {
+                                run.turn = None;
+                            }
+                            session.projection.turn = prepared.turn.clone();
+                            session.goal.dirty = run.sequence.unwrap_or_default();
+                            session.goal.retry = prepared.goal.is_none();
+                        }
                         for (input, user) in &child.inputs {
                             session
                                 .projection

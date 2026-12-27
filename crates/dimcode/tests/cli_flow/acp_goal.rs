@@ -1129,6 +1129,8 @@ enum RecoveryCase {
     ShortBranch,
     OtherTurn,
     OwnedTurn,
+    MissingStart,
+    MissingTurn,
     Buffered,
     ConsumedBeforeLoss,
     Unconfirmed,
@@ -1151,8 +1153,22 @@ fn recovering_goal(case: RecoveryCase) {
             change(&mut wire, "session.goal.set", 9);
         }
         read(&mut wire, 9, view("active"));
-        if case == RecoveryCase::ConsumedBeforeLoss {
+        if matches!(
+            case,
+            RecoveryCase::OwnedTurn
+                | RecoveryCase::Buffered
+                | RecoveryCase::MissingStart
+                | RecoveryCase::MissingTurn
+                | RecoveryCase::ConsumedBeforeLoss
+        ) {
             marker(&mut wire, 9, "queue");
+        }
+        if matches!(
+            case,
+            RecoveryCase::ConsumedBeforeLoss
+                | RecoveryCase::MissingStart
+                | RecoveryCase::MissingTurn
+        ) {
             notify(
                 &mut wire,
                 event(
@@ -1163,16 +1179,18 @@ fn recovering_goal(case: RecoveryCase) {
                     json!({"turn_id":"active-turn"}),
                 ),
             );
-            notify(
-                &mut wire,
-                event(
-                    11,
-                    "consumed",
-                    "input",
-                    "consumed",
-                    json!({"input_id":"goal-9"}),
-                ),
-            );
+            if case == RecoveryCase::ConsumedBeforeLoss {
+                notify(
+                    &mut wire,
+                    event(
+                        11,
+                        "consumed",
+                        "input",
+                        "consumed",
+                        json!({"input_id":"goal-9"}),
+                    ),
+                );
+            }
             marker(&mut wire, 12, "append");
             read(&mut wire, 12, view("active"));
         }
@@ -1189,6 +1207,7 @@ fn recovering_goal(case: RecoveryCase) {
             RecoveryCase::OwnedTurn | RecoveryCase::Buffered | RecoveryCase::ConsumedBeforeLoss => {
                 ("main", 12)
             }
+            RecoveryCase::MissingStart | RecoveryCase::MissingTurn => ("main", 13),
             RecoveryCase::Unconfirmed => ("main", 9),
         };
         wire.reply(
@@ -1235,6 +1254,13 @@ fn recovering_goal(case: RecoveryCase) {
                     json!({"turn_id":"active-turn","request_id":"request"}),
                 ),
             ],
+            RecoveryCase::MissingStart | RecoveryCase::MissingTurn => vec![event(
+                13,
+                "used",
+                "input",
+                "consumed",
+                json!({"input_id":"goal-9"}),
+            )],
             RecoveryCase::OtherTurn => vec![turn],
             _ => vec![],
         };
@@ -1248,6 +1274,7 @@ fn recovering_goal(case: RecoveryCase) {
             case,
             RecoveryCase::OtherTurn
                 | RecoveryCase::OwnedTurn
+                | RecoveryCase::MissingStart
                 | RecoveryCase::Buffered
                 | RecoveryCase::ConsumedBeforeLoss
         );
@@ -1300,22 +1327,24 @@ fn recovering_goal(case: RecoveryCase) {
             change(&mut wire, "session.goal.pause", 17);
             marker(&mut wire, 17, "append");
             read(&mut wire, 17, view("user"));
+        } else if case == RecoveryCase::MissingTurn {
+            change(&mut wire, "session.goal.pause", 14);
         } else if matches!(
             case,
-            RecoveryCase::OwnedTurn | RecoveryCase::ConsumedBeforeLoss
+            RecoveryCase::OwnedTurn | RecoveryCase::ConsumedBeforeLoss | RecoveryCase::MissingStart
         ) {
-            change(&mut wire, "session.stop", 13);
+            change(&mut wire, "session.stop", through + 1);
             notify(
                 &mut wire,
                 event(
-                    13,
+                    through + 1,
                     "end",
                     "turn",
                     "end",
                     json!({"turn_id":"active-turn","status":"cancelled","reason":"stopped"}),
                 ),
             );
-            read(&mut wire, 13, view("interrupted"));
+            read(&mut wire, through + 1, view("interrupted"));
         }
         listed(&mut wire);
         detached_eof(&mut wire);
@@ -1334,6 +1363,8 @@ fn recovering_goal(case: RecoveryCase) {
         case,
         RecoveryCase::OtherTurn
             | RecoveryCase::OwnedTurn
+            | RecoveryCase::MissingStart
+            | RecoveryCase::MissingTurn
             | RecoveryCase::Buffered
             | RecoveryCase::ConsumedBeforeLoss
     ) {
@@ -1353,7 +1384,7 @@ fn recovering_goal(case: RecoveryCase) {
         let native = &reply["result"]["_meta"]["dim"]["nativeCancellation"];
         if matches!(
             case,
-            RecoveryCase::OwnedTurn | RecoveryCase::Buffered | RecoveryCase::ConsumedBeforeLoss
+            RecoveryCase::OwnedTurn | RecoveryCase::MissingStart | RecoveryCase::ConsumedBeforeLoss
         ) {
             assert!(native.is_null(), "{reply}");
         } else {
@@ -1369,6 +1400,12 @@ fn recovering_goal(case: RecoveryCase) {
     }
     close(peer);
     daemon.join().unwrap();
+}
+
+#[test]
+fn replayed_consumption_identifies_the_running_turn_without_its_start() {
+    recovering_goal(RecoveryCase::MissingStart);
+    recovering_goal(RecoveryCase::MissingTurn);
 }
 
 #[test]
@@ -1568,6 +1605,15 @@ fn bridge(stream: UnixStream, endpoint: &std::path::Path) {
 
 #[test]
 fn revision_recovery_gap_does_not_claim_the_continuation_stopped() {
+    recovery_gap(false);
+}
+
+#[test]
+fn recovery_cannot_claim_a_replacement_goals_continuation() {
+    recovery_gap(true);
+}
+
+fn recovery_gap(replaced: bool) {
     let home = Home::new();
     let model = Model::new(&home);
     let mut host = real(&home, false);
@@ -1604,13 +1650,36 @@ fn revision_recovery_gap_does_not_claim_the_continuation_stopped() {
     prompt(&mut b, 3, &id, "set");
     let first = model.next("Reach Venus");
     wait_status(&mut b, 0, "active");
+    if replaced {
+        native(
+            &model,
+            &mut c,
+            "session.goal.edit",
+            &id,
+            json!({"objective":"Venus in progress"}),
+        );
+        b.wait_update("first turn", &|f| {
+            snapshot(f).is_some_and(|g| g["objective"] == "Venus in progress")
+        });
+    }
     rx.recv_timeout(PATIENCE)
         .unwrap()
         .shutdown(Shutdown::Both)
         .unwrap();
-    answer(first, "First orbit");
-    let _next = model.next("continuation");
-    for i in 0..8 {
+    let mut request = first;
+    if replaced {
+        native(
+            &model,
+            &mut c,
+            "session.goal.set",
+            &id,
+            json!({"objective":"Reach Pluto"}),
+        );
+    } else {
+        answer(request, "First orbit");
+        request = model.next("continuation");
+    }
+    for i in 0..10 {
         native(
             &model,
             &mut c,
@@ -1630,8 +1699,32 @@ fn revision_recovery_gap_does_not_claim_the_continuation_stopped() {
     assert_eq!(before["turn"]["ended"], false, "{before}");
     go.send(()).unwrap();
     b.wait_update("recovered objective", &|f| {
-        snapshot(f).is_some_and(|g| g["objective"] == "Orbit 7")
+        snapshot(f).is_some_and(|g| g["objective"] == "Orbit 9")
     });
+    let before = if replaced {
+        let recovered = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(recovered["turn"]["turnId"], before["turn"]["turnId"]);
+        answer(request, "First orbit");
+        answer(model.next("Reach Pluto"), "Pluto");
+        answer(model.next("Later"), "Later reply");
+        request = model.next("continuation");
+        native(
+            &model,
+            &mut c,
+            "session.goal.edit",
+            &id,
+            json!({"objective":"Running Pluto"}),
+        );
+        b.wait_update("replacement turn", &|f| {
+            snapshot(f).is_some_and(|g| g["objective"] == "Running Pluto")
+        });
+        let running = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_ne!(running["turn"]["turnId"], before["turn"]["turnId"]);
+        assert_eq!(running["turn"]["ended"], false);
+        running
+    } else {
+        before
+    };
     cancel(&mut b, &id);
     let result = response_within(&mut b, 3, PATIENCE);
     assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
@@ -1642,6 +1735,16 @@ fn revision_recovery_gap_does_not_claim_the_continuation_stopped() {
         result["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
         "{result}"
     );
+    if replaced {
+        let paused = native(&model, &mut c, "session.goal.get", &id, json!({}));
+        assert_eq!(paused["goal"]["status"]["reason"], "user", "{paused}");
+        cancel(&mut b, &id);
+        native(&model, &mut c, "session.idle", &id, json!({}));
+        let stopped = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(stopped["turn"]["turnId"], before["turn"]["turnId"]);
+        assert_eq!(stopped["turn"]["ended"], true);
+    }
+    drop(request);
     close(b);
     daemon.join().unwrap();
     close(host);
