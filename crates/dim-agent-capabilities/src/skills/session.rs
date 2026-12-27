@@ -580,6 +580,9 @@ impl SkillSubmitCheck {
             return Ok(nothing);
         }
         let selection = self.selection(&request)?;
+        let Ok(view) = self.skills.current() else {
+            return Ok(nothing);
+        };
         let already: std::collections::BTreeSet<String> = user
             .content
             .iter()
@@ -592,12 +595,14 @@ impl SkillSubmitCheck {
             if cancel.is_cancelled() {
                 return Err(interrupted());
             }
-            if !seen.insert(name.clone()) || already.contains(&crate::context::block::attr(&name)) {
+            if !seen.insert(name.clone())
+                || already.contains(&crate::context::block::attr(&name))
+                || !offers(selection.as_deref(), &name)
+            {
                 continue;
             }
-            let skill = match self.skills.find(selection.as_deref(), &name) {
-                Ok(SkillLookup::Found(skill)) => skill,
-                _ => continue,
+            let Some(skill) = view.skills.get(&name) else {
+                continue;
             };
             if !skill.user_invocable {
                 continue;
@@ -605,7 +610,7 @@ impl SkillSubmitCheck {
             blocks.push(crate::context::block::element(
                 "dim-skill",
                 &[("name", skill.name.as_str())],
-                &skill_text(&skill),
+                &skill_text(skill),
             ));
         }
         Ok(SubmitCheckReply::Proceed {
@@ -637,41 +642,45 @@ fn skill_block_name(index: usize, block: &ContentBlock) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-pub(crate) fn promoted_selection(
+pub(crate) fn reject_promoted_skills(
     ctx: &Ctx,
     key: &Key<SkillsBranch>,
     user: &UserInput,
-) -> dim_agent_runtime::Result<Option<Arc<[String]>>> {
+) -> dim_agent_runtime::Result<()> {
     let blocks: Vec<&str> = user
         .content
         .iter()
         .enumerate()
         .filter_map(|(index, block)| skill_block_name(index, block))
         .collect();
-    let Some(branch) = ctx.get_at(key) else {
-        return if blocks.is_empty() {
-            Ok(None)
-        } else {
-            Err(AgentError::Reloading("skills".into()))
-        };
-    };
-    let selection = branch
-        .selection()
-        .map_err(|_| AgentError::Reloading("skills".into()))?;
-    if let Some(selection) = &selection {
-        let offered = blocks.iter().all(|name| {
-            selection
+    let selection = ctx.get_at(key).and_then(|branch| branch.selection().ok());
+    if selection.is_none() && !blocks.is_empty() {
+        return Err(AgentError::Reloading("skills".into()));
+    }
+    if let Some(selection) = selection.as_ref().and_then(Option::as_deref)
+        && blocks.iter().any(|name| {
+            !selection
                 .iter()
                 .any(|selected| crate::context::block::attr(selected) == *name)
-        });
-        if !offered {
-            return Err(AgentError::InputBlocked(
-                "Queued message includes a Skill outside the active selection; leave it queued or edit it"
-                    .into(),
-            ));
-        }
+        })
+    {
+        return Err(AgentError::InputBlocked(
+            "Queued message includes a Skill outside the active selection; leave it queued or edit it"
+                .into(),
+        ));
     }
-    Ok(selection)
+    Ok(())
+}
+
+pub(crate) fn expands_promoted_skills(
+    prompt: Option<&Prompt>,
+    registry: Option<&ToolRegistry>,
+) -> bool {
+    let (Some(prompt), Some(registry)) = (prompt, registry) else {
+        return false;
+    };
+    !crate::prompt::pinned_skill_selection(prompt).is_some_and(|selection| selection.is_some())
+        && crate::host_config::committed_skills(registry).is_ok_and(|selection| selection.is_none())
 }
 
 fn referenced(content: &[ContentBlock]) -> Vec<String> {

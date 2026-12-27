@@ -328,6 +328,8 @@ pub struct InputQueue {
     ctx: Ctx,
     skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
+    prompt: Key<crate::prompt::Prompt>,
+    registry: Key<crate::tool_registry::ToolRegistry>,
 }
 
 struct WithdrawalWaiter<'a> {
@@ -695,9 +697,11 @@ impl InputQueue {
                 && self.ctx.get_at(&self.skills_config).is_some()
                 && let Some(user) = steer.user.as_ref()
             {
-                skip_skills_check =
-                    crate::skills::promoted_selection(&self.ctx, &self.skills_branch, user)?
-                        .is_some();
+                crate::skills::reject_promoted_skills(&self.ctx, &self.skills_branch, user)?;
+                skip_skills_check = !crate::skills::expands_promoted_skills(
+                    self.ctx.get_at(&self.prompt).as_deref(),
+                    self.ctx.get_at(&self.registry).as_deref(),
+                );
             }
             warnings = self
                 .run_submit_checks(
@@ -796,6 +800,8 @@ pub struct InputQueuePlugin {
     checks: Key<SubmitChecks>,
     skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
+    prompt: Key<crate::prompt::Prompt>,
+    registry: Key<crate::tool_registry::ToolRegistry>,
 }
 impl InputQueuePlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -807,6 +813,8 @@ impl InputQueuePlugin {
             checks: names.key()?,
             skills_branch: Key::of().instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             skills_config: crate::skills::config_key(names.instance(SESSION_GROUP)?),
+            prompt: names.key()?,
+            registry: names.key()?,
         })
     }
 }
@@ -840,6 +848,8 @@ impl DynPlugin for InputQueuePlugin {
                 ctx: ctx.clone(),
                 skills_branch: self.skills_branch.clone(),
                 skills_config: self.skills_config.clone(),
+                prompt: self.prompt.clone(),
+                registry: self.registry.clone(),
             });
             let owner = queue.clone();
             let read = queue.clone();
