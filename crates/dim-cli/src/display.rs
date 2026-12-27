@@ -506,8 +506,9 @@ impl Display {
                     error,
                     presentation,
                     failure,
-                    ..
+                    budget,
                 } = data.outcome
+                    && budget.is_none()
                 {
                     let presentation = presentation.filter(|value| {
                         crate::model::view::PlanRecovery::from_presentation(value).is_none()

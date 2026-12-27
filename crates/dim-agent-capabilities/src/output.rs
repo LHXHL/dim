@@ -210,6 +210,9 @@ impl Output {
     pub(crate) fn retried(&self) -> bool {
         self.retried
     }
+    pub(crate) fn committed(&self) -> bool {
+        self.committed
+    }
     pub(crate) fn shown_thinking_part_id(&self) -> Option<String> {
         match &self.active_part {
             Some(ActivePart::Thinking {

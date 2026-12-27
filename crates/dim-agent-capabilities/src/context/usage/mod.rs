@@ -86,6 +86,16 @@ impl PreparedEstimate {
         }
     }
 
+    pub(crate) fn budget_facts(&self) -> ProviderOutputBudgetFacts {
+        ProviderOutputBudgetFacts {
+            input_tokens: self.estimate.input,
+            context_window: self.limits.window,
+            requested_max_tokens: self.limits.output,
+            allowed_max_tokens: 0.,
+            ratio: 1.,
+        }
+    }
+
     pub(crate) fn estimate(&self, model: &dyn ContextModel) -> Option<Estimate> {
         (self.algorithm.is_some()
             && self.algorithm.as_deref()
