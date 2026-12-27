@@ -1,16 +1,6 @@
 use super::*;
 
 impl Controls {
-    async fn recovered_input(&mut self, input: &str, through: u64) {
-        let read = self.call("session.turn.get").await;
-        assert_eq!(read["params"]["inputId"], input);
-        assert_eq!(read["params"]["through"], through);
-        self.ok(
-            &read,
-            json!({"branchId":"main","through":through,"turn":null}),
-        );
-    }
-
     async fn unseen(&mut self, branch: &str) {
         self.directory(branch).await;
         let lookup = self.call("session.input_lookup").await;
@@ -344,7 +334,6 @@ async fn submitted_or_held_prompts_reconcile_on_the_original_branch() {
                 &history,
                 page(11, json!([terminal("original", 11, "applied")])),
             );
-            c.recovered_input("original", 11).await;
         }
         assert_eq!(h.answer(3).await["result"]["messageId"], "original");
         h.prompt(4, "key").await;
@@ -377,7 +366,6 @@ async fn unknown_submission_waits_for_the_same_instance_and_resubmits_only_on_re
                 page(10, json!([terminal("one", 10, "applied")])),
             )
             .await;
-            c.recovered_input("one", 10).await;
         } else {
             let retry = c.call("session.submit").await;
             assert_eq!(
@@ -428,7 +416,6 @@ async fn interrupted_withdrawal_distinguishes_deletion_from_release_before_delet
                     ]),
                 ),
             );
-            c.recovered_input("old", 11).await;
             assert_eq!(h.answer(3).await["result"]["messageId"], "old");
         } else {
             c.ok(&history, page(10, json!([terminal("old", 10, "deleted")])));
@@ -1012,7 +999,7 @@ async fn offline_release_recovers_failure_without_a_turn_start() {
         json!({"through":80,"events":events,"nextBefore":17,"nextAfter":80}),
     )
     .await;
-    let result = json!({"branchId":"main","through":80,"turn":{"turnId":"offline","sequence":11,"ended":true,"outcome":{"status":"failed","error":"offline failure"}}});
+    let result = json!({"branchId":"main","through":80,"turn":{"turnId":"offline","sequence":80,"ended":true,"outcome":{"status":"failed","error":"offline failure"}}});
     c.answer("session.turn.get", result.clone()).await;
     c.directory("main").await;
     c.answer(
@@ -1025,14 +1012,7 @@ async fn offline_release_recovers_failure_without_a_turn_start() {
         page(80, json!([terminal("one", 10, "applied")])),
     )
     .await;
-    let query = loop {
-        tokio::select! {
-            f=h.frame()=>assert_eq!(f["method"],"session/update","{f}"),
-            q=c.call("session.turn.get")=>break q,
-        }
-    };
-    assert_eq!(query["params"]["inputId"], "one");
-    c.ok(&query, result);
+    let mut running = false;
     let mut idle = false;
     let mut answered = false;
     while !idle || !answered {
@@ -1043,7 +1023,12 @@ async fn offline_release_recovers_failure_without_a_turn_start() {
             answered = true;
         }
         let update = &f["params"]["update"];
+        if update["state"] == "running" {
+            assert!(!running);
+            running = true;
+        }
         if update["state"] == "idle" {
+            assert!(running);
             assert!(!idle);
             assert_eq!(update["error"]["message"], "offline failure");
             idle = true;
@@ -1129,10 +1114,7 @@ async fn receipt_read_failures_do_not_reject_an_accepted_input() {
         let history = c.call("session.history").await;
         if released {
             c.ok(&history, page(10, json!([terminal("one", 10, "applied")])));
-            let turn = c.call("session.turn.get").await;
-            c.reject(&turn, "operation_interrupted");
             assert_eq!(h.answer(3).await["result"]["messageId"], "one");
-            assert_eq!(h.state("idle").await["stopReason"], "error");
         } else {
             c.reject(&history, "operation_interrupted");
             h.request(4, "session/list", json!({})).await;
