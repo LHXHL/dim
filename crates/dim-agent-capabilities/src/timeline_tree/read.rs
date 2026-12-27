@@ -191,7 +191,8 @@ pub async fn submission(tree: &TimelineTree, id: &str) -> Result<Option<Submissi
         for node in state.nodes.values() {
             if let Some(Ok(context)) = &*node.ready.borrow() {
                 let timeline = context.timeline();
-                let segment = timeline.read_segment(None, true)?;
+                let segment =
+                    dim_agent_runtime::TimelineReadSegment::from_timeline(timeline, None, true)?;
                 if !segment.tail.is_empty() {
                     publishing.insert(segment.branch_id.clone(), timeline.clone());
                 }

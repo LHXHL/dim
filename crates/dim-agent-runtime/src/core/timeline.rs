@@ -847,7 +847,11 @@ impl Timeline {
                 "continued queries require the original through".into(),
             ));
         }
-        let segment = self.read_segment(query.through, query.include_publishing)?;
+        let segment = crate::TimelineReadSegment::from_timeline(
+            self,
+            query.through,
+            query.include_publishing,
+        )?;
         let through = segment.through;
         let mut segments = Vec::new();
         if query.scope == TimelineQueryScope::Chain {
@@ -1167,14 +1171,14 @@ impl Publication {
     }
 }
 
-impl Timeline {
-    pub fn read_segment(
-        &self,
+impl crate::TimelineReadSegment {
+    pub fn from_timeline(
+        timeline: &Timeline,
         through: Option<u64>,
         include_publishing: bool,
-    ) -> Result<crate::TimelineReadSegment> {
-        let data = self.0.data.lock().unwrap();
-        if let Some(error) = self.failure_in(&data)
+    ) -> Result<Self> {
+        let data = timeline.0.data.lock().unwrap();
+        if let Some(error) = timeline.failure_in(&data)
             && (include_publishing || through.is_some_and(|through| through > data.published))
         {
             return Err(error);
@@ -1190,15 +1194,17 @@ impl Timeline {
                 "future timeline sequence {through}"
             )));
         }
-        Ok(crate::TimelineReadSegment {
-            branch_id: self.0.key.branch_id.clone(),
+        Ok(Self {
+            branch_id: timeline.0.key.branch_id.clone(),
             from: 1,
             through,
             stored_through: data.published.min(through),
             tail: data.hot_tail(data.published, through),
         })
     }
+}
 
+impl Timeline {
     pub async fn restore(
         ctx: Ctx,
         key: TimelineKey,
