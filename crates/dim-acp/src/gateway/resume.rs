@@ -584,6 +584,7 @@ async fn snapshot(
         configuring: false,
         config_delivery: ConfigDelivery::Live,
         images: Default::default(),
+        switch_dirty: false,
         policy_revision: 0,
         model_through: 0,
         questions: Default::default(),
@@ -965,15 +966,15 @@ impl Gateway {
         let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
             return Ok(());
         };
-        if switch.stale {
+        if s.removing {
+            s.switch_dirty = true;
+        } else if switch.stale {
             let branch = result.as_ref().ok().and_then(|s| s.default.clone());
             self.begin_switch(id, branch);
             return Ok(());
-        }
-        if let Ok(snapshot) = result {
+        } else if let Ok(snapshot) = result {
             if let Some(branch) = &snapshot.default
                 && branch != &snapshot.session.projection.branch
-                && !s.removing
             {
                 self.begin_switch(id, Some(branch.clone()));
                 return Ok(());
@@ -1003,7 +1004,7 @@ impl Gateway {
                     self.update_configured(&id).await?;
                 }
             }
-        } else if !s.removing {
+        } else {
             self.begin_switch(id, None);
             return Ok(());
         }

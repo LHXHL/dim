@@ -596,6 +596,7 @@ struct Session {
     configuring: bool,
     config_delivery: resume::ConfigDelivery,
     images: resume::Images,
+    switch_dirty: bool,
     policy_revision: u64,
     model_through: u64,
     questions: dim_client::question::Pending,
@@ -651,7 +652,6 @@ struct Closing {
     method: &'static str,
     replies: Vec<Responder>,
     stage: CloseStage,
-    default_branch: Option<String>,
     queued: Option<(v2::ResumeSessionRequest, Responder)>,
 }
 
@@ -2096,7 +2096,6 @@ impl Gateway {
                                 method,
                                 replies: vec![reply],
                                 stage: CloseStage::Waiting,
-                                default_branch: None,
                                 queued: None,
                             },
                         );
@@ -3005,6 +3004,7 @@ impl Gateway {
                             configuring: false,
                             config_delivery: resume::ConfigDelivery::Live,
                             images: Default::default(),
+                            switch_dirty: false,
                             policy_revision: 0,
                             model_through: prepared.model_through,
                             questions: dim_client::question::Pending::default(),
@@ -4000,15 +4000,12 @@ impl Gateway {
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removing = false;
+            if std::mem::take(&mut session.switch_dirty) && result.is_err() {
+                session.v2.switching.get_or_insert_default().refresh = true;
+                self.begin_switch(id.to_owned(), None);
+            }
         }
         if let Some(close) = self.closing.remove(id) {
-            if result.is_err()
-                && let Some(branch) = close.default_branch
-                && let Some(Slot::Ready(s)) = self.sessions.get(id)
-                && s.projection.branch != branch
-            {
-                self.begin_switch(id.to_owned(), Some(branch));
-            }
             for reply in close.replies {
                 match &result {
                     Err(error) => reply.respond_with_error(error.clone())?,
@@ -4395,6 +4392,7 @@ impl Gateway {
             }
             session.stopping = false;
             session.removing = false;
+            session.switch_dirty = false;
             session.configuring = false;
             if let Some(command) = session.command.take() {
                 command.cancelled.cancel();
@@ -4606,8 +4604,8 @@ impl Gateway {
                 || notice.event.sequence > session.projection.through)
         {
             session.v2.root_through = notice.event.sequence;
-            if let Some(close) = self.closing.get_mut(&notice.session_id) {
-                close.default_branch = Some(change.branch.clone());
+            if session.removing {
+                session.switch_dirty = true;
             } else if session.projection.branch != change.branch || session.v2.switching.is_some() {
                 self.begin_switch(notice.session_id, Some(change.branch.clone()));
                 return Ok(());

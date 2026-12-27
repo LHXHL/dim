@@ -1119,6 +1119,7 @@ async fn failed_close_follows_the_last_default_announced_during_shutdown() {
     c.event("main", changed("child", 10));
     c.reject(&count, "busy");
     assert_eq!(h.answer(3).await["error"]["code"], -32001);
+    c.directory("child").await;
     let read = c.call("session.turn.get").await;
     assert_eq!(read["params"]["branchId"], "child");
     c.ok(
@@ -1567,4 +1568,33 @@ async fn live_images_wait_for_encoded_output_room_and_keep_oversized_placeholder
     c.answer("session.list", json!([])).await;
     assert_eq!(h.frame().await["id"], 3);
     h.finish().await;
+}
+
+#[tokio::test]
+async fn failed_close_rechecks_a_switch_that_started_before_shutdown() {
+    for current in ["child", "main"] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", changed("child", 9));
+        let switch = c.call("session.turn.get").await;
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 4).await;
+        c.reject(&switch, "busy");
+        c.directory("child").await;
+        let count = c.call("session.list").await;
+        c.reject(&count, "busy");
+        assert_eq!(h.frame().await["error"]["code"], -32001);
+        c.event("main", message("wrong", 10));
+        c.event("main", terminal("wrong", 11, "applied"));
+        c.directory(current).await;
+        let read = c.call("session.turn.get").await;
+        assert_eq!(read["params"]["branchId"], current);
+        c.ok(&read,json!({"branchId":current,"through":12,"turn":{"turnId":"live","sequence":12,"ended":false}}));
+        c.directory(current).await;
+        assert_eq!(update(&mut h, "state_update").await["state"], "running");
+        c.event(current, message("right", 13));
+        c.event(current, terminal("right", 14, "applied"));
+        assert_eq!(update(&mut h, "user_message").await["messageId"], "right");
+        h.finish().await;
+    }
 }
