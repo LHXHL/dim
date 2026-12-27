@@ -2211,7 +2211,7 @@ const scenarios = [
       const address = '100.64.0.42';
       const publish = ready => {
         const link = {...snapshot.types[0], state: ready ? 'ready' : 'unavailable',
-          routes: ready ? [address] : [], error: ready ? undefined : 'node-key-expired'};
+          routes: ready ? [{address}] : [], error: ready ? undefined : 'node-key-expired'};
         fs.writeFileSync(file + '.next', JSON.stringify({...snapshot, types: [link]}), {mode: 0o600});
         fs.renameSync(file + '.next', file);
       };

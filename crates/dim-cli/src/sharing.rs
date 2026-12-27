@@ -24,24 +24,17 @@ pub(crate) struct Status {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct LinkRoute {
+    pub address: String,
+    pub interface: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct LinkStatus {
     pub id: String,
     pub state: String,
-    pub routes: Vec<String>,
-    #[serde(default)]
-    pub interfaces: Vec<String>,
+    pub routes: Vec<LinkRoute>,
     pub error: Option<String>,
-}
-
-impl LinkStatus {
-    pub fn routes(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
-        self.routes.iter().enumerate().map(|(index, address)| {
-            (
-                address.as_str(),
-                self.interfaces.get(index).map(String::as_str),
-            )
-        })
-    }
 }
 
 #[derive(Deserialize, Default)]
@@ -133,8 +126,9 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
             )?;
             for link in status.types {
                 let ips = link
-                    .routes()
-                    .filter_map(|(route, _)| display_ip(route))
+                    .routes
+                    .iter()
+                    .filter_map(|r| display_ip(&r.address))
                     .collect::<Vec<_>>()
                     .join(", ");
                 writeln!(

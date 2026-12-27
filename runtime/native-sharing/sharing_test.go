@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,7 +22,6 @@ import (
 	"time"
 
 	"github.com/arcships/rutis-network/link/tcp"
-	"github.com/gofrs/flock"
 )
 
 func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
@@ -64,7 +62,7 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 }
 
 func TestLANRoutesNameTheInterfaceThatOwnsThem(t *testing.T) {
-	owners := map[[2]string]bool{}
+	owners := map[string]string{}
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		t.Fatal(err)
@@ -73,60 +71,31 @@ func TestLANRoutesNameTheInterfaceThatOwnsThem(t *testing.T) {
 		addrs, _ := i.Addrs()
 		for _, a := range addrs {
 			if ip, _, err := net.ParseCIDR(a.String()); err == nil {
-				owners[[2]string{ip.String(), i.Name}] = true
+				owners[ip.String()] = i.Name
 			}
 		}
 	}
-	routes := addresses(&net.TCPAddr{IP: net.IPv4zero, Port: 7443})
+	bound := &net.TCPAddr{IP: net.IPv4zero, Port: 7443}
+	routes := addresses(bound)
 	if len(routes) == 0 {
 		t.Skip("no interface publishes a global unicast address")
-	}
-	status := linkTypeStatus{Routes: []string{}, Interfaces: []string{}}
-	status.setRoutes(routes)
-	if len(status.Routes) != len(routes) || len(status.Interfaces) != len(routes) {
-		t.Fatalf("interfaces must align with routes: %+v", status)
 	}
 	for _, route := range routes {
 		host, port, err := net.SplitHostPort(route.Address)
 		if err != nil || port != "7443" {
 			t.Fatalf("route %q is not host:port", route.Address)
 		}
-		if route.Interface == "" || !owners[[2]string{host, route.Interface}] {
-			t.Fatalf("route %q names %q, which owns it: %v", route.Address, route.Interface, owners)
+		owner := owners[host]
+		if owner == "" {
+			t.Fatalf("route %q belongs to no interface", route.Address)
+		}
+		if route.Interface != owner {
+			t.Fatalf("route %q names %q instead of %q", route.Address, route.Interface, owner)
 		}
 	}
 	loopback := addresses(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7443})
-	named := linkTypeStatus{}
-	named.setRoutes(loopback)
-	if !slices.Equal(named.Routes, []string{"127.0.0.1:7443"}) || named.Interfaces != nil {
-		t.Fatalf("a bound loopback address must stay unnamed: %+v", named)
-	}
-}
-
-func TestStatusReadsAStringRoutesSnapshotFromAnOlderSupervisor(t *testing.T) {
-	dir := t.TempDir()
-	legacy := []byte("{\"name\":\"Office\",\"enabled\":true,\"addresses\":[\"192.168.1.42:7443\",\"100.64.1.2:7443\"],\"revision\":7,\"types\":[{\"id\":\"lan\",\"state\":\"ready\",\"routes\":[\"192.168.1.42:7443\",\"100.64.1.2:7443\"]}]}")
-	if err := writeJSON(filepath.Join(dir, "listener.json"), json.RawMessage(legacy), replaceFile); err != nil {
-		t.Fatal(err)
-	}
-	serving := flock.New(filepath.Join(dir, "serving.lock"))
-	if ok, err := serving.TryLock(); err != nil || !ok {
-		t.Fatal(err)
-	}
-	defer serving.Unlock()
-	stored := settings{Name: "Office", Enabled: true, Revision: 7, Version: 4, Methods: []string{"lan"}}
-	st, err := localStatus(dir, stored, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Error != "" || len(st.Types) != 1 || st.Types[0].State != "ready" {
-		t.Fatalf("an older supervisor must read as ready: %+v", st)
-	}
-	if !slices.Equal(st.Addresses, []string{"192.168.1.42:7443", "100.64.1.2:7443"}) {
-		t.Fatalf("addresses were dropped: %+v", st.Addresses)
-	}
-	if st.Types[0].Interfaces != nil {
-		t.Fatalf("an older snapshot carries no interfaces: %+v", st.Types[0].Interfaces)
+	if len(loopback) != 1 || loopback[0].Address != "127.0.0.1:7443" || loopback[0].Interface != "" {
+		t.Fatalf("a bound loopback address must stay unnamed: %+v", loopback)
 	}
 }
 

@@ -42,47 +42,35 @@ type status struct {
 }
 
 type routeStatus struct {
-	Address   string
-	Interface string
+	Address   string `json:"address"`
+	Interface string `json:"interface,omitempty"`
 }
 
 type linkTypeStatus struct {
-	Config     json.RawMessage `json:"config,omitempty"`
-	ID         string          `json:"id"`
-	State      string          `json:"state"`
-	Routes     []string        `json:"routes"`
-	Interfaces []string        `json:"interfaces,omitempty"`
-	Error      string          `json:"error,omitempty"`
+	Config json.RawMessage `json:"config,omitempty"`
+	ID     string          `json:"id"`
+	State  string          `json:"state"`
+	Routes []routeStatus   `json:"routes"`
+	Error  string          `json:"error,omitempty"`
 }
 
 func (s linkTypeStatus) withConfig(config any) linkTypeStatus {
 	wire, err := json.Marshal(config)
 	if err != nil {
-		return linkTypeStatus{ID: s.ID, State: "unavailable", Routes: []string{}, Error: err.Error()}
+		return linkTypeStatus{ID: s.ID, State: "unavailable", Routes: []routeStatus{}, Error: err.Error()}
 	}
 	s.Config = wire
 	return s
-}
-
-func (s *linkTypeStatus) setRoutes(routes []routeStatus) {
-	s.Routes = make([]string, len(routes))
-	s.Interfaces = make([]string, 0, len(routes))
-	named := false
-	for index, route := range routes {
-		s.Routes[index] = route.Address
-		s.Interfaces = append(s.Interfaces, route.Interface)
-		named = named || route.Interface != ""
-	}
-	if !named {
-		s.Interfaces = nil
-	}
 }
 
 func (s *status) projectRoutes() {
 	ready := false
 	for _, row := range s.Types {
 		if row.ID == "lan" {
-			s.Addresses = row.Routes
+			s.Addresses = make([]string, 0, len(row.Routes))
+			for _, route := range row.Routes {
+				s.Addresses = append(s.Addresses, route.Address)
+			}
 			s.Error = row.Error
 		}
 		ready = ready || row.State == "ready"

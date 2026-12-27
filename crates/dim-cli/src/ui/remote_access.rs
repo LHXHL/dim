@@ -404,8 +404,9 @@ impl RemoteAccess {
                     .find(|l| l.id == *id)
                 {
                     items.extend(
-                        link.routes()
-                            .filter_map(|(address, _)| display_host(address))
+                        link.routes
+                            .iter()
+                            .filter_map(|r| display_host(&r.address))
                             .map(info_row),
                     );
                 }
@@ -913,10 +914,10 @@ impl RemoteAccess {
                 .iter()
                 .flat_map(|s| &s.types)
                 .filter(|l| l.id == id)
-                .flat_map(crate::sharing::LinkStatus::routes)
-                .filter_map(|(address, interface)| {
-                    let host = display_host(address)?;
-                    Some(match interface {
+                .flat_map(|l| &l.routes)
+                .filter_map(|r| {
+                    let host = display_host(&r.address)?;
+                    Some(match r.interface.as_deref() {
                         Some(name) if !name.is_empty() => format!("{name}  {host}"),
                         _ => host.to_owned(),
                     })

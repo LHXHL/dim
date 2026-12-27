@@ -35,7 +35,7 @@ type lanSharingListener struct {
 	listener         *lanListener
 	generation       string
 	announcedName    string
-	announcedRoutes  []string
+	announcedRoutes  []routeStatus
 	stopAnnouncement func()
 }
 
@@ -51,7 +51,7 @@ func (l *lanSharingListener) close() {
 }
 
 func (l *lanSharingListener) refresh(s settings) linkTypeStatus {
-	st := linkTypeStatus{ID: l.host.id, State: "unavailable", Routes: []string{}, Config: json.RawMessage("{}")}
+	st := linkTypeStatus{ID: l.host.id, State: "unavailable", Routes: []routeStatus{}, Config: json.RawMessage("{}")}
 	bind := os.Getenv("DIMCODE_SHARING_LISTEN")
 	if bind == "" {
 		bind = ":" + strconv.Itoa(defaultLANPort)
@@ -96,8 +96,7 @@ func (l *lanSharingListener) refresh(s settings) linkTypeStatus {
 		st.Error = err.Error()
 		return st
 	}
-	st.State = "ready"
-	st.setRoutes(addresses(bound))
+	st.State, st.Routes = "ready", addresses(bound)
 	if l.announce != nil && (l.stopAnnouncement == nil || l.announcedName != s.Name || !slices.Equal(l.announcedRoutes, st.Routes)) {
 		if l.stopAnnouncement != nil {
 			l.stopAnnouncement()
