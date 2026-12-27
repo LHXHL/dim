@@ -253,8 +253,21 @@ impl Session {
             EventContent::TurnEnd(d) => {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
-            EventContent::CompactionStart(_) => {
+            EventContent::CompactionStart(data) => {
                 activity.compacting.insert(event.sequence);
+                if data.command.is_some()
+                    && self
+                        .v2
+                        .commands
+                        .front()
+                        .is_some_and(|local| local.server_compact && local.cancel.is_cancelled())
+                {
+                    match self.v2.stop {
+                        Stop::Returned => self.v2.stop = Stop::Withdraw,
+                        Stop::Sent => self.v2.stop = Stop::RepeatCompact(event.sequence),
+                        _ => {}
+                    }
+                }
             }
             EventContent::Compaction(d)
                 if d.start

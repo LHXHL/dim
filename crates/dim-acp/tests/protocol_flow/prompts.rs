@@ -984,16 +984,20 @@ async fn cancelled_command_settles_before_the_next_command() {
     h.answer(3).await;
     h.state("running").await;
     h.cancel().await;
+    let stop = c.call("session.stop").await;
     h.unkeyed(4, "/usage").await;
+    c.event("main", compacting(10));
+    c.event("main", compacted(11, 10, "cancelled"));
+    c.reject(&compact, "compaction_cancelled");
     let first = h.frame().await;
     assert_eq!(
         first["params"]["update"]["stopReason"], "cancelled",
         "{first}"
     );
+    c.ok(&stop, json!({}));
     h.answer(4).await;
     h.state("running").await;
     assert_eq!(h.state("idle").await["stopReason"], "end_turn");
-    c.ok(&compact, json!({"status":"completed"}));
     h.request(5, "session/list", json!({})).await;
     c.answer("session.list", json!([])).await;
     h.answer(5).await;
@@ -1517,4 +1521,56 @@ async fn reconnect_replays_every_end_across_pages_without_replaying_gap_text() {
         }
     }
     h.finish().await;
+}
+#[tokio::test]
+async fn cancelling_manual_compaction_when_stop_reaches_the_idle_branch_first() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    assert!(h.answer(3).await["result"]["messageId"].is_string());
+    h.state("running").await;
+    h.cancel().await;
+    let first = c.call("session.stop").await;
+    assert_eq!(first["params"]["branchId"], "main");
+    c.ok(&first, json!({}));
+    c.event("main", compacting(11));
+    let repeat = c.call("session.stop").await;
+    assert_eq!(repeat["params"]["branchId"], "main");
+    c.event("main", compacted(12, 11, "cancelled"));
+    c.reject(&compact, "compaction_cancelled");
+    c.ok(&repeat, json!({}));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.unkeyed(4, "/usage").await;
+    let echo = h.frame().await;
+    assert_eq!(echo["params"]["update"]["sessionUpdate"], "user_message");
+    assert!(h.answer(4).await["result"]["messageId"].is_string());
+    h.state("running").await;
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn manual_compactions_without_session_cancellation_do_not_stop_the_branch() {
+    for own in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        let compact = if own {
+            h.unkeyed(3, "/compact").await;
+            let call = c.call("session.context.compact").await;
+            h.answer(3).await;
+            Some(call)
+        } else {
+            None
+        };
+        c.event("main", compacting(10));
+        h.state("running").await;
+        c.event("main", compacted(11, 10, "completed"));
+        if let Some(call) = compact {
+            c.ok(&call, json!({"status":"completed"}));
+        }
+        assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+        h.request(4, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 4);
+        h.finish().await;
+    }
 }

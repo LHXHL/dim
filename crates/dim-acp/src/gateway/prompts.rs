@@ -26,6 +26,7 @@ enum Stop {
     Withdraw,
     Sent,
     Repeat,
+    RepeatCompact(u64),
     Returned,
 }
 
@@ -33,6 +34,7 @@ struct Local {
     token: Uuid,
     name: String,
     words: String,
+    server_compact: bool,
     cancel: CancellationToken,
 }
 
@@ -303,7 +305,10 @@ impl State {
         }
         if closing {
             self.closed();
-        } else if matches!(self.stop, Stop::Sent | Stop::Repeat) {
+        } else if matches!(
+            self.stop,
+            Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_)
+        ) {
             self.stop = Stop::Withdraw;
         }
         for p in &mut self.pending {
@@ -412,7 +417,7 @@ impl State {
         p.done.cancel();
         if result.is_ok() && p.stop_on_release && self.stop != Stop::Withdraw {
             self.stop = match self.stop {
-                Stop::Sent | Stop::Repeat => Stop::Repeat,
+                Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_) => Stop::Repeat,
                 _ => Stop::Withdraw,
             };
         }
@@ -453,7 +458,10 @@ impl State {
             }
             p.cancelled.cancel();
         }
-        if !matches!(self.stop, Stop::Sent | Stop::Repeat) {
+        if !matches!(
+            self.stop,
+            Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_)
+        ) {
             self.stop = Stop::Withdraw;
         }
     }
@@ -557,6 +565,7 @@ impl Gateway {
         let Some(local) = s.v2.commands.front() else {
             return;
         };
+        let server_compact = local.server_compact;
         let (token, name, words, cancel) = (
             local.token,
             local.name.clone(),
@@ -569,7 +578,7 @@ impl Gateway {
         self.spawn(async move {
             let result = tokio::select! {
                 biased;
-                _=cancel.cancelled()=>Err(Error::request_cancelled()),
+                _ = cancel.cancelled(), if !server_compact => Err(Error::request_cancelled()),
                 result=crate::commands::run(&rpc,&id,&branch,&config,&name,&words,&cancel)=>result,
             };
             Work::PromptV2(id, Action::Command(token, result))
@@ -685,7 +694,8 @@ impl Gateway {
                 Stop::Withdraw
                     if s.projection.turn.is_none()
                         && v.activity.compacting.is_empty()
-                        && v.activity.released.is_empty() =>
+                        && v.activity.released.is_empty()
+                        && !v.commands.front().is_some_and(|c| c.server_compact) =>
                 {
                     if !v.commands.is_empty() {
                         return Ok(());
@@ -935,7 +945,12 @@ impl Gateway {
                 }
             }
             Action::Stopped(result) => {
-                v.stop = if s.removing || v.stop == Stop::Repeat {
+                v.stop = if s.removing
+                    || v.stop == Stop::Repeat
+                    || matches!(
+                        v.stop,
+                        Stop::RepeatCompact(seq) if v.activity.compacting.contains(&seq)
+                    ) {
                     Stop::Withdraw
                 } else if result.is_ok() {
                     Stop::Returned
@@ -964,6 +979,9 @@ impl Gateway {
                                 return self.drive_v2(id);
                             }
                             let local = Local {
+                                server_compact: name == "compact"
+                                    && words.is_empty()
+                                    && s.config.methods.contains("session.context.compact"),
                                 token,
                                 name,
                                 words,
