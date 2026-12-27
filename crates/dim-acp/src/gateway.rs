@@ -655,6 +655,7 @@ struct Closing {
     method: &'static str,
     replies: Vec<Responder>,
     stage: CloseStage,
+    default_branch: Option<String>,
     queued: Option<(v2::ResumeSessionRequest, Responder)>,
 }
 
@@ -2097,6 +2098,7 @@ impl Gateway {
                                 method,
                                 replies: vec![reply],
                                 stage: CloseStage::Waiting,
+                                default_branch: None,
                                 queued: None,
                             },
                         );
@@ -4012,6 +4014,13 @@ impl Gateway {
             session.removing = false;
         }
         if let Some(close) = self.closing.remove(id) {
+            if result.is_err()
+                && let Some(branch) = close.default_branch
+                && let Some(Slot::Ready(s)) = self.sessions.get(id)
+                && s.projection.branch != branch
+            {
+                self.begin_switch(id.to_owned(), Some(branch));
+            }
             for reply in close.replies {
                 match &result {
                     Err(error) => reply.respond_with_error(error.clone())?,
@@ -4609,9 +4618,9 @@ impl Gateway {
                 || notice.event.sequence > session.projection.through)
         {
             session.v2.root_through = notice.event.sequence;
-            if !session.removing
-                && (session.projection.branch != change.branch || session.v2.switching.is_some())
-            {
+            if let Some(close) = self.closing.get_mut(&notice.session_id) {
+                close.default_branch = Some(change.branch.clone());
+            } else if session.projection.branch != change.branch || session.v2.switching.is_some() {
                 self.begin_switch(notice.session_id, Some(change.branch.clone()));
                 return Ok(());
             }

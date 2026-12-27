@@ -1110,3 +1110,30 @@ async fn external_close_settles_waiting_close_and_queued_resume_but_waits_for_se
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn failed_close_follows_the_last_default_announced_during_shutdown() {
+    let (mut h, mut c) = open(false).await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    let count = c.call("session.list").await;
+    c.event("main", changed("middle", 9));
+    c.event("main", changed("child", 10));
+    c.reject(&count, "busy");
+    assert_eq!(h.answer(3).await["error"]["code"], -32001);
+    let read = c.call("session.turn.get").await;
+    assert_eq!(read["params"]["branchId"], "child");
+    c.ok(
+        &read,
+        json!({"branchId":"child","through":3,"turn":{"sequence":3,"turnId":"live","ended":false}}),
+    );
+    c.directory("child").await;
+    h.state("running").await;
+    c.event("main", message("wrong", 11));
+    c.event("main", terminal("wrong", 12, "applied"));
+    c.event("child", message("right", 4));
+    c.event("child", terminal("right", 5, "applied"));
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "right");
+    h.finish().await;
+}
