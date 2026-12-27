@@ -1375,12 +1375,14 @@ impl Gateway {
                                 options
                             } else {
                                 let _guard = admission.read().await;
-                                let (config, _) =
-                                    Config::preview(&rpc, &cwd, agent.as_deref(), Vec::new())
-                                        .await?;
-                                if let Some(model) = &config.model {
-                                    crate::auth::ensure(&rpc, &model.provider_id, &managed).await?;
-                                }
+                                let (config, _) = Config::preview(
+                                    &rpc,
+                                    &cwd,
+                                    agent.as_deref(),
+                                    &managed,
+                                    Vec::new(),
+                                )
+                                .await?;
                                 config.v2_options()
                             };
                             encode_native(v2::SessionOptionsResponse::new().config_options(options))
@@ -1573,7 +1575,8 @@ impl Gateway {
                         let (guard, initial) = if !initial.is_empty() {
                             let guard = admission.clone().read_owned().await;
                             let (_, selected) =
-                                Config::preview(&rpc, &cwd, agent.as_deref(), initial).await?;
+                                Config::preview(&rpc, &cwd, agent.as_deref(), &managed, initial)
+                                    .await?;
                             (Some(guard), selected)
                         } else {
                             let model = if let Some(model) = config.model_id {
@@ -1588,6 +1591,24 @@ impl Gateway {
                             } else {
                                 None
                             };
+                            if let Some(model) = &model {
+                                crate::auth::ensure(&rpc, &model.provider, &managed).await?;
+                            } else if !managed.is_empty() && rpc.supports("provider.selection") {
+                                #[derive(Deserialize)]
+                                struct Selection {
+                                    selection: Option<Selected>,
+                                }
+                                #[derive(Deserialize)]
+                                struct Selected {
+                                    provider_id: String,
+                                }
+                                let selected: Selection =
+                                    rpc.typed("provider.selection", json!({"cwd":cwd})).await?;
+                                if let Some(selected) = selected.selection {
+                                    crate::auth::ensure(&rpc, &selected.provider_id, &managed)
+                                        .await?;
+                                }
+                            }
                             (
                                 None,
                                 Initial {
@@ -1602,23 +1623,6 @@ impl Gateway {
                                 },
                             )
                         };
-                        if let Some(model) = &initial.model {
-                            crate::auth::ensure(&rpc, &model.provider, &managed).await?;
-                        } else if !managed.is_empty() && rpc.supports("provider.selection") {
-                            #[derive(Deserialize)]
-                            struct Selection {
-                                selection: Option<Selected>,
-                            }
-                            #[derive(Deserialize)]
-                            struct Selected {
-                                provider_id: String,
-                            }
-                            let selected: Selection =
-                                rpc.typed("provider.selection", json!({"cwd":cwd})).await?;
-                            if let Some(selected) = selected.selection {
-                                crate::auth::ensure(&rpc, &selected.provider_id, &managed).await?;
-                            }
-                        }
                         #[derive(Serialize)]
                         #[serde(rename_all = "camelCase")]
                         struct Create<'a> {
