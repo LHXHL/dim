@@ -98,7 +98,7 @@ pub fn trigger(text: &str, cursor: usize) -> Option<Trigger> {
 }
 
 pub(super) struct Remote {
-    target: std::sync::Arc<crate::devices::Target>,
+    target: std::sync::Arc<crate::commands::devices::Target>,
     cwd: String,
     query: Option<String>,
     pub result: Result<Vec<dim_agent_types::native_files::FileCandidate>, String>,
@@ -111,7 +111,7 @@ pub(super) struct Remote {
 }
 
 impl Remote {
-    pub fn new(target: std::sync::Arc<crate::devices::Target>, cwd: String) -> Self {
+    pub fn new(target: std::sync::Arc<crate::commands::devices::Target>, cwd: String) -> Self {
         Self {
             target,
             cwd,
@@ -161,9 +161,10 @@ impl Remote {
                 limit: Some(RESULTS),
             };
             self.job = Some(self.target.runtime.spawn(async move {
-                tokio::time::sleep(crate::attachments::COMPLETION_DEBOUNCE).await;
+                tokio::time::sleep(crate::media::attachments::COMPLETION_DEBOUNCE).await;
                 let result =
-                    crate::attachments::complete(&target.config, &target.instance, request).await;
+                    crate::media::attachments::complete(&target.config, &target.instance, request)
+                        .await;
                 let _ = tx.send(result.map_err(|e| e.to_string()));
             }));
         }

@@ -209,7 +209,7 @@ pub(crate) fn plan_links(plan: PlanRecovery, issuer: Option<&str>) -> Vec<(&'sta
         }
     };
     let issuer = issuer
-        .unwrap_or_else(|| crate::login::account_directory())
+        .unwrap_or_else(|| crate::commands::login::account_directory())
         .trim_end_matches('/');
     entries
         .iter()
