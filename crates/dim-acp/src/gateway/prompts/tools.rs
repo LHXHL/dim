@@ -9,6 +9,7 @@ use v2::{SessionUpdate as Update, ToolCallStatus as Status, ToolCallUpdate as Ca
 #[derive(PartialEq)]
 pub(in crate::gateway) enum View<'a> {
     Current,
+    Recovering,
     Tracked(&'a str),
     Switching(&'a str),
 }
@@ -22,6 +23,7 @@ pub(in crate::gateway) struct Record {
     sequence: u64,
     delivered: u64,
     deferred: bool,
+    before_history: Option<Box<Call>>,
 }
 
 pub(in crate::gateway) fn terminal(call: &Call) -> bool {
@@ -196,10 +198,10 @@ impl Tools {
         }
     }
 
-    pub(in crate::gateway) fn current(&self) -> Vec<Update> {
+    pub(in crate::gateway) fn calls(&self, finished: bool) -> Vec<Update> {
         self.records
             .values()
-            .filter(|r| !terminal(&r.call))
+            .filter(|r| terminal(&r.call) == finished)
             .map(|r| Update::ToolCallUpdate(r.call.clone()))
             .collect()
     }
@@ -263,7 +265,10 @@ impl Tools {
     pub(in crate::gateway) fn release(&mut self) -> Vec<Update> {
         let mut updates = Vec::new();
         for r in self.records.values_mut() {
-            if std::mem::take(&mut r.deferred) && !terminal(&r.call) {
+            if let Some(result) = r.before_history.take() {
+                r.call.apply_update(*result);
+                updates.push(Update::ToolCallUpdate(r.call.clone()));
+            } else if std::mem::take(&mut r.deferred) && !terminal(&r.call) {
                 updates.push(Update::ToolCallUpdate(r.call.clone()));
             }
         }
@@ -297,6 +302,7 @@ impl Tools {
         else {
             return false;
         };
+        r.before_history = None;
         r.call.apply_update(call.clone());
         true
     }
@@ -330,7 +336,10 @@ impl Tools {
             {
                 continue;
             }
-            let call = Call::new(r.call.tool_call_id.clone()).status(status.clone());
+            let call = r.before_history.take().map_or_else(
+                || Call::new(r.call.tool_call_id.clone()).status(status.clone()),
+                |call| *call,
+            );
             r.call.apply_update(call.clone());
             updates.push(Update::ToolCallUpdate(if self.replay {
                 r.call.clone()
@@ -399,7 +408,17 @@ impl Tools {
     ) -> Vec<Update> {
         let mut updates = Vec::new();
         let branch = match view {
-            View::Current => current,
+            View::Recovering
+                if !matches!(
+                    event,
+                    EventContent::ToolResult(_)
+                        | EventContent::ExecStarted(_)
+                        | EventContent::ExecEnded(_)
+                ) =>
+            {
+                return updates;
+            }
+            View::Current | View::Recovering => current,
             View::Tracked(source) | View::Switching(source) => source,
         };
         let id = |request: &str, call: &str| tool_id(branch, request, call);
@@ -444,7 +463,7 @@ impl Tools {
                 if matches!(event, EventContent::ToolUseStart(_)) && r.call.name.is_value() {
                     return;
                 }
-                r.sequence = r.sequence.max(sequence);
+
                 if let EventContent::ExecStarted(start) = event {
                     r.deferred = matches!(view, View::Switching(_)) && r.task.is_none();
                     r.task = Some(start.task_id.clone());
@@ -474,6 +493,8 @@ impl Tools {
                         |b| matches!(b,ToolContentBlock::Image{source} if source.file_id.is_some()),
                     )
                 {
+                    r.sequence = r.sequence.max(sequence);
+                    r.before_history = None;
                     r.call.apply_update(patch.clone());
                     let call = if self.replay { r.call.clone() } else { patch };
                     r.call=r.call.clone().content(visible_blocks(blocks,UNAVAILABLE_IMAGE));
@@ -482,6 +503,18 @@ impl Tools {
                 }
                     patch = patch.content(content(result));
                 }
+                if view == View::Recovering
+                    && r.task.is_none()
+                    && r.call.name.value().is_some_and(|n| n == "exec")
+                    && patch.status.value() == Some(&Status::Completed)
+                {
+                    r.before_history = Some(Box::new(patch));
+                    return;
+                }
+                if r.task.is_some() || terminal(&patch) {
+                    r.before_history = None;
+                }
+                r.sequence = r.sequence.max(sequence);
                 if let Some(update) = r.change(patch, self.replay)
                     && (!r.deferred || terminal(&r.call))
                 {
@@ -565,6 +598,7 @@ impl Record {
             sequence: 0,
             delivered: 0,
             deferred: false,
+            before_history: None,
         }
     }
     fn change(&mut self, mut patch: Call, replay: bool) -> Option<Update> {

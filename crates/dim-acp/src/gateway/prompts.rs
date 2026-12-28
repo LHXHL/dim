@@ -581,22 +581,16 @@ impl Session {
         });
     }
 
-    pub(super) fn closing_tools(&mut self) -> Vec<v2::SessionUpdate> {
-        let mut updates = self.images.interrupt();
+    pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
+        let mut updates = self.v2.tools.calls(true);
+        let background = self.v2.tools.release();
+        let announced = !background.is_empty();
+        updates.extend(background);
         updates.extend(
             self.v2
                 .tools
                 .finish_foreground(None, v2::ToolCallStatus::Cancelled),
         );
-        updates
-    }
-
-    pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
-        let mut updates = self.closing_recovery()?;
-        let background = self.v2.tools.release();
-        let announced = !background.is_empty();
-        updates.extend(background);
-        updates.extend(self.closing_tools());
         let report = self.v2.close_report.take();
         let running = report
             .as_ref()

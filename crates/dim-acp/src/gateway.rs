@@ -3491,8 +3491,7 @@ impl Gateway {
                     if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                         s.v2.close_timeout(&id)?;
                         if s.v2.switching.as_ref().is_some_and(resume::Switch::closed) {
-                            s.v2.abandon()?;
-                            for update in s.closing_tools() {
+                            for update in s.closed_v2()? {
                                 self.update_v2(&id, update)?;
                             }
                             self.sessions.remove(&id);
@@ -4316,26 +4315,30 @@ impl Gateway {
                     self.outbox
                         .notify(&self.cx, "_lody/session/usage_update", update)?;
                 }
-                if !sw.reconnecting() {
-                    if matches!(
+                let recovering = sw.reconnecting();
+                if !recovering
+                    && matches!(
                         notice.event.content,
                         EventContent::ToolCall(_)
                             | EventContent::ToolResult(_)
                             | EventContent::ToolCompleted(_)
-                    ) {
-                        Self::observe_interactions(session, &mut self.interactions, &notice, true);
-                    }
-                    let mut images = Vec::new();
-                    for update in session.tool_updates(
-                        &notice.event,
-                        prompts::tools::View::Switching(&notice.branch_id),
-                        &mut images,
-                    ) {
-                        session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
-                    }
-                    for (input, read) in images {
-                        self.load_image(notice.session_id.clone(), input, read);
-                    }
+                    )
+                {
+                    Self::observe_interactions(session, &mut self.interactions, &notice, true);
+                }
+                let view = if !recovering {
+                    prompts::tools::View::Switching(&notice.branch_id)
+                } else if notice.branch_id == session.projection.branch {
+                    prompts::tools::View::Recovering
+                } else {
+                    prompts::tools::View::Tracked(&notice.branch_id)
+                };
+                let mut images = Vec::new();
+                for update in session.tool_updates(&notice.event, view, &mut images) {
+                    session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+                }
+                for (input, read) in images {
+                    self.load_image(notice.session_id.clone(), input, read);
                 }
             }
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)

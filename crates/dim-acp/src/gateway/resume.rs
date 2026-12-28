@@ -259,31 +259,6 @@ pub(super) struct Delivery {
 }
 
 impl Session {
-    pub(super) fn closing_recovery(&mut self) -> Result<Vec<Update>, Error> {
-        let mut updates = Vec::new();
-        if let Some(switch) = self.v2.switching.take_if(|sw| sw.reconnecting()) {
-            for output in switch.held.output {
-                if let Output::Notice(method, params) = output
-                    && matches!(method.as_str(), "session.event" | "session.display")
-                {
-                    let notice = decode_event(&method, &params)?;
-                    let mut images = Vec::new();
-                    updates.extend(self.tool_updates(
-                        &notice.event,
-                        prompts::tools::View::Tracked(&notice.branch_id),
-                        &mut images,
-                    ));
-                    updates.extend(
-                        images
-                            .into_iter()
-                            .filter_map(|(_, read)| read.interrupted()),
-                    );
-                }
-            }
-        }
-        Ok(updates)
-    }
-
     fn received_through(&self) -> u64 {
         self.v2.delivery.through.unwrap_or(self.projection.through)
     }
@@ -1054,7 +1029,7 @@ async fn snapshot(
     session.model_through = cut;
     let (mut updates, mut questions) = read.pending(rpc, &mut session, replaying).await?;
     if !replaying {
-        updates = session.v2.tools.current();
+        updates = session.v2.tools.calls(false);
     }
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
@@ -1163,13 +1138,6 @@ impl Images {
     pub(super) fn leave_branch(&mut self) {
         self.reads
             .retain(|_, (read, _)| matches!(read, prompts::ImageRead::Tool(..)));
-    }
-
-    pub(super) fn interrupt(&mut self) -> Vec<Update> {
-        self.reads
-            .drain()
-            .filter_map(|(_, (read, _))| read.interrupted())
-            .collect()
     }
 }
 
@@ -1811,6 +1779,9 @@ impl Gateway {
                         self.sync(id, None, false);
                         return Ok(());
                     }
+                    for update in s.v2.tools.release() {
+                        s.send_update(&self.cx, &self.outbox, &id, update)?;
+                    }
                     if let Some(idle) = s.retire_compactions() {
                         self.update_v2(&id, idle)?;
                     }
@@ -2340,7 +2311,7 @@ impl Gateway {
                 }
                 s.v2.activity.reported = false;
                 s.title_revision = None;
-                s.v2.tools.current()
+                s.v2.tools.calls(false)
             }
             ResumeState::Snapshot(Snapshot {
                 mut session,
