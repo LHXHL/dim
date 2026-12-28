@@ -1611,6 +1611,17 @@ impl PendingPair {
         assert_ok(&self.native.rpc("approval.respond", params).await);
     }
 
+    async fn withdrawn(&mut self, index: usize) {
+        loop {
+            let frame = self.peer.read().await;
+            if frame["method"] == "$/cancel_request" {
+                assert_eq!(frame["params"]["requestId"], self.requests[index]["id"]);
+                break;
+            }
+            self.peer.update(frame);
+        }
+    }
+
     async fn finish(self) {
         self.peer.finish().await;
         self.server.shutdown();
@@ -1640,14 +1651,7 @@ async fn only_an_accepted_permission_resumes_before_the_second_decision() {
             settled("first tool starts", pair.gate.started.notified()).await;
         }
         pair.respond(1, "deny").await;
-        loop {
-            let frame = pair.peer.read().await;
-            if frame["method"] == "$/cancel_request" {
-                assert_eq!(frame["params"]["requestId"], pair.requests[1]["id"]);
-                break;
-            }
-            pair.peer.update(frame);
-        }
+        pair.withdrawn(1).await;
         pair.gate.release.notify_one();
         if allow {
             assert_eq!(pair.peer.states(), ["running"]);
@@ -1680,9 +1684,7 @@ async fn policy_withdrawal_resumes_the_tool_before_its_result() {
     let ended = pair.native.notice("approval.cancelled").await;
     assert_eq!(ended["params"]["requestId"], pair.approvals[0]["requestId"]);
     settled("tool executing", pair.gate.started.notified()).await;
-    let withdrawn = pair.peer.read().await;
-    assert_eq!(withdrawn["method"], "$/cancel_request");
-    assert_eq!(withdrawn["params"]["requestId"], pair.requests[0]["id"]);
+    pair.withdrawn(0).await;
     pair.peer.ok("session/list", json!({})).await;
     pair.gate.release.notify_one();
     assert_eq!(pair.peer.states(), ["running"]);
