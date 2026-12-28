@@ -226,19 +226,174 @@ fn json_field<T: DeserializeOwned>(fields: &Map<String, Value>, name: &str) -> R
     };
     serde_json::from_value(value).map_err(|_| format!("Unsupported or invalid {name}"))
 }
-fn retains(source: &Value, target: &Value) -> bool {
+const MODEL_METADATA_FIELDS: &[&str] = &[
+    "description",
+    "releaseDate",
+    "pricing",
+    "rateLimit",
+    "reasoning",
+    "serviceTier",
+    "metadataSource",
+    "matchedProviderId",
+    "matchedModelId",
+    "matchStrategy",
+    "matchScore",
+    "metadataMatchReason",
+    "identification",
+    "capabilityOverrideFields",
+    "raw",
+];
+const MODEL_INPUT_LIMITS_FIELDS: &[&str] = &["maxImages", "maxRequestBytes"];
+
+fn safe_int_as_f64(number: &serde_json::Number) -> Option<f64> {
+    if let Some(value) = number.as_u64() {
+        (value <= dim_agent_types::JS_MAX_SAFE_INTEGER).then_some(value as f64)
+    } else if let Some(value) = number.as_i64() {
+        (value.unsigned_abs() <= dim_agent_types::JS_MAX_SAFE_INTEGER).then_some(value as f64)
+    } else {
+        None
+    }
+}
+
+fn exact_int_float(integer: &serde_json::Number, float: &serde_json::Number) -> bool {
+    let (Some(integer), Some(float)) = (safe_int_as_f64(integer), float.as_f64()) else {
+        return false;
+    };
+    float.is_finite() && float.fract() == 0.0 && integer == float
+}
+
+fn same_number(source: &serde_json::Number, target: &serde_json::Number) -> bool {
+    if source == target {
+        return true;
+    }
+    match (source.is_f64(), target.is_f64()) {
+        (false, true) => exact_int_float(source, target),
+        (true, false) => exact_int_float(target, source),
+        _ => false,
+    }
+}
+
+fn is_opaque_model_map(path: &str) -> bool {
+    path == "metadata.raw"
+        || path.starts_with("metadata.raw.")
+        || path == "capabilities.providerState"
+        || path.starts_with("capabilities.providerState.")
+}
+
+fn is_default_omitted_field(path: &str, value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(false) => matches!(
+            path,
+            "normalizedOverride" | "capabilities.providerWebSearch" | "capabilities.decision"
+        ),
+        Value::Array(items) if items.is_empty() => matches!(
+            path,
+            "metadata.capabilityOverrideFields"
+                | "metadata.serviceTier.options"
+                | "metadata.identification.candidates"
+                | "metadata.identification.filled"
+        ),
+        Value::Object(entries) if entries.is_empty() => path == "metadata.raw",
+        _ => false,
+    }
+}
+
+fn retains(
+    source: &Value,
+    target: &Value,
+    prefix: &str,
+    path: &str,
+    omitted: &mut BTreeSet<String>,
+) -> bool {
     match (source, target) {
-        (Value::Object(source), Value::Object(target)) => source
-            .iter()
-            .all(|(key, value)| target.get(key).is_some_and(|target| retains(value, target))),
-        (Value::Array(source), Value::Array(target)) => {
-            source.len() == target.len() && source.iter().zip(target).all(|(s, t)| retains(s, t))
+        (Value::Object(source), Value::Object(target)) => {
+            let opaque = is_opaque_model_map(path);
+            for (key, value) in source {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match target.get(key) {
+                    Some(target) => {
+                        if !retains(value, target, prefix, &child, omitted) {
+                            return false;
+                        }
+                    }
+                    None if opaque => return false,
+                    None if is_default_omitted_field(&child, value) => {}
+                    None => {
+                        omitted.insert(format!("{prefix}.{child}"));
+                    }
+                }
+            }
+            true
         }
+        (Value::Array(source), Value::Array(target)) => {
+            source.len() == target.len()
+                && source
+                    .iter()
+                    .zip(target)
+                    .all(|(s, t)| retains(s, t, prefix, path, omitted))
+        }
+        (Value::Number(source), Value::Number(target)) => same_number(source, target),
         _ => source == target,
     }
 }
 
-pub fn legacy_omitted_fields(source: &LegacyRow) -> Result<Vec<String>, String> {
+fn prune_strict_model_fields(models: &mut Value) {
+    let Some(entries) = models.as_array_mut() else {
+        return;
+    };
+    for entry in entries {
+        let Some(object) = entry.as_object_mut() else {
+            continue;
+        };
+        if let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.retain(|key, _| MODEL_METADATA_FIELDS.contains(&key.as_str()));
+        }
+        if let Some(limits) = object
+            .get_mut("capabilities")
+            .and_then(Value::as_object_mut)
+            .and_then(|capabilities| capabilities.get_mut("inputLimits"))
+            .and_then(Value::as_object_mut)
+        {
+            limits.retain(|key, _| MODEL_INPUT_LIMITS_FIELDS.contains(&key.as_str()));
+        }
+    }
+}
+
+fn parse_legacy_models(
+    fields: &Map<String, Value>,
+    name: &str,
+    optional: bool,
+    omitted: &mut BTreeSet<String>,
+) -> Result<Vec<ModelEntry>, String> {
+    let original = match &fields[name] {
+        Value::Null => Value::Null,
+        Value::String(text) => {
+            serde_json::from_str(text).map_err(|_| format!("Invalid {name} JSON"))?
+        }
+        _ => return Err(format!("Invalid {name}")),
+    };
+    if optional && original.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut sanitized = original.clone();
+    prune_strict_model_fields(&mut sanitized);
+    let models: Vec<ModelEntry> =
+        serde_json::from_value(sanitized).map_err(|_| format!("Unsupported or invalid {name}"))?;
+    let serialized = serde_json::to_value(&models).map_err(|_| "Invalid model serialization")?;
+    let mut discovered = BTreeSet::new();
+    if !retains(&original, &serialized, name, "", &mut discovered) {
+        return Err(format!("Unsupported fields in {name}"));
+    }
+    omitted.extend(discovered);
+    Ok(models)
+}
+
+fn legacy_row_omitted_fields(source: &LegacyRow) -> Result<Vec<String>, String> {
     let fields = &source.fields;
     let mut omitted = Vec::new();
     for name in ["accountUsageSettings", "retryConfig", "capabilityDefaults"] {
@@ -259,6 +414,20 @@ pub fn legacy_omitted_fields(source: &LegacyRow) -> Result<Vec<String>, String> 
             omitted.push(format!("metadata.{key}"));
         }
     }
+    Ok(omitted)
+}
+
+pub fn legacy_omitted_fields(source: &LegacyRow) -> Result<Vec<String>, String> {
+    let mut omitted = legacy_row_omitted_fields(source)?;
+    let mut model_omitted = BTreeSet::new();
+    let _ = parse_legacy_models(&source.fields, "models", false, &mut model_omitted);
+    let _ = parse_legacy_models(
+        &source.fields,
+        "modelConfigOverrides",
+        true,
+        &mut model_omitted,
+    );
+    omitted.extend(model_omitted);
     Ok(omitted)
 }
 
@@ -318,7 +487,7 @@ pub fn convert_legacy_provider(
     if managed_authority(&source.id) != CredentialAuthority::Static {
         return Err("Managed OAuth requires its owner's explicit recovery".into());
     }
-    let omitted = legacy_omitted_fields(source)?;
+    let mut omitted = legacy_row_omitted_fields(source)?;
     let _: Option<String> = field(fields, "activeModelId")?;
     let source_kind: String = field(fields, "source")?;
     let previous = match previous {
@@ -458,20 +627,11 @@ pub fn convert_legacy_provider(
         }
         _ => return Err("Credential does not match legacy auth".into()),
     };
-    let mut models: Vec<ModelEntry> = json_field(fields, "models")?;
+    let mut model_omitted = BTreeSet::new();
+    let mut models = parse_legacy_models(fields, "models", false, &mut model_omitted)?;
     let mut overrides =
-        json_field::<Option<Vec<ModelEntry>>>(fields, "modelConfigOverrides")?.unwrap_or_default();
-    for (name, models) in [("models", &models), ("modelConfigOverrides", &overrides)] {
-        let original: Option<Value> = json_field(fields, name)?;
-        if let Some(original) = original
-            && !retains(
-                &original,
-                &serde_json::to_value(models).map_err(|_| "Invalid model serialization")?,
-            )
-        {
-            return Err(format!("Unsupported fields in {name}"));
-        }
-    }
+        parse_legacy_models(fields, "modelConfigOverrides", true, &mut model_omitted)?;
+    omitted.extend(model_omitted);
     let models_source: String = field(fields, "modelsSource")?;
     if !matches!(models_source.as_str(), "bundled" | "remote" | "user") {
         return Err("Invalid modelsSource".into());
@@ -802,4 +962,185 @@ pub fn convert_legacy_selection(
         provider_id: provider,
         model_id: model,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::model_catalog::{
+        CandidateId, FilledLimit, ModelIdentification, ModelPricing, RateLimit,
+    };
+    use dim_agent_types::{ModelReasoning, ModelServiceTier};
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn strict_model_field_allowlists_cover_all_serialized_fields() {
+        let metadata = ModelMetadata {
+            description: Some("desc".into()),
+            release_date: Some("2026-01-01".into()),
+            pricing: Some(ModelPricing {
+                input_token_price: Some(3.0),
+                output_token_price: Some(15.0),
+                currency: Some("USD".into()),
+            }),
+            rate_limit: Some(RateLimit {
+                requests_per_minute: Some(60),
+                tokens_per_minute: Some(100_000),
+            }),
+            reasoning: Some(ModelReasoning {
+                supported: true,
+                ..Default::default()
+            }),
+            service_tier: Some(ModelServiceTier {
+                supported: true,
+                default: Some("default".into()),
+                options: vec!["default".into()],
+            }),
+            metadata_source: Some("custom".into()),
+            matched_provider_id: Some("custom".into()),
+            matched_model_id: Some("sample".into()),
+            match_strategy: Some("exact".into()),
+            match_score: Some(1.0),
+            metadata_match_reason: Some("reason".into()),
+            identification: Some(ModelIdentification {
+                rule: "provider-exact".into(),
+                narrowed_by_display_name: false,
+                candidates: vec![CandidateId {
+                    provider_id: "custom".into(),
+                    model_id: "sample".into(),
+                }],
+                filled: vec![FilledLimit {
+                    field: "contextWindow".into(),
+                    value: 64_000,
+                    provider_id: "custom".into(),
+                    model_id: "sample".into(),
+                    rule: "provider-exact".into(),
+                }],
+            }),
+            capability_override_fields: vec!["contextWindow".into()],
+            raw: [("id".into(), json!("sample"))].into_iter().collect(),
+        };
+        let metadata_keys: BTreeSet<String> = serde_json::to_value(&metadata)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let expected_metadata: BTreeSet<String> = MODEL_METADATA_FIELDS
+            .iter()
+            .map(|field| (*field).to_owned())
+            .collect();
+        assert_eq!(metadata_keys, expected_metadata);
+
+        let limits = dim_agent_types::ModelInputLimits {
+            max_images: NonZeroU32::new(4),
+            max_request_bytes: NonZeroU32::new(1024),
+        };
+        let limit_keys: BTreeSet<String> = serde_json::to_value(limits)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let expected_limits: BTreeSet<String> = MODEL_INPUT_LIMITS_FIELDS
+            .iter()
+            .map(|field| (*field).to_owned())
+            .collect();
+        assert_eq!(limit_keys, expected_limits);
+    }
+
+    #[test]
+    fn retains_handles_safe_integer_float_equivalence_and_rejects_lossy_or_changed_numbers() {
+        let max_safe = dim_agent_types::JS_MAX_SAFE_INTEGER;
+        let max_safe_i64 = max_safe as i64;
+        for (source, target) in [
+            (json!(0), json!(0.0)),
+            (json!(1), json!(1.0)),
+            (json!(-1), json!(-1.0)),
+            (json!(1.0), json!(1)),
+            (json!(max_safe), json!(max_safe as f64)),
+            (json!(-max_safe_i64), json!((-max_safe_i64) as f64)),
+            (json!(0.85), json!(0.85)),
+            (json!(max_safe + 2), json!(max_safe + 2)),
+            (json!(u64::MAX), json!(u64::MAX)),
+            (json!(i64::MIN), json!(i64::MIN)),
+        ] {
+            let mut omitted = BTreeSet::new();
+            assert!(
+                retains(&source, &target, "models", "", &mut omitted),
+                "expected {source} to retain {target}"
+            );
+            assert!(omitted.is_empty());
+        }
+
+        let one_plus_ulp = 1.0_f64 + f64::EPSILON;
+        for (source, target) in [
+            (json!(1), json!(one_plus_ulp)),
+            (json!(1), json!(2.0)),
+            (json!(1.5), json!(1)),
+            (json!(0.5), json!(0.6)),
+            (json!(max_safe + 1), json!((max_safe + 1) as f64)),
+            (json!(max_safe + 2), json!((max_safe + 2) as f64)),
+            (json!(-max_safe_i64 - 1), json!((-max_safe_i64 - 1) as f64)),
+            (json!(-max_safe_i64 - 2), json!((-max_safe_i64 - 2) as f64)),
+            (json!(u64::MAX), json!(u64::MAX as f64)),
+            (json!(i64::MIN), json!(i64::MIN as f64)),
+        ] {
+            let mut omitted = BTreeSet::new();
+            assert!(
+                !retains(&source, &target, "models", "", &mut omitted),
+                "expected {source} vs {target} to be rejected"
+            );
+        }
+
+        let mut omitted = BTreeSet::new();
+        let source = json!({
+            "metadata": {
+                "raw": {"kept": 1, "dropped": 2},
+                "matchScore": 1
+            }
+        });
+        let target = json!({
+            "metadata": {
+                "raw": {"kept": 1},
+                "matchScore": 1.0
+            }
+        });
+        assert!(!retains(&source, &target, "models", "", &mut omitted));
+
+        let mut omitted = BTreeSet::new();
+        let source = json!({
+            "modelId": "sample",
+            "futureField": "must-not-appear",
+            "normalizedOverride": false,
+            "capabilities": {
+                "providerWebSearch": false,
+                "futureFlag": false
+            },
+            "metadata": {
+                "description": null,
+                "raw": {},
+                "matchScore": 1,
+                "futureMeta": {"nested": "secret"}
+            }
+        });
+        let target = json!({
+            "modelId": "sample",
+            "capabilities": {},
+            "metadata": {
+                "matchScore": 1.0
+            }
+        });
+        assert!(retains(&source, &target, "models", "", &mut omitted));
+        assert_eq!(
+            omitted.into_iter().collect::<Vec<_>>(),
+            vec![
+                "models.capabilities.futureFlag",
+                "models.futureField",
+                "models.metadata.futureMeta",
+            ]
+        );
+    }
 }
