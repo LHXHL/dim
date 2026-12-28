@@ -11,7 +11,8 @@ pub(super) struct Activity {
     background: BTreeSet<String>,
     model: LastModel,
     deferred: Option<Reason>,
-    ended_through: u64,
+    pub(super) ended_through: u64,
+    pub(super) stop_inputs: HashMap<String, Option<Uuid>>,
 }
 
 fn text(value: String) -> Block {
@@ -221,8 +222,12 @@ impl Session {
             }
             EventContent::InputConsumed(d) => {
                 activity.released.remove(&d.input_id);
+                if let Some(check) = activity.stop_inputs.get_mut(&d.input_id) {
+                    *check = None;
+                }
             }
             EventContent::InputDeleted(d) => {
+                activity.stop_inputs.remove(&d.input_id);
                 activity.released.remove(&d.input_id);
                 projection.inputs.remove(&d.input_id);
             }
@@ -275,7 +280,7 @@ impl Session {
                 {
                     match self.v2.stop {
                         Stop::Returned => self.v2.stop = Stop::Withdraw,
-                        Stop::Sent => self.v2.stop = Stop::RepeatCompact(event.sequence),
+                        Stop::Sent(_) => self.v2.stop = Stop::RepeatCompact(event.sequence),
                         _ => {}
                     }
                 }

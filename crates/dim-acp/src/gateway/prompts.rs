@@ -24,8 +24,8 @@ enum Stop {
     #[default]
     None,
     Withdraw,
-    Sent,
-    Repeat,
+    Sent(Option<String>),
+    Confirmed(String),
     RepeatCompact(u64),
     Returned,
 }
@@ -130,6 +130,7 @@ pub(crate) enum Action {
     Cancel(Uuid),
     Command(Uuid, Result<Option<String>, Error>),
     Stopped(Result<Value, Error>),
+    Checked(String, Uuid, Option<TurnRead>),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
 }
@@ -177,11 +178,13 @@ impl State {
         }
         self.close_error = None;
         self.seen.clear();
-        if matches!(
-            self.stop,
-            Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_)
-        ) {
-            self.stop = Stop::Withdraw;
+        for check in self.activity.stop_inputs.values_mut() {
+            *check = None;
+        }
+        match self.stop {
+            Stop::Sent(Some(_)) => self.stop = Stop::None,
+            Stop::Sent(None) | Stop::RepeatCompact(_) => self.stop = Stop::Withdraw,
+            _ => {}
         }
         for p in &mut self.pending {
             if let Stage::Sending(sent, abort) = &p.stage {
@@ -291,10 +294,7 @@ impl State {
     }
     fn release(&mut self, i: usize, mid: String, current: bool) -> Result<(), Error> {
         if current && self.pending[i].cancel == Cancellation::Session {
-            self.stop = match self.stop {
-                Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_) => Stop::Repeat,
-                _ => Stop::Withdraw,
-            };
+            self.activity.stop_inputs.insert(mid.clone(), None);
         }
         self.finish(i, Ok(mid))
     }
@@ -347,10 +347,7 @@ impl State {
         for p in &mut self.pending {
             p.cancel(Cancellation::Session);
         }
-        if !matches!(
-            self.stop,
-            Stop::Sent | Stop::Repeat | Stop::RepeatCompact(_)
-        ) {
+        if !matches!(self.stop, Stop::Sent(_) | Stop::RepeatCompact(_)) {
             self.stop = Stop::Withdraw;
         }
     }
@@ -507,6 +504,25 @@ impl Gateway {
             }
             let v = &mut s.v2;
             let branch = s.projection.branch.clone();
+            if matches!(v.stop, Stop::None | Stop::Returned)
+                && let Some((input, check)) =
+                    v.activity.stop_inputs.iter_mut().find(|(_, c)| c.is_none())
+            {
+                let token = Uuid::new_v4();
+                *check = Some(token);
+                let args = receipts::input_args(&id, &branch, input)?;
+                let input = input.clone();
+                let session = id.clone();
+                self.spawn(async move {
+                    let read = if rpc.supports("session.turn.get.inputId") {
+                        rpc.typed("session.turn.get", args).await.ok()
+                    } else {
+                        None
+                    };
+                    Work::PromptV2(session, Action::Checked(input, token, read))
+                });
+                continue;
+            }
             for i in (0..v.pending.len()).rev() {
                 let (prior, rest) = v.pending.split_at_mut(i);
                 let p = &mut rest[0];
@@ -602,19 +618,25 @@ impl Gateway {
                 || !v.activity.released.is_empty()
                 || v.commands.front().is_some_and(|local| local.server_compact);
             match v.stop {
+                Stop::Withdraw if !stoppable && !v.commands.is_empty() => return Ok(()),
+                Stop::Withdraw if !stoppable => {
+                    v.stop = Stop::None;
+                    continue;
+                }
                 Stop::Withdraw
                     if v.pending.iter().any(|p| {
                         p.cancel == Cancellation::Session
                             && p.withdraw_failed.is_none()
-                            && p.input
-                                .as_ref()
-                                .is_some_and(|input| stoppable || input.branch == branch)
+                            && p.input.is_some()
                     }) =>
                 {
                     return Ok(());
                 }
-                Stop::Withdraw if stoppable => {
-                    v.stop = Stop::Sent;
+                Stop::Confirmed(_) | Stop::Withdraw => {
+                    v.stop = Stop::Sent(match &v.stop {
+                        Stop::Confirmed(input) => Some(input.clone()),
+                        _ => None,
+                    });
                     let args = encode_native(Target {
                         session_id: &id,
                         branch_id: &branch,
@@ -625,9 +647,7 @@ impl Gateway {
                     });
                     return Ok(());
                 }
-                Stop::Returned | Stop::Withdraw if !active && v.commands.is_empty() => {
-                    v.stop = Stop::None
-                }
+                Stop::Returned if !active && v.commands.is_empty() => v.stop = Stop::None,
                 Stop::None => {}
                 _ => return Ok(()),
             }
@@ -768,12 +788,34 @@ impl Gateway {
                     p.cancel(Cancellation::Request)
                 }
             }
+            Action::Checked(input, token, read) => {
+                let checks = &mut v.activity.stop_inputs;
+                if checks.get(&input) != Some(&Some(token)) {
+                    return Ok(());
+                }
+                let Some(read) =
+                    read.filter(|r| r.branch_id == s.projection.branch && !r.input_deleted)
+                else {
+                    checks.remove(&input);
+                    return Ok(());
+                };
+                let Some(turn) = read.turn else { return Ok(()) };
+                if turn.ended || turn.sequence <= v.activity.ended_through {
+                    checks.remove(&input);
+                } else if matches!(v.stop, Stop::None | Stop::Returned) {
+                    v.stop = Stop::Confirmed(input);
+                } else {
+                    checks.insert(input, None);
+                }
+            }
             Action::Stopped(result) => {
-                v.stop = if v.stop == Stop::Repeat
-                    || matches!(
-                        v.stop,
-                        Stop::RepeatCompact(seq) if v.activity.compacting.contains(&seq)
-                    ) {
+                if let Stop::Sent(Some(input)) = &v.stop {
+                    v.activity.stop_inputs.remove(input);
+                }
+                v.stop = if matches!(
+                    v.stop,
+                    Stop::RepeatCompact(seq) if v.activity.compacting.contains(&seq)
+                ) {
                     Stop::Withdraw
                 } else if result.is_ok() {
                     Stop::Returned
@@ -868,20 +910,16 @@ impl Gateway {
                                 v.finish(i, Err(Error::request_cancelled()))?
                             }
                             Some(Disposition::Released) => {
-                                if r.branch_id == s.projection.branch {
-                                    if (p.sent || p.input.is_some())
-                                        && r.replaced_by.is_none()
-                                        && !v.seen.contains_key(&mid)
-                                        && v.activity.echoed.insert(mid.clone())
-                                    {
-                                        notify(v2::SessionUpdate::UserMessage(
-                                            v2::UserMessage::new(mid.clone())
-                                                .content(std::mem::take(&mut p.blocks)),
-                                        ))?;
-                                    }
-                                    if p.cancel == Cancellation::Session {
-                                        v.activity.released.insert(mid.clone());
-                                    }
+                                if r.branch_id == s.projection.branch
+                                    && (p.sent || p.input.is_some())
+                                    && r.replaced_by.is_none()
+                                    && !v.seen.contains_key(&mid)
+                                    && v.activity.echoed.insert(mid.clone())
+                                {
+                                    notify(v2::SessionUpdate::UserMessage(
+                                        v2::UserMessage::new(mid.clone())
+                                            .content(std::mem::take(&mut p.blocks)),
+                                    ))?;
                                 }
                                 v.release(i, mid, r.branch_id == s.projection.branch)?;
                             }

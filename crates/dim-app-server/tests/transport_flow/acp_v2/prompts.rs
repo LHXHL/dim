@@ -845,3 +845,38 @@ async fn cancelling_after_another_client_queued_the_key_withdraws_it_for_both() 
     other.finish().await;
     f.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_retry_leaves_another_clients_later_turn_running() {
+    let mut f = Fixture::start().await;
+    f.model.1.store(false, Ordering::SeqCst);
+    let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
+    let original = other.ok("session/prompt", prompt(&f.id, "shared")).await;
+    other.ended(1).await;
+    f.peer.ended(1).await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    f.model.1.store(true, Ordering::SeqCst);
+    other.ok("session/prompt", prompt(&f.id, "later")).await;
+    let later = f.call().await;
+    release.send(()).unwrap();
+    assert_eq!(f.peer.accepted(pending).await, original["messageId"]);
+    f.peer.ok("session/prompt", prompt(&f.id, "/usage")).await;
+    later
+        .send(Ok(()))
+        .expect("the cancelled retry stopped an unrelated turn");
+    other.ended(2).await;
+    f.peer.ended(2).await;
+    assert_eq!(
+        other
+            .updates
+            .iter()
+            .filter_map(|u| u["stopReason"].as_str())
+            .collect::<Vec<_>>(),
+        ["end_turn", "end_turn"]
+    );
+    other.finish().await;
+    f.finish().await;
+}
