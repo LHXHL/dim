@@ -10,6 +10,7 @@ pub(in crate::gateway) struct Activity {
     pub(super) echoed: HashSet<String>,
     pub(in crate::gateway) compacting: HashMap<u64, CompactionTrigger>,
     pub(in crate::gateway) tools: tools::Tools,
+    pub(in crate::gateway) retire_through: Option<u64>,
     model: LastModel,
     deferred: Option<Reason>,
     ended_through: u64,
@@ -203,10 +204,13 @@ impl Session {
     }
 
     pub(in crate::gateway) fn retire_compactions(&mut self) -> Option<Update> {
-        if self.v2.activity.compacting.is_empty() {
+        let activity = &mut self.v2.activity;
+        let through = activity.retire_through.take()?;
+        let before = activity.compacting.len();
+        activity.compacting.retain(|&start, _| start > through);
+        if before == activity.compacting.len() || !activity.compacting.is_empty() {
             return None;
         }
-        self.v2.activity.compacting.clear();
         self.settle_v2(Reason::Cancelled)
     }
 

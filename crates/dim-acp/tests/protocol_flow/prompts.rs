@@ -763,6 +763,8 @@ async fn overlapping_work_reports_the_strongest_reason_once_then_resets() {
 async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
     for (instance, outcome) in [
         ("fixture", Some("failed")),
+        ("replacement", Some("failed")),
+        ("replacement", Some("completed")),
         ("replacement", None),
         ("fixture", None),
     ] {
@@ -789,13 +791,20 @@ async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
             "session_info_update"
         );
         let history = tokio::select! {
-            frame=h.frame(),if instance=="fixture"=>panic!("recovered without checking the omitted compaction: {frame}"),
+            frame=h.frame()=>panic!("recovered without checking the omitted compaction: {frame}"),
             history=c.call("session.history")=>history,
         };
         assert_eq!(history["params"]["after"], 9);
         assert!(history["params"]["through"].is_null());
+        c.ok(
+            &history,
+            json!({"through":20,"nextAfter":12,"done":false,"events":[]}),
+        );
+        let history = c.call("session.history").await;
+        assert_eq!(history["params"]["after"], 12);
+        assert_eq!(history["params"]["through"], 20);
         let events: Vec<_> = outcome
-            .map(|status| compacted(10, 9, status))
+            .map(|status| compacted(14, 9, status))
             .into_iter()
             .collect();
         c.ok(&history, page(20, json!(events)));
@@ -813,10 +822,10 @@ async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
         let idle = h.state("idle").await;
         assert_eq!(
             idle["stopReason"],
-            if outcome.is_some() {
-                "error"
-            } else {
-                "cancelled"
+            match outcome {
+                Some("failed") => "error",
+                Some("completed") => "end_turn",
+                _ => "cancelled",
             }
         );
         h.request(

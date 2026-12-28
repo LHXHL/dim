@@ -4228,6 +4228,14 @@ impl Gateway {
                 buffered.push((method, params));
                 return Ok(());
             }
+            if session.v2.switching.as_ref().is_some_and(|sw| !sw.closed())
+                && matches!(method.as_str(), "session.event" | "session.display")
+                && let Some(scope) = &mut session.usage_scope
+                && let Some(update) = scope.event(&resume::decode_event(&method, &params)?)
+            {
+                self.outbox
+                    .notify(&self.cx, "_lody/session/usage_update", update)?;
+            }
             if session.v2.hold_switch(&method, &params)? {
                 let event = resume::notice_event(&method, &params);
                 if session
@@ -4682,6 +4690,7 @@ impl Gateway {
 
     async fn event_notice(&mut self, notice: EventNotice) -> Result<(), Error> {
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&notice.session_id)
+            && s.v2.switching.is_none()
             && let Some(scope) = &mut s.usage_scope
             && let Some(update) = scope.event(&notice)
         {

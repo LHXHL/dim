@@ -221,6 +221,7 @@ use dim_agent_capabilities::{
 };
 use dim_agent_types::{ModelRequest, Usage};
 use std::path::{Path, PathBuf};
+pub(super) use turns::prepared;
 
 const GET: &str = "session.host_config.get";
 const UPDATE: &str = "session.host_config.update";
