@@ -10628,6 +10628,8 @@ fn acp_stdio_resource_access_offers_only_a_session_grant() {
     let outside = tempfile::tempdir().unwrap();
     let path = outside.path().to_str().unwrap().to_owned();
     let daemon_path = path.clone();
+    let (cancel_reply, cancel_answered) = mpsc::channel();
+    let (unknown_reply, unknown_answered) = mpsc::channel();
     let daemon = home.daemon(move |wire| {
         start_approval_session(wire, METHODS, json!({"origin":"acp"}));
         let ask = |wire: &mut Wire, request: &str, mode: &str, reason: &str| {
@@ -10691,6 +10693,8 @@ fn acp_stdio_resource_access_offers_only_a_session_grant() {
             "a cancelled or unoffered reply must not answer its approval"
         );
         settle_approval(wire, &response, "deny");
+        cancel_answered.recv_timeout(PATIENCE).unwrap();
+        unknown_answered.recv_timeout(PATIENCE).unwrap();
         for request in ["resource-cancel", "resource-unknown"] {
             wire.notice(
                 "approval.cancelled",
@@ -10748,11 +10752,15 @@ fn acp_stdio_resource_access_offers_only_a_session_grant() {
             "Cancel this" => {
                 writeln!(peer.input, "{}", json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32800,"message":"cancelled"}})).unwrap();
                 peer.input.flush().unwrap();
+                cancel_reply.send(()).unwrap();
             }
-            "Unknown this" => peer.answer(
-                &frame,
-                json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
-            ),
+            "Unknown this" => {
+                peer.answer(
+                    &frame,
+                    json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+                );
+                unknown_reply.send(()).unwrap();
+            }
             "Please review this request" => peer.answer(
                 &frame,
                 json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
@@ -10973,6 +10981,7 @@ fn acp_stdio_without_a_bound_grant_offers_only_single_use_options() {
 fn acp_stdio_file_approvals_offer_a_session_grant_only_when_verified_local() {
     for envs_supported in [true, false] {
         let home = Home::new();
+        let (unoffered_reply, unoffered_answered) = mpsc::channel();
         let mut features = METHODS.to_vec();
         if envs_supported {
             features.push("session.create.envs");
@@ -11010,6 +11019,7 @@ fn acp_stdio_file_approvals_offer_a_session_grant_only_when_verified_local() {
                 "an unoffered session option must not answer its approval"
             );
             settle_approval(wire, &response, "deny");
+            unoffered_answered.recv_timeout(PATIENCE).unwrap();
             wire.notice(
                 "approval.cancelled",
                 json!({"sessionId":"session","branchId":"main","requestId":"remote-unoffered"}),
@@ -11023,7 +11033,8 @@ fn acp_stdio_file_approvals_offer_a_session_grant_only_when_verified_local() {
                 if index == cases.len() {
                     assert_eq!(frame["params"]["options"], file_options(2), "{frame}");
                     let title = frame["params"]["toolCall"]["title"].as_str().unwrap();
-                    let choice = if title.contains("unoffered") {
+                    let unoffered = title.contains("unoffered");
+                    let choice = if unoffered {
                         "allow_session"
                     } else {
                         "reject_once"
@@ -11032,6 +11043,9 @@ fn acp_stdio_file_approvals_offer_a_session_grant_only_when_verified_local() {
                         frame,
                         json!({"outcome":{"outcome":"selected","optionId":choice}}),
                     );
+                    if unoffered {
+                        unoffered_reply.send(()).unwrap();
+                    }
                     return;
                 }
                 let case = &cases[index];
@@ -11085,6 +11099,7 @@ fn acp_stdio_file_session_grants_require_a_known_nonmember_origin() {
         (json!({"origin":"acp"}), true, false),
     ] {
         let home = Home::new();
+        let (unoffered_reply, unoffered_answered) = mpsc::channel();
         let daemon = approval_daemon_with_attach(&home, METHODS.to_vec(), attach, move |wire| {
             for request in ["member-unoffered", "member-final"] {
                 ask_approval(
@@ -11128,6 +11143,7 @@ fn acp_stdio_file_session_grants_require_a_known_nonmember_origin() {
                 );
                 settle_approval(wire, response, decision);
             }
+            unoffered_answered.recv_timeout(PATIENCE).unwrap();
             wire.notice(
                 "approval.cancelled",
                 json!({"sessionId":"session","branchId":"main","requestId":"member-unoffered"}),
@@ -11155,7 +11171,8 @@ fn acp_stdio_file_session_grants_require_a_known_nonmember_origin() {
                     file_options(if grantable { 3 } else { 2 }),
                     "{frame}"
                 );
-                let choice = if title.contains("unoffered") {
+                let unoffered = title.contains("unoffered");
+                let choice = if unoffered {
                     "allow_session"
                 } else {
                     "reject_once"
@@ -11164,6 +11181,9 @@ fn acp_stdio_file_session_grants_require_a_known_nonmember_origin() {
                     frame,
                     json!({"outcome":{"outcome":"selected","optionId":choice}}),
                 );
+                if unoffered {
+                    unoffered_reply.send(()).unwrap();
+                }
             },
         );
         assert_eq!(permissions.len(), if resource { 3 } else { 2 });

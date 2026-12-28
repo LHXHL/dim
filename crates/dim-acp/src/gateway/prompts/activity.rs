@@ -1,6 +1,16 @@
 use super::*;
-use dim_agent_types::{CompactionTrigger, ContentBlock, ContextCompactionResult, markup};
+use crate::{interaction::Approval, projection::tool_id};
+use dim_agent_types::{
+    ApprovalDecision, CompactionTrigger, ContentBlock, ContextCompactionResult, markup,
+};
 use v2::{SessionUpdate as Update, StopReason as Reason};
+
+pub(in crate::gateway) enum InteractionChange<'a> {
+    Refresh,
+    Snapshot,
+    Event(&'a EventContent),
+    Resumed,
+}
 
 #[derive(Default)]
 pub(in crate::gateway) struct Activity {
@@ -10,14 +20,20 @@ pub(in crate::gateway) struct Activity {
     pub(super) echoed: HashSet<String>,
     pub(in crate::gateway) compacting: HashMap<u64, CompactionTrigger>,
     pub(in crate::gateway) retire_through: Option<u64>,
+    tools: HashSet<String>,
+    requires_action: bool,
     model: LastModel,
     deferred: Option<Reason>,
     ended_through: u64,
 }
 
-impl Activity {
+impl Session {
     fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        start.is_some_and(|start| self.compacting.remove(&start).is_some())
+        let kind = start.and_then(|id| self.v2.activity.compacting.remove(&id));
+        if let (Some(CompactionTrigger::Manual), Some(cmd)) = (kind, self.v2.commands.front_mut()) {
+            cmd.compact_branch = None;
+        }
+        kind.is_some()
     }
 }
 
@@ -60,6 +76,138 @@ fn external(user: UserInput) -> Vec<Block> {
             }),
         })
         .collect()
+}
+
+impl Gateway {
+    pub(in crate::gateway) fn interaction_state(&mut self, id: &str) -> Result<(), Error> {
+        if self.protocol == ProtocolVersion::V2
+            && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+            && let Some(update) =
+                s.interaction_update(id, &self.interactions, InteractionChange::Refresh)
+        {
+            s.send_update(&self.cx, &self.outbox, id, update)?;
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    pub(in crate::gateway) fn track_tools(
+        &mut self,
+        branch: &str,
+        turn: Option<&str>,
+        event: &EventContent,
+    ) {
+        let Some(turn) = turn else { return };
+        let tools = &mut self.activity.tools;
+        match event {
+            EventContent::ToolCall(batch) if batch.turn_id == turn => {
+                for call in &batch.calls {
+                    if call.name != dim_client::question::TOOL {
+                        tools.insert(tool_id(branch, &batch.request_id, &call.id));
+                    }
+                }
+            }
+            EventContent::ToolCompleted(d) if d.turn_id == turn => {
+                tools.remove(&tool_id(branch, &d.request_id, &d.call_id));
+            }
+            EventContent::ToolResult(d) if d.turn_id == turn => {
+                for result in &d.results {
+                    tools.remove(&tool_id(branch, &d.request_id, &result.call_id));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Session {
+    pub(in crate::gateway) fn interaction_update(
+        &mut self,
+        id: &str,
+        interactions: &HashMap<String, Interaction>,
+        change: InteractionChange<'_>,
+    ) -> Option<Update> {
+        let turn = self.projection.turn.as_ref()?;
+        let branch = &self.projection.branch;
+        if self.removal.is_some() || self.cancelling_turn().is_some() {
+            return None;
+        }
+        let resumed = match change {
+            InteractionChange::Refresh | InteractionChange::Snapshot => false,
+            InteractionChange::Resumed => true,
+            InteractionChange::Event(event) => match event {
+                EventContent::ToolResult(data) => &data.turn_id == turn,
+                EventContent::ModelStart(data) => &data.turn_id == turn,
+                EventContent::Text(data) | EventContent::Thinking(data) => &data.turn_id == turn,
+                _ => false,
+            },
+        };
+        if !matches!(change, InteractionChange::Snapshot)
+            && (self.v2.switching.is_some() || self.config_delivery != resume::ConfigDelivery::Live)
+        {
+            return if resumed {
+                self.waiting_v2(false)
+            } else {
+                None
+            };
+        }
+        let permissions: HashSet<_> = interactions
+            .values()
+            .filter(|request| request.session == id)
+            .filter_map(|request| self.permission_call(request.approval.as_ref()?))
+            .collect();
+        if !self.v2.commands.is_empty()
+            || !self.v2.activity.compacting.is_empty()
+            || !self.v2.activity.tools.is_subset(&permissions)
+        {
+            return self.waiting_v2(false);
+        }
+        let question = self.config.methods.contains("session.question.respond")
+            && self.questions.calls().any(|call| call.branch_id == *branch);
+        let waiting = question || !permissions.is_empty();
+        if waiting || resumed {
+            self.waiting_v2(waiting)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn waiting_v2(&mut self, waiting: bool) -> Option<Update> {
+        if self.v2.activity.requires_action == waiting {
+            return None;
+        }
+        self.v2.activity.requires_action = waiting;
+        self.snapshot(None)
+    }
+
+    fn permission_call(&self, approval: &Approval) -> Option<String> {
+        let (turn, id) = approval.source_tool()?;
+        (self.projection.turn.as_deref() == Some(turn)
+            && self.projection.branch == approval.branch_id)
+            .then_some(id)
+    }
+
+    pub(in crate::gateway) fn permission_ended(
+        &mut self,
+        approval: &Approval,
+        decision: Option<ApprovalDecision>,
+        interactions: &HashMap<String, Interaction>,
+    ) -> Option<Update> {
+        let id = self.permission_call(approval)?;
+        if matches!(decision, Some(ApprovalDecision::Deny)) {
+            self.v2.activity.tools.remove(&id);
+            return self.interaction_update(
+                &approval.session_id,
+                interactions,
+                InteractionChange::Refresh,
+            );
+        }
+        if self.removal.is_some() || self.cancelling_turn().is_some() {
+            return None;
+        }
+        self.waiting_v2(false)
+    }
 }
 
 fn image_input(event: &Event) -> Option<&str> {
@@ -179,6 +327,8 @@ impl Session {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
+        self.v2.activity.tools.clear();
+        self.v2.activity.requires_action = false;
         let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
             && self.projection.turn.as_deref() == Some(id);
         let mut updates = Vec::new();
@@ -257,15 +407,21 @@ impl Session {
             *reported = CloseReport::Idle;
         }
         let background = self.v2.tools.background();
-        Some(Update::StateUpdate(if running {
-            v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(background))
-        } else {
-            v2::StateUpdate::Idle(
-                v2::IdleStateUpdate::new()
-                    .stop_reason(reason)
-                    .background(background),
-            )
-        }))
+        Some(Update::StateUpdate(
+            if running && self.v2.activity.requires_action {
+                v2::StateUpdate::RequiresAction(
+                    v2::RequiresActionStateUpdate::new().background(background),
+                )
+            } else if running {
+                v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(background))
+            } else {
+                v2::StateUpdate::Idle(
+                    v2::IdleStateUpdate::new()
+                        .stop_reason(reason)
+                        .background(background),
+                )
+            },
+        ))
     }
     pub(in crate::gateway) fn tool_updates(
         &mut self,
@@ -369,11 +525,20 @@ impl Session {
         let active = self.active_v2();
         let mut updates = Vec::new();
         let mut settled = None;
+        self.v2.track_tools(
+            &self.projection.branch,
+            self.projection.turn.as_deref(),
+            &event.content,
+        );
         let activity = &mut self.v2.activity;
         let projection = &mut self.projection;
         activity.model.event(&event.content, None);
         match &event.content {
             EventContent::TurnStart(d) => {
+                if projection.turn.as_ref() != Some(&d.turn_id) {
+                    activity.tools.clear();
+                    activity.requires_action = false;
+                }
                 activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());
             }
@@ -396,7 +561,7 @@ impl Session {
                 activity.compacting.insert(event.sequence, data.trigger);
             }
             EventContent::Compaction(d) => {
-                if !activity.finish_compaction(d.start) {
+                if !self.finish_compaction(d.start) {
                     return updates;
                 }
                 settled = Some(match &d.outcome {
@@ -405,8 +570,8 @@ impl Session {
                     _ => Reason::EndTurn,
                 });
             }
-            EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
-                settled = Some(Reason::EndTurn);
+            EventContent::CompactionSummary(d) => {
+                settled = self.finish_compaction(d.start).then_some(Reason::EndTurn);
             }
             _ => {
                 return self.tool_updates(event, tools::View::Current, images);

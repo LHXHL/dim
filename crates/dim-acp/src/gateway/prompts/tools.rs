@@ -185,6 +185,17 @@ fn omit_unchanged<T: Default + PartialEq>(field: &mut T, current: &T) {
 }
 
 impl Tools {
+    pub(in crate::gateway) fn approval(&mut self, branch: &str, turn: &str, call: Call) {
+        let id = call.tool_call_id.to_string();
+        if !self.finished.contains_key(&id) {
+            self.records.entry(id).or_insert_with(|| {
+                let mut record = Record::new(branch, turn, &call);
+                record.call = call;
+                record
+            });
+        }
+    }
+
     pub(in crate::gateway) fn current(&self) -> Vec<Update> {
         self.records
             .values()
