@@ -2230,3 +2230,30 @@ async fn late_private_receipt_is_counted_by_a_second_shared_close() {
     assert_eq!(h.answer(7).await["result"], json!({}));
     h.finish().await;
 }
+
+#[tokio::test]
+async fn old_branch_consumption_read_retries_after_reload() {
+    let (mut h, mut c) = open(true).await;
+    h.prompt(3, "same").await;
+    let read = c.call("session.input_lookup").await;
+    h.cancel().await;
+    h.barrier(&mut c, 4).await;
+    c.event("old", terminal("k", 11, "applied"));
+    c.event("old", turn("b", 12, None));
+    c.event("old", terminal("k", 13, "consumed"));
+    h.barrier(&mut c, 5).await;
+    c.ok(&read, accepted("old", input(&read, "k", 10), "released"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "k");
+    let check = c.input_turn("old", "k").await;
+    c.reject(&check, "service_reloading");
+    let retry = c.input_turn("old", "k").await;
+    c.ok(
+        &retry,
+        json!({"branchId":"old","through":13,"turn":{"turnId":"b","sequence":12,"ended":false}}),
+    );
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["branchId"], "old");
+    c.ok(&stop, json!({}));
+    h.barrier(&mut c, 6).await;
+    h.finish().await;
+}

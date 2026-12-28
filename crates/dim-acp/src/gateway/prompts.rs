@@ -661,6 +661,9 @@ impl Gateway {
                 let input = input.clone();
                 self.spawn(async move {
                     let result = rpc.typed("session.turn.get", args).await;
+                    if result.is_err() {
+                        tokio::time::sleep(RETRY).await;
+                    }
                     Work::PromptV2(session, Action::Checked(input, token, result))
                 });
                 continue;
@@ -930,8 +933,11 @@ impl Gateway {
                 if !matches!(check, Check::Reading(t) if *t == token) {
                     return Ok(());
                 }
+                let Ok(read) = result else {
+                    *check = Check::Needed;
+                    return self.drive_v2(id);
+                };
                 *check = Check::Waiting;
-                let Ok(read) = result else { return Ok(()) };
                 if read.branch_id != *branch {
                     return Err(Error::internal_error());
                 }
