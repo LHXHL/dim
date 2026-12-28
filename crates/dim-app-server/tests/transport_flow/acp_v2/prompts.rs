@@ -977,18 +977,20 @@ async fn shared_close_stops_the_openers_turn_with_an_appended_note() {
         )
         .await;
     assert_ok(&added);
-    f.peer
-        .wait_update(|u| u["sessionUpdate"] == "user_message")
-        .await;
-    let mut held = f.hold().await;
+    let note = added["result"]["event"]["id"].as_str().unwrap();
+    f.peer.wait_update(|u| u["messageId"] == note).await;
+    let request = f.send("first").await;
+    let mine = f.peer.accepted(request).await;
+    let mut held = f.call().await;
     let events = branch_events(&f.session(), "main", ..).await.unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| matches!(e.kind, EventKind::InputConsumed(_)))
-            .count(),
-        2
-    );
+    for input in [note, mine.as_str()] {
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == input)),
+            "opening request did not consume {input}"
+        );
+    }
     f.peer.ok("session/close", id).await;
     settled("opener stopped its own turn", held.closed()).await;
     f.finish().await;
