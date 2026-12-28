@@ -101,6 +101,15 @@ impl Peer {
         self.next_id
     }
 
+    async fn notify(&mut self, method: &str, params: Value) {
+        let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
+        self.stream
+            .get_mut()
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
     async fn read(&mut self) -> Value {
         let mut line = String::new();
         let count = settled("ACP frame", self.stream.read_line(&mut line))

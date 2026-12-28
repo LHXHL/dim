@@ -241,6 +241,96 @@ async fn live_usage_follows_the_call_across_a_tool_step_model_change_and_child_b
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reloading_during_child_branch_end_does_not_double_count_usage() {
+    let (send, mut calls) = mpsc::unbounded_channel();
+    let store = super::super::deletion::Store::new();
+    let (server, agent) =
+        launch_with_model(Arc::new(MockTools), Arc::new(Metered(send)), store.config()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let mut options = create(json!(["branch"]));
+    options["permissionPolicy"]["allowedTools"] = json!(["branch"]);
+    let created = native.rpc("session.create", options).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(sid).unwrap();
+    configure(&session, "relay", "model", "openai-chat").await;
+    let mut peer = subscribe(&server, sid).await;
+
+    for (cancel, input) in [(false, 112.), (true, 12.)] {
+        let branch = native
+            .rpc(
+                "session.branch_create",
+                json!({"sessionId":sid,"parentBranchId":"main",
+                    "at":session.sequence("main").unwrap(),"prompt":"child"}),
+            )
+            .await;
+        assert_ok(&branch);
+        let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+        let call = settled("child call", calls.recv()).await.unwrap();
+        let hold = server.hold_next_attach_publish().unwrap();
+        let load = peer
+            .send(
+                "session/load",
+                json!({"sessionId":sid,"cwd":std::env::temp_dir(),"mcpServers":[]}),
+            )
+            .await;
+        settled("overlapping subscriptions", hold.entered.notified()).await;
+        if cancel {
+            peer.notify("$/cancel_request", json!({"requestId":load}))
+                .await;
+        }
+        let counts = Usage::from_token_counts(input, 3., Some(2.), None, None);
+        call.send(vec![counts]).unwrap();
+        session.idle(child).await.unwrap();
+        assert_ok(
+            &native
+                .rpc(
+                    "session.branch_end",
+                    json!({"sessionId":sid,"branchId":child}),
+                )
+                .await,
+        );
+        hold.release.notify_one();
+        let reply = peer.reply(load).await;
+        if cancel {
+            assert_eq!(reply["error"]["code"], -32800, "{reply}");
+        } else {
+            assert!(reply["result"].is_object(), "{reply}");
+        }
+    }
+
+    let key = "relay/model";
+    let row = json!({"inputTokens":10,"outputTokens":3,"cacheReadInputTokens":2});
+    let scope = assert_usage(
+        &next_usage(&mut peer).await,
+        sid,
+        key,
+        &row,
+        json!({(key):row}),
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId":sid,"branchId":"main","text":"after reload"}),
+            )
+            .await,
+    );
+    let main = settled("after reload", calls.recv()).await.unwrap();
+    let counts = Usage::from_token_counts(24., 6., Some(4.), None, None);
+    main.send(vec![counts]).unwrap();
+    let after = json!({"inputTokens":20,"outputTokens":6,"cacheReadInputTokens":4});
+    let totals = json!({(key):{"inputTokens":30,"outputTokens":9,"cacheReadInputTokens":6}});
+    assert_eq!(
+        assert_usage(&next_usage(&mut peer).await, sid, key, &after, totals),
+        scope
+    );
+    drop(peer);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_source_is_negotiated_per_connection_and_checked_per_response() {
     let (send, mut calls) = mpsc::unbounded_channel();
     let (server, agent) = launch_with_model(

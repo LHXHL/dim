@@ -766,9 +766,7 @@ impl UsageScope {
             state.pending = None;
         }
         for entry in directory.into_iter().flat_map(|d| d.branches) {
-            if entry.state == "ended" {
-                self.branches.remove(&entry.branch_id);
-            } else if entry.branch_id != branch {
+            if entry.branch_id != branch {
                 let state = self.branches.entry(entry.branch_id).or_default();
                 state.through = state.through.max(entry.head);
             }
@@ -784,10 +782,6 @@ impl UsageScope {
         }
         state.through = notice.event.sequence;
         match &notice.event.content {
-            EventContent::BranchEnd(_) => {
-                self.branches.remove(&notice.branch_id);
-                return None;
-            }
             EventContent::ModelUsage(data) => {
                 state.pending = notice
                     .usage_source
@@ -803,7 +797,7 @@ impl UsageScope {
                     });
                 return None;
             }
-            EventContent::ModelStart(_) => {
+            EventContent::ModelStart(_) | EventContent::BranchEnd(_) => {
                 state.pending = None;
                 return None;
             }
