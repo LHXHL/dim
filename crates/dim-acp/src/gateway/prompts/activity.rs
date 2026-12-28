@@ -53,9 +53,17 @@ impl Activity {
         self.pending_manual = self.pending_manual.max(previous.pending_manual);
         self.resolve_manual(Some(previous.manual_resolved_through));
     }
+}
 
-    fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        start.is_some_and(|id| self.compacting.remove(&id).is_some())
+impl Session {
+    fn finish_compaction(&mut self, start: Option<u64>, command: Option<u64>) -> bool {
+        let activity = &mut self.v2.activity;
+        let trigger = start.and_then(|id| activity.compacting.remove(&id));
+        activity.resolve_manual(command);
+        if command.is_some() || trigger == Some(CompactionTrigger::Manual) {
+            self.v2.discard_compaction_stop(&self.projection.branch);
+        }
+        trigger.is_some()
     }
 }
 
@@ -251,7 +259,7 @@ impl Session {
             return None;
         }
         for start in retired {
-            activity.finish_compaction(Some(start));
+            activity.compacting.remove(&start);
         }
         if !activity.compacting.is_empty() {
             return None;
@@ -453,8 +461,7 @@ impl Session {
                 activity.compacting.insert(event.sequence, data.trigger);
             }
             EventContent::Compaction(d) => {
-                activity.resolve_manual(d.command);
-                if !activity.finish_compaction(d.start) {
+                if !self.finish_compaction(d.start, d.command) {
                     return updates;
                 }
                 settled = Some(match &d.outcome {
@@ -464,8 +471,8 @@ impl Session {
                 });
             }
             EventContent::CompactionSummary(d) => {
-                settled = activity
-                    .finish_compaction(d.start)
+                settled = self
+                    .finish_compaction(d.start, None)
                     .then_some(Reason::EndTurn);
             }
             EventContent::ExecStarted(d) => {
