@@ -174,6 +174,7 @@ impl Session {
             self.v2.activity.deferred = Some(reason);
             None
         } else {
+            self.v2.stop = Stop::None;
             self.snapshot(Some(reason))
         }
     }

@@ -109,7 +109,6 @@ async fn ordinary_tool_traffic_does_not_delay_switch_cancel_or_prompt() {
     let read = c.call("session.turn.get").await;
     assert_eq!(read["params"]["branchId"], "child");
     h.cancel().await;
-    h.unkeyed(3, "queued").await;
     h.request(4, "session/list", json!({})).await;
     c.answer("session.list", json!([])).await;
     assert_eq!(h.frame().await["id"], 4);
@@ -135,9 +134,12 @@ async fn ordinary_tool_traffic_does_not_delay_switch_cancel_or_prompt() {
         "barrier"
     );
     c.ok(&verify, json!({"defaultBranchId":"child","branches":[]}));
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    h.unkeyed(3, "queued").await;
     let stop = c.call("session.stop").await;
     assert_eq!(stop["params"]["branchId"], "child");
-    assert_eq!(update(&mut h, "state_update").await["state"], "running");
     c.ok(&stop, json!({}));
     c.event("child", turn("busy", 22, Some("cancelled")));
     assert_eq!(

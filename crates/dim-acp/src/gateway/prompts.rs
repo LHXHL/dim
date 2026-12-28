@@ -31,11 +31,13 @@ pub(super) enum CloseReport {
     Idle,
     BackgroundChanged,
 }
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Default, PartialEq)]
 enum Stop {
     #[default]
     None,
     Withdraw,
+    Interrupted(String),
+    Compact(u64),
     Sent(Uuid),
     Repeat(Uuid),
     RepeatCompact(Uuid, u64),
@@ -187,10 +189,10 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
 }
 
 impl Stop {
-    fn cancel(self) -> Self {
+    fn cancel(&self) -> Self {
         match self {
             Self::Sent(token) | Self::Repeat(token) | Self::RepeatCompact(token, _) => {
-                Self::Repeat(token)
+                Self::Repeat(*token)
             }
             _ => Self::Withdraw,
         }
@@ -198,11 +200,10 @@ impl Stop {
 }
 
 impl State {
-    pub(super) fn change_view(&mut self) {
-        self.stop = match self.stop {
-            Stop::Withdraw | Stop::Repeat(_) => Stop::Withdraw,
-            _ => Stop::None,
-        };
+    pub(super) fn change_view(&mut self, same_turn: bool) {
+        if !same_turn {
+            self.stop = Stop::None;
+        }
     }
     pub(super) fn recheck(&mut self) {
         for p in &mut self.pending {
@@ -227,12 +228,6 @@ impl State {
         }
         self.close_error = None;
         self.seen.clear();
-        if matches!(
-            self.stop,
-            Stop::Sent(_) | Stop::Repeat(_) | Stop::RepeatCompact(..)
-        ) {
-            self.stop = Stop::Withdraw;
-        }
         for p in &mut self.pending {
             if let Stage::Sending(sent, abort) = &p.stage {
                 p.sent |= *sent.get_or_init(|| false);
@@ -398,7 +393,7 @@ impl State {
         current: &str,
     ) -> Result<(), Error> {
         if self.pending[i].cancel == Cancellation::Session {
-            if branch == current {
+            if branch == current && self.switching.is_none() {
                 self.stop = self.stop.cancel();
             } else {
                 self.cancelled_inputs
@@ -472,7 +467,7 @@ impl State {
             local.cancel.cancel();
         }
     }
-    pub(super) fn cancel(&mut self) {
+    fn cancel(&mut self) {
         for local in &self.commands {
             local.cancel.cancel();
         }
@@ -506,7 +501,35 @@ impl Session {
         self.snapshot(None)
     }
 
+    pub(super) fn cancel_v2(&mut self) {
+        self.v2.cancel();
+        if self.v2.switching.is_some() {
+            self.defer_stop();
+        }
+    }
+
+    fn defer_stop(&mut self) {
+        let v = &mut self.v2;
+        if v.stop == Stop::None {
+            return;
+        }
+        if let Some(turn) = &self.projection.turn {
+            v.stop = Stop::Interrupted(turn.clone());
+        } else if let Some(seq) = v.activity.compacting.iter().max() {
+            v.stop = Stop::Compact(*seq);
+        } else {
+            v.stop = Stop::None;
+            for input in &v.activity.released {
+                v.cancelled_inputs.insert(
+                    input.clone(),
+                    (self.projection.branch.clone(), Check::Needed),
+                );
+            }
+        }
+    }
+
     pub(super) fn disconnected_v2(&mut self) -> Option<v2::SessionUpdate> {
+        self.defer_stop();
         let command = self
             .v2
             .commands
@@ -753,6 +776,16 @@ impl Gateway {
             let stoppable = active
                 || !v.activity.released.is_empty()
                 || v.commands.front().is_some_and(|local| local.server_compact);
+            match &v.stop {
+                Stop::Interrupted(turn) if s.projection.turn.as_ref() == Some(turn) => {
+                    v.stop = Stop::Withdraw
+                }
+                Stop::Compact(seq) if v.activity.compacting.contains(seq) => {
+                    v.stop = Stop::Withdraw
+                }
+                Stop::Interrupted(_) | Stop::Compact(_) => v.stop = Stop::None,
+                _ => {}
+            }
             match v.stop {
                 Stop::Withdraw
                     if v.pending.iter().any(|p| {

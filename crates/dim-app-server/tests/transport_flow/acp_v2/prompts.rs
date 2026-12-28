@@ -1435,3 +1435,8 @@ async fn other_client_after_reconnect(before_attach: bool) {
         "other client's model was cancelled, reasons={reasons:?}, calls={methods:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn disconnected_stop_preserves_the_other_clients_turn() {
+    other_client_after_reconnect(false).await;
+}

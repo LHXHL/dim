@@ -2580,7 +2580,7 @@ impl Gateway {
             if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                    s.v2.cancel();
+                    s.cancel_v2();
                     self.release_interactions(&id);
                     return self.drive_v2(id);
                 }

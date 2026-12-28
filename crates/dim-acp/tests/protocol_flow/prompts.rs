@@ -2314,10 +2314,9 @@ async fn closing_filters_new_work_until_the_native_result() {
             assert_eq!(h.state("idle").await["stopReason"], "end_turn");
         } else {
             c.frames.send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).unwrap();
-            c.ok(&close, json!({"branches":[]}));
-            c.clients(2).await;
-            assert_eq!(c.next_method().await, "session.detach");
             let frame = h.frame().await;
+            c.ok(&close, json!({"branches":[]}));
+            h.barrier(&mut c,6).await;
             assert_eq!(frame["id"], 4, "{frame}");
             assert_eq!(frame["result"], json!({}));
         }

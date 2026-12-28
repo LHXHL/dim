@@ -1019,6 +1019,8 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
             c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
             assert_eq!(h.answer(3).await["error"]["code"], -32800);
         }
+        h.barrier(&mut c, 6).await;
+        h.cancel().await;
         let stop = c.call("session.stop").await;
         assert_eq!(stop["params"]["branchId"], "child");
         c.event("child", compacted(46, 11, "cancelled"));
@@ -1154,6 +1156,8 @@ async fn reconnect_adopts_new_work_even_if_the_default_switches_back() {
     c.ok(&next,json!({"branchId":"main","through":12,"turn":{"sequence":12,"turnId":"offline","ended":false}}));
     c.directory("main").await;
     h.state("running").await;
+    h.barrier(&mut c, 4).await;
+    h.cancel().await;
     let stop = c.call("session.stop").await;
     assert_eq!(stop["params"]["branchId"], "main");
     c.ok(&stop, json!({}));
@@ -1980,6 +1984,8 @@ async fn cancellation_on_a_new_branch_is_independent_of_the_old_stop() {
     c.directory("child").await;
     h.state("idle").await;
     h.state("running").await;
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
     let next = c.call("session.stop").await;
     assert_eq!(next["params"]["branchId"], "child");
     c.ok(&old, json!({}));
@@ -2400,4 +2406,41 @@ async fn a_pending_image_is_retried_after_reconnect_even_if_consumed() {
         "[Image omitted: the stored file could not be read.]"
     );
     h.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_stop_never_targets_a_successor_on_either_branch() {
+    for moved in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("mine", 9, None));
+        h.state("running").await;
+        h.cancel().await;
+        let _old = c.call("session.stop").await;
+        if moved {
+            c.frames.send(json!("fixture")).unwrap();
+            assert_eq!(c.next_method().await, "reconnected");
+            c.answer("session.attach", json!({"sequence":11})).await;
+            c.directory("child").await;
+            c.answer("session.turn.get",json!({"branchId":"child","through":9,"turn":{"turnId":"theirs","sequence":9,"ended":false}})).await;
+            c.directory("child").await;
+        } else {
+            let first = reconnect_read(&mut c, "fixture", 13).await;
+            c.ok(
+                &first,
+                page(
+                    13,
+                    json!([
+                        turn("mine", 10, Some("cancelled")),
+                        message("theirs", 11),
+                        terminal("theirs", 12, "applied"),
+                        turn("theirs", 13, None)
+                    ]),
+                ),
+            );
+        }
+        h.state("idle").await;
+        h.state("running").await;
+        h.barrier(&mut c, 4).await;
+        h.finish().await;
+    }
 }
