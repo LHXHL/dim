@@ -15,11 +15,13 @@ pub use resource_request::{
 
 use crate::{
     environment::{ResolvedSessionEnv, SessionEnvError, SessionEnvironments},
-    host::{HostError, HostFuture, SessionFiles, ToolDriver, ToolExecutionContext, ToolHost},
+    host::{
+        HostError, HostFuture, SessionFiles, ToolConcurrency, ToolDriver, ToolExecutionContext,
+        ToolHost,
+    },
     host_platform::{HostInfo, HostPlatform, OutputPageError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
-    tool_registry::ToolConcurrency,
 };
 use background::BackgroundExecPlugin;
 use dim_agent_runtime::{

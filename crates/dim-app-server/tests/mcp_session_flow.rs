@@ -14,6 +14,7 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     permission::approval::{Approval, ApprovalToolMetas, DecideRequest},
+    prompt::testing::{HeldRebuild, hold_tool_adopted},
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet, ToolSourcesView,
     },
@@ -7034,7 +7035,7 @@ struct FailScanStore {
     failed: AtomicBool,
     scans: AtomicUsize,
     failure: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    rebuilt: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    retry: Mutex<Option<tokio::sync::oneshot::Sender<HeldRebuild>>>,
 }
 
 impl FailScanStore {
@@ -7042,14 +7043,14 @@ impl FailScanStore {
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<HeldRebuild>,
     ) {
         let (failure, failed) = tokio::sync::oneshot::channel();
-        let (rebuilt, rebuilt_done) = tokio::sync::oneshot::channel();
+        let (retry, retried) = tokio::sync::oneshot::channel();
         *self.failure.lock().unwrap() = Some(failure);
-        *self.rebuilt.lock().unwrap() = Some(rebuilt);
+        *self.retry.lock().unwrap() = Some(retry);
         self.armed.store(true, Ordering::SeqCst);
-        (failed, rebuilt_done)
+        (failed, retried)
     }
 }
 
@@ -7081,14 +7082,14 @@ impl TimelineStore for FailScanStore {
                     "injected origin rebuild failure".into(),
                 ));
             }
-            let rebuilt = (scan && self.failed.load(Ordering::SeqCst))
-                .then(|| self.rebuilt.lock().unwrap().take())
+            let retry = (scan && self.failed.load(Ordering::SeqCst))
+                .then(|| self.retry.lock().unwrap().take())
                 .flatten();
             let result = self.memory.query(scope, query, page).await;
             if result.is_ok()
-                && let Some(rebuilt) = rebuilt
+                && let Some(retry) = retry
             {
-                let _ = rebuilt.send(());
+                let _ = retry.send(hold_tool_adopted(&scope.key.session_id));
             }
             result
         })
@@ -8618,22 +8619,27 @@ async fn a_failed_origin_rebuild_is_retried_under_the_same_adoption() {
             .into(),
         )
         .unwrap();
-    let (failed, rebuilt) = store.arm();
+    let (failed, retried) = store.arm();
     publisher.store(true, Ordering::SeqCst);
     let _ = session
         .session_service::<ToolRegistry>()
         .unwrap()
         .declarations();
-    failed.await.unwrap();
+    tokio::time::timeout(FLOW_GUARD, failed)
+        .await
+        .expect("the first origin scan fails")
+        .unwrap();
     collider.store(true, Ordering::SeqCst);
     let _ = session
         .session_service::<ToolRegistry>()
         .unwrap()
         .declarations();
-    tokio::time::timeout(FLOW_GUARD, rebuilt)
-        .await
-        .expect("the unchanged adoption retries the rebuild")
-        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, async {
+        let mut adoption = retried.await.expect("the origin scan succeeds on retry");
+        adoption.arrived().await;
+    })
+    .await
+    .expect("the unchanged adoption retries and finishes the rebuild");
     let permission = session
         .line("main")
         .and_then(|line| line.service::<Permission>())

@@ -4,14 +4,14 @@ use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_capabilities::{
     host::{
         HostError, HostErrorKind, HostFuture, ModelPortError, ModelStopReason, SessionFiles,
-        ToolExecutionContext,
+        ToolConcurrency, ToolExecutionContext,
     },
     model_provider::auxiliary::require_sendable_image,
     model_provider::service::{
         InvokeMode, InvokeRequest, ProviderService, ResolveRequest, cancelled_on,
     },
     prompt::guide::{GuideEntries, GuideEntry, GuideScope},
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{AgentBuilder, Feature, Names, SessionScope};
 use dim_agent_types::{

@@ -125,6 +125,27 @@ pub(crate) fn convert_on_route(
                 break unfinished_call.take().map(Err);
             };
             let part = match next {
+                Ok(StreamPart::Finish { finish_reason, usage, .. })
+                    if finish_reason.raw.as_deref() == Some("model_context_window_exceeded") =>
+                {
+                    if let Some(usage) = usage_chunk(usage) {
+                        yield Ok(ModelChunk::Usage(usage));
+                    }
+                    break Some(Err(HostError::Failed {
+                        message: format!(
+                            "The context window is full. {}",
+                            ModelFailureKind::ContextTooLong.action()
+                        ),
+                        budget: None,
+                        kind: HostErrorKind::Other,
+                        model: Some(Box::new(ModelFailureFacts {
+                            kind: ModelFailureKind::OutputLimit,
+                            provider_code: finish_reason.raw,
+                            ..ModelFailureFacts::unknown(None)
+                        })),
+                        presentation: None,
+                    }));
+                }
                 Ok(part) => part,
                 Err(failure) => {
                     break Some(Err(match unfinished_call.take() {
@@ -754,15 +775,7 @@ fn unwrap_failure(failure: AiMuxError) -> AiMuxError {
 fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, ModelFailureFacts) {
     match failure {
         AiMuxError::ApiCall(detail) => {
-            let view = detail.data.as_ref().map(|data| {
-                data.pointer("/response/error")
-                    .or_else(|| data.get("error"))
-                    .unwrap_or(data)
-            });
-            let field = |name: &str| {
-                view.and_then(|value| value.get(name))
-                    .and_then(Value::as_str)
-            };
+            let view = detail.data.as_ref().map(error_view);
             let normalize = |value: &str| {
                 let value = value.trim();
                 (!value.is_empty()).then(|| value.to_ascii_lowercase())
@@ -776,19 +789,26 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                 Some(Value::String(text)) => normalize(text),
                 _ => code_status.map(|code| code.to_string()),
             };
-            let error_type = field("type").and_then(normalize);
+            let numeric_code = raw_code.and_then(Value::as_u64).map(|n| n.to_string());
+            let error_type = view.and_then(|value| normalize(value.get("type")?.as_str()?));
+            let typed_code = detail.data.as_ref().and_then(|data| {
+                error_types(data, view?).find_map(|value| normalize(value.as_str()?))
+            });
             let provider_code = detail
                 .provider_code
                 .as_deref()
                 .and_then(normalize)
                 .and_then(|code| one_line(&code, FAILURE_CAUSE_CHARS));
             let codes = [
-                code.as_deref(),
+                code.as_deref().or(numeric_code.as_deref()),
                 error_type.as_deref(),
                 provider_code.as_deref(),
+                typed_code.as_deref(),
             ];
             let kind = if locally_refused {
                 ModelFailureKind::InvalidRequest
+            } else if reports_overflow(detail) {
+                ModelFailureKind::ContextTooLong
             } else {
                 classify_kind(origin, detail.status_code, code_status, &codes)
             };
@@ -886,6 +906,178 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
             (classification, facts)
         }
     }
+}
+
+fn error_view(data: &Value) -> &Value {
+    data.pointer("/response/error")
+        .or_else(|| data.get("error"))
+        .unwrap_or(data)
+}
+
+fn error_types<'a>(data: &'a Value, error: &'a Value) -> impl Iterator<Item = &'a Value> {
+    [
+        error.pointer("/metadata/error_type"),
+        error.get("error_type"),
+        data.pointer("/response/error_type"),
+        data.get("error_type"),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn generic_code(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "" | "400"
+            | "1210"
+            | "invalid_request_error"
+            | "invalid_argument"
+            | "invalid_parameter_error"
+            | "validationexception"
+            | "badrequesterror"
+    )
+}
+
+fn generic_rejection(data: &Value) -> Option<&Value> {
+    let error = error_view(data);
+    let codes = ["code", "__type", "status", "statusCode", "status_code"]
+        .into_iter()
+        .flat_map(|key| [data.get(key), error.get(key)])
+        .flatten();
+    let outer_type = data
+        .get("type")
+        .filter(|kind| !matches!(kind.as_str(), Some("error" | "response.failed")));
+    error_types(data, error)
+        .chain(codes)
+        .chain(error.get("type"))
+        .chain(outer_type)
+        .chain(error.pointer("/metadata/provider_code"))
+        .all(|code| match code {
+            Value::Null => true,
+            Value::String(text) => generic_code(text),
+            _ => matches!(code.as_u64(), Some(400 | 1210)),
+        })
+        .then_some(error)
+}
+
+fn rejection_message(error: &Value) -> Option<&str> {
+    error
+        .get("message")
+        .or_else(|| error.pointer("/validationException/message"))
+        .or_else(|| error.pointer("/ValidationException/message"))
+        .and_then(Value::as_str)
+}
+
+fn carries_provider_code(error: &Value, code: &str) -> bool {
+    if matches!(code, "validationException" | "ValidationException") && error.get(code).is_some() {
+        return true;
+    }
+    ["type", "code", "status"]
+        .into_iter()
+        .any(|key| match error.get(key) {
+            Some(Value::String(text)) => text == code,
+            Some(Value::Number(number)) => number.to_string() == code,
+            _ => false,
+        })
+}
+
+fn reports_overflow(detail: &aimux_provider::ApiCallError) -> bool {
+    let status = detail.status_code;
+    let eligible = match detail.origin {
+        ApiCallErrorOrigin::HttpResponse => status == Some(400),
+        ApiCallErrorOrigin::StreamEvent => matches!(status, None | Some(200..=299 | 400 | 500)),
+        _ => false,
+    };
+    let aws_code = detail
+        .response_headers
+        .as_ref()
+        .and_then(|h| h.get("x-amzn-errortype"));
+    if !eligible
+        || [detail.provider_code.as_ref(), aws_code]
+            .into_iter()
+            .flatten()
+            .any(|code| !generic_code(code))
+    {
+        return false;
+    }
+    let event;
+    let data = match (detail.origin, detail.response_body.as_deref()) {
+        (ApiCallErrorOrigin::StreamEvent, Some(body)) => {
+            event = serde_json::from_str::<Value>(body).ok();
+            event.as_ref()
+        }
+        _ => detail.data.as_ref(),
+    };
+    let Some(error) = data.and_then(generic_rejection) else {
+        return false;
+    };
+    let message = rejection_message(error);
+    if detail.origin == ApiCallErrorOrigin::StreamEvent
+        && (message != Some(detail.message.as_str())
+            || detail
+                .provider_code
+                .as_deref()
+                .is_some_and(|code| !code.trim().is_empty() && !carries_provider_code(error, code)))
+    {
+        return false;
+    }
+    let direct = message.is_some_and(overflow_message);
+    if let Some(raw) = error.pointer("/metadata/raw").and_then(Value::as_str) {
+        return serde_json::from_str::<Value>(raw)
+            .ok()
+            .as_ref()
+            .and_then(generic_rejection)
+            .is_some_and(|inner| direct || rejection_message(inner).is_some_and(overflow_message));
+    }
+    direct
+}
+
+fn overflow_message(message: &str) -> bool {
+    const REQUESTED: &str = concat!(
+        "Requested token count exceeds the model's maximum context length of # tokens. ",
+        "You requested a total of # tokens: # tokens from the input messages and # tokens ",
+        "for the completion. Please reduce the number of tokens in the input messages or ",
+        "the completion to fit within the limit."
+    );
+    let patterns = [
+        "prompt is too long",
+        "prompt is too long: # tokens > # maximum",
+        "The input token count (#) exceeds the maximum number of tokens allowed (#).",
+        concat!(
+            "This model's maximum context length is # tokens. However, you requested # tokens ",
+            "(# in the messages, # in the completion). Please reduce the length of the messages ",
+            "or completion."
+        ),
+        "Input token length too long",
+        "Invalid request: Your request exceeded model token limit: # (requested: #)",
+        "<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, #]",
+        "Input is too long for requested model.",
+        "The model returned the following errors: Input is too long for requested model.",
+        REQUESTED,
+    ];
+    if let Some(text) = message.strip_prefix("API 调用参数有误，请检查文档。") {
+        return matches_token_counts(text, REQUESTED);
+    }
+    patterns
+        .iter()
+        .any(|pattern| matches_token_counts(message, pattern))
+}
+
+fn matches_token_counts(mut message: &str, mut pattern: &str) -> bool {
+    let mut counts = Vec::new();
+    while let Some((prefix, rest)) = pattern.split_once('#') {
+        let Some(tail) = message.strip_prefix(prefix) else {
+            return false;
+        };
+        message = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+        let Ok(count) = tail[..tail.len() - message.len()].parse::<u64>() else {
+            return false;
+        };
+        counts.push(count);
+        pattern = rest;
+    }
+    message == pattern
+        && !matches!(counts.as_slice(), [window, _, _, completion] if completion >= window)
 }
 
 fn stream_event_status(code: &Value) -> Option<u16> {
@@ -992,7 +1184,7 @@ fn code_role(code: &str) -> Option<CodeRole> {
             CodeRole::Condition(ModelFailureKind::QuotaExhausted)
         }
         "invalid_api_key" => CodeRole::Condition(ModelFailureKind::AuthRejected),
-        "context_length_exceeded" | "context_too_long" => {
+        "context_length_exceeded" | "context_too_long" | "1261" | "exceed_context_size_error" => {
             CodeRole::Condition(ModelFailureKind::ContextTooLong)
         }
         "content_policy_violation" | "safety_block" | "moderation_block" => {

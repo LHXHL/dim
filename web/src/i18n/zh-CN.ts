@@ -265,6 +265,7 @@ const zhCN: Messages = {
   "failure.details.retryAfter": "提供方要求等待 {seconds} 秒",
   "failure.details.status": "状态：{status}",
   "failure.details.tried": "已尝试 {count} 次，历时 {seconds} 秒",
+  "failure.contextWindowFull": "上下文窗口已满。",
   "failure.incomplete": "以上响应不完整。",
   "failure.seeDetails": "查看详情",
   "failure.retryAnnouncement": "正在重试，第 {attempt}/{max} 次：{reason}",

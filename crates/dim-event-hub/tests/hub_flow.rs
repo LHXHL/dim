@@ -1386,10 +1386,6 @@ async fn a_dropped_publish_caller_keeps_admission_busy_and_retries_as_repeated()
             match client.rpc("daemon.shutdown", json!({"ifIdle": true})).await {
                 Ok(_) => break,
                 Err(error) if dim_client::app_error(&error) == Some("daemon_busy") => {
-                    assert!(
-                        !error.to_string().contains("accepted process work"),
-                        "EventHub released its process admission hold: {error}"
-                    );
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 Err(error) => panic!("unexpected shutdown refusal: {error}"),

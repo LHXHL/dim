@@ -1,5 +1,6 @@
 pub(crate) mod port_faces;
 pub mod session_broadcast;
+use crate::file_storage::images::ImageBudgetError;
 use crate::history::HistoryEntry;
 use dim_agent_runtime::{AgentError, CAPABILITY_RELOADING, PromptSourceTarget};
 use dim_agent_types::*;
@@ -30,6 +31,12 @@ pub enum HostError {
     },
     #[error("{0}")]
     Cancelled(String),
+}
+
+impl From<ImageBudgetError> for HostError {
+    fn from(error: ImageBudgetError) -> Self {
+        Self::classified(HostErrorKind::InvalidRequest, error.to_string())
+    }
 }
 
 impl From<rutis::host::CallError> for HostError {
@@ -98,6 +105,11 @@ pub enum HostErrorKind {
     FileMissing,
 }
 impl HostError {
+    pub(crate) fn is_context_window_stop(&self) -> bool {
+        matches!(self, Self::Failed { model: Some(facts), .. }
+            if facts.kind == ModelFailureKind::OutputLimit
+                && facts.provider_code.as_deref() == Some("model_context_window_exceeded"))
+    }
     pub fn failed(message: impl Into<String>) -> Self {
         Self::Failed {
             message: message.into(),
@@ -903,6 +915,13 @@ pub(crate) async fn observe_cell<T: Clone + Send + Sync + 'static>(
     .await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolConcurrency {
+    Concurrent,
+    Exclusive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolExecutionContext {
@@ -919,8 +938,8 @@ pub trait ToolDriver: Send + Sync + 'static {
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {
         Box::pin(async move { Ok(call) })
     }
-    fn concurrency(&self, _: &ToolCall) -> crate::tool_registry::ToolConcurrency {
-        crate::tool_registry::ToolConcurrency::Exclusive
+    fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
+        ToolConcurrency::Exclusive
     }
     fn execute(
         &self,
@@ -974,7 +993,7 @@ impl ToolHost {
         .await
     }
 
-    pub fn ordering(&self, call: ToolCall) -> crate::tool_registry::ToolConcurrency {
+    pub fn ordering(&self, call: ToolCall) -> ToolConcurrency {
         self.0.concurrency(&call)
     }
 }

@@ -72,6 +72,16 @@ pub fn image_reference_or_placeholder(source: &ImageSource) -> String {
 
 pub(crate) const REQUEST_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+pub enum ImageBudgetError {
+    #[error("The model accepts at most {0} images per request. Send fewer images at a time.")]
+    CountLimit(usize),
+    #[error(
+        "Model request images exceed the {0}-byte encoded limit. Send fewer or smaller images at a time."
+    )]
+    EncodedByteLimit(usize),
+}
+
 pub struct RequestImageBudget {
     count: usize,
     bytes: usize,
@@ -96,7 +106,7 @@ impl RequestImageBudget {
         mut self,
         files: &[(&str, u64)],
         destination: ImageDestination<'_>,
-    ) -> Result<(), crate::host::HostError> {
+    ) -> Result<(), ImageBudgetError> {
         for &(media_type, raw_bytes) in files {
             if raw_bytes > 0
                 && takes_image_format(destination.protocol, destination.preset, media_type)
@@ -107,25 +117,12 @@ impl RequestImageBudget {
         Ok(())
     }
 
-    pub fn include(&mut self, encoded: usize) -> Result<(), crate::host::HostError> {
-        use crate::host::{HostError, HostErrorKind};
+    pub fn include(&mut self, encoded: usize) -> Result<(), ImageBudgetError> {
         if self.count == self.max_count {
-            return Err(HostError::classified(
-                HostErrorKind::InvalidRequest,
-                format!(
-                    "The model accepts at most {} images per request. Send fewer images at a time.",
-                    self.max_count
-                ),
-            ));
+            return Err(ImageBudgetError::CountLimit(self.max_count));
         }
         if encoded > self.max_bytes - self.bytes {
-            return Err(HostError::classified(
-                HostErrorKind::InvalidRequest,
-                format!(
-                    "Model request images exceed the {}-byte encoded limit. Send fewer or smaller images at a time.",
-                    self.max_bytes
-                ),
-            ));
+            return Err(ImageBudgetError::EncodedByteLimit(self.max_bytes));
         }
         self.bytes += encoded;
         self.count += 1;

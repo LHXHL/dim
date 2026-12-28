@@ -893,6 +893,8 @@ fn declared(
     })
 }
 
+#[path = "context_flow/appended_messages.rs"]
+mod appended_messages;
 #[path = "context_flow/checkpoint_projection.rs"]
 pub(crate) mod checkpoint_projection;
 #[path = "context_flow/compacted_bindings.rs"]

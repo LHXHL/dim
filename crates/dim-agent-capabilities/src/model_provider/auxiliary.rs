@@ -23,6 +23,10 @@ pub struct Collected {
 pub async fn collect(mut stream: ModelStream) -> Result<Collected, HostError> {
     let (mut text, mut usage, mut stop_reason) = (String::new(), None, None);
     while let Some(chunk) = stream.next().await {
+        if matches!(&chunk, Err(error) if error.is_context_window_stop()) {
+            stop_reason = Some(ModelStopReason::MaxTokens);
+            break;
+        }
         match chunk? {
             ModelChunk::Text(delta) => text.push_str(&delta),
             ModelChunk::Usage(value) => usage = Some(value),
@@ -53,11 +57,7 @@ pub fn explicit_images<'a>(request: &'a ModelRequest) -> Result<Vec<&'a ImageSou
             .and_then(|s| s.capabilities.input_limits),
     );
     let mut include = |source: &'a ImageSource| -> Result<(), HostError> {
-        budget
-            .include(source.data.as_ref().map_or(0, String::len))
-            .map_err(|error| {
-                HostError::classified(HostErrorKind::InvalidRequest, error.to_string())
-            })?;
+        budget.include(source.data.as_ref().map_or(0, String::len))?;
         images.push(source);
         Ok(())
     };
