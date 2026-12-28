@@ -102,7 +102,7 @@ pub(super) struct Switch {
 #[derive(Clone, Copy)]
 enum Reconnect {
     Attach(bool),
-    History(bool, Option<u64>),
+    History(Option<u64>),
 }
 
 pub(crate) enum SyncResult {
@@ -1119,7 +1119,7 @@ impl Gateway {
                         let branch = default_branch(tree.as_ref(), &attached).to_owned();
                         Ok(SyncResult::Attached(Box::new(attached), branch))
                     }
-                    Some(Reconnect::History(_, through)) => {
+                    Some(Reconnect::History(through)) => {
                         let (page, next) =
                             step(forward(&rpc, &id, &current, after, through)).await?;
                         let events = page
@@ -1201,7 +1201,8 @@ impl Gateway {
                         s.questions = Default::default();
                         s.question_through.clear();
                     }
-                    switch.reconnect = Some(Reconnect::History(same, None));
+                    switch.reconnect = Some(Reconnect::History(None));
+                    let retired = (!same && !moved).then(|| s.retire_compactions()).flatten();
                     self.title(
                         &id,
                         attached.title,
@@ -1209,6 +1210,9 @@ impl Gateway {
                         attached.title_source,
                     )
                     .await?;
+                    if let Some(idle) = retired {
+                        self.update_v2(&id, idle)?;
+                    }
                     if moved {
                         self.begin_switch(id, Some(branch));
                     } else {
@@ -1217,9 +1221,6 @@ impl Gateway {
                     return Ok(());
                 }
                 Ok(SyncResult::History(events, through, next)) => {
-                    let Some(Reconnect::History(same, _)) = switch.reconnect else {
-                        unreachable!()
-                    };
                     let branch = s.projection.branch.clone();
                     if branch == ROOT_BRANCH_ID {
                         s.v2.root_through = s.v2.root_through.max(through);
@@ -1238,12 +1239,9 @@ impl Gateway {
                     s.projection.through = next.unwrap_or(through);
                     if next.is_some() {
                         s.v2.switching.as_mut().unwrap().reconnect =
-                            Some(Reconnect::History(same, Some(through)));
+                            Some(Reconnect::History(Some(through)));
                         self.sync(id, None, false);
                         return Ok(());
-                    }
-                    if !same && let Some(idle) = s.retire_compactions() {
-                        self.update_v2(&id, idle)?;
                     }
                     self.update_configured(&id).await?;
                 }

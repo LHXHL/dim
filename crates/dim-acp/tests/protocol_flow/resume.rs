@@ -2257,3 +2257,17 @@ async fn old_branch_consumption_read_retries_after_reload() {
     h.barrier(&mut c, 6).await;
     h.finish().await;
 }
+
+#[tokio::test]
+async fn restart_preserves_compaction_started_in_the_gap() {
+    let (mut h, mut c) = open(false).await;
+    let first = reconnect_read(&mut c, "replacement", 10).await;
+    c.ok(&first, page(10, json!([compacting(10)])));
+    h.state("running").await;
+    update(&mut h, "config_option_update").await;
+    h.cancel().await;
+    c.answer("session.stop", json!({})).await;
+    c.event("main", compacted(11, 10, "cancelled"));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
