@@ -43,12 +43,10 @@ pub(crate) struct Estimate {
     pub delta: Option<f64>,
 }
 
-#[derive(Clone)]
 pub(crate) struct UsageEvidence {
-    base: sources::RequestBase,
-    estimate: Estimate,
-    limits: Limits,
-    replays: bool,
+    state: Arc<State>,
+    source: Key,
+    pub estimate: Estimate,
     replay_ratio: f64,
     pub boundary: Option<LastEntry>,
 }
@@ -98,45 +96,27 @@ impl PreparedEstimate {
     }
 
     pub(crate) fn estimate(&self, model: &dyn ContextModel) -> Option<Estimate> {
-        (self.algorithm.is_some()
-            && self.algorithm.as_deref()
-                == model
-                    .contribution_counter()
-                    .map(|counter| counter.algorithm())
-            && self.replays
-                == model
-                    .contribution_counter()
-                    .is_some_and(|counter| counter.replays_provider_output())
-            && self.limits
-                == (Limits {
-                    window: model.context_window(),
-                    output: model.output_tokens(),
-                    threshold: model.threshold_tokens(),
-                }))
+        matches_model(
+            model,
+            self.algorithm.as_deref()?,
+            self.replays,
+            &self.limits,
+        )
         .then(|| self.estimate.clone())
     }
 }
 
-impl UsageEvidence {
-    pub(crate) fn estimate(&self, model: &dyn ContextModel) -> Option<Estimate> {
-        (model
-            .contribution_counter()
-            .is_some_and(|counter| counter.algorithm() == self.base.algorithm)
-            && model
-                .contribution_counter()
-                .is_some_and(|counter| counter.replays_provider_output() == self.replays)
-            && self.limits
-                == (Limits {
-                    window: model.context_window(),
-                    output: model.output_tokens(),
-                    threshold: model.threshold_tokens(),
-                }))
-        .then(|| self.estimate.clone())
-    }
-
-    pub(crate) fn replay_ratio(&self) -> f64 {
-        self.replay_ratio
-    }
+fn matches_model(
+    model: &dyn ContextModel,
+    algorithm: &str,
+    replays: bool,
+    limits: &Limits,
+) -> bool {
+    model.contribution_counter().is_some_and(|counter| {
+        counter.algorithm() == algorithm && counter.replays_provider_output() == replays
+    }) && model.context_window() == limits.window
+        && model.output_tokens() == limits.output
+        && model.threshold_tokens() == limits.threshold
 }
 
 const RESULT: &str = "context-usage/recovered";
@@ -844,6 +824,7 @@ impl ContextUsage {
         source: &ContextPrepareData,
         through: u64,
         request_value: &Arc<ModelRequest>,
+        request_model: &dyn ContextModel,
         compaction: Option<&str>,
         cancel: CancellationToken,
     ) -> std::result::Result<Option<UsageEvidence>, HostError> {
@@ -995,6 +976,9 @@ impl ContextUsage {
         let replays = actual.map_or(counter.replays_provider_output, |actual| {
             actual.replays_provider_output()
         });
+        if !matches_model(request_model, &counter.algorithm, replays, &counter.limits) {
+            return Ok(None);
+        }
         let replay_ratio = if replays {
             actual.map_or(0., |actual| actual.replay_ratio())
         } else {
@@ -1079,14 +1063,9 @@ impl ContextUsage {
         Ok(Some(UsageEvidence {
             boundary: summary.last_entry.clone(),
             estimate,
-            limits: counter.limits.clone(),
-            replays,
             replay_ratio,
-            base: sources::RequestBase {
-                source: state.at(through),
-                state,
-                algorithm: counter.algorithm.clone(),
-            },
+            source: state.at(through),
+            state,
         }))
     }
 
@@ -1095,7 +1074,7 @@ impl ContextUsage {
         evidence: &UsageEvidence,
         after: &TimelinePosition,
     ) -> std::result::Result<Option<f64>, HostError> {
-        let state = &evidence.base.state;
+        let state = &evidence.state;
         Numeric::new(
             self.timeline.clone(),
             self.timeline.sequence(),
@@ -1108,8 +1087,8 @@ impl ContextUsage {
             state
                 .key(after)
                 .map_err(|error| HostError::failed(error.to_string()))?,
-            evidence.base.source,
-            evidence.replay_ratio(),
+            evidence.source,
+            evidence.replay_ratio,
         )
         .await
         .map_err(|error| HostError::failed(error.to_string()))

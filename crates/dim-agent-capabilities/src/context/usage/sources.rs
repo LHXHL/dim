@@ -5,13 +5,6 @@ use dim_agent_runtime::{QueryOrder, QueryOrderKey, TimelineQueryDirection};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-#[derive(Clone)]
-pub(super) struct RequestBase {
-    pub state: Arc<State>,
-    pub source: Key,
-    pub algorithm: String,
-}
-
 fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
     let QueryValue::Value { value } = value else {
         return Err(fault("missing required usage property"));

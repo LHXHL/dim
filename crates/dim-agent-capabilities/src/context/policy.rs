@@ -1077,24 +1077,27 @@ impl ContextPolicy {
                 .map_err(super::preparation::without_model_failure)?;
             check_cancel(&cancel)?;
             let evidence = usage
-                .reference(source, source.through, &request, None, cancel.clone())
+                .reference(
+                    source,
+                    source.through,
+                    &request,
+                    model.as_ref(),
+                    None,
+                    cancel.clone(),
+                )
                 .await?;
-            let ready = evidence.as_ref().and_then(|evidence| {
-                Some((
-                    evidence.boundary.as_ref()?.id.clone(),
-                    evidence.estimate(model.as_ref())?,
-                ))
-            });
-            if let Some((boundary, estimate)) = ready
-                && estimate.input <= input_budget(model.as_ref())
+            if let Some(evidence) = &evidence
+                && let Some(boundary) = &evidence.boundary
+                && evidence.estimate.input <= input_budget(model.as_ref())
             {
+                let estimate = &evidence.estimate;
                 if estimate.input >= model.threshold_tokens() {
                     numeric_regrowth = match self.latest_start(source.through).await? {
                         None => Some(true),
                         Some((mut at, through)) => {
                             at.sequence = through;
                             usage
-                                .growth(evidence.as_ref().expect("proved request"), &at)
+                                .growth(evidence, &at)
                                 .await?
                                 .map(|tokens| tokens >= regrowth_gate(model.as_ref()))
                         }
@@ -1102,11 +1105,11 @@ impl ContextPolicy {
                 }
                 check_cancel(&cancel)?;
                 if estimate.input < model.threshold_tokens() || numeric_regrowth == Some(false) {
-                    self.record_budget(source, boundary, &estimate, model.as_ref())?;
+                    self.record_budget(source, boundary.id.clone(), estimate, model.as_ref())?;
                     return Ok(PreparedRequest {
                         appended: None,
                         request,
-                        estimate,
+                        estimate: estimate.clone(),
                         model,
                         recovered: false,
                     });
@@ -1157,6 +1160,7 @@ impl ContextPolicy {
                                     source,
                                     prepared_through,
                                     &view.prepared,
+                                    model.as_ref(),
                                     prepared_compaction.as_deref(),
                                     cancel.clone(),
                                 )
@@ -1167,11 +1171,8 @@ impl ContextPolicy {
                     (model, evidence)
                 }
             };
-            let estimate = match evidence
-                .as_ref()
-                .and_then(|evidence| evidence.estimate(model.as_ref()))
-            {
-                Some(estimate) => estimate,
+            let estimate = match evidence {
+                Some(evidence) => evidence.estimate,
                 None => {
                     let counted = match usage.filter(|_| view.adopted.is_none()) {
                         Some(usage) => {
@@ -1358,7 +1359,14 @@ impl ContextPolicy {
             && usage.initialize_counted(initial, cancel.clone()).await?
         {
             usage
-                .reference(source, source.through, &prepared.request, None, cancel)
+                .reference(
+                    source,
+                    source.through,
+                    &prepared.request,
+                    prepared.model.as_ref(),
+                    None,
+                    cancel,
+                )
                 .await?;
         }
         Ok(prepared)
