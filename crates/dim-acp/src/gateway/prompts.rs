@@ -319,7 +319,6 @@ impl State {
         self.switching = None;
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
-        self.activity.resolve_manual(self.activity.pending_manual);
         for local in self.commands.drain(..) {
             local.cancel();
         }

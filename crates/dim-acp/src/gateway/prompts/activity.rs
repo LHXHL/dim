@@ -13,8 +13,8 @@ pub(in crate::gateway) struct Activity {
     pub(super) pending_manual: Option<u64>,
     manual_resolved_through: u64,
     pub(super) echoed: HashSet<String>,
-    pub(in crate::gateway) compacting: HashMap<u64, CompactionTrigger>,
-    pub(in crate::gateway) retire_through: Option<u64>,
+    pub(super) compacting: HashMap<u64, CompactionTrigger>,
+    retire_through: Option<u64>,
     background: BTreeMap<String, String>,
     model: LastModel,
     deferred: Option<Reason>,
@@ -31,7 +31,16 @@ impl Activity {
             .max()
     }
 
-    pub(super) fn resolve_manual(&mut self, command: Option<u64>) {
+    pub(in crate::gateway) fn mark_compactions_for_retirement(&mut self) {
+        self.retire_through = self
+            .compacting
+            .keys()
+            .copied()
+            .chain(self.pending_manual)
+            .max();
+    }
+
+    fn resolve_manual(&mut self, command: Option<u64>) {
         if let Some(command) = command {
             self.manual_resolved_through = self.manual_resolved_through.max(command);
             self.pending_manual = self

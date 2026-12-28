@@ -15,12 +15,21 @@ impl Relay {
     }
 
     async fn start(f: &mut Fixture, pause_after_start: bool) -> Self {
+        let (mut peer, relay) = Self::open(&f.server, pause_after_start).await;
+        std::mem::swap(&mut f.peer, &mut peer);
+        peer.finish().await;
+        f.attach().await;
+        f.peer.updates.clear();
+        relay
+    }
+
+    async fn open(server: &RunningServer, pause_after_start: bool) -> (Peer, Self) {
         let dir = private_temp_dir("acp-stop-");
         let endpoint = dir.path().join("relay");
         let listener = Arc::new(UnixListener::bind(&endpoint).unwrap());
         std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
         let (send, calls) = mpsc::unbounded_channel();
-        let server = f.server.unix_path.clone().unwrap();
+        let server = server.unix_path.clone().unwrap();
         let accept = listener.clone();
         let forward = tokio::spawn(async move {
             let (mut client, _) = accept.accept().await.unwrap();
@@ -33,7 +42,7 @@ impl Relay {
                     let frame: Value = serde_json::from_str(&line).unwrap();
                     if matches!(
                         frame["method"].as_str(),
-                        Some("session.input.withdraw" | "session.stop")
+                        Some("session.input.withdraw" | "session.stop" | "session.context.compact")
                     ) {
                         let (resume, wait) = oneshot::channel();
                         send.send((frame, resume)).unwrap();
@@ -70,16 +79,13 @@ impl Relay {
         });
         let mut peer = Peer::connect_to(endpoint, None).await;
         peer.initialize().await;
-        std::mem::swap(&mut f.peer, &mut peer);
-        peer.finish().await;
-        f.attach().await;
-        f.peer.updates.clear();
-        Self {
+        let relay = Self {
             _dir: dir,
             listener,
             forward,
             calls,
-        }
+        };
+        (peer, relay)
     }
 
     async fn next(&mut self, method: &str) -> (Value, oneshot::Sender<()>) {
@@ -414,4 +420,47 @@ async fn named_stop_respects_an_undispatched_native_branch_stop() {
     assert_eq!(reply["result"]["stopped"], true);
     f.peer.ended(2).await;
     f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_can_cancel_a_shared_compaction_during_model_resolution() {
+    use super::super::super::branch_context::{CompactionGate, launch_context};
+
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context(Some(gate.clone())).await;
+    let mut owner = Peer::connect(&server).await;
+    owner.initialize().await;
+    let home = temp_dir("acp-compact-");
+    let opened = owner.ok("session/new", json!({"cwd":home.path()})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    owner.ok("session/prompt", prompt(id, "hello")).await;
+    owner.ended(1).await;
+    gate.hold_resolution.store(true, Ordering::SeqCst);
+    owner.ok("session/prompt", prompt(id, "/compact")).await;
+    settled("resolving the compaction model", gate.ready.notified()).await;
+
+    let (mut peer, mut relay) = Relay::open(&server, false).await;
+    peer.ok("session/resume", json!({"sessionId":id,"cwd":home.path()}))
+        .await;
+    peer.updates.clear();
+    peer.ok("session/prompt", prompt(id, "/compact")).await;
+    let (_, compact) = relay.next("session.context.compact").await;
+    compact.send(()).unwrap();
+    peer.notify("session/cancel", json!({"sessionId":id})).await;
+    let (_, stop) = relay.next("session.stop").await;
+    stop.send(()).unwrap();
+    peer.ended(1).await;
+    assert_eq!(peer.updates.last().unwrap()["stopReason"], "cancelled");
+    owner.ended(2).await;
+    assert_eq!(owner.updates.last().unwrap()["stopReason"], "cancelled");
+    let next = peer.ok("session/prompt", prompt(id, "after cancel")).await;
+    assert!(next["messageId"].is_string());
+    peer.ended(2).await;
+    assert_eq!(peer.updates.last().unwrap()["stopReason"], "end_turn");
+    owner.ended(3).await;
+    peer.finish().await;
+    relay.forward.await.unwrap();
+    owner.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
 }

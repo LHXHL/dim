@@ -1509,8 +1509,7 @@ impl Gateway {
                     }
                     switch.reconnect = Some(Reconnect::History(None));
                     if !same && !moved {
-                        let activity = &mut s.v2.activity;
-                        activity.retire_through = activity.compacting.keys().copied().max();
+                        s.v2.activity.mark_compactions_for_retirement();
                     }
                     self.title(
                         &id,
