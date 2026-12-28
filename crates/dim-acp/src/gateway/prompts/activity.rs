@@ -22,10 +22,13 @@ impl Session {
         let kind = self.v2.activity.compacting.remove(&start);
         if kind == Some(CompactionTrigger::Manual)
             && let Some(cmd) = self.v2.commands.front_mut()
-            && let Some(compact) = &mut cmd.compact
-            && compact.branch == self.projection.branch
+            && let Some(ManualCompaction::Pending {
+                branch,
+                observed_end,
+            }) = &mut cmd.compact
+            && *branch == self.projection.branch
         {
-            compact.observed_end = true;
+            *observed_end = true;
             if let Some(stop) = self.v2.stops.iter_mut().find(|stop| {
                 stop.branch == self.projection.branch
                     && matches!(stop.stage, StopStage::Waiting(_))

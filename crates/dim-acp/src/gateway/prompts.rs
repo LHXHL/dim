@@ -55,9 +55,9 @@ struct Local {
     cancel: CancellationToken,
 }
 
-struct ManualCompaction {
-    branch: String,
-    observed_end: bool,
+enum ManualCompaction {
+    Pending { branch: String, observed_end: bool },
+    StopDiscarded,
 }
 
 enum Notice {
@@ -194,22 +194,31 @@ impl State {
     fn next_stop<'a>(
         &'a mut self,
         session_id: &'a str,
-        branch: &str,
+        projection: &Projection,
     ) -> Option<(Uuid, StopRequest<'a>)> {
-        let compact = self.commands.front().and_then(|cmd| cmd.compact.as_ref());
-        let awaiting_start = compact.is_some_and(|c| c.observed_end);
+        let mut cmd = self.commands.front_mut();
         self.stops.retain(|stop| {
             matches!(stop.stage, StopStage::Sent(_))
                 || match &stop.target {
                     StopTarget::Turn(_) => true,
-                    _ if stop.branch != branch => false,
+                    _ if stop.branch != projection.branch => false,
+                    _ if projection.turn.is_some() => {
+                        if let Some(local) = &mut cmd
+                            && let Some(ManualCompaction::Pending { branch, .. }) = &local.compact
+                            && *branch == stop.branch
+                        {
+                            local.compact = Some(ManualCompaction::StopDiscarded);
+                        }
+                        false
+                    }
                     StopTarget::Manual(start) => self.activity.compacting.contains_key(start),
-                    StopTarget::Command(token) => self
-                        .commands
-                        .front()
-                        .is_some_and(|local| local.token == *token),
+                    StopTarget::Command(id) => cmd.as_ref().is_some_and(|c| c.token == *id),
                 }
         });
+        let awaiting_start = match cmd.and_then(|cmd| cmd.compact.as_ref()) {
+            Some(ManualCompaction::Pending { observed_end, .. }) => *observed_end,
+            _ => false,
+        };
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
             _ if awaiting_start && matches!(stop.target, StopTarget::Command(_)) => false,
@@ -392,9 +401,9 @@ impl Session {
         {
             (branch, StopTarget::Manual(start))
         } else if let Some(local) = v.commands.front()
-            && let Some(compact) = &local.compact
+            && let Some(ManualCompaction::Pending { branch, .. }) = &local.compact
         {
-            (&compact.branch, StopTarget::Command(local.token))
+            (branch, StopTarget::Command(local.token))
         } else {
             return;
         };
@@ -537,7 +546,7 @@ impl Gateway {
         let server_compact = local.name == "compact"
             && local.words.is_empty()
             && s.config.methods.contains("session.context.compact");
-        local.compact = server_compact.then(|| ManualCompaction {
+        local.compact = server_compact.then(|| ManualCompaction::Pending {
             branch: s.projection.branch.clone(),
             observed_end: false,
         });
@@ -570,7 +579,6 @@ impl Gateway {
                 return Ok(());
             }
             let v = &mut s.v2;
-            let branch = s.projection.branch.clone();
             for i in (0..v.pending.len()).rev() {
                 let (prior, rest) = v.pending.split_at_mut(i);
                 let p = &mut rest[0];
@@ -661,7 +669,7 @@ impl Gateway {
                     continue;
                 }
             }
-            if let Some((token, request)) = v.next_stop(&id, &branch) {
+            if let Some((token, request)) = v.next_stop(&id, &s.projection) {
                 let args = encode_native(request)?;
                 let session = id.clone();
                 self.spawn(async move {
@@ -693,6 +701,7 @@ impl Gateway {
             let check = p.key.is_some() || p.sent;
             let redirected = p.redirected;
             let blocks = p.blocks.clone();
+            let branch = s.projection.branch.clone();
             let config = s.config.clone();
             let abort = CancellationToken::new();
             let sent = Arc::new(OnceLock::new());
@@ -771,7 +780,8 @@ impl Gateway {
                 }
                 let local = v.commands.pop_front().unwrap();
                 let mut output = None;
-                let reason = if local.cancel.is_cancelled() {
+                let discarded = matches!(local.compact, Some(ManualCompaction::StopDiscarded));
+                let reason = if local.cancel.is_cancelled() && !discarded {
                     v2::StopReason::Cancelled
                 } else {
                     match result {
