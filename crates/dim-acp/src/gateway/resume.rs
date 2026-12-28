@@ -1095,10 +1095,10 @@ impl Encoded {
         mut self,
         cx: &ConnectionTo<Client>,
         outbox: &Outbox,
-        session: Option<&mut Session>,
+        mut session: Option<&mut Session>,
     ) -> Result<(), Error> {
-        if let Some((open, ancestor)) = &self.open {
-            let call = if let Some(s) = &session {
+        if let Some((open, ancestor)) = &mut self.open {
+            let call = if let Some(s) = &mut session {
                 s.v2.tools.historical(open, *ancestor)
             } else {
                 open.call.clone().status(v2::ToolCallStatus::Completed)
@@ -2358,8 +2358,10 @@ impl Gateway {
                 updates
             }
         };
-        for update in resets.into_iter().chain(moved_idle).chain(updates) {
-            self.update_v2(&id, update)?;
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            for update in resets.into_iter().chain(moved_idle).chain(updates) {
+                s.send_update(&self.cx, &self.outbox, &id, update)?;
+            }
         }
         requests.extend(self.drain_held(&id, pending.held).await?);
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {

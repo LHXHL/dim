@@ -38,6 +38,7 @@ pub(in crate::gateway) struct Tools {
     replay: bool,
     records: BTreeMap<String, Record>,
     finished: HashMap<String, Status>,
+    exits: HashMap<(String, String), (Status, ToolResult)>,
 }
 
 fn describe(
@@ -235,9 +236,26 @@ impl Tools {
         self.records.values().cloned().collect()
     }
 
+    fn pending_exec(&self, branch: &str) -> bool {
+        self.records
+            .values()
+            .any(|r| r.branch == branch && r.unlinked_exec())
+    }
+
+    fn match_exit(&mut self, r: &mut Record) {
+        if let Some(task) = &r.task
+            && let Some((status, result)) = self.exits.remove(&(r.branch.clone(), task.clone()))
+        {
+            let patch = Call::new(r.call.tool_call_id.clone()).status(status);
+            r.call.apply_update(patch.content(content(&result.content)));
+        }
+    }
+
     fn merge(&mut self, id: String, record: Record) -> &mut Record {
         let current = self.records.entry(id).or_insert_with(|| record.clone());
-        if !terminal(&current.call) && record.sequence > current.sequence {
+        if !terminal(&current.call)
+            && (record.sequence > current.sequence || terminal(&record.call))
+        {
             current.call.apply_update(record.call);
             current.sequence = record.sequence;
             current.task = record.task.or(current.task.take());
@@ -247,7 +265,7 @@ impl Tools {
 
     pub(in crate::gateway) fn adopt(&mut self, snapshot: Self, updates: &mut Vec<Update>) {
         updates.clear();
-        for (id, r) in snapshot.records {
+        for (id, mut r) in snapshot.records {
             if self.finished.contains_key(&id)
                 || self
                     .records
@@ -256,6 +274,7 @@ impl Tools {
             {
                 continue;
             }
+            self.match_exit(&mut r);
             let current = self.merge(id, r);
             current.deferred = false;
             updates.push(Update::ToolCallUpdate(current.call.clone()));
@@ -283,7 +302,7 @@ impl Tools {
                 .is_some_and(|r| r.delivered >= sequence)
     }
 
-    pub(in crate::gateway) fn historical(&self, record: &Record, ancestor: bool) -> Call {
+    pub(in crate::gateway) fn historical(&mut self, record: &mut Record, ancestor: bool) -> Call {
         let id = record.call.tool_call_id.0.as_ref();
         if let Some(status) = self.finished.get(id) {
             return Call::new(id.to_owned()).status(status.clone());
@@ -291,6 +310,7 @@ impl Tools {
         if ancestor && !self.records.contains_key(id) {
             return record.call.clone().status(Status::Completed);
         }
+        self.match_exit(record);
         record.call.clone()
     }
 
@@ -309,7 +329,7 @@ impl Tools {
 
     pub(in crate::gateway) fn delivered(&mut self, call: &Call, open: Option<Record>) {
         let id = call.tool_call_id.to_string();
-        if let Some(r) = open {
+        if let Some(r) = open.filter(|r| !terminal(&r.call)) {
             if terminal(call) {
                 return;
             }
@@ -340,12 +360,7 @@ impl Tools {
                 || Call::new(r.call.tool_call_id.clone()).status(status.clone()),
                 |call| *call,
             );
-            r.call.apply_update(call.clone());
-            updates.push(Update::ToolCallUpdate(if self.replay {
-                r.call.clone()
-            } else {
-                call
-            }));
+            updates.extend(r.change(call, self.replay));
         }
         updates
     }
@@ -356,14 +371,18 @@ impl Tools {
         turn: &str,
         outcome: &TurnOutcome,
     ) -> Vec<Update> {
-        self.finish_foreground(
+        let updates = self.finish_foreground(
             Some((branch, turn)),
             if matches!(outcome, TurnOutcome::Failed { .. }) {
                 Status::Failed
             } else {
                 Status::Cancelled
             },
-        )
+        );
+        if !self.pending_exec(branch) {
+            self.exits.retain(|(b, _), _| b != branch);
+        }
+        updates
     }
 
     pub(in crate::gateway) fn has_input(&self, branch: &str, task: &PendingExec) -> bool {
@@ -408,17 +427,13 @@ impl Tools {
     ) -> Vec<Update> {
         let mut updates = Vec::new();
         let branch = match view {
-            View::Recovering
-                if !matches!(
-                    event,
-                    EventContent::ToolResult(_)
-                        | EventContent::ExecStarted(_)
-                        | EventContent::ExecEnded(_)
-                ) =>
-            {
-                return updates;
-            }
-            View::Current | View::Recovering => current,
+            View::Current => current,
+            View::Recovering => match event {
+                EventContent::ToolResult(_)
+                | EventContent::ExecStarted(_)
+                | EventContent::ExecEnded(_) => current,
+                _ => return updates,
+            },
             View::Tracked(source) | View::Switching(source) => source,
         };
         let id = |request: &str, call: &str| tool_id(branch, request, call);
@@ -431,13 +446,14 @@ impl Tools {
                 c.mcp.as_ref(),
             )
         };
-        let ending = if let EventContent::ExecEnded(d) = event {
-            self.records
+
+        let ending = match event {
+            EventContent::ExecEnded(d) => self
+                .records
                 .iter()
                 .find(|(_, r)| r.branch == branch && r.task.as_ref() == Some(&d.task_id))
-                .map(|(id, r)| (id.clone(), r.turn.clone()))
-        } else {
-            None
+                .map(|(id, r)| (id.clone(), r.turn.clone())),
+            _ => None,
         };
         let mut apply =
             |turn: &str, mut patch: Call, result: Option<&ToolResult>| {
@@ -472,8 +488,7 @@ impl Tools {
                         patch.kind = Default::default();
                     }
                 } else if matches!(event, EventContent::ToolResult(_)) {
-                    if r.task.is_none()
-                        && r.call.name.value().is_some_and(|name| name == "exec")
+                    if r.unlinked_exec()
                         && patch.status.value() == Some(&Status::Completed)
                         && let Some(data) = result.and_then(|r| r.structured_content.as_ref())
                         && data.get("type").and_then(Value::as_str) == Some("running")
@@ -486,6 +501,16 @@ impl Tools {
                         patch = patch.status(Status::InProgress);
                     }
                 }
+                let exit = r
+                    .task
+                    .as_ref()
+                    .and_then(|task| self.exits.remove(&(r.branch.clone(), task.clone())));
+                let result = if let Some((status, result)) = &exit {
+                    patch = patch.status(status.clone());
+                    Some(result)
+                } else {
+                    result
+                };
                 if let Some(result) = result.map(|r| &r.content) {
                     if terminal(&patch)
                     && let ToolContent::Blocks(blocks) = result
@@ -504,8 +529,7 @@ impl Tools {
                     patch = patch.content(content(result));
                 }
                 if view == View::Recovering
-                    && r.task.is_none()
-                    && r.call.name.value().is_some_and(|n| n == "exec")
+                    && r.unlinked_exec()
                     && patch.status.value() == Some(&Status::Completed)
                 {
                     r.before_history = Some(Box::new(patch));
@@ -573,13 +597,18 @@ impl Tools {
                 None,
             ),
             EventContent::ExecEnded(d) => {
+                let status = match d.status {
+                    ExecStatus::Completed => Status::Completed,
+                    ExecStatus::Failed => Status::Failed,
+                    ExecStatus::Cancelled => Status::Cancelled,
+                };
                 if let Some((id, turn)) = ending {
-                    let status = match d.status {
-                        ExecStatus::Completed => Status::Completed,
-                        ExecStatus::Failed => Status::Failed,
-                        ExecStatus::Cancelled => Status::Cancelled,
-                    };
                     apply(&turn, Call::new(id).status(status), Some(&d.result));
+                } else if self.pending_exec(branch) {
+                    self.exits.insert(
+                        (branch.to_owned(), d.task_id.clone()),
+                        (status, d.result.clone()),
+                    );
                 }
             }
             _ => {}
@@ -589,6 +618,12 @@ impl Tools {
 }
 
 impl Record {
+    fn unlinked_exec(&self) -> bool {
+        self.task.is_none()
+            && !terminal(&self.call)
+            && self.call.name.value().is_some_and(|n| n == "exec")
+    }
+
     fn new(branch: &str, turn: &str, call: &Call) -> Self {
         Self {
             call: Call::new(call.tool_call_id.clone()),
