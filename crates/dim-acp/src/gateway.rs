@@ -1039,17 +1039,26 @@ impl Gateway {
         });
     }
 
-    fn request_approval(&mut self, mut approval: crate::interaction::Approval) {
+    fn request_approval(&mut self, approval: crate::interaction::Approval) {
+        if let Some(request) = self.prepare_approval(approval) {
+            self.spawn(request);
+        }
+    }
+
+    fn prepare_approval(
+        &mut self,
+        mut approval: crate::interaction::Approval,
+    ) -> Option<impl Future<Output = Work> + use<>> {
         let Some(Slot::Ready(session)) = self.sessions.get(&approval.session_id) else {
-            return;
+            return None;
         };
         if session.removal == Some(Removal::Closed) {
-            return;
+            return None;
         }
         let (cwd, grantable) = (session.cwd.clone(), session.grantable);
         let key = crate::interaction::approval_key(&approval);
         if self.interactions.contains_key(&key) {
-            return;
+            return None;
         }
         if let Some((_, error)) = self.refused.get(&key) {
             approval.retry = Some(error.clone());
@@ -1083,10 +1092,10 @@ impl Gateway {
         self.interactions.insert(key.clone(), interaction);
         if withdraw {
             token.cancel();
-            return;
+            return None;
         }
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
-        self.spawn(async move {
+        Some(async move {
             Work::Answer {
                 stop: token.stop.clone(),
                 key,
@@ -1096,7 +1105,7 @@ impl Gateway {
                 )
                 .await,
             }
-        });
+        })
     }
 
     fn ask_refused(&mut self, id: &str) {

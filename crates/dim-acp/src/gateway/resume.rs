@@ -1856,11 +1856,26 @@ impl Gateway {
     }
 
     async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
+        for request in self.drain_held(id, held).await? {
+            self.spawn(request);
+        }
+        Ok(())
+    }
+
+    async fn drain_held(
+        &mut self,
+        id: &str,
+        held: Held,
+    ) -> Result<Vec<impl Future<Output = Work> + use<>>, Error> {
+        let mut requests = Vec::new();
         for output in held.output {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
-                return Ok(());
+                return Ok(requests);
             };
             match output {
+                Output::Notice(method, params) if method == "approval.request" => {
+                    requests.extend(self.prepare_approval(decode_native(params)?));
+                }
                 Output::Notice(method, params) => self.deliver_notice(method, params).await?,
                 Output::Image(stop, data) => {
                     if !stop.is_cancelled() {
@@ -1911,7 +1926,7 @@ impl Gateway {
                 self.update_configured(id).await?;
             }
         }
-        Ok(())
+        Ok(requests)
     }
 
     pub(super) async fn close_resume(&mut self, id: &str) -> Result<(), Error> {
@@ -2070,11 +2085,13 @@ impl Gateway {
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
+        let mut requests = Vec::new();
         if let ResumeState::Snapshot(snapshot) = &state
             && let Some(Slot::Ready(previous)) = self.sessions.get(&id)
             && previous.projection.branch != snapshot.session.projection.branch
         {
-            self.release_held(&id, std::mem::take(&mut pending.held))
+            requests = self
+                .drain_held(&id, std::mem::take(&mut pending.held))
                 .await?;
         }
         let mut moved_idle = None;
@@ -2135,7 +2152,7 @@ impl Gateway {
         for update in resets.into_iter().chain(moved_idle).chain(updates) {
             self.update_v2(&id, update)?;
         }
-        self.release_held(&id, pending.held).await?;
+        requests.extend(self.drain_held(&id, pending.held).await?);
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return pending.reply.respond_with_error(self.missing(id));
         };
@@ -2164,6 +2181,9 @@ impl Gateway {
             .await?;
         }
         pending.reply.respond(response)?;
+        for request in requests {
+            self.spawn(request);
+        }
         self.questions(&id);
         self.drive_prompts_v2(id)
     }
