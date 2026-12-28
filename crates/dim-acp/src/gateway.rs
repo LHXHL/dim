@@ -5166,7 +5166,8 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return;
         };
-        if session.removal.is_some()
+        if session.removal == Some(Removal::Closed)
+            || self.closing.contains_key(id)
             || session.config_delivery != resume::ConfigDelivery::Live
             || session
                 .v2

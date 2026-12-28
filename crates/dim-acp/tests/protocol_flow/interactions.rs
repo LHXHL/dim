@@ -1215,3 +1215,33 @@ async fn resume_reports_a_blocked_turn_before_replying_and_replay_precedes_the_p
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn v1_questions_remain_answerable_when_session_deletion_fails() {
+    let (mut h, mut c) = client(false, json!({"form":{}})).await;
+    c.event("main", turn("turn", 9, None));
+    h.request(3, "session/delete", json!({"sessionId":"session"}))
+        .await;
+    let delete = c.call("session.delete").await;
+    c.event("main", batch(10, json!([ask("ask")])));
+    c.reject(&delete, "connection_busy");
+    let mut error = false;
+    let mut form = None;
+    while !error || form.is_none() {
+        let f = h.frame().await;
+        match f["method"].as_str() {
+            Some("session/update") => {}
+            Some(FORM) => assert!(form.replace(f).is_none()),
+            None if f["id"] == 3 => {
+                assert!(f["error"].is_object());
+                error = true;
+            }
+            _ => panic!("unexpected frame during delete: {f}"),
+        }
+    }
+    h.respond(&form.unwrap(), accepted_form()).await;
+    let answer = c.call("session.question.respond").await;
+    assert_eq!(answer["params"]["callId"], "ask");
+    c.ok(&answer, json!({}));
+    h.finish().await;
+}
