@@ -1622,6 +1622,46 @@ impl PendingPair {
         }
     }
 
+    async fn observe(&self, observer: &mut Peer) {
+        observer.initialize().await;
+        observer
+            .ok(
+                "_test/attach",
+                json!({"sessionId":self.id,"cwd":self.store.0}),
+            )
+            .await;
+        for _ in 0..2 {
+            loop {
+                let frame = observer.read().await;
+                if frame["method"] == "session/request_permission" {
+                    break;
+                }
+                observer.update(frame);
+            }
+        }
+        observer
+            .wait_update(|update| update["state"] == "requires_action")
+            .await;
+    }
+
+    async fn finish_observed(mut self, mut observer: Peer) {
+        for peer in [&mut self.peer, &mut observer] {
+            loop {
+                let frame = peer.read().await;
+                if frame["method"] == "$/cancel_request" {
+                    continue;
+                }
+                let idle = frame["params"]["update"]["state"] == "idle";
+                peer.update(frame);
+                if idle {
+                    break;
+                }
+            }
+        }
+        observer.finish().await;
+        self.finish().await;
+    }
+
     async fn finish(self) {
         self.peer.finish().await;
         self.server.shutdown();
@@ -1696,22 +1736,7 @@ async fn policy_withdrawal_resumes_the_tool_before_its_result() {
 async fn attaching_during_two_approvals_tracks_the_first_tool_resuming() {
     let mut pair = PendingPair::start().await;
     let mut observer = Peer::connect(&pair.server).await;
-    observer.initialize().await;
-    observer
-        .ok(
-            "_test/attach",
-            json!({"sessionId":pair.id,"cwd":pair.store.0}),
-        )
-        .await;
-    for _ in 0..2 {
-        loop {
-            let frame = observer.read().await;
-            if frame["method"] == "session/request_permission" {
-                break;
-            }
-            observer.update(frame);
-        }
-    }
+    pair.observe(&mut observer).await;
     pair.respond(0, "allow").await;
     settled("tool executing", pair.gate.started.notified()).await;
     let withdrawn = observer.read().await;
@@ -1724,19 +1749,63 @@ async fn attaching_during_two_approvals_tracks_the_first_tool_resuming() {
         during.ends_with(&["requires_action", "running"]),
         "{during:?}"
     );
-    for peer in [&mut pair.peer, &mut observer] {
-        loop {
-            let frame = peer.read().await;
-            if frame["method"] == "$/cancel_request" {
-                continue;
-            }
-            let idle = frame["params"]["update"]["state"] == "idle";
-            peer.update(frame);
-            if idle {
-                break;
+    pair.finish_observed(observer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_resumes_a_tool_approved_elsewhere_while_another_still_waits() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut pair = PendingPair::start().await;
+    let dir = private_temp_dir("acp-");
+    let endpoint = dir.path().join("test.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = pair.server.unix_path.clone().unwrap();
+    let (cut, offline) = oneshot::channel::<()>();
+    let (resume, online) = oneshot::channel::<()>();
+    let bridge = tokio::spawn(async move {
+        {
+            let (mut rx, _) = listener.accept().await.unwrap();
+            let mut tx = UnixStream::connect(&server).await.unwrap();
+            tokio::select! {
+                _ = offline => {}
+                _ = tokio::io::copy_bidirectional(&mut rx, &mut tx) => panic!("early EOF"),
             }
         }
+        online.await.unwrap();
+        let (mut rx, _) = listener.accept().await.unwrap();
+        let mut tx = UnixStream::connect(&server).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut rx, &mut tx).await;
+    });
+    let mut observer = Peer::connect_endpoint(endpoint, None).await;
+    pair.observe(&mut observer).await;
+    observer.updates.clear();
+    cut.send(()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(observer.read().await["method"], "$/cancel_request");
     }
-    observer.finish().await;
-    pair.finish().await;
+    pair.respond(0, "allow").await;
+    settled(
+        "first tool starts while disconnected",
+        pair.gate.started.notified(),
+    )
+    .await;
+    resume.send(()).unwrap();
+    let reissued = loop {
+        let frame = observer.read().await;
+        if frame["method"] == "session/request_permission" {
+            break frame;
+        }
+        observer.update(frame);
+    };
+    assert_eq!(
+        reissued["params"]["subject"]["toolCall"]["toolCallId"],
+        pair.requests[1]["params"]["subject"]["toolCall"]["toolCallId"]
+    );
+    observer.ok("session/list", json!({})).await;
+    pair.respond(1, "deny").await;
+    pair.gate.release.notify_one();
+    assert_eq!(observer.states(), ["running"]);
+    pair.finish_observed(observer).await;
+    bridge.await.unwrap();
 }
