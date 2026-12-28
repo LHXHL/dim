@@ -1050,7 +1050,11 @@ async fn reconnect_only_keeps_waiting_for_a_reissued_permission() {
             );
         }
         c.directory("main").await;
-        c.answer("session.history", page(9, json!([start]))).await;
+        c.answer(
+            "session.history",
+            json!({"through":9,"nextBefore":1,"nextAfter":9,"events":[start]}),
+        )
+        .await;
         active_turn(&mut c, 9).await;
         loop {
             let frame = h.frame().await;
