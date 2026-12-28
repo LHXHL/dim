@@ -1,5 +1,4 @@
 use super::*;
-use dim_agent_types::PendingQuestionBatch;
 use dim_client::wire::BranchDirectory;
 use prompts::InteractionChange;
 use std::{collections::VecDeque, time::Duration};
@@ -231,7 +230,7 @@ enum Reconnect {
 }
 
 pub(crate) enum SyncResult {
-    Attached(Box<Attached>, String, u64),
+    Attached(Box<Attached>, String, u64, Vec<PendingQuestions>),
     History(VecDeque<Event>, u64, Option<u64>),
     Live,
     Snapshot(Snapshot),
@@ -390,7 +389,7 @@ pub(crate) struct Snapshot {
     states: Vec<(u64, Update)>,
     session: Box<Session>,
     updates: Vec<Update>,
-    questions: Vec<(String, PendingQuestionBatch)>,
+    questions: Vec<PendingQuestions>,
     default: Option<String>,
 }
 
@@ -416,22 +415,25 @@ fn default_changed(method: &str, params: &Value) -> bool {
 }
 
 impl Session {
-    fn adopt(&mut self, session: Session, questions: Vec<(String, PendingQuestionBatch)>) {
+    fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
         self.v2.activity = session.v2.activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
         self.images = session.images;
         self.config = session.config;
         self.model_through = session.model_through;
-        self.question_through.extend(session.question_through);
         self.merge_questions(questions);
     }
 
-    fn merge_questions(&mut self, batches: Vec<(String, PendingQuestionBatch)>) {
-        for (branch, batch) in batches {
-            let calls: Vec<_> = batch.calls.iter().map(ToolCallView::from).collect();
-            self.questions
-                .asked(&branch, &batch.event_id, &batch.request_id, &calls);
+    fn merge_questions(&mut self, pages: Vec<PendingQuestions>) {
+        for page in pages {
+            let branch = page.branch_id;
+            for batch in page.batches {
+                let calls: Vec<_> = batch.calls.iter().map(ToolCallView::from).collect();
+                self.questions
+                    .asked(&branch, &batch.event_id, &batch.request_id, &calls);
+            }
+            self.question_through.insert(branch, page.through);
         }
     }
 }
@@ -498,30 +500,43 @@ impl<'a> Read<'a> {
     async fn questions(
         &mut self,
         rpc: &Rpc,
-        s: &mut Session,
-        batches: &mut Vec<(String, PendingQuestionBatch)>,
+        pages: &mut Vec<PendingQuestions>,
     ) -> Result<(), Error> {
         loop {
-            let page: PendingQuestions =
+            let mut page: PendingQuestions =
                 step(rpc.typed("session.question.pending", encode_native(&*self)?)).await?;
-            batches.extend(
-                page.batches
-                    .into_iter()
-                    .map(|b| (page.branch_id.clone(), b)),
-            );
-            if !self.advance(page.branch_id, page.through, page.next)? {
-                s.question_through
-                    .insert(self.branch_id.to_owned(), page.through);
+            let more = self.advance(page.branch_id.clone(), page.through, page.next.take())?;
+            pages.push(page);
+            if !more {
                 return Ok(());
             }
         }
+    }
+
+    async fn other_questions(
+        &self,
+        rpc: &Rpc,
+        tree: Option<&BranchDirectory>,
+        pages: &mut Vec<PendingQuestions>,
+    ) -> Result<(), Error> {
+        let Some(tree) = tree else { return Ok(()) };
+        for branch in tree
+            .branches
+            .iter()
+            .filter(|b| b.branch_id != self.branch_id && b.state != "ended")
+        {
+            Read::new(self.session_id, &branch.branch_id)
+                .questions(rpc, pages)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn pending(
         &mut self,
         rpc: &Rpc,
         s: &mut Session,
-    ) -> Result<(Vec<Update>, Vec<(String, PendingQuestionBatch)>), Error> {
+    ) -> Result<(Vec<Update>, Vec<PendingQuestions>), Error> {
         let tasks = if s.config.methods.contains("session.exec.pending") {
             Some(self.tasks(rpc).await?)
         } else {
@@ -540,7 +555,7 @@ impl<'a> Read<'a> {
             }
         }
         if s.config.methods.contains("session.question.pending") {
-            self.questions(rpc, s, &mut questions).await?;
+            self.questions(rpc, &mut questions).await?;
         }
         let updates = if let Some(tasks) = tasks {
             s.sync_v2(&tasks, s.projection.turn.clone())
@@ -954,18 +969,8 @@ async fn snapshot(
     session.v2.activity.config_through = cut;
     session.model_through = cut;
     let (updates, mut questions) = read.pending(rpc, &mut session).await?;
-    if let Some(tree) = tree
-        && session.config.methods.contains("session.question.pending")
-    {
-        for other in tree
-            .branches
-            .iter()
-            .filter(|b| b.branch_id != branch && b.state != "ended")
-        {
-            Read::new(id, &other.branch_id)
-                .questions(rpc, &mut session, &mut questions)
-                .await?;
-        }
+    if session.config.methods.contains("session.question.pending") {
+        read.other_questions(rpc, tree, &mut questions).await?;
     }
     let verified = directory(rpc, id).await?;
     session.v2.default_through = default_through(&verified);
@@ -1451,6 +1456,7 @@ impl Gateway {
         let receipts = s.v2.for_snapshot();
         let current = s.projection.branch.clone();
         let after = s.projection.through;
+        let questions = s.config.methods.contains("session.question.pending");
         let mcp = self.mcp.clone();
         self.spawn(async move {
             let result = async {
@@ -1463,10 +1469,17 @@ impl Gateway {
                             step(attach_history(&rpc, &id, Some(cwd), None, None)).await?;
                         step(mcp.ensure(&id)).await?;
                         let branch = default_branch(tree.as_ref(), &attached).to_owned();
+                        let mut pages = Vec::new();
+                        if questions {
+                            Read::new(&id, &branch)
+                                .other_questions(&rpc, tree.as_ref(), &mut pages)
+                                .await?;
+                        }
                         Ok(SyncResult::Attached(
                             Box::new(attached),
                             branch,
                             tree.as_ref().map_or(0, default_through),
+                            pages,
                         ))
                     }
                     Some(Reconnect::History(through)) => {
@@ -1556,7 +1569,7 @@ impl Gateway {
                     return Ok(());
                 }
                 Ok(SyncResult::Attached(..)) if switch.closed() => {}
-                Ok(SyncResult::Attached(attached, branch, confirmed)) => {
+                Ok(SyncResult::Attached(attached, branch, confirmed, pages)) => {
                     s.v2.default_through = s.v2.default_through.max(confirmed);
                     let Some(Reconnect::Attach(same)) = switch.reconnect else {
                         unreachable!()
@@ -1565,11 +1578,23 @@ impl Gateway {
                         && attached.parent_session_id.is_none();
                     s.agent_id = attached.agent_id;
                     let moved = branch != s.projection.branch;
+                    switch.reconnect = Some(Reconnect::History(None));
                     if moved {
                         s.questions = Default::default();
                         s.question_through.clear();
+                    } else {
+                        let stale: HashSet<_> = s
+                            .questions
+                            .calls()
+                            .filter(|q| q.branch_id != branch)
+                            .map(|q| q.branch_id.clone())
+                            .collect();
+                        for old in stale {
+                            s.questions.clear_branch(&old);
+                        }
+                        s.question_through.retain(|b, _| b == &branch);
                     }
-                    switch.reconnect = Some(Reconnect::History(None));
+                    s.merge_questions(pages);
                     if !same && !moved {
                         let activity = &mut s.v2.activity;
                         activity.retire_through = activity.compacting.keys().copied().max();

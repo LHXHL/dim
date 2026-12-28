@@ -403,3 +403,90 @@ async fn reconnect_to_a_new_default_keeps_questions_newer_than_a_buffered_turn_e
     h.state("idle").await;
     no_popup(h, c).await;
 }
+
+#[tokio::test]
+async fn reconnect_keeps_an_open_question_on_the_previous_default_branch() {
+    let (mut h, mut c) = questions().await;
+    c.event("main", turn("busy", 9, None));
+    h.state("running").await;
+    c.event("main", asked("still-open", 10, "ask_user"));
+    h.state("requires_action").await;
+    let original = popup(&mut h, "still-open").await;
+    c.frames.send(json!("fixture")).unwrap();
+    dismissed(&mut h, original.clone()).await;
+    c.answer("session.attach", json!({"sequence":11})).await;
+    let tree = json!({"defaultBranchId":"child","branches":[
+        {"branchId":"main","state":"open","head":11},
+        {"branchId":"child","state":"open","head":2}]});
+    c.answer("session.branches", tree.clone()).await;
+    let pending = c.call("session.question.pending").await;
+    assert_eq!(pending["params"]["branchId"], "main");
+    c.ok(
+        &pending,
+        json!({"branchId":"main","through":11,"batches":[
+        {"eventId":"still-open","sequence":10,"requestId":"still-open",
+        "calls":[call("still-open","ask_user")]}]}),
+    );
+    update(&mut h, "session_info_update").await;
+    let verify = snapshot(&mut c, None).await;
+    c.ok(&verify, tree);
+    h.state("idle").await;
+    h.state("running").await;
+    let id = popup(&mut h, "still-open").await;
+    assert_ne!(original, id);
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","id":id,"result":{"action":"accept","content":{"q0":"yes"}}}),
+    )
+    .await;
+    let answer = c.call("session.question.respond").await;
+    assert_eq!(answer["params"]["branchId"], "main");
+    c.ok(&answer, json!({}));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_replaces_other_branch_questions_with_the_pending_pages() {
+    let (mut h, mut c) = questions().await;
+    c.event("child", turn("busy", 1, None));
+    c.event("child", asked("answered-offline", 2, "ask_user"));
+    let original = popup(&mut h, "answered-offline").await;
+    c.frames.send(json!("fixture")).unwrap();
+    dismissed(&mut h, original).await;
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[
+        {"branchId":"main","state":"open","head":8},
+        {"branchId":"child","state":"open","head":4}]}),
+    )
+    .await;
+    let pending = c.call("session.question.pending").await;
+    assert_eq!(pending["params"]["branchId"], "child");
+    let cursor = json!({"sequence":3});
+    c.ok(
+        &pending,
+        json!({"branchId":"child","through":4,"batches":[],"next":cursor}),
+    );
+    let next = c.call("session.question.pending").await;
+    assert_eq!(next["params"]["branchId"], "child");
+    assert_eq!(next["params"]["through"], 4);
+    assert_eq!(next["params"]["after"], cursor);
+    c.ok(
+        &next,
+        json!({"branchId":"child","through":4,"batches":[
+        {"eventId":"asked-offline","sequence":4,"requestId":"asked-offline",
+        "calls":[call("asked-offline","ask_user")]}]}),
+    );
+    let history = c.call("session.history").await;
+    assert_eq!(history["params"]["branchId"], "main");
+    c.ok(&history, page(8, json!([])));
+    update(&mut h, "session_info_update").await;
+    update(&mut h, "config_option_update").await;
+    let id = popup(&mut h, "asked-offline").await;
+    c.event("child", answered("asked-offline", 5));
+    dismissed(&mut h, id).await;
+    c.event("main", turn("barrier", 9, None));
+    h.state("running").await;
+    no_popup(h, c).await;
+}
