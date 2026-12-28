@@ -20,11 +20,25 @@ pub(super) struct State {
     running_at_close: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Manual {
+    Accepted(u64),
+    Started(u64),
+}
+
+impl Manual {
+    fn id(self) -> u64 {
+        match self {
+            Self::Accepted(id) | Self::Started(id) => id,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 enum StopTarget {
     Turn(String),
     Compaction {
-        start: Option<u64>,
+        operation: Option<Manual>,
         command: Option<Uuid>,
     },
 }
@@ -60,7 +74,6 @@ struct Local {
 struct ManualCompaction {
     sent: Arc<OnceLock<bool>>,
     branch: String,
-    discarded: bool,
 }
 
 impl Local {
@@ -71,9 +84,9 @@ impl Local {
         self.cancel.cancel();
     }
 
-    fn sent_compaction(&mut self, branch: &str) -> Option<(Uuid, &mut ManualCompaction)> {
-        let c = self.compact.as_mut()?;
-        (c.branch == branch && c.sent.get() == Some(&true)).then_some((self.token, c))
+    fn sent_compaction(&self, branch: &str) -> Option<Uuid> {
+        let c = self.compact.as_ref()?;
+        (c.branch == branch && c.sent.get() == Some(&true)).then_some(self.token)
     }
 }
 
@@ -165,7 +178,7 @@ impl Pending {
 
 pub(crate) enum Action {
     Cancel(Uuid),
-    Command(Uuid, Result<Option<String>, Error>),
+    Command(Uuid, Result<Option<String>, Error>, Option<u64>),
     Stopped(Uuid),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
@@ -210,19 +223,24 @@ struct SessionId<'a> {
 impl State {
     fn discard_compaction_stop(&mut self, branch: &str) {
         self.stops.retain(|stop| {
-            let StopTarget::Compaction { command, .. } = stop.target else {
+            stop.branch != branch
+                || matches!(stop.stage, StopStage::Sent(_))
+                || matches!(stop.target, StopTarget::Turn(_))
+        });
+    }
+
+    fn compact_reply(&mut self, token: Uuid, through: Option<u64>) {
+        self.stops.retain(|stop| {
+            let StopTarget::Compaction { operation, command } = stop.target else {
                 return true;
             };
-            if stop.branch != branch || matches!(stop.stage, StopStage::Sent(_)) {
+            if command != Some(token) || matches!(stop.stage, StopStage::Sent(_)) {
                 return true;
             }
-            if let Some(local) = self.commands.front_mut()
-                && Some(local.token) == command
-                && let Some(compact) = &mut local.compact
-            {
-                compact.discarded = true;
+            match through {
+                Some(end) => operation.is_some_and(|op| op.id() > end),
+                None => matches!(operation, Some(Manual::Started(_))),
             }
-            false
         });
     }
 
@@ -234,15 +252,14 @@ impl State {
         if projection.turn.is_some() {
             self.discard_compaction_stop(&projection.branch);
         }
-        let manual = self.activity.manual();
+        let manual = self.activity.visible_manual();
         let cmd = self
             .commands
-            .front_mut()
-            .and_then(|local| local.sent_compaction(&projection.branch))
-            .map(|(token, _)| token);
+            .front()
+            .and_then(|local| local.sent_compaction(&projection.branch));
         let mut stopping_command = false;
         self.stops.retain_mut(|stop| {
-            let StopTarget::Compaction { start, command } = &mut stop.target else {
+            let StopTarget::Compaction { operation, command } = &mut stop.target else {
                 return true;
             };
             let local = cmd.is_some() && cmd == *command;
@@ -253,11 +270,15 @@ impl State {
             if stop.branch != projection.branch {
                 return false;
             }
-            *start = start.filter(|id| manual == Some(*id));
-            local || start.is_some()
+            if operation.is_none() && local {
+                *operation = manual.map(|op| Manual::Accepted(op.id()));
+            }
+            match operation {
+                Some(op) => Some(op.id()) == manual.map(Manual::id),
+                None => local,
+            }
         });
-        let defer_compaction =
-            stopping_command || manual.is_none() && self.activity.pending_manual.is_none();
+        let defer_compaction = stopping_command || manual.is_none();
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
             _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
@@ -269,11 +290,14 @@ impl State {
         })?;
         let token = Uuid::new_v4();
         stop.stage = StopStage::Sent(token);
-        let turn_id = match &mut stop.target {
+        let turn_id = match &stop.target {
             StopTarget::Turn(id) => Some(id.as_str()),
-            StopTarget::Compaction { start, command } => {
-                *start = manual;
-                *command = cmd;
+            StopTarget::Compaction { command, .. } => {
+                if let Some(local) = self.commands.front()
+                    && *command == Some(local.token)
+                {
+                    local.cancel.cancel();
+                }
                 None
             }
         };
@@ -297,10 +321,10 @@ impl State {
         self.close_error = None;
         self.seen.clear();
         self.stops.retain_mut(|stop| {
-            if let StopTarget::Compaction { start, .. } = &mut stop.target
-                && start.is_none()
+            if let StopTarget::Compaction { operation, .. } = &mut stop.target
+                && operation.is_none()
             {
-                *start = self.activity.manual();
+                *operation = self.activity.manual().map(Manual::Started);
             }
             matches!(stop.stage, StopStage::Waiting(_))
         });
@@ -424,13 +448,19 @@ impl State {
     }
     pub(super) fn close(&mut self) {
         self.close_error = None;
-        self.cancel_pending();
+        self.cancel_pending(None);
     }
-    fn cancel_pending(&mut self) {
+    fn cancel_pending(&mut self, compact_branch: Option<&str>) {
         for p in &mut self.pending {
             p.cancel();
         }
         for local in &self.commands {
+            if let Some(c) = &local.compact
+                && Some(c.branch.as_str()) == compact_branch
+                && *c.sent.get_or_init(|| false)
+            {
+                continue;
+            }
             local.cancel();
         }
     }
@@ -439,21 +469,20 @@ impl State {
 impl Session {
     pub(super) fn cancel_v2(&mut self) {
         let v = &mut self.v2;
-        v.cancel_pending();
         let branch = &self.projection.branch;
-        let mut target = if let Some(turn) = &self.projection.turn {
+        v.cancel_pending(self.projection.turn.is_none().then_some(branch.as_str()));
+        let target = if let Some(turn) = &self.projection.turn {
             StopTarget::Turn(turn.clone())
         } else {
-            let start = v.activity.manual();
-            let command = v.commands.front_mut().and_then(|local| {
-                let (token, compact) = local.sent_compaction(branch)?;
-                compact.discarded = false;
-                Some(token)
-            });
-            if start.is_none() && command.is_none() {
+            let operation = v.activity.visible_manual();
+            let command = v
+                .commands
+                .front()
+                .and_then(|local| local.sent_compaction(branch));
+            if command.is_none() && !matches!(operation, Some(Manual::Started(_))) {
                 return;
             }
-            StopTarget::Compaction { start, command }
+            StopTarget::Compaction { operation, command }
         };
         let waiting = v
             .pending
@@ -474,19 +503,20 @@ impl Session {
                 stop.stage = StopStage::Waiting(waiting);
                 return;
             }
-            match (&stop.target, &mut target) {
+            match (&stop.target, &target) {
                 (
-                    Compaction { start, command },
+                    Compaction { operation, command },
                     Compaction {
-                        start: id,
-                        command: cmd,
+                        operation: selected,
+                        command: local,
                     },
                 ) => {
-                    if id.is_some() && id == start || id.is_none() && cmd == command {
+                    let covered = match selected {
+                        Some(op) => operation.map(Manual::id) == Some(op.id()),
+                        None => command == local,
+                    };
+                    if covered {
                         return;
-                    }
-                    if cmd == command {
-                        *cmd = None;
                     }
                 }
                 (a, b) if a == b => return,
@@ -623,7 +653,6 @@ impl Gateway {
         local.compact = server_compact.then(|| ManualCompaction {
             sent: Arc::default(),
             branch: s.projection.branch.clone(),
-            discarded: false,
         });
         let sent = local.compact.as_ref().map(|c| c.sent.clone());
         let (token, name, words, cancel) = (
@@ -636,24 +665,28 @@ impl Gateway {
         let branch = s.projection.branch.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
-            let result = if let Some(sent) = sent {
+            let (result, through) = if let Some(sent) = sent {
                 #[cfg(feature = "testing")]
                 crate::lookup_gate::pause(&format!("compact:{id}")).await;
                 if !cancel.is_cancelled() && sent.set(true).is_ok() {
-                    crate::commands::compact(&rpc, &id, &branch).await
+                    match crate::commands::compact(&rpc, &id, &branch).await {
+                        Ok(end) => (Ok(None), end),
+                        Err(error) => (Err(error), None),
+                    }
                 } else {
-                    Err(Error::request_cancelled())
+                    (Err(Error::request_cancelled()), None)
                 }
             } else {
-                tokio::select! {
+                let result = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(Error::request_cancelled()),
                     result = crate::commands::run(
                         &rpc, &id, &branch, &config, &name, &words, &cancel
                     ) => result,
-                }
+                };
+                (result, None)
             };
-            Work::PromptV2(id, Action::Command(token, result))
+            Work::PromptV2(id, Action::Command(token, result, through))
         });
     }
 
@@ -862,14 +895,16 @@ impl Gateway {
         };
 
         match action {
-            Action::Command(token, result) => {
+            Action::Command(token, result, through) => {
                 if v.commands.front().is_none_or(|local| local.token != token) {
                     return Ok(());
                 }
                 let local = v.commands.pop_front().unwrap();
+                if local.compact.is_some() {
+                    v.compact_reply(token, through);
+                }
                 let mut output = None;
-                let discarded = local.compact.is_some_and(|c| c.discarded);
-                let reason = if local.cancel.is_cancelled() && !discarded {
+                let reason = if local.cancel.is_cancelled() {
                     v2::StopReason::Cancelled
                 } else {
                     match result {

@@ -2717,7 +2717,13 @@ impl Gateway {
             }
         }
         match work {
-            Work::PromptV2(id, action) => return self.action_v2(id, action),
+            Work::PromptV2(id, action) => {
+                #[cfg(feature = "testing")]
+                if matches!(action, prompts::Action::Command(..)) {
+                    crate::lookup_gate::pause(&format!("command-reply:{id}")).await;
+                }
+                return self.action_v2(id, action);
+            }
             Work::Suggestion(request, accepted) => self.suggestion(
                 &request.session_id,
                 &request.turn_id,

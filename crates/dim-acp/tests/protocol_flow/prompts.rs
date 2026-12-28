@@ -1,3 +1,4 @@
+mod compact_order;
 use super::*;
 
 impl Controls {
@@ -2741,7 +2742,8 @@ async fn cancellation_after_compaction_does_not_stop_the_branch_while_awaiting_t
         h.cancel().await;
         assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
         c.ok(&compact, json!({"status":"completed","sequence":11}));
-        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        let expected = if shared { "cancelled" } else { "end_turn" };
+        assert_eq!(h.state("idle").await["stopReason"], expected);
         c.event("main", turn("another-client", 12, None));
         h.state("running").await;
         assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
@@ -3849,7 +3851,8 @@ async fn compact_reply_during_withdrawal(success: bool, next: Option<bool>) {
         c.reject(&compact, "compaction_cancelled");
     }
     if next.is_none() {
-        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        let expected = if success { "end_turn" } else { "cancelled" };
+        assert_eq!(h.state("idle").await["stopReason"], expected);
     } else {
         h.barrier(&mut c, 8).await;
     }

@@ -117,7 +117,7 @@ pub(crate) async fn run(
         )));
     }
     let text = match name {
-        "compact" if words.is_empty() => return compact(rpc, id, branch).await,
+        "compact" if words.is_empty() => return compact(rpc, id, branch).await.map(|_| None),
         "compact" => "Usage: /compact".into(),
         "usage" if words.is_empty() => {
             usage(rpc, &config.model.as_ref().unwrap().provider_id, cancelled).await?
@@ -130,7 +130,7 @@ pub(crate) async fn run(
     Ok(Some(text))
 }
 
-pub(crate) async fn compact(rpc: &Rpc, id: &str, branch: &str) -> Result<Option<String>, Error> {
+pub(crate) async fn compact(rpc: &Rpc, id: &str, branch: &str) -> Result<Option<u64>, Error> {
     let value = rpc
         .call(
             "session.context.compact",
@@ -138,7 +138,8 @@ pub(crate) async fn compact(rpc: &Rpc, id: &str, branch: &str) -> Result<Option<
         )
         .await?;
     match value["status"].as_str() {
-        Some("completed" | "skipped") => Ok(None),
+        Some("completed") => Ok(value["sequence"].as_u64()),
+        Some("skipped") => Ok(None),
         _ => Err(Error::internal_error()),
     }
 }

@@ -10,7 +10,7 @@ pub(super) struct Activity {
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
     pub(super) echoed: HashSet<String>,
-    pub(super) compacting: HashMap<u64, CompactionTrigger>,
+    pub(super) compacting: HashMap<u64, Option<u64>>,
     background: BTreeSet<String>,
     model: LastModel,
     deferred: Option<Reason>,
@@ -19,26 +19,27 @@ pub(super) struct Activity {
 
 impl Activity {
     pub(super) fn manual(&self) -> Option<u64> {
-        self.compacting
-            .iter()
-            .filter_map(|(&start, trigger)| {
-                (*trigger == CompactionTrigger::Manual).then_some(start)
-            })
-            .max()
+        self.compacting.values().flatten().copied().max()
+    }
+
+    pub(super) fn visible_manual(&self) -> Option<Manual> {
+        self.manual()
+            .map(Manual::Started)
+            .or_else(|| self.pending_manual.map(Manual::Accepted))
     }
 }
 
 impl Session {
     fn finish_compaction(&mut self, start: Option<u64>, command: Option<u64>) -> bool {
         let activity = &mut self.v2.activity;
-        let trigger = start.and_then(|id| activity.compacting.remove(&id));
+        let operation = start.and_then(|id| activity.compacting.remove(&id));
         if command == activity.pending_manual {
             activity.pending_manual = None;
         }
-        if command.is_some() || trigger == Some(CompactionTrigger::Manual) {
+        if command.is_some() || operation.flatten().is_some() {
             self.v2.discard_compaction_stop(&self.projection.branch);
         }
-        trigger.is_some()
+        operation.is_some()
     }
 }
 
@@ -301,7 +302,9 @@ impl Session {
                 if data.command == activity.pending_manual {
                     activity.pending_manual = None;
                 }
-                activity.compacting.insert(event.sequence, data.trigger);
+                let manual = (data.trigger == CompactionTrigger::Manual)
+                    .then_some(data.command.unwrap_or(event.sequence));
+                activity.compacting.insert(event.sequence, manual);
             }
             EventContent::Compaction(d) => {
                 if !self.finish_compaction(d.start, d.command) {
