@@ -782,9 +782,9 @@ impl BranchRuntime {
         written: Option<&AtomicU64>,
     ) -> Result<u64> {
         let interrupt = self.commit_interrupt(reason, scope, written)?;
-        self.await_settled(interrupt).await
+        self.await_settled(interrupt, None).await
     }
-    async fn await_settled(&self, interrupt: u64) -> Result<u64> {
+    pub(crate) async fn await_settled(&self, interrupt: u64, turn_id: Option<&str>) -> Result<u64> {
         let mut dispatch = self.progress.watch();
         let mut changed = self.changed.subscribe();
         let mut watch_changed = true;
@@ -799,7 +799,10 @@ impl BranchRuntime {
             let snapshot = self.loop_snapshot_settled().await?;
             if settled_through.is_none()
                 && dispatched >= interrupt
-                && snapshot.phase != LoopPhase::Stopping
+                && match turn_id {
+                    Some(id) => snapshot.turn_id.as_deref() != Some(id),
+                    None => snapshot.phase != LoopPhase::Stopping,
+                }
             {
                 settled_through = Some(self.timeline.committed());
             }

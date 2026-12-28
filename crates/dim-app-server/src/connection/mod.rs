@@ -930,6 +930,7 @@ impl Connection {
                                                 "session.submit.requireDefault",
                                                 "session.input.acrossBranches",
                                                 "session.stop",
+                                                "session.stop.turnId",
                                                 "session.keys",
                                                 "session.input_lookup",
                                                 "session.create",

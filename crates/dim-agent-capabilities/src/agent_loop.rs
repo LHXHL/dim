@@ -75,6 +75,7 @@ struct Turn {
     ending: bool,
     branch_ended: bool,
     interrupted: Option<String>,
+    named_stop_sequence: Option<u64>,
     failed: Option<String>,
     continued: bool,
     deferred: Option<FailureChain>,
@@ -92,6 +93,7 @@ impl Turn {
             ending: false,
             branch_ended: false,
             interrupted: None,
+            named_stop_sequence: None,
             failed: None,
             continued: false,
             deferred: None,
@@ -173,9 +175,11 @@ enum LoopDriver {
     External(ExternalLoop),
 }
 
+type ExternalStop = dyn Fn(&str, String) -> Result<Option<u64>> + Send + Sync;
+
 struct ExternalLoop {
     observable: Arc<StateCell<LoopSnapshot>>,
-    timeline: Arc<Timeline>,
+    stop_turn: Box<ExternalStop>,
     branch: String,
     lifecycle: CancellationToken,
     branch_lifecycle: Arc<BranchLifecycle>,
@@ -195,46 +199,50 @@ impl ExternalLoop {
         }
         Ok(())
     }
+}
 
-    fn stop_turn(
-        &self,
-        turn_id: &str,
-        reason: String,
-    ) -> std::result::Result<Option<u64>, LoopOperationError> {
-        self.ensure_open()?;
-        let snapshot = self.observable.get();
-        if snapshot.turn_id.as_deref() != Some(turn_id) || snapshot.phase == LoopPhase::Idle {
-            return Ok(None);
+#[cfg(feature = "testing")]
+pub mod testing {
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    type Hold = (String, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
+
+    pub fn hold_external_stop(turn_id: String) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, wait) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        HOLDS.lock().unwrap().push((turn_id, arrived, resume));
+        (wait, release)
+    }
+
+    pub(super) fn before_external_stop(turn_id: &str) {
+        let mut holds = HOLDS.lock().unwrap();
+        if let Some(index) = holds.iter().position(|(id, ..)| id == turn_id) {
+            let (_, arrived, resume) = holds.swap_remove(index);
+            drop(holds);
+            let _ = arrived.send(());
+            tokio::task::block_in_place(|| {
+                let _ = resume.blocking_recv();
+            });
         }
-        let interrupt = self
-            .timeline
-            .append(
-                EventKind::StopInterrupt(StopInterruptData {
-                    reason,
-                    scope: InterruptScope::Turn,
-                })
-                .into(),
-            )
-            .map_err(LoopOperationError::from)?;
-        Ok(Some(interrupt.sequence))
     }
 }
 
 pub fn external_agent_loop(
-    timeline: Arc<Timeline>,
+    observable: Arc<StateCell<LoopSnapshot>>,
     branch_lifecycle: Arc<BranchLifecycle>,
     lifecycle: CancellationToken,
-) -> (Arc<AgentLoop>, Arc<StateCell<LoopSnapshot>>) {
-    let observable = Arc::new(StateCell::new(LoopSnapshot::default()));
+    stop_turn: impl Fn(&str, String) -> Result<Option<u64>> + Send + Sync + 'static,
+) -> Arc<AgentLoop> {
     let branch = branch_lifecycle.identity().branch_id;
-    let service = Arc::new(AgentLoop(LoopDriver::External(ExternalLoop {
-        observable: observable.clone(),
-        timeline,
+    Arc::new(AgentLoop(LoopDriver::External(ExternalLoop {
+        observable,
+        stop_turn: Box::new(stop_turn),
         branch,
         lifecycle,
         branch_lifecycle,
-    })));
-    (service, observable)
+    })))
 }
 
 struct NativeAgentLoop {
@@ -450,7 +458,12 @@ impl AgentLoop {
                     .stop_turn_inner(&turn_id, reason)
                     .map_err(LoopOperationError::from)
             }
-            LoopDriver::External(external) => external.stop_turn(&turn_id, reason),
+            LoopDriver::External(external) => {
+                external.ensure_open()?;
+                #[cfg(feature = "testing")]
+                testing::before_external_stop(&turn_id);
+                (external.stop_turn)(&turn_id, reason).map_err(LoopOperationError::from)
+            }
         }
     }
 
@@ -583,20 +596,22 @@ impl NativeAgentLoop {
         Ok(sequence)
     }
     fn stop_turn_inner(&self, turn_id: &str, reason: String) -> Result<Option<u64>> {
-        let slot = self.turn.lock().unwrap();
-        if !slot
-            .as_ref()
-            .is_some_and(|turn| turn.id == turn_id && !turn.ending)
-        {
+        let mut slot = self.turn.lock().unwrap();
+        let Some(turn) = slot
+            .as_mut()
+            .filter(|turn| turn.id == turn_id && !turn.ending && turn.interrupted.is_none())
+        else {
             return Ok(None);
-        }
+        };
         let interrupt = self.timeline.append(
             EventKind::StopInterrupt(StopInterruptData {
-                reason,
+                reason: reason.clone(),
                 scope: InterruptScope::Turn,
             })
             .into(),
         )?;
+        turn.interrupted = Some(reason);
+        turn.named_stop_sequence = Some(interrupt.sequence);
         Ok(Some(interrupt.sequence))
     }
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
@@ -1356,6 +1371,7 @@ impl NativeAgentLoop {
                     ending: false,
                     branch_ended: false,
                     interrupted: None,
+                    named_stop_sequence: None,
                     failed: Some(CAPABILITY_RELOADING.into()),
                     continued: false,
                     deferred: None,
@@ -1934,7 +1950,10 @@ impl NativeAgentLoop {
                     }
                 }
                 self.clear_projection();
-                {
+                let named = slot
+                    .as_ref()
+                    .is_some_and(|turn| turn.named_stop_sequence == Some(event.sequence));
+                if !named {
                     let mut compaction = self.compaction.lock().unwrap();
                     match compaction.command.as_ref() {
                         Some(Command {
@@ -1963,6 +1982,14 @@ impl NativeAgentLoop {
                 }
                 if let Some(turn) = slot.as_mut() {
                     turn.interrupted = Some(data.reason.clone());
+                    if named && turn.request.is_none() && !turn.ending {
+                        self.end(
+                            turn,
+                            TurnOutcome::Cancelled {
+                                reason: data.reason.clone(),
+                            },
+                        )?;
+                    }
                     if let Some(cancel) = turn
                         .request
                         .as_ref()

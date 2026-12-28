@@ -58,46 +58,6 @@ pub(super) struct Held {
 }
 
 impl Held {
-    pub(super) fn observe_cancel(&self, session: &mut Session, method: &str, params: &Value) {
-        let activity = &mut session.v2.activity;
-        if !activity.stop_pending {
-            return;
-        }
-        if default_changed(method, params) {
-            activity.stop_pending = false;
-            return;
-        }
-        if params["branchId"] != session.projection.branch {
-            return;
-        }
-        let event = notice_event(method, params);
-        let boundary = match (event["type"].as_str(), event["name"].as_str()) {
-            (Some("turn"), Some("start" | "end")) => true,
-            (Some("context"), Some("compaction-start")) => event["data"]["trigger"] == "manual",
-            (Some("context" | "display"), Some("compaction")) => {
-                !event["data"]["start"].as_u64().is_some_and(|seq| {
-                    if let Some(trigger) = activity.compacting.get(&seq) {
-                        return *trigger != dim_agent_types::CompactionTrigger::Manual;
-                    }
-                    self.notices.iter().rev().any(|(method, held)| {
-                        let start = notice_event(method, held);
-                        held["branchId"] == params["branchId"]
-                            && start["sequence"] == seq
-                            && start["name"] == "compaction-start"
-                            && matches!(
-                                start["data"]["trigger"].as_str(),
-                                Some("threshold" | "provider_output_budget_exhausted")
-                            )
-                    })
-                })
-            }
-            _ => false,
-        };
-        if boundary {
-            activity.stop_pending = false;
-        }
-    }
-
     fn fits(&self, bytes: usize, replacing: bool) -> bool {
         bytes <= HELD_BYTES && (replacing || self.notices.len() + self.images.len() < 4096)
     }
@@ -297,14 +257,7 @@ fn default_changed(method: &str, params: &Value) -> bool {
 
 impl Session {
     fn adopt(&mut self, session: Session, questions: Vec<PendingQuestionBatch>) {
-        let mut activity = session.v2.activity;
-        if self.projection.branch == session.projection.branch
-            && self.projection.turn == session.projection.turn
-        {
-            activity.stop_pending = self.v2.activity.stop_pending;
-            activity.cancelled_turn = self.v2.activity.cancelled_turn.take();
-        }
-        self.v2.activity = activity;
+        self.v2.activity = session.v2.activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
         self.images = session.images;
@@ -462,7 +415,8 @@ impl<'a> Read<'a> {
                 s.v2.observe_submission(&event);
                 if matches!(
                     &event.content,
-                    EventContent::CompactionStart(_)
+                    EventContent::StopInterrupt
+                        | EventContent::CompactionStart(_)
                         | EventContent::Compaction(_)
                         | EventContent::CompactionSummary(_)
                         | EventContent::ModelStart(_)
@@ -1235,7 +1189,6 @@ impl Gateway {
         };
         self.next_preparation += 1;
         let token = self.next_preparation;
-        s.v2.activity.stop_pending = false;
         let switch = s.v2.switching.get_or_insert_default();
         switch.token = token;
         if !switch.reconnecting() {

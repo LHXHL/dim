@@ -9,8 +9,7 @@ use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status
 pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) reported: bool,
     pub(in crate::gateway) config_through: u64,
-    pub(in crate::gateway) stop_pending: bool,
-    pub(in crate::gateway) cancelled_turn: Option<String>,
+    interrupted: bool,
     pub(super) echoed: HashSet<String>,
     pub(in crate::gateway) compacting: HashMap<u64, CompactionTrigger>,
     background: BTreeMap<String, String>,
@@ -21,11 +20,7 @@ pub(in crate::gateway) struct Activity {
 
 impl Activity {
     fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        let trigger = start.and_then(|start| self.compacting.remove(&start));
-        if matches!(trigger, None | Some(CompactionTrigger::Manual)) {
-            self.stop_pending = false;
-        }
-        trigger.is_some()
+        start.is_some_and(|start| self.compacting.remove(&start).is_some())
     }
 }
 
@@ -185,9 +180,8 @@ impl Session {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
-        let activity = &mut self.v2.activity;
-        activity.stop_pending = false;
-        let cancelled = activity.cancelled_turn.take().as_deref() == Some(id);
+        let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
+            && self.projection.turn.as_deref() == Some(id);
         let mut updates = Vec::new();
         if !self.active_v2() {
             self.projection.turn = Some(id.into());
@@ -222,7 +216,10 @@ impl Session {
         turn: Option<String>,
     ) -> Vec<Update> {
         let active = self.active_v2();
-        self.projection.turn = turn;
+        if self.projection.turn != turn {
+            self.v2.activity.interrupted = false;
+            self.projection.turn = turn;
+        }
         let mut updates = Vec::new();
         let mut current = BTreeMap::new();
         for task in tasks {
@@ -244,12 +241,10 @@ impl Session {
         updates
     }
     pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
-        let cancelled = self.projection.turn.is_some()
-            && self.projection.turn == self.v2.activity.cancelled_turn;
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
-        self.v2.activity = Activity::default();
-        if cancelled {
+        let previous = std::mem::take(&mut self.v2.activity);
+        if previous.interrupted {
             return self.settle_v2(Reason::Cancelled);
         }
         if running {
@@ -378,15 +373,24 @@ impl Session {
             )),
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
             EventContent::TurnStart(d) => {
-                activity.stop_pending = false;
+                activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());
+            }
+            EventContent::StopInterrupt if projection.turn.is_some() => {
+                activity.interrupted = true;
             }
             EventContent::TurnEnd(d) => {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
             EventContent::CompactionStart(data) => {
-                if data.trigger == CompactionTrigger::Manual {
-                    activity.stop_pending = false;
+                if data.trigger == CompactionTrigger::Manual
+                    && let Some(local) = self.v2.commands.front()
+                    && let Some(stop) = self.v2.stops.iter_mut().find(|stop| {
+                        stop.branch == projection.branch
+                            && stop.target == StopTarget::Command(local.token)
+                    })
+                {
+                    stop.target = StopTarget::Manual(event.sequence);
                 }
                 activity.compacting.insert(event.sequence, data.trigger);
             }

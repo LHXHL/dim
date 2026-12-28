@@ -2284,8 +2284,82 @@ async fn interactive_question_answer_and_decline_round_trip() {
     server.join().await.expect("server shutdown");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_stop_rechecks_the_external_turn_before_writing() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let mut stopper = RpcClient::connect_local(&server).await;
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: turn_started.clone(),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let submit =
+        |text: &str| json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"text":text,"mode":"queue"});
+    let first = turn_started.notified();
+    tokio::pin!(first);
+    first.as_mut().enable();
+    assert_ok(&client.rpc("session.submit", submit("first")).await);
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap();
+    let turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
+    let target = json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"turnId":turn_id});
+    let (held, resume) = dim_agent_capabilities::agent_loop::testing::hold_external_stop(turn_id);
+    let pending = tokio::spawn(async move { stopper.rpc("session.stop", target).await });
+    tokio::time::timeout(Duration::from_secs(5), held)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let second = turn_started.notified();
+    tokio::pin!(second);
+    second.as_mut().enable();
+    assert_ok(&client.rpc("session.submit", submit("second")).await);
+    release_turn.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap();
+    resume.send(()).unwrap();
+    let reply = pending.await.unwrap();
+    release_turn.notify_one();
+    let branch = json!({"sessionId":id,"branchId":ROOT_BRANCH_ID});
+    assert_ok(&client.rpc("session.idle", branch.clone()).await);
+    let history = client.rpc("session.history", branch).await;
+    let events = history["result"]["events"].as_array().unwrap();
+    let outcomes: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "turn" && e["name"] == "end")
+        .map(|e| e["data"]["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes, ["completed", "completed"], "{reply}");
+    assert!(!events.iter().any(|e| e["type"] == "stop"));
+    assert_eq!(reply["result"], json!({"stopped":false}));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_unblocks_promptly_waits_for_driver_cleanup_and_allows_next_turn() {
+    check_driver_cleanup(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_stop_waits_for_driver_cleanup_and_skips_an_already_stopping_turn() {
+    check_driver_cleanup(true).await;
+}
+
+async fn check_driver_cleanup(named: bool) {
     let (dir, server) = start_server(true).await;
     let mut client = RpcClient::connect_local(&server).await;
     let mut observer = RpcClient::connect_local(&server).await;
@@ -2333,14 +2407,18 @@ async fn cancellation_unblocks_promptly_waits_for_driver_cleanup_and_allows_next
         .await;
 
     let mut stopper = RpcClient::connect_local(&server).await;
-    let stop_session = session_id.clone();
+    let cancelled_turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
+    let mut target = json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID });
+    if named {
+        assert_ok(
+            &stopper
+                .rpc("session.attach", json!({"sessionId":session_id}))
+                .await,
+        );
+        target["turnId"] = json!(cancelled_turn_id);
+    }
     let stop_task = tokio::spawn(async move {
-        let reply = stopper
-            .rpc(
-                "session.stop",
-                json!({ "sessionId": stop_session, "branchId": ROOT_BRANCH_ID }),
-            )
-            .await;
+        let reply = stopper.rpc("session.stop", target).await;
         (stopper, reply)
     });
 
@@ -2358,7 +2436,17 @@ async fn cancellation_unblocks_promptly_waits_for_driver_cleanup_and_allows_next
         "session.stop must not settle before driver cleanup completes"
     );
 
-    let cancelled_turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
+    if named {
+        let repeated = observer
+            .rpc(
+                "session.stop",
+                json!({
+                    "sessionId":session_id,"branchId":ROOT_BRANCH_ID,"turnId":cancelled_turn_id
+                }),
+            )
+            .await;
+        assert_eq!(repeated["result"], json!({"stopped":false}), "{repeated}");
+    }
     let late_during_cleanup: Result<CommitBatchReply, _> = call_service(
         server.root(),
         SERVICE_EXTERNAL_TURN_SINK,
@@ -2409,6 +2497,31 @@ async fn cancellation_unblocks_promptly_waits_for_driver_cleanup_and_allows_next
     release_cleanup.notify_waiters();
     let (mut stopper, stop_reply) = stop_task.await.expect("stop task join");
     assert_ok(&stop_reply);
+    if named {
+        assert_eq!(stop_reply["result"]["stopped"], true);
+        let notices: Vec<_> = stopper
+            .notices
+            .iter()
+            .filter(|n| n["method"] == "session.event")
+            .map(|n| &n["params"]["event"])
+            .filter(|e| {
+                (e["type"] == "stop" && e["name"] == "interrupt")
+                    || (e["type"] == "turn"
+                        && e["name"] == "end"
+                        && e["data"]["turn_id"] == cancelled_turn_id)
+            })
+            .collect();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices[0]["name"], "interrupt");
+        assert_eq!(notices[1]["name"], "end");
+        assert!(
+            notices[0]["sequence"].as_u64().unwrap() < notices[1]["sequence"].as_u64().unwrap()
+        );
+        assert!(
+            notices[1]["sequence"].as_u64().unwrap()
+                <= stop_reply["result"]["sequence"].as_u64().unwrap()
+        );
+    }
 
     assert_ok(
         &client

@@ -1274,6 +1274,7 @@ impl Gateway {
                     "session.turn.get",
                     "session.history.latestTurn",
                     "session.input.acrossBranches",
+                    "session.stop.turnId",
                     "session.submit.requireDefault",
                     "session.branches",
                 ]
@@ -2592,7 +2593,7 @@ impl Gateway {
             if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                    s.cancel_v2(!self.recovering && self.rpc.ready() && s.v2.switching.is_none());
+                    s.cancel_v2();
                     self.release_interactions(&id);
                     return self.drive_v2(id);
                 }
@@ -2762,11 +2763,6 @@ impl Gateway {
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,
             Work::PromptV2(id, action) => {
-                if let prompts::Action::Command(token, _) = &action
-                    && let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
-                {
-                    s.v2.command_returned(*token);
-                }
                 if let Some(pending) = self.resumes.get_mut(&id)
                     && matches!(
                         action,
@@ -4143,9 +4139,6 @@ impl Gateway {
         if let Some(id) = id
             && let Some(pending) = self.resumes.get_mut(&id)
         {
-            if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                pending.held.observe_cancel(s, &method, &params);
-            }
             if pending.held.push(&method, &params)? {
                 return Ok(());
             }

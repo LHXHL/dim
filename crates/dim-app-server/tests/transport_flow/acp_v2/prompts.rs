@@ -1,3 +1,4 @@
+mod stops;
 use super::*;
 use dim_agent_capabilities::host::{HostError, ModelConnection, ModelStream};
 use dim_agent_runtime::{Session, testing::branch_events};
@@ -153,27 +154,19 @@ impl Fixture {
     }
     async fn cancel_idle(&mut self) {
         let session = self.session();
-        let mut dispatched = session.dispatch_watch("main").unwrap();
         let before = session.sequence("main").unwrap();
         self.peer
             .notify("session/cancel", json!({"sessionId":self.id}))
             .await;
-        settled("idle stop recorded", async {
-            loop {
-                if branch_events(&session, "main", ..)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .any(|event| {
-                        event.sequence > before && matches!(event.kind, EventKind::StopInterrupt(_))
-                    })
-                {
-                    return;
-                }
-                dispatched.changed().await.unwrap();
-            }
-        })
-        .await;
+        self.peer.ok("session/list", json!({})).await;
+        assert!(
+            !branch_events(&session, "main", ..)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event.sequence > before
+                    && matches!(event.kind, EventKind::StopInterrupt(_)))
+        );
     }
     async fn inputs(&self, branch: &str, count: usize) -> Vec<String> {
         let session = self.session();
@@ -1244,6 +1237,15 @@ async fn joining_manual_compaction_finishes_once_and_allows_more_prompts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_during_manual_compaction_reports_a_single_cancelled_end() {
+    finish_manual_compaction(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_stops_manual_compaction_without_a_turn() {
+    finish_manual_compaction(false).await;
+}
+
+async fn finish_manual_compaction(close: bool) {
     let gate = Arc::new(super::super::branch_context::CompactionGate::default());
     let server = super::super::branch_context::launch_context(Some(gate.clone())).await;
     let mut peer = Peer::connect(&server).await;
@@ -1256,7 +1258,20 @@ async fn close_during_manual_compaction_reports_a_single_cancelled_end() {
     peer.updates.clear();
     peer.ok("session/prompt", prompt(id, "/compact")).await;
     settled("compaction started", gate.ready.notified()).await;
-    peer.ok("session/close", json!({"sessionId":id})).await;
+    if close {
+        peer.ok("session/close", json!({"sessionId":id})).await;
+    } else {
+        peer.notify("session/cancel", json!({"sessionId":id})).await;
+        peer.ended(1).await;
+        let session = server.agent().unwrap().get_session(id).unwrap();
+        assert!(
+            branch_events(&session, "main", ..)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
+        );
+    }
     let states: Vec<_> = peer
         .updates
         .iter()
@@ -1292,7 +1307,6 @@ async fn cancelling_after_another_client_released_the_key_returns_its_id() {
     other.ended(1).await;
     f.peer.ended(1).await;
     f.cancel_idle().await;
-    f.peer.ok("session/list", json!({})).await;
     release.send(()).unwrap();
     let reply = f.peer.reply(pending).await;
     let retry = f.send("shared").await;
@@ -1539,7 +1553,6 @@ async fn cancelled_retry_leaves_another_clients_later_turn_running() {
     other.ended(1).await;
     f.peer.ended(1).await;
     f.cancel_idle().await;
-    f.peer.ok("session/list", json!({})).await;
     f.model.1.store(true, Ordering::SeqCst);
     other.ok("session/prompt", prompt(&f.id, "later")).await;
     let later = f.call().await;
@@ -1723,7 +1736,6 @@ async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
         };
         let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
         f.cancel_idle().await;
-        f.peer.ok("session/list", json!({})).await;
         let shared = other.ok("session/prompt", prompt(&f.id, "shared")).await;
         let model = f.call().await;
         if let Some(branch) = &child {

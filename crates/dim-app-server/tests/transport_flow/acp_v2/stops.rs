@@ -1,0 +1,237 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+use tokio::net::UnixListener;
+
+struct Relay {
+    _dir: tempfile::TempDir,
+    listener: Arc<UnixListener>,
+    forward: tokio::task::JoinHandle<()>,
+    calls: mpsc::UnboundedReceiver<(Value, oneshot::Sender<()>)>,
+}
+
+impl Relay {
+    async fn connect(f: &mut Fixture) -> Self {
+        let dir = private_temp_dir("acp-stop-");
+        let endpoint = dir.path().join("relay");
+        let listener = Arc::new(UnixListener::bind(&endpoint).unwrap());
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (send, calls) = mpsc::unbounded_channel();
+        let server = f.server.unix_path.clone().unwrap();
+        let accept = listener.clone();
+        let forward = tokio::spawn(async move {
+            let (mut client, _) = accept.accept().await.unwrap();
+            let mut native = UnixStream::connect(server).await.unwrap();
+            let (read, mut replies) = client.split();
+            let (mut responses, mut write) = native.split();
+            let requests = async {
+                let mut lines = BufReader::new(read).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if matches!(
+                        frame["method"].as_str(),
+                        Some("session.input.withdraw" | "session.stop")
+                    ) {
+                        let (resume, wait) = oneshot::channel();
+                        send.send((frame, resume)).unwrap();
+                        wait.await.unwrap();
+                    }
+                    write
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            };
+            tokio::select! {
+                _ = requests => {},
+                _ = tokio::io::copy(&mut responses, &mut replies) => {},
+            }
+        });
+        let mut peer = Peer::connect_to(endpoint, None).await;
+        peer.initialize().await;
+        std::mem::swap(&mut f.peer, &mut peer);
+        peer.finish().await;
+        f.attach().await;
+        Self {
+            _dir: dir,
+            listener,
+            forward,
+            calls,
+        }
+    }
+
+    async fn next(&mut self, method: &str) -> (Value, oneshot::Sender<()>) {
+        let (frame, resume) = tokio::time::timeout(Duration::from_secs(10), self.calls.recv())
+            .await
+            .unwrap_or_else(|_| panic!("missing {method}"))
+            .unwrap();
+        assert_eq!(frame["method"], method);
+        (frame["params"].clone(), resume)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_withdrawal_still_targets_the_original_turn() {
+    let mut f = Fixture::start().await;
+    let mut relay = Relay::connect(&mut f).await;
+    let first = f.hold().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    let turn = f.session().state("main").unwrap().turn_id.unwrap();
+    let mut other = Client::new_version(&f.server, false, 3).await;
+    assert_ok(
+        &other
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId":f.id,"branchId":"main","mode":"queue","text":"other"
+                }),
+            )
+            .await,
+    );
+    let pending = f.send("withdraw me").await;
+    f.inputs("main", 2).await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let (_, resume) = relay.next("session.input.withdraw").await;
+    first.send(Ok(())).unwrap();
+    let next = f.call().await;
+    f.peer.ended(1).await;
+    f.peer.updates.clear();
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    assert_ne!(
+        f.session().state("main").unwrap().turn_id,
+        Some(turn.clone())
+    );
+    resume.send(()).unwrap();
+    let (params, resume) = relay.next("session.stop").await;
+    assert_eq!(params["turnId"], turn);
+    assert_eq!(params["branchId"], "main");
+    resume.send(()).unwrap();
+    assert_eq!(f.peer.reply(pending).await["error"]["code"], -32800);
+    let queued = f.send("after stop").await;
+    f.inputs("main", 3).await;
+    next.send(Ok(()))
+        .expect("the other client must keep running");
+    f.peer.accepted(queued).await;
+    f.call().await.send(Ok(())).unwrap();
+    f.peer.ended(2).await;
+    assert!(
+        !branch_events(&f.session(), "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
+    );
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+async fn failed_while_disconnected(interrupted: bool) {
+    let mut f = Fixture::start().await;
+    let relay = Relay::connect(&mut f).await;
+    let call = f.hold().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    relay.forward.abort();
+    assert!(relay.forward.await.unwrap_err().is_cancelled());
+    let session = f.session();
+    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+        &f.id,
+        "main",
+        "step/model-output-end",
+    );
+    call.send(Err(HostError::failed("driver failed"))).unwrap();
+    settled("model failure before turn end", gate.arrived()).await;
+    if interrupted {
+        let turn = session.state("main").unwrap().turn_id.unwrap();
+        session
+            .line("main")
+            .unwrap()
+            .service::<dim_agent_capabilities::agent_loop::AgentLoop>()
+            .unwrap()
+            .stop_turn(turn, "interrupt".into())
+            .unwrap()
+            .unwrap();
+    }
+    gate.release();
+    session.idle("main").await.unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::TurnEnd(d)
+        if matches!(d.outcome, dim_agent_types::TurnOutcome::Failed {..})))
+    );
+    let (mut client, _) = settled("gateway reconnect", relay.listener.accept())
+        .await
+        .unwrap();
+    let mut native = UnixStream::connect(f.server.unix_path.as_ref().unwrap())
+        .await
+        .unwrap();
+    let forward = tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut native).await;
+    });
+    f.peer.ended(1).await;
+    let idle = f
+        .peer
+        .updates
+        .iter()
+        .find(|u| u["state"] == "idle")
+        .unwrap();
+    assert_eq!(
+        idle["stopReason"],
+        if interrupted { "cancelled" } else { "error" },
+        "{idle}"
+    );
+    if !interrupted {
+        assert_eq!(idle["error"]["message"], "driver failed");
+    }
+    f.peer.ok("session/list", json!({})).await;
+    f.finish().await;
+    forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_recovers_the_interrupt_before_a_failed_end() {
+    failed_while_disconnected(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_preserves_a_failure_without_an_interrupt() {
+    failed_while_disconnected(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_before_stop_arrives_stays_an_error() {
+    let mut f = Fixture::start().await;
+    let mut relay = Relay::connect(&mut f).await;
+    let call = f.hold().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let (params, resume) = relay.next("session.stop").await;
+    let turn = f.session().state("main").unwrap().turn_id.unwrap();
+    assert_eq!(params["turnId"], turn);
+    call.send(Err(HostError::failed("failure before stop")))
+        .unwrap();
+    f.peer.ended(1).await;
+    let idle = f
+        .peer
+        .updates
+        .iter()
+        .find(|u| u["state"] == "idle")
+        .unwrap();
+    assert_eq!(idle["stopReason"], "error", "{idle}");
+    assert_eq!(idle["error"]["message"], "failure before stop");
+    resume.send(()).unwrap();
+    f.peer.ok("session/list", json!({})).await;
+    assert!(
+        !branch_events(&f.session(), "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
+    );
+    f.finish().await;
+    relay.forward.await.unwrap();
+}

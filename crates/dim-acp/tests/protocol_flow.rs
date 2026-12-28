@@ -26,6 +26,7 @@ const FEATURES: &[&str] = &[
     "session.input.acrossBranches",
     "session.submit.requireDefault",
     "session.stop",
+    "session.stop.turnId",
     "provider.routes.list",
     "provider.routes.set",
     "provider.routes.disable",
@@ -47,7 +48,7 @@ enum Daemon {
     Questions,
     Script,
     HoldFirstDetach,
-    NoAcrossBranches,
+    Missing(&'static str),
     HoldProviders,
     RecordAndReject,
     BeforeFirstPacket {
@@ -126,9 +127,9 @@ async fn greeted(
         features.extend(["session.branches", "session.turn.get"]);
     }
     match daemon {
-        Daemon::NoAcrossBranches => {
+        Daemon::Missing(feature) => {
             features.extend(["session.branches", "session.turn.get"]);
-            features.retain(|name| *name != "session.input.acrossBranches");
+            features.retain(|name| *name != feature);
         }
         Daemon::Script
         | Daemon::HoldFirstDetach
