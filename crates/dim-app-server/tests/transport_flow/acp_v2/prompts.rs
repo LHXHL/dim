@@ -998,6 +998,8 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     };
     assert_eq!(tool["sessionUpdate"], "tool_call_update");
     assert_eq!(tool["status"], "in_progress");
+    assert_eq!(tool["name"], "exec");
+    assert_eq!(tool["rawInput"]["runInBackground"], true);
     assert_eq!(state["sessionUpdate"], "state_update");
     assert_eq!(state["state"], "running");
     assert_eq!(state["background"][0]["toolCallId"], tool["toolCallId"]);

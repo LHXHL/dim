@@ -384,6 +384,7 @@ impl<'a> Read<'a> {
         &mut self,
         rpc: &Rpc,
         s: &mut Session,
+        replaying: bool,
     ) -> Result<(Vec<Update>, Vec<PendingQuestionBatch>), Error> {
         let tasks = if s.config.methods.contains("session.exec.pending") {
             Some(self.tasks(rpc).await?)
@@ -418,6 +419,42 @@ impl<'a> Read<'a> {
             }
         }
         let updates = if let Some(tasks) = tasks {
+            if !replaying && s.config.methods.contains("session.tool.get") {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Lookup<'a> {
+                    #[serde(flatten)]
+                    read: &'a Read<'a>,
+                    request_id: &'a str,
+                    call_id: &'a str,
+                }
+                for task in &tasks {
+                    if s.v2.activity.tools.has_input(self.branch_id, task) {
+                        continue;
+                    }
+                    let params = encode_native(Lookup {
+                        read: self,
+                        request_id: &task.request_id,
+                        call_id: &task.call_id,
+                    })?;
+                    if let Ok(result) =
+                        step(rpc.typed::<dim_agent_types::ToolRead>("session.tool.get", params))
+                            .await
+                        && let Some(call) = result.call
+                        && result.branch_id == self.branch_id
+                        && Some(result.through) == self.through
+                        && call.request_id == task.request_id
+                        && call.call.id == task.call_id
+                    {
+                        s.v2.activity.tools.event(
+                            self.branch_id,
+                            &s.cwd,
+                            &EventContent::ToolUse(call),
+                            &mut Vec::new(),
+                        );
+                    }
+                }
+            }
             s.v2.activity.tools.sync(&s.projection.branch, &tasks)
         } else {
             Vec::new()
@@ -769,7 +806,7 @@ async fn snapshot(
     let cut = refresh_config(rpc, id, branch, &mut session.config, read.through).await?;
     session.v2.activity.config_through = cut;
     session.model_through = cut;
-    let (mut updates, questions) = read.pending(rpc, &mut session).await?;
+    let (mut updates, questions) = read.pending(rpc, &mut session, replaying).await?;
     if !replaying {
         updates = session.v2.activity.tools.current();
     }

@@ -43,6 +43,7 @@ enum Daemon {
     V2Auth,
     V2Close,
     CloseCommands,
+    ToolRead,
     ResumeConfig,
     Questions,
     Script,
@@ -118,6 +119,7 @@ async fn greeted(
             | Daemon::Script
             | Daemon::ResumeConfig
             | Daemon::CloseCommands
+            | Daemon::ToolRead
             | Daemon::Questions
             | Daemon::HoldFirstDetach
             | Daemon::V2Auth
@@ -134,6 +136,7 @@ async fn greeted(
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
         | Daemon::CloseCommands
+        | Daemon::ToolRead
         | Daemon::Questions => {
             features.retain(|name| name.starts_with("session."));
             features.push("mcp.temporary.capabilities");
@@ -224,6 +227,7 @@ async fn start_with(
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
                 | Daemon::CloseCommands
+                | Daemon::ToolRead
                 | Daemon::Questions
         ) {
             let mut hold_detach = daemon == Daemon::HoldFirstDetach;
@@ -238,6 +242,10 @@ async fn start_with(
                         } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
                             let preset = if frame["params"]["branchId"]=="child" {"full-access"} else {"read-only"};
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":preset}}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::ToolRead {
+                            let methods = ["session.exec.pending", "session.tool.get"]
+                                .map(|name|json!({"name":name,"mutating":false}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::CloseCommands {
                             let methods = ["session.exec.pending","session.goal.get","session.goal.pause","shell.list","shell.stop"]
                                 .map(|name|json!({"name":name,"mutating":name.ends_with("pause")||name.ends_with("stop")}));

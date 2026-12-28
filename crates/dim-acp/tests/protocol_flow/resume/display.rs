@@ -788,3 +788,52 @@ async fn replay_emits_an_open_call_once_at_the_cut() {
     assert_eq!(h.frame().await["id"], 2);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn resuming_an_older_background_command_reads_its_original_input_when_available() {
+    for found in [true, false] {
+        let (mut h, mut c) = initialized_with(Daemon::ToolRead).await;
+        h.request(
+            2,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        c.answer("session.attach", json!({"sequence":8})).await;
+        c.directory("main").await;
+        c.answer("session.turn.get",json!({"branchId":"main","through":8,"turn":{"turnId":"turn","sequence":8,"ended":true}})).await;
+        c.answer("session.exec.pending", tasks("main", 8)).await;
+        let read = c.call("session.tool.get").await;
+        assert_eq!(
+            read["params"],
+            json!({"sessionId":"session","branchId":"main","requestId":"r","callId":"c","through":8})
+        );
+        let input = json!({"command":"build","title":"Build project","runInBackground":true});
+        if found {
+            c.ok(
+                &read,
+                json!({"branchId":"main","through":8,"call":{
+                    "turn_id":"t","request_id":"r","call":{"id":"c","name":"exec","input":input}
+                }}),
+            );
+        } else {
+            c.reject(&read, "service_reloading");
+        }
+        c.directory("main").await;
+        let current = update(&mut h, "tool_call_update").await;
+        assert_eq!(current["toolCallId"], json!(["main", "r", "c"]).to_string());
+        assert_eq!(current["status"], "in_progress");
+        if found {
+            assert_eq!(current["title"], "Build project");
+            assert_eq!(current["name"], "exec");
+            assert_eq!(current["rawInput"], input);
+        } else {
+            assert_eq!(current["title"], "blocked");
+            assert!(current.get("rawInput").is_none());
+        }
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["background"][0]["toolCallId"], current["toolCallId"]);
+        assert_eq!(h.frame().await["id"], 2);
+        h.finish().await;
+    }
+}

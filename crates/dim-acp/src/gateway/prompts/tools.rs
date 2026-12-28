@@ -300,6 +300,12 @@ impl Tools {
         self.change(update)
     }
 
+    pub(in crate::gateway) fn has_input(&self, branch: &str, task: &PendingExec) -> bool {
+        self.open
+            .get(&tool_id(branch, &task.request_id, &task.call_id))
+            .is_some_and(|call| call.raw_input.is_value())
+    }
+
     pub(in crate::gateway) fn sync(&mut self, branch: &str, tasks: &[PendingExec]) -> Vec<Update> {
         let mut updates = Vec::new();
         self.background.clear();
