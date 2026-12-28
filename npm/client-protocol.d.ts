@@ -1,11 +1,36 @@
 /**
- * App Server protocol v3: the methods and notifications the web workspace uses.
+ * App Server protocol v4 (`PROTOCOL_VERSION = 4`).
  *
- * Hand-written from `crates/dim-app-server/src/protocol.rs` and
- * `tree_protocol.rs`. Values of these types come only from the readers in
- * `read.ts`; the rest of the app uses them as they are.
+ * Existing `Notification`, `BranchCreateResult`, `ModelProgress`, and
+ * `ApprovalRequest` shapes preserve the decoded view types returned by
+ * `web/src/rpc/read.ts`. Raw JSON-RPC 2.0 wire shapes for external clients are
+ * exported as `WireNotification`, `WireBranchCreateResult`,
+ * `WireModelProgress`, and `WireApprovalRequest` (matching
+ * `crates/dim-app-server/src/protocol.rs` and `tree_protocol.rs`).
  */
 
+export type ProtocolVersion = 4
+export type RequestId = number | string
+export type ClientKind = "cli" | "web" | "other"
+export type DaemonProfile = { kind: "product" | "mock" } | { kind: "configured"; modelConfigSha256: string }
+
+/**
+ * Execution authorization for host-enrolled managed-account bound channels only.
+ * Not a general multi-tenant BFF RBAC token or user-session credential.
+ */
+export type ExecutionAuthorization = {
+  readOnly?: boolean
+  providerId: string
+  claims: JsonObject
+}
+
+export type HelloParams = {
+  submissionAuthorization?: ExecutionAuthorization
+  protocolVersion: number
+  clientKind: ClientKind
+  clientName?: string
+  features?: string[]
+}
 
 /** The Session's main line; other branches are its lines. */
 
@@ -22,9 +47,9 @@ export type HelloResult = {
   serverVersion: string
   /** The daemon's artifact stamp; absent when its build left none. */
   buildId?: string
-  daemonProfile?: { kind: "product" | "mock" } | { kind: "configured"; modelConfigSha256: string }
+  daemonProfile?: DaemonProfile
   protocolVersion: number
-  /** Methods and capabilities this connection may use (v3 always sends the list). */
+  /** Methods and capabilities this connection may use (v3/v4 always send the list). */
   features: string[]
 }
 
@@ -32,6 +57,7 @@ export type HelloResult = {
 export type SessionAttention = {
   pendingApprovalCount: number
   pendingQuestionCount: number
+  pendingElicitationCount?: number
   lastAttentionAt?: number
 }
 
@@ -70,6 +96,155 @@ export type SessionSummary = SessionTitle & Partial<SessionAttention> & {
   /** The canonical source workspace of the managed worktree this Session was created in; absent outside one. */
   sourceCwd?: string
   branches?: BranchSummary
+}
+
+export type ModelSelection = { provider?: string; modelId?: string }
+export type CreateEnvEntry = {
+  target: string
+  cwd?: string
+  owner?: boolean
+  onDemand?: boolean
+  provision?: string
+}
+export type CreateEnvSpec = string | CreateEnvEntry
+export type CreateWorktree = {
+  base?: string
+  branch?: string
+}
+export type ClearPreference = { action: "clear" }
+export type PreferenceUpdate = string | ClearPreference
+export type ModelPreferenceUpdate = {
+  reasoningEffort?: PreferenceUpdate
+  serviceTier?: PreferenceUpdate
+}
+export type InstructionMode = "auto" | "off"
+export type ReplyLanguage = string
+export type InputReference = { kind: "session"; sessionId: string }
+export type SessionOrigin = "client" | "acp" | "internal" | "unknown" | "automation"
+export type SessionConfigExpectation = {
+  modelId?: string
+  permissionPreset?: PermissionPreset
+  reasoningEffort?: PreferenceUpdate
+}
+
+/** Params for `session.create`. */
+export type CreateParams = {
+  cwd?: string
+  envs?: CreateEnvSpec[]
+  defaultEnv?: string
+  model?: ModelSelection
+  modelFromSession?: string
+  modelPreferences?: ModelPreferenceUpdate
+  startup?: JsonObject
+  systemPrompt?: string
+  appendSystemPrompt?: string
+  projectInstructions?: InstructionMode
+  userInstructions?: InstructionMode
+  tools?: string[]
+  skills?: string[]
+  permissionPolicy?: PermissionPolicy
+  agentId?: string
+  interactive?: boolean
+  origin?: SessionOrigin
+  language?: ReplyLanguage
+  toolMode?: ToolMode
+  worktree?: CreateWorktree
+  launchId?: string
+}
+
+/** Params for `session.submit`. */
+export type SubmitParams = {
+  authorization?: ExecutionAuthorization
+  sessionId: string
+  submissionId?: string
+  branchId?: string
+  requireDefault?: boolean
+  text?: string
+  user?: UserInput
+  mode?: SubmitMode | "append"
+  webSearch?: boolean
+  references?: InputReference[]
+  acrossBranches?: boolean
+}
+
+/** Params for `session.stop`. */
+export type StopParams = {
+  sessionId: string
+  branchId?: string
+  reason?: string
+}
+
+/** Params for `session.exec.stop`. */
+export type ExecStopParams = {
+  sessionId: string
+  branchId: string
+  taskId: string
+}
+
+/** Params for `session.branch_create`. */
+export type BranchCreateParams = {
+  sessionId: string
+  parentBranchId: string
+  at: number
+  prompt: string
+  title?: string
+  creationKey?: string
+}
+
+/** Params for `session.branch_set_default`. */
+export type BranchSetDefaultParams = {
+  sessionId: string
+  branchId: string
+}
+
+export type BranchSetDefaultResult = { defaultBranchId: string }
+
+/** Params for `session.branch_replace`. */
+export type BranchReplaceParams = {
+  sessionId: string
+  parentBranchId: string
+  at: number
+  submissionId: string
+  text?: string
+  user?: UserInput
+  webSearch?: boolean
+  references?: InputReference[]
+}
+
+/** Params for `session.fork`. */
+export type ForkParams = {
+  sessionId: string
+  branchId?: string
+  at: number
+  expectedConfig?: SessionConfigExpectation
+}
+
+export type ForkResult = { sessionId: string; sequence: number }
+
+export type ApprovalGrantScope = "session" | "workspace"
+
+/** Params for `approval.respond`. */
+export type ApprovalRespondParams = {
+  sessionId: string
+  branchId?: string
+  requestId: string
+  decision: ApprovalDecision
+  grantScope?: ApprovalGrantScope
+  reason?: string
+}
+
+/** Params for `session.permission.update`. */
+export type PermissionUpdateParams = {
+  sessionId: string
+  branchId: string
+  expectedVersion: number
+  policy: PermissionPolicy
+}
+
+/** Params for `session.tool_mode.update`. */
+export type ToolModeUpdateParams = {
+  sessionId: string
+  mode: ToolMode
 }
 
 export type CreateResult = { sessionId: string; model: ModelId; sequence: number }
@@ -113,6 +288,18 @@ export type BranchSource =
   | { kind: "tool"; turnId: string; requestId: string; callId: string }
   | { kind: "host"; operationId: string }
   | { kind: "user"; operationId: string }
+
+/** Wire representation of `dim_agent_types::BranchSource`. */
+export type BranchSourceWire =
+  | { kind: "tool"; turn_id: string; request_id: string; call_id: string }
+  | { kind: "host"; operation_id: string }
+  | { kind: "user"; operation_id: string }
+
+export type SessionGrant = {
+  path: string
+  kind: "file" | "dir"
+  mode: "read" | "write"
+}
 
 export type ToolResult = {
   /** Text and durable images from the tool result. */
@@ -307,14 +494,22 @@ export type SessionEvent = {
   content: EventContent
 }
 
-/** `session.branch_create`: the new line and where it was cut. */
-export type BranchCreateResult = {
+export type BranchInfo = {
   branchId: string
   parentBranchId?: string
   branchPoint?: number
   createEvent?: number
   /** The line's short name; absent on the root and on older servers. */
   title?: string
+}
+
+/** `session.branch_create` decoded branch info (used directly by `web/src/rpc/read.ts`). */
+export type BranchCreateResult = BranchInfo
+
+/** Wire response for `session.branch_create` (`{ branch, warnings? }`). */
+export type WireBranchCreateResult = {
+  branch: BranchInfo
+  warnings?: SubmitWarning[]
 }
 
 /**
@@ -331,7 +526,7 @@ export type SessionBranchReplaceResult = {
 
 
 /**
- * Model output of a request not written to the Timeline yet.
+ * Decoded model progress used by `web/src/rpc/read.ts`.
  *
  * Continuation frames for an open thinking block omit the cumulative text
  * (`thinking: ""`) and carry `thinkingDelta` plus `thinkingBaseLength`
@@ -365,6 +560,38 @@ export type ModelProgress = {
   tools?: ModelProgressTool[]
 }
 
+/** Wire payload of `session.model.progress` (`tree_protocol::ModelProgressNotice`). */
+export type WireModelProgress = {
+  sessionId: string
+  branchId: string
+  turnId: string | null
+  requestId: string | null
+  textPartId?: string
+  thinkingPartId?: string
+  thinkingStartedAt?: number
+  text: string
+  textOffset: number
+  thinking: string
+  thinkingOffset: number
+  thinkingDelta?: string
+  thinkingBaseLength?: number
+  tools: ModelProgressTool[]
+  retry?: WireModelRetryProgress
+}
+
+/** Wire payload of `RetryProgress` inside `session.model.progress`. */
+export type WireModelRetryProgress = {
+  /** The attempt about to run, at least 2. */
+  attempt: number
+  /** The total cap on attempts. */
+  maxAttempts: number
+  /** Unix milliseconds at which the attempt starts. */
+  retryAtMs: number
+  kind: string
+  /** The failure's bounded reason, or `null` when absent. */
+  reason: string | null
+}
+
 /** A started call whose arguments are not complete. */
 export type ModelProgressTool = { callId: string; name: string; arguments: string; mcp?: McpToolIdentity }
 
@@ -381,6 +608,7 @@ export type ModelRetryProgress = {
   reason?: string
 }
 
+/** Decoded approval request used by `web/src/rpc/read.ts`. */
 export type ApprovalRequest = {
   sessionId: string
   branchId: string
@@ -393,7 +621,96 @@ export type ApprovalRequest = {
   /** Present only when the connection declared "session.approval.tool". */
   tool?: ApprovalToolMeta
   /** Present only when the connection declared "session.approval.grant" and the approval can grant a path. */
-  grant?: { path: string; kind: "file" | "dir"; mode: "read" | "write" }
+  grant?: SessionGrant
+}
+
+/** Wire payload of `approval.request`. */
+export type WireApprovalRequest = {
+  sessionId: string
+  branchId: string
+  requestId: string
+  source: BranchSourceWire
+  call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
+  reason: string
+  env?: string
+  tool?: ApprovalToolMeta
+  grant?: SessionGrant
+}
+
+export type McpRejection = { version: string; reason: string }
+
+export type McpServerStatus = {
+  id: string
+  state: string
+  version: string | null
+  message: string | null
+  adoptedVersion: string | null
+  rejection: McpRejection | null
+}
+
+export type McpStateResult = {
+  sessionId: string
+  servers: McpServerStatus[]
+  catalogError: string | null
+  closed: boolean
+}
+
+export type SessionArchiveChanged = {
+  sessionId: string
+  archivedAt?: number
+}
+
+export type UiShutdownNotice = {
+  uiId: string
+  reason: string
+}
+
+export type LaggedNotice = {
+  sessionId: string
+}
+
+export type InsufficientSpacePartName =
+  | "systemPrompt"
+  | "tools"
+  | "appendedMessages"
+  | "keyedBaseline"
+  | "pinnedInputs"
+  | "digest"
+  | "summary"
+
+export type InsufficientSpacePart = {
+  part: InsufficientSpacePartName
+  tokens: number
+}
+
+export type InsufficientSpace = {
+  parts: InsufficientSpacePart[]
+}
+
+export type CompactionItem = {
+  id: string
+  sequence: number
+  create_at: number
+  type: "display"
+  name: "compaction"
+  data: {
+    start?: number
+    strategy: string
+    insufficientSpace?: InsufficientSpace
+  }
+}
+
+export type ForwardedNotice = {
+  sessionId: string
+  source: string
+  kind: string
+  data: JsonValue
+}
+
+export type ProgressNotice = {
+  id: RequestId
+  method: string
+  data: JsonValue
 }
 
 export type EnvironmentManifest = {
@@ -490,6 +807,7 @@ export type SubmitWarning = { check: string; message: string }
 export type SubmitResult = { event: AgentEvent; warnings?: SubmitWarning[] }
 export type StopResult = { sequence: number }
 
+/** Decoded notifications returned by `web/src/rpc/read.ts`. */
 export type Notification =
   | ({ method: "session.attention.changed" } & SessionAttentionChanged)
   | { method: "session.attention.reset" }
@@ -500,6 +818,26 @@ export type Notification =
   | { method: "approval.request"; request: ApprovalRequest }
   | { method: "approval.cancelled" | "approval.resolved"; sessionId: string; branchId: string; requestId: string }
   | { method: "memberApprovalEnded"; sessionId: string; branchId: string; approvalId: string }
+  | { method: "session.closed"; sessionId: string; reason?: string }
   | { method: "session.title"; sessionId: string; data: SessionTitle }
   | { method: "session.environments"; sessionId: string; data: SessionEnvironmentsReply }
-  | { method: "session.closed"; sessionId: string; reason?: string }
+
+/** Raw JSON-RPC 2.0 wire notification shapes emitted by App Server v4. */
+export type WireNotification =
+  | { method: "session.attention.changed"; params: SessionAttentionChanged }
+  | { method: "session.attention.reset"; params: JsonObject }
+  | { method: "session.archive.changed"; params: SessionArchiveChanged }
+  | { method: "ui.extensions.changed"; params: { revision: number } }
+  | { method: "session.mcp.state"; params: McpStateResult }
+  | { method: "ui.shutdown"; params: UiShutdownNotice }
+  | { method: "session.event"; params: { sessionId: string; branchId: string; event: AgentEvent } }
+  | { method: "session.display"; params: { sessionId: string; branchId: string; item: CompactionItem } }
+  | { method: "session.state"; params: StateNotice }
+  | { method: "session.model.progress"; params: WireModelProgress }
+  | { method: "approval.request"; params: WireApprovalRequest }
+  | { method: "approval.cancelled"; params: { sessionId: string; branchId: string; requestId: string; reason: string } }
+  | { method: "approval.resolved"; params: { sessionId: string; branchId: string; requestId: string; decision: ApprovalDecision; reason?: string } }
+  | { method: "session.notice"; params: ForwardedNotice }
+  | { method: "session.closed"; params: { sessionId: string; reason?: string } }
+  | { method: "session.lagged"; params: LaggedNotice }
+  | { method: "management.progress"; params: ProgressNotice }
