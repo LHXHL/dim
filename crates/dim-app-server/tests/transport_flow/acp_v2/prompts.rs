@@ -815,7 +815,7 @@ async fn cancelling_after_another_client_released_the_key_returns_its_id() {
     let reply = f.peer.reply(pending).await;
     let retry = f.send("shared").await;
     let id = f.peer.accepted(retry).await;
-    assert_eq!(f.inputs("main", 1).await, [id.clone()]);
+    assert_eq!(f.inputs("main", 1).await, std::slice::from_ref(&id));
     assert_eq!(id, inserted["messageId"]);
     other.finish().await;
     f.finish().await;
