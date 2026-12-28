@@ -1474,6 +1474,9 @@ async fn file_changes_use_execution_side_paths_and_omit_absent_patches() {
     for (raw, path) in [
         (r"\\?\C:\one", r"C:\one"),
         (r"\\?\UNC\host\share\file", r"\\host\share\file"),
+        (r"\\?\unc\host\share\file", r"\\host\share\file"),
+        (r"\\?\C:\dir\aux.txt", r"\\?\C:\dir\aux.txt"),
+        (r"\\?\C:\Lpt1", r"\\?\C:\Lpt1"),
         (r"\\?\C:\dir.\one", r"\\?\C:\dir.\one"),
         (r"\\?\C:\file ", r"\\?\C:\file "),
         (long.as_str(), long.as_str()),
@@ -1495,6 +1498,8 @@ async fn file_changes_use_execution_side_paths_and_omit_absent_patches() {
     for change in [
         json!({"path":"relative","operation":"add"}),
         json!({"path":"C:relative","operation":"modify"}),
+        json!({"path":r"\\host","operation":"modify"}),
+        json!({"path":"/null\0byte","operation":"modify"}),
         json!({"path":"/file","operation":"delete"}),
         json!({"path":"/file","operation":"modify","hunks":null}),
         json!({"path":"/file","operation":"modify","hunks":"display only"}),
