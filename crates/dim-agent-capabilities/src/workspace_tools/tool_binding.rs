@@ -392,6 +392,17 @@ impl ToolBinding {
         self.definitions_where(request_id, |_, _| true)
     }
 
+    pub(super) fn is_builtin_file_writer(&self, request_id: &str, name: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        let Some(snapshot) = state.snapshots.get(request_id) else {
+            return false;
+        };
+        matches!(name, "write" | "edit")
+            && matches!(snapshot.definitions.get(name), Some(tool)
+                if tool.source == ToolSource::Builtin
+                    && tool.metadata.as_ref().is_none_or(|m| m.mcp_server_id.is_none()))
+    }
+
     pub(crate) fn legacy_alias(
         &self,
         request_id: &str,

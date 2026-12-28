@@ -2,10 +2,7 @@ use crate::{
     RUN_JS_TOOL,
     branch::CodeModeError,
     config::CodeModeConfig,
-    discovery::{
-        DiscoveryOptions, is_core_builtin, list_tools, schema_entries, search_tools,
-        should_remind_schema,
-    },
+    discovery::{DiscoveryOptions, list_tools, schema_entries, search_tools, should_remind_schema},
     memory::{BoundedAllocator, SharedMemoryBudget},
 };
 use dim_agent_capabilities::{
@@ -392,12 +389,6 @@ async fn call_nested_tool(
     };
     if should_remind_schema(definition, &arguments, &result) {
         append_schema_reminder(&mut result, &tool_name);
-    }
-    if matches!(definition.name.as_str(), "write" | "edit")
-        && is_core_builtin(definition)
-        && let Some(structured) = &mut result.structured_content
-    {
-        structured.retain(|key, _| key != "fileChange");
     }
     let mut writer = LimitedWriter {
         limit: scope.single_limit,

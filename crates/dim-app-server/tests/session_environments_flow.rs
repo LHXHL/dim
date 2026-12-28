@@ -828,6 +828,107 @@ async fn run_turn(client: &mut Client, session_id: &str, text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_change_batches_remain_readable_live_in_history_and_on_export() {
+    for (sizes, escaped, keep_hunks, exportable) in [
+        (vec![32_730; 10], false, true, true),
+        (vec![32_730; 25], true, false, true),
+        (vec![32_730; 100], false, false, true),
+        (vec![32_730; 128], false, false, false),
+        (vec![32_730; 100], true, false, false),
+        (vec![4_100_000, 31_000, 31_000], false, false, true),
+        (vec![8_278_000, 31_000, 31_000], false, false, false),
+    ] {
+        let home = Home::new();
+        let mut read = Vec::new();
+        let mut edit = Vec::new();
+        for (i, &size) in sizes.iter().enumerate() {
+            let path = format!("asset{i}.js");
+            let text = if escaped {
+                "a\"".repeat(size / 2)
+            } else {
+                "x".repeat(size)
+            };
+            std::fs::write(
+                home.local_dir().join(&path),
+                format!("// generated\nconst old = '{text}';\n"),
+            )
+            .unwrap();
+            read.push(("read", json!({"path":path,"limit":1})));
+            edit.push((
+                "edit",
+                json!({
+                    "path":path,"edits":[{"oldText":"const old","newText":"const now"}]
+                }),
+            ));
+        }
+        let (model, _) = CapturingScriptedModel::new(vec![read, edit, vec![]]);
+        let server = launch_server(&home, model, false).await;
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd":home.local_dir(),"permissionPolicy":{"preset":"full-access"},
+                    "tools":["read","edit"]
+                }),
+            )
+            .await;
+        let id = created["result"]["sessionId"].as_str().unwrap();
+        let mut watch = Client::connect(&server).await;
+        let attached = watch.rpc("session.attach", json!({"sessionId":id})).await;
+        assert!(attached.get("error").is_none(), "{attached}");
+        let (_, notice) = tokio::join!(
+            run_turn(&mut client, id, "rename variables"),
+            watch.next_notice(|msg| {
+                let event = &msg["params"]["event"];
+                event["name"] == "tool-result"
+                    && event["data"]["results"][0]["result"]["structuredContent"]["fileChange"]
+                        .is_object()
+            }),
+        );
+        drop(watch);
+        let live = &notice["params"]["event"];
+        let results = live["data"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), sizes.len());
+        for (i, item) in results.iter().enumerate() {
+            let fields = &item["result"]["structuredContent"];
+            let change = &fields["fileChange"];
+            let path = home.local_dir().join(format!("asset{i}.js"));
+            assert_eq!(change["path"], json!(path));
+            assert_eq!(change["operation"], "modify");
+            assert_eq!(change.get("hunks").is_some(), keep_hunks);
+            assert!(fields["diff"].as_str().unwrap().contains("const now"));
+            assert!(
+                std::fs::read(path)
+                    .unwrap()
+                    .starts_with(b"// generated\nconst now")
+            );
+        }
+        let after = live["sequence"].as_u64().unwrap() - 1;
+        let history = client
+            .rpc(
+                "session.history",
+                json!({
+                    "sessionId":id,"branchId":"main","limit":1,"after":after
+                }),
+            )
+            .await;
+        assert!(
+            history["result"]["events"][0] == *live,
+            "history differs from live event"
+        );
+        if exportable {
+            let export = client.rpc("session.export", json!({"sessionId":id})).await;
+            let events = export["result"]["archive"]["events"].as_array().unwrap();
+            assert!(events.contains(live), "archive differs from live event");
+        }
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_only_session_routes_tools_isolates_local_and_never_falls_back() {
     let home = Home::new();
     std::fs::write(home.local_dir().join("secret.txt"), "TOP_SECRET_LOCAL").unwrap();

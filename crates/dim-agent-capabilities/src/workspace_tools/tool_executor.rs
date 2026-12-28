@@ -155,6 +155,33 @@ impl NestedGate for NestedGateImpl {
     }
 }
 
+fn limit_file_hunks(draft: &mut EventDraft, is_writer: impl Fn(&str, usize) -> bool) {
+    const MAX_EVENT_BYTES: u64 = 4 * 1024 * 1024;
+    let EventKind::ToolResult(data) = &draft.kind else {
+        return;
+    };
+    let mut writers = Vec::new();
+    for (i, item) in data.results.iter().enumerate() {
+        if let Some(fields) = &item.result.structured_content
+            && let Some(change) = fields.get("fileChange")
+            && change.get("hunks").is_some()
+            && is_writer(&data.request_id, i)
+        {
+            writers.push(i);
+        }
+    }
+    if !writers.is_empty()
+        && crate::context::model::size(draft) > MAX_EVENT_BYTES
+        && let EventKind::ToolResult(data) = &mut draft.kind
+    {
+        for i in writers {
+            let fields = data.results[i].result.structured_content.as_mut().unwrap();
+            let change = fields["fileChange"].as_object_mut().unwrap();
+            change.remove("hunks");
+        }
+    }
+}
+
 async fn run_child(
     executor: Arc<ToolExecutor>,
     parent_call_id: String,
@@ -216,7 +243,7 @@ async fn run_child(
     ))
     .catch_unwind()
     .await;
-    let result = match outcome {
+    let mut result = match outcome {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
             if matches!(&error, HostError::Cancelled(reason) if reason == CAPABILITY_RELOADING) {
@@ -229,6 +256,9 @@ async fn run_child(
     if let Some(child_effects) = result.effects.clone() {
         effects.lock().unwrap().push((sequence, child_effects));
     }
+    let writer = executor
+        .binding
+        .is_builtin_file_writer(&context.request_id, &call.name);
     let mut draft = EventDraft::from(EventKind::ToolResult(ToolResultData {
         turn_id: context.turn_id,
         request_id: context.request_id,
@@ -237,13 +267,18 @@ async fn run_child(
             call_id: call.id.clone(),
             result: result.clone(),
         }],
-    }));
+    }))
+    .with_parent_call_id(parent_call_id);
     if let Some(settled) = disposition {
         draft.tags = Some(vec![settled.tag(&call.id)]);
     }
+    if writer && let Some(fields) = &mut result.structured_content {
+        limit_file_hunks(&mut draft, |_, _| true);
+        fields.retain(|key, _| key != "fileChange");
+    }
     executor
         .timeline
-        .append(draft.with_parent_call_id(parent_call_id))
+        .append(draft)
         .map_err(|error| HostError::failed(error.to_string()))?;
     Ok(result)
 }
@@ -783,6 +818,9 @@ impl DynPlugin for ToolExecutorPlugin {
                                 if !tags.is_empty() {
                                     draft.tags = Some(tags);
                                 }
+                                limit_file_hunks(&mut draft, |request, i| {
+                                    binding.is_builtin_file_writer(request, &batch.calls[i].name)
+                                });
                                 timeline.append(draft)
                             }))
                             .map_err(|panic| AgentError::fault("ToolExecutor settlement", panic_message(panic)))
