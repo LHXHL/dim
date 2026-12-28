@@ -3861,10 +3861,15 @@ async fn compact_reply_during_withdrawal(success: bool, next: Option<bool>) {
     } else {
         h.barrier(&mut c, 8).await;
     }
-    c.ok(&withdraw, json!({"status":"notHeld"}));
-    c.answer("session.input_lookup", accepted("main", held, "released"))
-        .await;
-    assert_eq!(h.answer(4).await["result"]["messageId"], "held");
+    if next.is_some() {
+        c.ok(&withdraw, json!({"status":"deleted","sequence":15}));
+        assert_eq!(h.answer(4).await["error"]["code"], -32800);
+    } else {
+        c.ok(&withdraw, json!({"status":"notHeld"}));
+        c.answer("session.input_lookup", accepted("main", held, "released"))
+            .await;
+        assert_eq!(h.answer(4).await["result"]["messageId"], "held");
+    }
     if let Some(cancel_again) = next {
         let stops = collect_stops(&mut h, &mut c, 18).await;
         if cancel_again && success {
@@ -3881,7 +3886,7 @@ async fn compact_reply_during_withdrawal(success: bool, next: Option<bool>) {
         } else {
             "completed"
         };
-        c.event("main", compacted(15, 14, status));
+        c.event("main", compacted(16, 14, status));
         let reason = if success && !cancel_again {
             "end_turn"
         } else {

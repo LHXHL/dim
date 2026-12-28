@@ -1034,14 +1034,17 @@ impl Gateway {
                             Some(Disposition::Released) => {
                                 if r.branch_id == s.projection.branch
                                     && (p.sent || p.input.is_some())
-                                    && r.replaced_by.is_none()
                                     && !v.seen.contains_key(&mid)
-                                    && v.activity.echoed.insert(mid.clone())
                                 {
-                                    notify(v2::SessionUpdate::UserMessage(
-                                        v2::UserMessage::new(mid.clone())
-                                            .content(std::mem::take(&mut p.blocks)),
-                                    ))?;
+                                    if r.replaced_by.is_none()
+                                        && v.activity.echoed.insert(mid.clone())
+                                    {
+                                        notify(v2::SessionUpdate::UserMessage(
+                                            v2::UserMessage::new(mid.clone())
+                                                .content(std::mem::take(&mut p.blocks)),
+                                        ))?;
+                                    }
+                                    v.discard_compaction_stop(&r.branch_id);
                                 }
                                 v.finish(i, Ok(mid))?;
                             }

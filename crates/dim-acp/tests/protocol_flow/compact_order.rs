@@ -437,3 +437,86 @@ async fn disconnect_during_close_preserves_the_compaction_cancellation() {
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn a_released_input_expires_the_compaction_stop_before_turn_start() {
+    for notice_first in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compact_command(9));
+        c.event("main", compacting(10));
+        h.state("running").await;
+        h.unkeyed(3, "held").await;
+        let held = c.queued("held", 11).await;
+        h.barrier(&mut c, 4).await;
+        h.cancel().await;
+        let withdraw = c.call("session.input.withdraw").await;
+        c.ok(&withdraw, json!({"status":"notHeld"}));
+        let lookup = c.call("session.input_lookup").await;
+        if notice_first {
+            c.event("main", compacted(12, 10, "completed"));
+            c.event("main", terminal("held", 13, "applied"));
+        }
+        c.ok(&lookup, accepted("main", held, "released"));
+        assert_eq!(h.answer(3).await["result"]["messageId"], "held");
+        assert!(
+            collect_stops(&mut h, &mut c, 5).await.is_empty(),
+            "notice_first={notice_first}"
+        );
+        if !notice_first {
+            c.event("main", compacted(12, 10, "completed"));
+            c.event("main", terminal("held", 13, "applied"));
+        }
+        c.event("main", turn("next", 14, None));
+        h.barrier(&mut c, 7).await;
+        h.cancel().await;
+        let stop = c.call("session.stop").await;
+        assert_eq!(stop["params"]["turnId"], "next");
+        c.ok(&stop, json!({"stopped":false}));
+        c.event("main", turn("next", 15, Some("done")));
+        h.state("idle").await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_cancel_after_release_can_stop_the_branch_before_the_turn_appears() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    h.unkeyed(4, "held").await;
+    let held = c.queued("held", 10).await;
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    let withdraw = c.call("session.input.withdraw").await;
+    c.event("main", compacting(11));
+    c.event("main", compacted(12, 11, "completed"));
+    c.event("main", compacting(14));
+    h.barrier(&mut c, 6).await;
+    h.cancel().await;
+    h.barrier(&mut c, 7).await;
+    c.ok(&compact, json!({"status":"completed","sequence":12}));
+    h.barrier(&mut c, 8).await;
+    c.ok(&withdraw, json!({"status":"notHeld"}));
+    c.answer("session.input_lookup", accepted("main", held, "released"))
+        .await;
+    assert_eq!(h.answer(4).await["result"]["messageId"], "held");
+    assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
+    assert!(collect_stops(&mut h, &mut c, 11).await.is_empty());
+    c.event("main", compacted(15, 14, "completed"));
+    c.event("main", terminal("held", 16, "applied"));
+    c.event("main", turn("next", 17, None));
+    assert!(collect_stops(&mut h, &mut c, 13).await.is_empty());
+    c.event("main", interrupt(18));
+    c.event("main", turn("next", 19, Some("cancelled")));
+    c.ok(&stop, json!({"sequence":18}));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
