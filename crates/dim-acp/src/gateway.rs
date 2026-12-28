@@ -2592,7 +2592,7 @@ impl Gateway {
             if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                    s.cancel_v2(self.rpc.ready());
+                    s.cancel_v2();
                     self.release_interactions(&id);
                     return self.drive_v2(id);
                 }
@@ -4428,7 +4428,6 @@ impl Gateway {
                 self.update_v2(&id, update)?;
             }
             session.removal = None;
-            session.v2.destination = None;
             session.configuring = false;
             if let Some(command) = session.command.take() {
                 command.cancelled.cancel();

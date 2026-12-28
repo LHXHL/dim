@@ -501,19 +501,20 @@ impl State {
 }
 
 impl Session {
-    pub(super) fn cancel_v2(&mut self, connected: bool) {
+    pub(super) fn cancel_v2(&mut self) {
         let v = &mut self.v2;
         v.cancel_pending();
-        if !connected {
-            return;
-        }
         let branch = &self.projection.branch;
         let (branch, target) = if let Some(next) = &v.destination {
             let (Some(branch), Some(turn)) = (&next.branch, &next.turn) else {
                 return;
             };
             (branch, StopTarget::Turn(turn.clone()))
-        } else if v.switching.is_some() {
+        } else if v
+            .switching
+            .as_ref()
+            .is_some_and(|switch| !switch.reconnecting())
+        {
             return;
         } else if let Some(turn) = &self.projection.turn {
             (branch, StopTarget::Turn(turn.clone()))
@@ -701,11 +702,12 @@ impl Gateway {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                 return Ok(());
             };
-            if !rpc.ready()
+            if self.recovering
+                || !rpc.ready()
                 || s.v2
                     .switching
                     .as_ref()
-                    .is_some_and(resume::Switch::reconnecting)
+                    .is_some_and(|switch| switch.reconnecting() || switch.refresh)
                 || s.removal == Some(Removal::Closed)
             {
                 return Ok(());

@@ -291,17 +291,26 @@ impl prompts::State {
         if !matches!(
             method,
             "session.event" | "session.display" | "session.model.progress"
-        ) || !switch.reconnecting() && default_changed(method, params)
-        {
+        ) {
             return Ok(false);
         }
         let event = notice_event(method, params);
-        if !switch.reconnecting() {
-            if event["type"] == "turn"
-                && let Some(next) = &mut self.destination
-            {
-                next.observe(&decode_event(method, params)?);
+        if default_changed(method, params) {
+            if !switch.reconnecting() {
+                return Ok(false);
             }
+            let notice = decode_event(method, params)?;
+            if notice.event.sequence > self.default_through
+                && let EventContent::BranchDefault(change) = notice.event.content
+            {
+                self.destination = Some(Destination::new(change.branch));
+            }
+        } else if event["type"] == "turn"
+            && let Some(next) = &mut self.destination
+        {
+            next.observe(&decode_event(method, params)?);
+        }
+        if !switch.reconnecting() {
             match (event["type"].as_str(), event["name"].as_str()) {
                 (Some("context"), Some("configured")) | (Some("permission"), Some("changed")) => {
                     switch.stale = true;

@@ -2173,8 +2173,93 @@ async fn reconnect_keeps_each_page_across_read_failure_and_another_disconnect() 
     }
 }
 
+async fn cancel_offline_during_replay(h: &mut Harness, c: &mut Controls) {
+    let _read = begin(h, c, 5).await;
+    c.event("main", turn("active", 10, None));
+    h.barrier(c, 6).await;
+    let clock = freeze_backlog_time();
+    c.frames.send(json!("fixture")).unwrap();
+    let failed = h.frame().await;
+    assert_eq!(failed["id"], 5);
+    assert_eq!(failed["error"]["data"]["code"], "daemon_unavailable");
+    h.state("running").await;
+    h.cancel().await;
+    h.request(7, "session/list", json!({})).await;
+    assert_eq!(
+        h.answer(7).await["error"]["data"]["code"],
+        "daemon_unavailable"
+    );
+    clock.abort();
+    tokio::time::resume();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":12})).await;
+    c.directory("main").await;
+}
+
 #[tokio::test]
-async fn cancel_during_reconnect_leaves_shutdown_to_close() {
+async fn offline_cancel_stops_the_visible_turn_once_after_withdrawal() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "held").await;
+    c.queued("held", 9).await;
+    h.barrier(&mut c, 4).await;
+    cancel_offline_during_replay(&mut h, &mut c).await;
+    let read = c.call("session.history").await;
+    assert_eq!(read["params"]["after"], 10);
+    c.ok(&read, page(12, json!([])));
+    let withdraw = c.call("session.input.withdraw").await;
+    assert_eq!(withdraw["params"]["inputId"], "held");
+    h.barrier(&mut c, 8).await;
+    c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
+    assert_eq!(h.answer(3).await["error"]["code"], -32800);
+    let stop = c.call("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","branchId":"main","turnId":"active"})
+    );
+    c.event("main", interrupt(14));
+    c.event("main", turn("active", 15, Some("cancelled")));
+    c.ok(&stop, json!({"stopped":true,"sequence":14}));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn offline_cancel_cannot_follow_a_successor_found_during_recovery() {
+    let (mut h, mut c) = open(false).await;
+    cancel_offline_during_replay(&mut h, &mut c).await;
+    c.answer(
+        "session.history",
+        page(
+            12,
+            json!([turn("active", 11, Some("done")), turn("new", 12, None)]),
+        ),
+    )
+    .await;
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    h.state("running").await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","branchId":"main","turnId":"active"})
+    );
+    c.ok(&stop, json!({"stopped":false}));
+    let mut output = delta(13, "text", "still running");
+    output["data"]["turn_id"] = json!("new");
+    c.event("main", output);
+    update(&mut h, "config_option_update").await;
+    assert_eq!(
+        update(&mut h, "agent_message_chunk").await["content"]["text"],
+        "still running"
+    );
+    c.event("main", turn("new", 14, Some("done")));
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_during_reconnect_waits_for_the_retried_page_before_stopping() {
     let (mut h, mut c) = open(false).await;
     c.event("main", turn("active", 9, None));
     h.state("running").await;
@@ -2185,6 +2270,9 @@ async fn cancel_during_reconnect_leaves_shutdown_to_close() {
     h.cancel().await;
     h.barrier(&mut c, 4).await;
     c.ok(&retry, super::page(20, json!([])));
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["turnId"], "active");
+    c.ok(&stop, json!({"stopped":false}));
     h.barrier(&mut c, 5).await;
     h.request(3, "session/close", json!({"sessionId":"session"}))
         .await;
@@ -2795,32 +2883,36 @@ async fn cancel_unconfirmed_input_during_gap_never_stops_successor() {
 }
 
 #[tokio::test]
-async fn cancel_during_snapshot_does_not_target_either_branch() {
+async fn cancel_only_targets_the_old_branch_until_the_new_default_is_known() {
     for reconnect in [false, true] {
         let (mut h, mut c) = open(false).await;
         c.event("main", turn("mine", 9, None));
         h.state("running").await;
-        let read = if reconnect {
+        if reconnect {
             c.frames.send(json!("fixture")).unwrap();
             assert_eq!(c.next_method().await, "reconnected");
             c.answer("session.attach", json!({"sequence":10})).await;
             let directory = c.call("session.branches").await;
             h.cancel().await;
-            h.barrier(&mut c, 3).await;
+            h.barrier(&mut c, 5).await;
             c.ok(&directory,json!({"defaultBranchId":"child","branches":[{"branchId":"main","head":10,"state":"open"},{"branchId":"child","head":8,"state":"open"}]}));
-            c.call("session.turn.get").await
         } else {
             c.event("main", changed("child", 10));
-            let read = c.call("session.turn.get").await;
-            h.cancel().await;
-            h.barrier(&mut c, 3).await;
-            read
-        };
+        }
+        let read = c.call("session.turn.get").await;
         assert_eq!(read["params"]["branchId"], "child");
+        h.cancel().await;
+        h.barrier(&mut c, 3).await;
         c.ok(&read,json!({"branchId":"child","through":8,"turn":{"turnId":"other","sequence":8,"ended":false}}));
         c.directory("child").await;
         assert_eq!(h.state("idle").await["stopReason"], "error");
         h.state("running").await;
+        if reconnect {
+            let stop = c.call("session.stop").await;
+            assert_eq!(stop["params"]["branchId"], "main");
+            assert_eq!(stop["params"]["turnId"], "mine");
+            c.ok(&stop, json!({"stopped":false}));
+        }
         h.barrier(&mut c, 4).await;
         h.finish().await;
     }
@@ -2846,22 +2938,27 @@ async fn cancel_during_switch_leaves_the_original_compaction_running() {
 async fn change_after_directory_in_first_page() {
     for during_page in [false, true] {
         let (mut h, mut c) = open(false).await;
-        let read = reconnect_read(&mut c, "fixture", 8).await;
-        let change = changed("child", 9);
+        c.event("main", turn("old", 9, None));
+        h.state("running").await;
+        let read = reconnect_read(&mut c, "fixture", 9).await;
+        let change = changed("child", 10);
         c.event("main", change.clone());
         h.barrier(&mut c, 3).await;
+        h.cancel().await;
+        h.barrier(&mut c, 5).await;
         c.ok(
             &read,
             if during_page {
-                page(9, json!([change]))
+                page(10, json!([change]))
             } else {
-                page(8, json!([]))
+                page(9, json!([]))
             },
         );
         let snapshot = c.call("session.turn.get").await;
         assert_eq!(snapshot["params"]["branchId"], "child");
         c.ok(&snapshot,json!({"branchId":"child","through":8,"turn":{"turnId":"child-run","sequence":8,"ended":false}}));
         c.directory("child").await;
+        assert_eq!(h.state("idle").await["stopReason"], "error");
         h.state("running").await;
         c.event("child", delta(9, "text", "from-child"));
         assert_eq!(
