@@ -200,23 +200,25 @@ impl State {
         projection: &Projection,
     ) -> Option<(Uuid, StopRequest<'a>)> {
         let manual = self.activity.manual();
-        let mut cmd = self.commands.front_mut();
+        let mut cmd = self.commands.front_mut().and_then(|local| {
+            let compact = local.compact.as_mut()?;
+            (compact.branch == projection.branch).then_some((local.token, compact))
+        });
+        let mut stopping_command = false;
         self.stops.retain_mut(|stop| {
             let StopTarget::Compaction { start, command } = &mut stop.target else {
                 return true;
             };
+            let local = cmd.as_mut().filter(|(id, _)| Some(*id) == *command);
             if matches!(stop.stage, StopStage::Sent(_)) {
-                if stop.branch == projection.branch && start.is_none() {
-                    *start = manual;
-                }
+                stopping_command |= local.is_some();
                 return true;
             }
             if stop.branch != projection.branch {
                 return false;
             }
-            let local = cmd.as_mut().filter(|c| Some(c.token) == *command);
             if projection.turn.is_some() {
-                if let Some(compact) = local.and_then(|c| c.compact.as_mut()) {
+                if let Some((_, compact)) = local {
                     compact.discarded = true;
                 }
                 return false;
@@ -224,13 +226,11 @@ impl State {
             *start = start.filter(|id| manual == Some(*id));
             local.is_some() || start.is_some()
         });
-        let awaiting_start = manual.is_none()
-            && cmd
-                .and_then(|c| c.compact.as_ref())
-                .is_some_and(|c| c.observed_end);
+        let defer_compaction = stopping_command
+            || manual.is_none() && cmd.as_ref().is_some_and(|(_, c)| c.observed_end);
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
-            _ if awaiting_start && matches!(stop.target, StopTarget::Compaction { .. }) => false,
+            _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
             StopStage::Waiting(waiting) => !self.pending.iter().any(|p| {
                 waiting.contains(&p.token)
                     && p.withdraw_failed.is_none()
@@ -239,9 +239,13 @@ impl State {
         })?;
         let token = Uuid::new_v4();
         stop.stage = StopStage::Sent(token);
-        let turn_id = match &stop.target {
+        let turn_id = match &mut stop.target {
             StopTarget::Turn(id) => Some(id.as_str()),
-            _ => None,
+            StopTarget::Compaction { start, command } => {
+                *start = manual;
+                *command = cmd.map(|(id, _)| id);
+                None
+            }
         };
         Some((
             token,
@@ -406,7 +410,7 @@ impl Session {
         let v = &mut self.v2;
         v.cancel_pending();
         let branch = &self.projection.branch;
-        let target = if let Some(turn) = &self.projection.turn {
+        let mut target = if let Some(turn) = &self.projection.turn {
             StopTarget::Turn(turn.clone())
         } else {
             let start = v.activity.manual();
@@ -422,14 +426,25 @@ impl Session {
         };
         for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
             use StopTarget::Compaction;
-            match (&stop.target, &target) {
-                (Compaction { .. }, Compaction { .. })
-                    if matches!(stop.stage, StopStage::Waiting(_)) =>
-                {
-                    stop.target = target;
-                    return;
+            match (&stop.target, &mut target) {
+                (
+                    Compaction { start, command },
+                    Compaction {
+                        start: id,
+                        command: cmd,
+                    },
+                ) => {
+                    if matches!(stop.stage, StopStage::Waiting(_)) {
+                        stop.target = target;
+                        return;
+                    }
+                    if id.is_some() && id == start || id.is_none() && cmd == command {
+                        return;
+                    }
+                    if cmd == command {
+                        *cmd = None;
+                    }
                 }
-                (Compaction { start: a, .. }, Compaction { start: b, .. }) if a == b => return,
                 (a, b) if a == b => return,
                 _ => {}
             }

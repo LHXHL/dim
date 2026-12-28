@@ -1471,8 +1471,8 @@ async fn reconnect_replays_every_end_across_pages_without_replaying_gap_text() {
     }
     h.finish().await;
 }
-#[tokio::test]
-async fn manual_compaction_starting_after_cancel_does_not_trigger_another_stop() {
+
+async fn cancel_before_manual_start() -> (Harness, Controls, Value, Value) {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
@@ -1481,6 +1481,65 @@ async fn manual_compaction_starting_after_cancel_does_not_trigger_another_stop()
     h.cancel().await;
     let first = c.call("session.stop").await;
     assert_eq!(first["params"]["branchId"], "main");
+    (h, c, compact, first)
+}
+
+#[tokio::test]
+async fn later_compaction_can_be_stopped_before_the_previous_stop_replies() {
+    let (mut h, mut c, compact, first) = cancel_before_manual_start().await;
+    c.reject(&compact, "compaction_cancelled");
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    c.event("main", compacting(11));
+    h.state("running").await;
+    h.cancel().await;
+    assert_eq!(collect_stops(&mut h, &mut c, 5).await, ["main"]);
+    c.ok(&first, json!({}));
+    assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    c.event("main", compacted(12, 11, "cancelled"));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn later_compaction_cancellation_waits_for_either_reply_or_expires_at_its_end() {
+    for (command_first, end_first) in [(false, false), (true, false), (false, true)] {
+        let (mut h, mut c, compact, first) = cancel_before_manual_start().await;
+        c.event("main", compacting(11));
+        h.barrier(&mut c, 4).await;
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+        if end_first {
+            c.event("main", compacted(12, 11, "cancelled"));
+            c.event("main", compacting(14));
+            h.barrier(&mut c, 7).await;
+        }
+        if command_first {
+            c.reject(&compact, "compaction_cancelled");
+        } else {
+            c.ok(&first, json!({}));
+        }
+        let stops = collect_stops(&mut h, &mut c, 8).await;
+        if end_first {
+            assert!(stops.is_empty());
+            c.event("main", compacted(15, 14, "completed"));
+        } else {
+            assert_eq!(stops, ["main"]);
+            c.event("main", compacted(12, 11, "cancelled"));
+        }
+        if command_first {
+            c.ok(&first, json!({}));
+        } else {
+            c.reject(&compact, "compaction_cancelled");
+        }
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        assert!(collect_stops(&mut h, &mut c, 10).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_starting_after_cancel_does_not_trigger_another_stop() {
+    let (mut h, mut c, compact, first) = cancel_before_manual_start().await;
     c.ok(&first, json!({}));
     c.event("main", compacting(11));
     assert!(collect_stops(&mut h, &mut c, 20).await.is_empty());
