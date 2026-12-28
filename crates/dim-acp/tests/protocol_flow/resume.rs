@@ -2491,3 +2491,50 @@ async fn close_during_gap_then_default_change_keeps_final_text() {
         vec![json!("offline"), json!("live"), json!("cancelled")]
     );
 }
+
+#[tokio::test]
+async fn private_timeout_then_disconnect_recovers_input() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "hello").await;
+    let submit = c.call("session.submit").await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 5).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    for id in [3, 4] {
+        assert_eq!(h.answer(id).await["error"]["code"], -32001);
+    }
+    let gap = reconnect_read(&mut c, "fixture", 12).await;
+    c.ok(
+        &gap,
+        page(
+            12,
+            json!([
+                input(&submit, "mine", 9),
+                terminal("mine", 10, "applied"),
+                turn("active", 11, None),
+                terminal("mine", 12, "consumed")
+            ]),
+        ),
+    );
+    h.state("running").await;
+    h.request(6, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    c.clients(2).await;
+    c.answer("session.turn.get",json!({"branchId":"main","through":12,"turn":{"turnId":"active","sequence":11,"ended":false}})).await;
+    c.answer(
+        "session.history",
+        page(12, json!([terminal("mine", 12, "consumed")])),
+    )
+    .await;
+    let stop = c.call("session.stop").await;
+    c.event("main", turn("active", 13, Some("cancelled")));
+    c.ok(&stop, json!({}));
+    assert_eq!(c.next_method().await, "session.detach");
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert_eq!(h.answer(6).await["result"], json!({}));
+    h.finish().await;
+}

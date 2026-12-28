@@ -219,7 +219,8 @@ impl State {
     }
     fn lost(&mut self) {
         self.switching = None;
-        self.awaiting_receipt.clear();
+        self.awaiting_receipt
+            .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
         for (_, check) in self.cancelled_inputs.values_mut() {
             *check = Check::Needed;
         }
@@ -232,6 +233,17 @@ impl State {
             if let Stage::Sending(sent, abort) = &p.stage {
                 p.sent |= *sent.get_or_init(|| false);
                 abort.cancel();
+                if p.sent && p.key.is_none() {
+                    self.awaiting_receipt.insert(
+                        p.token,
+                        Outstanding {
+                            keyed: false,
+                            input: None,
+                            submission: p.token.to_string(),
+                            timed_out: true,
+                        },
+                    );
+                }
             }
             p.recheck = false;
             p.stage = if let Some(input) = &mut p.input {
