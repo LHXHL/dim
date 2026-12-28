@@ -102,10 +102,7 @@ async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) ->
 #[derive(Clone)]
 pub(in crate::gateway) enum ImageRead {
     User(UserInput),
-    Tool(
-        Box<v2::ToolCallUpdate>,
-        Vec<dim_agent_types::ToolContentBlock>,
-    ),
+    Tool(Box<v2::ToolCallUpdate>, tools::Output),
 }
 
 impl ImageRead {

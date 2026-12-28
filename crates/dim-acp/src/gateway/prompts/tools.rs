@@ -15,7 +15,7 @@ enum View {
 #[derive(Default)]
 pub(in crate::gateway) struct Tools {
     view: View,
-    open: BTreeMap<String, Call>,
+    open: BTreeMap<String, (Call, bool)>,
     settled: HashSet<String>,
     pub(super) background: BTreeMap<String, String>,
 }
@@ -75,76 +75,161 @@ fn image(image: v2::ImageContent, available: &mut usize) -> v2::ToolCallContent 
     block
 }
 
-fn visible(
-    block: &ToolContentBlock,
-    missing: &str,
-    available: &mut usize,
-) -> Option<v2::ToolCallContent> {
-    match block {
-        ToolContentBlock::Text { text: value } => {
-            Some(text(preview(&ToolContent::Text(value.clone()))))
+fn requires_verbatim(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    component.ends_with(['.', ' '])
+        || matches!(
+            stem.as_str(),
+            "AUX" | "CON" | "NUL" | "PRN" | "CONIN$" | "CONOUT$"
+        )
+        || matches!(
+            stem.strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT")),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+}
+
+fn file_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    if raw.starts_with('/') {
+        return Some(raw.to_owned());
+    }
+    let verbatim = raw.strip_prefix(r"\\?\");
+    let path = match verbatim.and_then(|s| s.split_at_checked(4)) {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case(r"UNC\") => format!(r"\\{rest}"),
+        _ => verbatim.unwrap_or(raw).to_owned(),
+    };
+    let drive = matches!(
+        path.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
+    );
+    let unc = path
+        .strip_prefix(r"\\")
+        .and_then(|s| s.split_once('\\'))
+        .is_some_and(|(host, share)| {
+            !host.is_empty() && !share.starts_with('\\') && !share.is_empty()
+        });
+    if !drive && !unc {
+        return None;
+    }
+    if verbatim.is_some()
+        && (path.encode_utf16().count() >= 260 || path.split('\\').any(requires_verbatim))
+    {
+        return Some(raw.to_owned());
+    }
+    Some(path)
+}
+
+fn git_path(path: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for b in path.bytes() {
+        match b {
+            b'"' | b'\\' => write!(out, "\\{}", b as char).unwrap(),
+            7..=13 => {
+                out.push_str([r"\a", r"\b", r"\t", r"\n", r"\v", r"\f", r"\r"][(b - 7) as usize])
+            }
+            b' '..=b'~' => out.push(b as char),
+            _ => write!(out, "\\{b:03o}").unwrap(),
         }
-        ToolContentBlock::Image { source } => match &source.data {
-            Some(data) => Some(image(
-                v2::ImageContent::new(data, &source.media_type),
-                available,
-            )),
-            None if source.file_id.is_some() => Some(text(missing)),
-            None => None,
-        },
+    }
+    if out == path {
+        out
+    } else {
+        format!("\"{out}\"")
     }
 }
 
-fn visible_blocks(blocks: &[ToolContentBlock], missing: &str) -> Vec<v2::ToolCallContent> {
-    let mut available = IMAGE_BUDGET;
-    blocks
-        .iter()
-        .filter_map(|b| visible(b, missing, &mut available))
-        .collect()
+fn file_diff(change: &Value) -> Option<v2::ToolCallContent> {
+    let path = file_path(change.get("path")?.as_str()?)?;
+    let (entry, mode) = match change.get("operation")?.as_str()? {
+        "add" => (v2::DiffChange::add(path.as_str()), "new file mode 100644\n"),
+        "modify" => (v2::DiffChange::modify(path.as_str()), ""),
+        _ => return None,
+    };
+    let Some(hunks) = change.get("hunks") else {
+        return Some(v2::Diff::new(vec![entry]).into());
+    };
+    let hunks = hunks.as_str().filter(|h| h.starts_with("@@ "))?;
+    let name = git_path(&path);
+    let tab = if path.contains(' ') { "\t" } else { "" };
+    let new = format!("{name}{tab}");
+    let old = if mode.is_empty() { &new } else { "/dev/null" };
+    let patch = format!("diff --git {name} {name}\n{mode}--- {old}\n+++ {new}\n{hunks}");
+    Some(v2::Diff::patch(patch, vec![entry]).into())
 }
 
-fn content(result: &ToolContent) -> Vec<v2::ToolCallContent> {
+#[derive(Clone)]
+pub(in crate::gateway) struct Output {
+    content: Vec<v2::ToolCallContent>,
+    files: Vec<(usize, String, String)>,
+    available: usize,
+}
+
+fn render(result: &ToolContent, diff: Option<v2::ToolCallContent>, missing: &str) -> Output {
+    let mut available = IMAGE_BUDGET;
+    let mut files = Vec::new();
+    let mut content = Vec::new();
     match result {
-        ToolContent::Text(_) => vec![text(preview(result))],
-        ToolContent::Blocks(blocks) => visible_blocks(blocks, "[Loading image…]"),
+        ToolContent::Text(_) => content.push(text(preview(result))),
+        ToolContent::Blocks(blocks) => {
+            if let Some(diff) = &diff {
+                available =
+                    available.saturating_sub(serde_json::to_vec(diff).expect("diff is JSON").len());
+            }
+            for block in blocks {
+                match block {
+                    ToolContentBlock::Text { text: value } => {
+                        content.push(text(preview(&ToolContent::Text(value.clone()))))
+                    }
+                    ToolContentBlock::Image { source } => {
+                        if let Some(file) = &source.file_id {
+                            files.push((content.len(), file.clone(), source.media_type.clone()));
+                            content.push(text(missing));
+                        } else if let Some(data) = &source.data {
+                            content.push(image(
+                                v2::ImageContent::new(data, &source.media_type),
+                                &mut available,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    content.extend(diff);
+    Output {
+        content,
+        files,
+        available,
     }
 }
 
 impl ImageRead {
     pub(in crate::gateway) fn interrupted(self) -> Option<Update> {
-        let Self::Tool(call, blocks) = self else {
+        let Self::Tool(call, mut output) = self else {
             return None;
         };
-        let output = visible_blocks(&blocks, UNAVAILABLE_IMAGE);
-        Some(Update::ToolCallUpdate((*call).content(output)))
+        for (index, ..) in output.files {
+            output.content[index] = text(UNAVAILABLE_IMAGE);
+        }
+        Some(Update::ToolCallUpdate((*call).content(output.content)))
     }
 }
 
-pub(super) async fn loaded_result(
-    rpc: &Rpc,
-    id: &str,
-    call: Call,
-    blocks: Vec<ToolContentBlock>,
-) -> Update {
-    let mut available = IMAGE_BUDGET;
-    let mut files = Vec::new();
-    let mut output = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        match block {
-            ToolContentBlock::Image {
-                source:
-                    dim_agent_types::ImageSource {
-                        file_id: Some(file),
-                        media_type,
-                        ..
-                    },
-            } => {
-                files.push((output.len(), file, media_type));
-                output.push(text(OVERSIZED_IMAGE));
-            }
-            block => output.extend(visible(&block, UNAVAILABLE_IMAGE, &mut available)),
-        }
-    }
+pub(super) async fn loaded_result(rpc: &Rpc, id: &str, call: Call, result: Output) -> Update {
+    let Output {
+        content: mut output,
+        files,
+        mut available,
+    } = result;
     let fallback = Update::ToolCallUpdate(call.clone().content(output.clone()));
     let overhead = serde_json::to_vec(&v2::UpdateSessionNotification::new(id, fallback))
         .expect("tool update is JSON")
@@ -189,8 +274,7 @@ impl Tools {
     pub(in crate::gateway) fn current(&self) -> Vec<Update> {
         self.open
             .values()
-            .cloned()
-            .map(Update::ToolCallUpdate)
+            .map(|(call, _)| Update::ToolCallUpdate(call.clone()))
             .collect()
     }
 
@@ -216,7 +300,7 @@ impl Tools {
     pub(super) fn leave(self) -> Vec<Update> {
         self.open
             .into_values()
-            .map(|call| Update::ToolCallUpdate(call.status(Status::Completed)))
+            .map(|(call, _)| Update::ToolCallUpdate(call.status(Status::Completed)))
             .collect()
     }
 
@@ -230,7 +314,7 @@ impl Tools {
 
     pub(super) fn finish_foreground(&mut self, status: Status) -> Vec<Update> {
         let mut updates = Vec::new();
-        self.open.retain(|id, current| {
+        self.open.retain(|id, (current, _)| {
             if self.background.values().any(|call| call == id) {
                 return true;
             }
@@ -246,15 +330,16 @@ impl Tools {
         updates
     }
 
-    fn change(&mut self, mut patch: Call) -> Option<Update> {
+    fn change(&mut self, mut patch: Call, mcp: bool) -> Option<Update> {
         let id = patch.tool_call_id.to_string();
         if self.ignores(&id) {
             return None;
         }
-        let current = self
+        let (current, is_mcp) = self
             .open
             .entry(id)
-            .or_insert_with(|| Call::new(patch.tool_call_id.clone()));
+            .or_insert_with(|| (Call::new(patch.tool_call_id.clone()), false));
+        *is_mcp |= mcp;
         if patch.status.value() == Some(&Status::Pending) && current.status.is_value()
             || patch.status == current.status
         {
@@ -282,35 +367,43 @@ impl Tools {
         id: String,
         status: Status,
         result: &ToolContent,
+        change: Option<&Value>,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Option<Update> {
         if status == Status::InProgress || self.background.values().any(|call| *call == id) {
             return self.change(
                 Call::new(id)
                     .status(Status::InProgress)
-                    .content(content(result)),
+                    .content(render(result, None, "[Loading image…]").content),
+                false,
             );
         }
         if self.ignores(&id) {
             return None;
         }
         self.settled.insert(id.clone());
-        let call = self
-            .open
-            .remove(&id)
+        let current = self.open.remove(&id);
+        let diff = if status == Status::Completed
+            && let Some((call, false)) = &current
+            && matches!(
+                call.name.value().map(String::as_str),
+                Some("write" | "edit")
+            ) {
+            change.and_then(file_diff)
+        } else {
+            None
+        };
+        let call = current
+            .map(|(call, _)| call)
             .filter(|_| self.view == View::Replay)
             .unwrap_or_else(|| Call::new(id.clone()))
             .status(status);
-        if let ToolContent::Blocks(blocks) = result
-            && blocks.iter().any(|block| {
-                matches!(block,
-                ToolContentBlock::Image { source } if source.file_id.is_some())
-            })
-        {
-            images.push((id, ImageRead::Tool(Box::new(call), blocks.clone())));
-            return None;
+        let output = render(result, diff, OVERSIZED_IMAGE);
+        if output.files.is_empty() {
+            return Some(Update::ToolCallUpdate(call.content(output.content)));
         }
-        Some(Update::ToolCallUpdate(call.content(content(result))))
+        images.push((id, ImageRead::Tool(Box::new(call), output)));
+        None
     }
 
     fn detach(&mut self, task: &str, id: String, title: &str) -> Option<Update> {
@@ -322,13 +415,13 @@ impl Tools {
         if !self.open.contains_key(&id) {
             update = update.title(title.to_owned()).kind(ToolKind::Execute);
         }
-        self.change(update)
+        self.change(update, false)
     }
 
     pub(in crate::gateway) fn has_input(&self, branch: &str, task: &PendingExec) -> bool {
         self.open
             .get(&tool_id(branch, &task.request_id, &task.call_id))
-            .is_some_and(|call| call.raw_input.is_value())
+            .is_some_and(|(call, _)| call.raw_input.is_value())
     }
 
     pub(in crate::gateway) fn sync(&mut self, branch: &str, tasks: &[PendingExec]) -> Vec<Update> {
@@ -375,13 +468,16 @@ impl Tools {
     ) -> Vec<Update> {
         let mut updates = Vec::new();
         let id = |request: &str, call: &str| tool_id(branch, request, call);
-        let call = |request: &str, c: &ToolCallView| {
-            describe(
-                id(request, &c.id),
-                Path::new(cwd),
-                &c.name,
-                Value::Object(c.input.clone()),
-                c.mcp.as_ref(),
+        let mut call = |request: &str, c: &ToolCallView| {
+            self.change(
+                describe(
+                    id(request, &c.id),
+                    Path::new(cwd),
+                    &c.name,
+                    Value::Object(c.input.clone()),
+                    c.mcp.as_ref(),
+                ),
+                c.mcp.is_some(),
             )
         };
         match event {
@@ -391,30 +487,29 @@ impl Tools {
                 if self
                     .open
                     .get(&key)
-                    .is_none_or(|call| call.name.is_undefined())
+                    .is_none_or(|(call, _)| call.name.is_undefined())
                 {
-                    updates.extend(self.change(describe(
-                        key,
-                        Path::new(cwd),
-                        &d.name,
-                        Value::Null,
-                        d.mcp.as_ref(),
-                    )));
+                    updates.extend(self.change(
+                        describe(key, Path::new(cwd), &d.name, Value::Null, d.mcp.as_ref()),
+                        d.mcp.is_some(),
+                    ));
                 }
             }
-            EventContent::ToolUse(d) => updates.extend(self.change(call(&d.request_id, &d.call))),
+            EventContent::ToolUse(d) => updates.extend(call(&d.request_id, &d.call)),
             EventContent::ToolCall(d) => {
                 for item in &d.calls {
-                    updates.extend(self.change(call(&d.request_id, item)));
+                    updates.extend(call(&d.request_id, item));
                 }
             }
-            EventContent::ToolStart(d) => updates.extend(
-                self.change(Call::new(id(&d.request_id, &d.call_id)).status(Status::InProgress)),
-            ),
+            EventContent::ToolStart(d) => updates.extend(self.change(
+                Call::new(id(&d.request_id, &d.call_id)).status(Status::InProgress),
+                false,
+            )),
             EventContent::ToolCompleted(d) => updates.extend(self.result(
                 id(&d.request_id, &d.call_id),
                 Status::InProgress,
                 &d.result.content,
+                None,
                 images,
             )),
             EventContent::ToolResult(d) => {
@@ -424,12 +519,18 @@ impl Tools {
                     } else {
                         Status::Completed
                     };
-                    updates.extend(self.result(
-                        id(&d.request_id, &item.call_id),
-                        status,
-                        &item.result.content,
-                        images,
-                    ));
+                    updates.extend(
+                        self.result(
+                            id(&d.request_id, &item.call_id),
+                            status,
+                            &item.result.content,
+                            item.result
+                                .structured_content
+                                .as_ref()
+                                .and_then(|s| s.get("fileChange")),
+                            images,
+                        ),
+                    );
                 }
             }
             EventContent::ExecStarted(d) => updates.extend(self.detach(
@@ -444,7 +545,7 @@ impl Tools {
                         ExecStatus::Failed => Status::Failed,
                         ExecStatus::Cancelled => Status::Cancelled,
                     };
-                    updates.extend(self.result(id, status, &d.result.content, images));
+                    updates.extend(self.result(id, status, &d.result.content, None, images));
                 }
             }
             _ => {}
