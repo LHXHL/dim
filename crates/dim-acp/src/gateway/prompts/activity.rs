@@ -12,6 +12,7 @@ pub(in crate::gateway) struct Activity {
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
     manual_resolved_through: u64,
+    pub(in crate::gateway) manual_ended_at: u64,
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, CompactionTrigger>,
     retire_through: Option<u64>,
@@ -56,11 +57,17 @@ impl Activity {
 }
 
 impl Session {
-    fn finish_compaction(&mut self, start: Option<u64>, command: Option<u64>) -> bool {
+    fn finish_compaction(
+        &mut self,
+        sequence: u64,
+        start: Option<u64>,
+        command: Option<u64>,
+    ) -> bool {
         let activity = &mut self.v2.activity;
         let trigger = start.and_then(|id| activity.compacting.remove(&id));
         activity.resolve_manual(command);
         if command.is_some() || trigger == Some(CompactionTrigger::Manual) {
+            activity.manual_ended_at = sequence;
             self.v2.discard_compaction_stop(&self.projection.branch);
         }
         trigger.is_some()
@@ -461,7 +468,7 @@ impl Session {
                 activity.compacting.insert(event.sequence, data.trigger);
             }
             EventContent::Compaction(d) => {
-                if !self.finish_compaction(d.start, d.command) {
+                if !self.finish_compaction(event.sequence, d.start, d.command) {
                     return updates;
                 }
                 settled = Some(match &d.outcome {
@@ -472,7 +479,7 @@ impl Session {
             }
             EventContent::CompactionSummary(d) => {
                 settled = self
-                    .finish_compaction(d.start, None)
+                    .finish_compaction(event.sequence, d.start, None)
                     .then_some(Reason::EndTurn);
             }
             EventContent::ExecStarted(d) => {

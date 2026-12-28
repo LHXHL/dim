@@ -249,7 +249,7 @@ impl State {
         }
     }
 
-    fn discard_compaction_stop(&mut self, branch: &str) {
+    pub(super) fn discard_compaction_stop(&mut self, branch: &str) {
         self.stops.retain(|stop| {
             let StopTarget::Compaction { command, .. } = stop.target else {
                 return true;

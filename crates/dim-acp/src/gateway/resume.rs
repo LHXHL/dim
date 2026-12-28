@@ -382,6 +382,9 @@ fn default_changed(method: &str, params: &Value) -> bool {
 impl Session {
     fn adopt(&mut self, mut session: Session, questions: Vec<PendingQuestionBatch>) {
         if self.projection.branch == session.projection.branch {
+            if session.v2.activity.manual_ended_at > self.received_through() {
+                self.v2.discard_compaction_stop(&self.projection.branch);
+            }
             session.v2.activity.merge_manual(&self.v2.activity);
         }
         self.v2.activity = session.v2.activity;
