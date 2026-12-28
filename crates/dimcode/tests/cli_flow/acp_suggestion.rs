@@ -702,6 +702,86 @@ fn request(wire: &mut Wire, sequence: u64) -> Value {
 }
 
 #[test]
+fn a_replaced_queued_prompt_requests_one_suggestion_for_its_consuming_turn() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.hello(
+            &[
+                METHODS,
+                &["session.turn.get.inputId", "session.turn.get.replacedBy"],
+            ]
+            .concat(),
+        );
+        wire.created();
+        command_session(wire, &[REQUEST]);
+        let submit = wire.read("session.submit");
+        let original = event(
+            10,
+            "queued",
+            "input",
+            "message",
+            json!({
+                "submission_id":submit["params"]["submissionId"],
+                "user":submit["params"]["user"],"mode":"queue"
+            }),
+        );
+        session_event(
+            wire,
+            event(9, "open", "turn", "start", json!({"turn_id":"other"})),
+        );
+        session_event(wire, original.clone());
+        session_goal::replace(wire, "queued", "queue");
+        let turn = "turn-session-14";
+        for fact in [
+            event(
+                13,
+                "other-end",
+                "turn",
+                "end",
+                json!({
+                    "turn_id":"other","status":"completed","reason":"end_turn"
+                }),
+            ),
+            event(14, "start", "turn", "start", json!({"turn_id":turn})),
+            event(
+                15,
+                "consume",
+                "input",
+                "consumed",
+                json!({"input_id":"new"}),
+            ),
+            event(
+                16,
+                "end",
+                "turn",
+                "end",
+                json!({
+                    "turn_id":turn,"status":"completed","reason":"end_turn"
+                }),
+            ),
+        ] {
+            session_event(wire, fact);
+        }
+        wire.reply(&submit, json!({"event":original}));
+        let prediction = request(wire, 14);
+        wire.reply(&prediction, json!({"accepted":true}));
+        notice(wire, turn, "offer", "Follow up");
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    initialize(&mut peer, Some(1));
+    let session = open(&mut peer, &home);
+    prompt(&mut peer, 3, &session);
+    completed(&mut peer, 3);
+    assert_eq!(
+        suggestion(&mut peer, &session, Some("Follow up")),
+        "turn-session-14"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
 fn only_the_requesting_session_gets_one_offer_and_one_branch_withdrawal() {
     let home = Home::new();
     let (release, ready) = mpsc::channel();

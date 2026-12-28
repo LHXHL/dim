@@ -1014,6 +1014,318 @@ async fn tool_origin_reads_complete_arguments_at_a_fixed_cut_without_executing_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_input_replacements_survive_reconnect_fork_and_restart() {
+    queued_replacement_round_trip(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_queued_input_replacements_survive_restart() {
+    queued_replacement_round_trip(Some(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+            .unwrap()
+            .into(),
+    ))
+    .await;
+}
+
+async fn queued_replacement_round_trip(postgres: Option<std::path::PathBuf>) {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+    use dim_agent_types::ROOT_BRANCH_ID;
+
+    async fn read_links(client: &mut Client, sid: &str, ids: &[String]) -> Vec<Option<Value>> {
+        let mut links = Vec::new();
+        for id in ids {
+            let reply = client
+                .rpc(
+                    "session.turn.get",
+                    json!({
+                        "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":id
+                    }),
+                )
+                .await;
+            assert_ok(&reply);
+            let result = &reply["result"];
+            assert_eq!(result["inputDeleted"], true, "{id}: {result}");
+            assert!(result["turn"].is_null(), "{id}: {result}");
+            links.push(result.get("replacedBy").cloned());
+        }
+        links
+    }
+
+    let store = deletion::Store::new();
+    let config = || ServerConfig {
+        session_postgres_url_file: postgres.clone(),
+        ..store.config()
+    };
+    let server = launch(Arc::new(MockTools), config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.turn.get.replacedBy"))
+    );
+    let sid = deletion::session(&mut client).await;
+    let attach = json!({"sessionId":sid});
+    assert_ok(&client.rpc("session.attach", attach.clone()).await);
+    let line = json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID});
+    let submit = |text: &str| {
+        json!({
+            "sessionId":sid,"branchId":ROOT_BRANCH_ID,"mode":"queue","text":text
+        })
+    };
+    let mut running = hold_first_preparation(&sid, ROOT_BRANCH_ID);
+    assert_ok(&client.rpc("session.submit", submit("in progress")).await);
+    settled("the driving turn has started", running.arrived()).await;
+    let mut held = Vec::new();
+    for text in ["first", "second"] {
+        let sent = client.rpc("session.submit", submit(text)).await;
+        assert_ok(&sent);
+        held.push(sent["result"]["event"]["id"].as_str().unwrap().to_owned());
+    }
+    let mut ids = Vec::new();
+    let mut expected = Vec::new();
+    for text in ["edited", "edited again"] {
+        let update = client
+            .rpc(
+                "session.input.update",
+                json!({
+                    "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":held[0],
+                    "user":{"content":[{"type":"text","text":text}]}
+                }),
+            )
+            .await;
+        assert_eq!(update["result"]["status"], "updated", "{update}");
+        let pending = client.rpc("session.input.pending", line.clone()).await;
+        assert_ok(&pending);
+        let inputs = pending["result"]["inputs"].as_array().unwrap();
+        assert_eq!(inputs.len(), 2, "{pending}");
+        assert_eq!(inputs[0]["inputId"], update["result"]["inputId"]);
+        ids.append(&mut held);
+        for (input, body) in inputs.iter().zip([text, "second"]) {
+            assert_eq!(input["user"]["content"][0]["text"], body);
+            let id = input["inputId"].as_str().unwrap().to_owned();
+            assert!(!ids.contains(&id), "the edit must assign a fresh ID");
+            expected.push(Some(json!(id)));
+            held.push(id);
+        }
+        assert_ne!(held[0], held[1]);
+    }
+    let withdrawn = client
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":held[0]
+            }),
+        )
+        .await;
+    assert_eq!(withdrawn["result"]["status"], "deleted", "{withdrawn}");
+    expected.push(None);
+    let steer = client
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":held[1],
+                "steer":{"content":[{"type":"text","text":"send now"}]}
+            }),
+        )
+        .await;
+    assert_eq!(steer["result"]["status"], "deleted", "{steer}");
+    let steered = steer["result"]["steer"]["inputId"].as_str().unwrap();
+    expected.push(Some(json!(steered)));
+    ids.extend(held);
+
+    let mut live = Vec::new();
+    while live.len() < ids.len() {
+        let notice = client.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "input" && event["name"] == "deleted" {
+            assert_eq!(event["data"], json!({"input_id":ids[live.len()]}));
+            #[derive(serde::Deserialize)]
+            struct LegacyEvent {
+                data: dim_agent_types::InputDeletedData,
+            }
+            let legacy: LegacyEvent = serde_json::from_value(event.clone()).unwrap();
+            assert_eq!(legacy.data.input_id, ids[live.len()]);
+            live.push(event.get("replacedBy").cloned());
+        }
+    }
+    let online = read_links(&mut client, &sid, &ids).await;
+    running.release();
+    let idle = client.rpc("session.idle", line).await;
+    assert_ok(&idle);
+    drop(client);
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", attach.clone()).await);
+    let reconnected = read_links(&mut client, &sid, &ids).await;
+    let history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID}),
+        )
+        .await;
+    assert_ok(&history);
+    let replayed: Vec<_> = history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "input" && e["name"] == "deleted")
+        .map(|e| (e["data"]["input_id"].as_str().unwrap(), e.get("replacedBy")))
+        .collect();
+    assert_eq!(
+        replayed,
+        ids.iter()
+            .zip(&expected)
+            .map(|(id, next)| (id.as_str(), next.as_ref()))
+            .collect::<Vec<_>>()
+    );
+    let at = idle["result"]["sequence"].as_u64().unwrap();
+    let fork = client
+        .rpc("session.fork", json!({"sessionId":sid,"at":at}))
+        .await;
+    assert_ok(&fork);
+    let fork_id = fork["result"]["sessionId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":fork_id}))
+            .await,
+    );
+    let copied = read_links(&mut client, fork_id, &ids).await;
+    let export = client
+        .rpc("session.export", json!({"sessionId":sid,"throughSeq":at}))
+        .await;
+    assert_ok(&export);
+    let import = client
+        .rpc(
+            "session.import",
+            json!({
+                "cwd":std::env::temp_dir(), "archive":export["result"]["archive"]
+            }),
+        )
+        .await;
+    assert_ok(&import);
+    let imported = import["result"]["sessionId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":imported}))
+            .await,
+    );
+    assert_eq!(
+        read_links(&mut client, imported, &ids).await,
+        vec![None; ids.len()],
+        "portable archives lose batch boundaries and cannot establish a replacement"
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = launch(Arc::new(MockTools), config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", attach).await);
+    let restarted = read_links(&mut client, &sid, &ids).await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        [&live, &online, &reconnected, &copied, &restarted],
+        [&expected; 5],
+        "live, online, reconnected, forked and restarted links for {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn queued_input_replacement_does_not_cross_a_withdrawal_batch() {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+    use dim_agent_types::{InputMessageData, InputWithdrawData, ROOT_BRANCH_ID};
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let sid = deletion::session(&mut client).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    let session = agent.get_session(&sid).unwrap();
+    let mut running = hold_first_preparation(&sid, ROOT_BRANCH_ID);
+    session
+        .submit("in progress".into(), InputMode::Queue, ROOT_BRANCH_ID)
+        .await
+        .unwrap();
+    settled("first turn is running", running.arrived()).await;
+    let queued = session
+        .submit("withdraw me".into(), InputMode::Queue, ROOT_BRANCH_ID)
+        .await
+        .unwrap();
+    let line = session.line_of(ROOT_BRANCH_ID).unwrap();
+    let timeline = line.timeline();
+    let withdraw = timeline
+        .append(
+            EventKind::InputWithdraw(InputWithdrawData {
+                input_id: queued.id.clone(),
+                reason: None,
+                steer: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    let unrelated = timeline
+        .append(
+            EventKind::InputMessage(InputMessageData::text(
+                "another message",
+                Some(InputMode::Queue),
+            ))
+            .into(),
+        )
+        .unwrap();
+    assert_eq!(withdraw.sequence + 1, unrelated.sequence);
+    loop {
+        let notice = client.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "input" && event["name"] == "deleted" {
+            assert_eq!(event["sequence"], unrelated.sequence + 1);
+            assert_eq!(event["data"]["input_id"], queued.id);
+            assert!(event.get("replacedBy").is_none(), "{event}");
+            break;
+        }
+    }
+    let read = client
+        .rpc(
+            "session.turn.get",
+            json!({
+                "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":queued.id
+            }),
+        )
+        .await;
+    assert_eq!(read["result"]["inputDeleted"], true, "{read}");
+    assert!(read["result"].get("replacedBy").is_none(), "{read}");
+    let updated = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":unrelated.id,
+                "user":{"content":[{"type":"text","text":"real edit"}]}
+            }),
+        )
+        .await;
+    assert_eq!(updated["result"]["status"], "updated", "{updated}");
+    let read = client
+        .rpc(
+            "session.turn.get",
+            json!({
+                "sessionId":sid,"branchId":ROOT_BRANCH_ID,"inputId":unrelated.id
+            }),
+        )
+        .await;
+    assert_eq!(
+        read["result"]["replacedBy"], updated["result"]["inputId"],
+        "{read}"
+    );
+    running.release();
+    session.idle(ROOT_BRANCH_ID).await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_input_update_replaces_queued_message_in_order_and_rejects_races() {
     let directory = tempfile::tempdir().unwrap();
     let (server, mut requests, release) = session_typescript::start(ServerConfig {

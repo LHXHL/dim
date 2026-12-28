@@ -104,6 +104,7 @@ pub struct ProductEvent {
     web_search: bool,
     thread_ref: bool,
     replace: bool,
+    replaced_by: Option<String>,
 }
 const PRODUCT_EVENT_KINDS: &[&str] = &[
     "input/message",
@@ -172,7 +173,13 @@ impl ProductEvent {
             web_search,
             thread_ref,
             replace: false,
+            replaced_by: None,
         }
+    }
+
+    pub fn with_replacement(mut self, id: Option<String>) -> Self {
+        self.replaced_by = id;
+        self
     }
 
     pub fn with_thread_ref(mut self, thread_ref: bool) -> Self {
@@ -226,6 +233,7 @@ impl ProductEvent {
             web_search,
             thread_ref: false,
             replace,
+            replaced_by: None,
         })
     }
 
@@ -366,6 +374,12 @@ impl Serialize for ProductEvent {
                     steer.remove("references");
                 }
                 value.serialize(serializer)
+            }
+            EventKind::InputDeleted(_) if self.replaced_by.is_some() => {
+                let mut view =
+                    serde_json::to_value(&self.event).map_err(serde::ser::Error::custom)?;
+                view["replacedBy"] = self.replaced_by.clone().into();
+                view.serialize(serializer)
             }
             EventKind::BranchCreate(_) if self.replace => {
                 let mut view =

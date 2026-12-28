@@ -367,7 +367,7 @@ impl Forward {
         let mut state = self.state.lock().await;
         match &mut *state {
             ForwardState::Buffering(buffered) => buffered.push(event),
-            ForwardState::Live => self.deliver(&event.record).await,
+            ForwardState::Live => self.deliver(&event).await,
         }
         Ok(None)
     }
@@ -389,13 +389,13 @@ impl Forward {
                 {
                     continue;
                 }
-                self.deliver(&event.record).await;
+                self.deliver(&event).await;
             }
         }
     }
 
-    async fn deliver(&self, record: &SessionBroadcastEvent) {
-        match record {
+    async fn deliver(&self, notice: &SessionBroadcast) {
+        match &notice.record {
             SessionBroadcastEvent::Closed => {
                 self.ended.store(true, Ordering::Relaxed);
                 self.acknowledge(u64::MAX);
@@ -497,6 +497,7 @@ impl Forward {
                                 web_search: connection.web_search_input(),
                                 thread_ref: connection.thread_ref_input(),
                                 replace: connection.replace_marker(),
+                                replaced_by: notice.replaced_by.clone(),
                                 approval_tool,
                                 approval_grant,
                             },
@@ -539,6 +540,7 @@ struct Projection {
     web_search: bool,
     thread_ref: bool,
     replace: bool,
+    replaced_by: Option<String>,
     approval_tool: Option<ApprovalToolMeta>,
     approval_grant: Option<dim_agent_types::grant::SessionGrant>,
 }
@@ -556,6 +558,7 @@ fn project(
         web_search,
         thread_ref,
         replace,
+        replaced_by,
         approval_tool,
         approval_grant,
     } = projection;
@@ -609,7 +612,11 @@ fn project(
             web_search,
         )
         .map(|event| event.with_thread_ref(thread_ref))
-        .map(|event| event.with_replace_offered(replace))
+        .map(|event| {
+            event
+                .with_replace_offered(replace)
+                .with_replacement(replaced_by)
+        })
         .map(|event| {
             Notification::TreeEvent(wire::EventNotice {
                 session_id: session_id.to_owned(),

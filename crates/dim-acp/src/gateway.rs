@@ -190,8 +190,9 @@ const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub(crate) struct RecoveredSession {
     prepared: Prepared,
-    input: Option<Event>,
+    input: Option<String>,
     prompt_turn: Option<TurnRead>,
+    goal_inputs: Vec<(String, String, TurnRead)>,
 }
 
 pub(crate) struct SegmentHistory {
@@ -390,7 +391,7 @@ struct Prompt {
     cancel_uncertain: bool,
     consumed: HashMap<String, String>,
     ended: HashMap<String, EndedTurn>,
-    deleted: HashSet<String>,
+    deleted: HashMap<String, Option<String>>,
     model: LastModel,
 }
 struct EndedTurn {
@@ -441,21 +442,25 @@ fn model_failure(outcome: &ModelOutputOutcome) -> Option<(&str, FailureReason)> 
         .then_some((error.as_str(), FailureReason::RateLimit))
 }
 impl Prompt {
-    fn accepted(&mut self, input: String) -> Option<PromptResult> {
-        let deleted = self.deleted.remove(&input);
+    fn accepted(&mut self, mut input: String, projection: &mut Projection) -> Option<PromptResult> {
+        while let Some(replacement) = self.deleted.remove(&input) {
+            let Some(next) = replacement else {
+                return Some(Ok(cancelled_prompt(false)));
+            };
+            input = next;
+        }
         self.deleted.clear();
         if self.turn.is_none() {
             self.turn = self.consumed.remove(&input);
+        }
+        if self.turn.is_none() {
+            projection.silent_inputs.insert(input.clone());
         }
         self.input = Some(input);
         self.consumed.clear();
         let ended = self.turn.as_ref().and_then(|turn| self.ended.remove(turn));
         self.ended.clear();
-        if deleted {
-            Some(Ok(cancelled_prompt(false)))
-        } else {
-            ended.map(|ended| prompt_outcome(self.cancelled, &ended.outcome, ended.failure))
-        }
+        ended.map(|ended| prompt_outcome(self.cancelled, &ended.outcome, ended.failure))
     }
 }
 fn prompt_outcome(
@@ -1910,7 +1915,7 @@ impl Gateway {
                     cancel_uncertain: false,
                     consumed: HashMap::new(),
                     ended: HashMap::new(),
-                    deleted: HashSet::new(),
+                    deleted: HashMap::new(),
                     model: LastModel::default(),
                 });
                 let conversation = session.projection.branch.clone();
@@ -2499,7 +2504,7 @@ impl Gateway {
         };
         let conversation = session.projection.branch.clone();
         let mut cancel = None;
-        let (submission, input) = match &mut session.prompt {
+        let (submission, input, consumed) = match &mut session.prompt {
             Some(prompt) => {
                 if prompt.cancelling {
                     return;
@@ -2512,26 +2517,31 @@ impl Gateway {
                     cancel = Some(step);
                 }
                 prompt.cancelling = true;
-                (Some(prompt.submission.clone()), prompt.input.clone())
+                (
+                    Some(prompt.submission.clone()),
+                    prompt.input.clone(),
+                    prompt.turn.is_some(),
+                )
             }
-            None => (None, None),
+            None => (None, None, false),
         };
         session.stopping = true;
         let rpc = self.rpc.clone();
         self.spawn(async move {
             let mut paused = None;
             let result = async {
-                let input = match &cancel {
+                let mut target = match &cancel {
                     Some(Cancel::Pause) => {
                         let pause = change_goal(&rpc, &id, &conversation, ActionName::Pause, None);
                         paused = Some(pause.await?);
                         return Ok(Value::Null);
                     }
                     Some(Cancel::Finish(_)) => return Ok(Value::Null),
-                    Some(Cancel::Withdraw(id)) => Some(id),
-                    _ => input.as_ref(),
+                    Some(Cancel::Withdraw(id)) => Some(id.clone()),
+                    Some(Cancel::Stop) => None,
+                    None => input,
                 };
-                if let Some(input) = input {
+                while let Some(input) = target {
                     let value = rpc
                         .call(
                             "session.input.withdraw",
@@ -2539,6 +2549,25 @@ impl Gateway {
                         )
                         .await?;
                     if cancel.is_some() || value["status"] == "deleted" {
+                        return Ok(value);
+                    }
+                    if consumed || !rpc.supports("session.turn.get.replacedBy") {
+                        break;
+                    }
+                    let read: TurnRead = rpc
+                        .typed(
+                            "session.turn.get",
+                            json!({"sessionId":id,"branchId":conversation,"inputId":input}),
+                        )
+                        .await?;
+                    if read.turn.is_some_and(|turn| turn.ended) {
+                        return Ok(value);
+                    }
+                    if !read.input_deleted {
+                        break;
+                    }
+                    target = read.replaced_by;
+                    if target.is_none() {
                         return Ok(value);
                     }
                 }
@@ -3101,13 +3130,10 @@ impl Gateway {
                         }
                         Ok(Submission::Input(input)) => {
                             let prompt = session.prompt.as_mut().unwrap();
-                            if prompt.turn.is_none()
-                                && !prompt.consumed.contains_key(&input)
-                                && !prompt.deleted.contains(&input)
+                            if prompt.input.is_none()
+                                && let Some(finish) =
+                                    prompt.accepted(input, &mut session.projection)
                             {
-                                session.projection.silent_inputs.insert(input.clone());
-                            }
-                            if let Some(finish) = prompt.accepted(input) {
                                 if prompt.cancelling {
                                     prompt.terminal = Some(finish);
                                 } else {
@@ -3206,7 +3232,7 @@ impl Gateway {
                     let finish = if let Some(run) = &mut prompt.goal {
                         run.paused = paused.or(run.paused);
                         if let (Some(Cancel::Withdraw(id)), true) = (&cancel, deleted) {
-                            run.deleted(id);
+                            run.deleted(id, None);
                         }
                         matches!(cancel, Some(Cancel::Finish(_)))
                     } else {
@@ -3490,6 +3516,7 @@ impl Gateway {
                         prepared,
                         input,
                         prompt_turn,
+                        goal_inputs,
                     }) => {
                         let moved = session.projection.branch != prepared.branch;
                         if let Some(prompt) = session.prompt.take_if(|p| {
@@ -3554,16 +3581,9 @@ impl Gateway {
                         }
                         if let Some(prompt) = &mut session.prompt
                             && let Some(input) = input
+                            && let Some(finish) = prompt.accepted(input, &mut session.projection)
                         {
-                            if prompt.turn.is_none()
-                                && !prompt.consumed.contains_key(&input.id)
-                                && !prompt.deleted.contains(&input.id)
-                            {
-                                session.projection.silent_inputs.insert(input.id.clone());
-                            }
-                            if let Some(finish) = prompt.accepted(input.id.clone()) {
-                                prompt.terminal = Some(finish);
-                            }
+                            prompt.terminal = Some(finish);
                         }
                         if let Some(prompt) = &mut session.prompt
                             && let Some(read) = prompt_turn
@@ -3643,6 +3663,12 @@ impl Gateway {
                         }
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.recovery = None;
+                            if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
+                            {
+                                for (old, latest, read) in goal_inputs {
+                                    run.restore_input(&old, latest, read, prepared.turn.as_deref());
+                                }
+                            }
                             session.projection.turn = prepared.turn;
                             if let Some(output) = prepared.output {
                                 session.projection.active_output(&output);
@@ -4157,6 +4183,14 @@ impl Gateway {
                         .prompt
                         .as_ref()
                         .and_then(|prompt| prompt.turn.clone()),
+                    session
+                        .prompt
+                        .as_ref()
+                        .filter(|p| !p.cancel_uncertain)
+                        .and_then(|p| p.goal.as_ref())
+                        .filter(|run| run.sequence.is_some())
+                        .map(goal::Run::unconsumed)
+                        .unwrap_or_default(),
                 )),
                 _ => None,
             })
@@ -4166,12 +4200,12 @@ impl Gateway {
             self.recovering = false;
         }
         let goals = self.goals();
-        for (id, cwd, conversation, submission, accepted_input, turn_id) in sessions {
+        for (id, cwd, conversation, submission, accepted_input, turn_id, pending) in sessions {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
             self.spawn_generation(generation, async move {
                 let result = tokio::time::timeout_at(deadline, async {
-                    let mut input = None;
+                    let mut input = accepted_input;
                     if let Some(submission) = submission {
                         #[derive(Deserialize)]
                         #[serde(tag = "status", rename_all = "lowercase")]
@@ -4187,7 +4221,7 @@ impl Gateway {
                             });
                             match rpc.typed("session.input_lookup", query).await? {
                                 Lookup::Accepted { event } => {
-                                    input = Some(*event);
+                                    input = Some(event.id);
                                     break;
                                 }
                                 Lookup::Unknown
@@ -4199,37 +4233,40 @@ impl Gateway {
                             }
                         }
                     }
-                    let history=read_history(&rpc,&id,Some(cwd),None,None,Some(deadline),goals);
-                    let prepared=history.await?;
-                    let input_id = input
-                        .as_ref()
-                        .map(|event| event.id.clone())
-                        .or(accepted_input);
+                    let history =
+                        read_history(&rpc, &id, Some(cwd), None, None, Some(deadline), goals);
+                    let prepared = history.await?;
                     let kept = conversation == prepared.branch;
-                    let prompt_turn = if kept && (turn_id.is_some() || input_id.is_some()) {
-                        let mut query =
-                            json!({"sessionId":id,"branchId":prepared.branch.clone(),"through":prepared.through});
-                        if let Some(turn) = turn_id {
-                            query["turnId"] = json!(turn);
-                        } else if let Some(input) = input_id {
-                            if !rpc.supports("session.turn.get.inputId") {
-                                return Err(Error::new(
-                                    -32001,
-                                    "App Server lacks selected input turn lookup",
-                                )
-                                .data(json!({"code":"input_turn_lookup_unavailable"})));
-                            }
-                            query["inputId"] = json!(input);
-                        }
+                    let prompt_turn = if !kept {
+                        None
+                    } else if let Some(turn) = turn_id {
+                        let query = json!({
+                            "sessionId":id,"branchId":prepared.branch,
+                            "through":prepared.through,"turnId":turn
+                        });
                         Some(rpc.typed("session.turn.get", query).await?)
+                    } else if let Some(input) = &mut input {
+                        Some(input_turn(&rpc, &id, &prepared, input).await?)
                     } else {
                         None
                     };
+                    let mut goal_inputs = Vec::new();
+                    if kept
+                        && rpc.supports("session.turn.get.inputId")
+                        && rpc.supports("session.turn.get.replacedBy")
+                    {
+                        for old in pending {
+                            let mut latest = old.clone();
+                            let read = input_turn(&rpc, &id, &prepared, &mut latest).await?;
+                            goal_inputs.push((old, latest, read));
+                        }
+                    }
                     mcp.ensure(&id).await?;
                     Ok(RecoveredSession {
                         prepared,
                         input,
                         prompt_turn,
+                        goal_inputs,
                     })
                 })
                 .await
@@ -4317,16 +4354,13 @@ impl Gateway {
                 }
                 _ if prompt.goal.is_some() => {}
                 EventContent::Input(data)
-                    if data.submission_id.as_deref() == Some(&prompt.submission) =>
+                    if prompt.input.is_none()
+                        && data.submission_id.as_deref() == Some(&prompt.submission) =>
                 {
-                    finish = prompt.accepted(notice.event.id.clone());
-                    session
-                        .projection
-                        .silent_inputs
-                        .insert(notice.event.id.clone());
+                    finish = prompt.accepted(notice.event.id.clone(), &mut session.projection);
                 }
                 EventContent::InputConsumed(data)
-                    if prompt.input.as_deref() == Some(&data.input_id) =>
+                    if prompt.turn.is_none() && prompt.input.as_deref() == Some(&data.input_id) =>
                 {
                     prompt.turn.clone_from(&session.projection.turn)
                 }
@@ -4338,10 +4372,15 @@ impl Gateway {
                 EventContent::InputDeleted(data)
                     if prompt.input.as_deref() == Some(&data.input_id) =>
                 {
-                    finish = Some(Ok(cancelled_prompt(false)))
+                    finish = match &data.replaced_by {
+                        Some(next) => prompt.accepted(next.clone(), &mut session.projection),
+                        None => Some(Ok(cancelled_prompt(false))),
+                    };
                 }
                 EventContent::InputDeleted(data) if prompt.input.is_none() => {
-                    prompt.deleted.insert(data.input_id.clone());
+                    prompt
+                        .deleted
+                        .insert(data.input_id.clone(), data.replaced_by.clone());
                 }
                 EventContent::TurnEnd(data) if prompt.turn.as_deref() == Some(&data.turn_id) => {
                     finish = Some(prompt_outcome(
@@ -5095,6 +5134,33 @@ struct GoalQuery<'a> {
     branch_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     objective: Option<String>,
+}
+
+async fn input_turn(
+    rpc: &Rpc,
+    id: &str,
+    prepared: &Prepared,
+    input: &mut String,
+) -> Result<TurnRead, Error> {
+    if !rpc.supports("session.turn.get.inputId") {
+        return Err(
+            Error::new(-32001, "App Server lacks selected input turn lookup")
+                .data(json!({"code":"input_turn_lookup_unavailable"})),
+        );
+    }
+    loop {
+        let query = json!({
+            "sessionId":id,"branchId":prepared.branch,"through":prepared.through,"inputId":input
+        });
+        let read: TurnRead = rpc.typed("session.turn.get", query).await?;
+        if read.input_deleted
+            && let Some(next) = read.replaced_by
+        {
+            *input = next;
+        } else {
+            return Ok(read);
+        }
+    }
 }
 
 async fn read_goal(rpc: &Rpc, id: &str, branch: &str, at: u64) -> Result<GoalRead, Error> {
