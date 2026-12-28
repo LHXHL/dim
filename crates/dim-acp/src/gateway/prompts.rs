@@ -633,7 +633,9 @@ impl Gateway {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(Error::request_cancelled()),
-                    result=crate::commands::run(&rpc,&id,&branch,&config,&name,&words,&cancel)=>result,
+                    result = crate::commands::run(
+                        &rpc, &id, &branch, &config, &name, &words, &cancel
+                    ) => result,
                 }
             };
             Work::PromptV2(id, Action::Command(token, result))
