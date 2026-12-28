@@ -31,9 +31,24 @@ pub(in crate::gateway) struct Activity {
 
 impl Session {
     fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        let kind = start.and_then(|id| self.v2.activity.compacting.remove(&id));
-        if let (Some(CompactionTrigger::Manual), Some(cmd)) = (kind, self.v2.commands.front_mut()) {
-            cmd.compact_branch = None;
+        let Some(start) = start else { return false };
+        let kind = self.v2.activity.compacting.remove(&start);
+        if kind == Some(CompactionTrigger::Manual)
+            && let Some(cmd) = self.v2.commands.front_mut()
+            && let Some(ManualCompaction::Pending {
+                branch,
+                observed_end,
+            }) = &mut cmd.compact
+            && *branch == self.projection.branch
+        {
+            *observed_end = true;
+            if let Some(stop) = self.v2.stops.iter_mut().find(|stop| {
+                stop.branch == self.projection.branch
+                    && matches!(stop.stage, StopStage::Waiting(_))
+                    && stop.target == StopTarget::Manual(start)
+            }) {
+                stop.target = StopTarget::Command(cmd.token);
+            }
         }
         kind.is_some()
     }
@@ -354,9 +369,19 @@ impl Session {
     pub(in crate::gateway) fn retire_compactions(&mut self) -> Option<Update> {
         let activity = &mut self.v2.activity;
         let through = activity.retire_through.take()?;
-        let before = activity.compacting.len();
-        activity.compacting.retain(|&start, _| start > through);
-        if before == activity.compacting.len() || !activity.compacting.is_empty() {
+        let retired: Vec<_> = activity
+            .compacting
+            .keys()
+            .copied()
+            .filter(|&start| start <= through)
+            .collect();
+        if retired.is_empty() {
+            return None;
+        }
+        for start in retired {
+            self.finish_compaction(Some(start));
+        }
+        if !self.v2.activity.compacting.is_empty() {
             return None;
         }
         self.settle_v2(Reason::Cancelled)
