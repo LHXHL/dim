@@ -2244,6 +2244,34 @@ async fn compact_reply_settles_without_a_start_notification() {
 }
 
 #[tokio::test]
+async fn cancellation_after_compaction_does_not_stop_the_branch_while_awaiting_the_reply() {
+    for shared in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        if shared {
+            c.event("main", compacting(10));
+            h.state("running").await;
+        }
+        h.unkeyed(3, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(3).await;
+        if shared {
+            h.cancel().await;
+            assert_eq!(collect_stops(&mut h, &mut c, 7).await, ["main"]);
+        } else {
+            h.state("running").await;
+            c.event("main", compacting(10));
+        }
+        c.event("main", compacted(11, 10, "completed"));
+        h.barrier(&mut c, 4).await;
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+        c.ok(&compact, json!({"status":"completed","sequence":11}));
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn shared_compaction_finishes_with_either_reply_order() {
     for first in [true, false] {
         let (mut h, mut c) = open(false).await;

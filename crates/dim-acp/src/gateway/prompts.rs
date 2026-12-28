@@ -774,7 +774,7 @@ impl Gateway {
                             v2::StopReason::EndTurn
                         }
                         Err(e)
-                            if local.compact_branch.is_some()
+                            if local.name == "compact"
                                 && e.data.as_ref().is_some_and(|data| {
                                     matches!(
                                         data["nativeAppError"].as_str(),
