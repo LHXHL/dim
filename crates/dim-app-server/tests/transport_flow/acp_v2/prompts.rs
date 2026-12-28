@@ -1539,9 +1539,19 @@ impl ToolDriver for HeldTool {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_an_accepted_permission_resumes_before_the_second_decision() {
-    for (local, allow) in [(true, true), (false, true), (false, false)] {
+struct PendingPair {
+    store: super::super::deletion::Store,
+    server: RunningServer,
+    gate: Arc<HeldTool>,
+    native: Client,
+    peer: Peer,
+    id: String,
+    requests: [Value; 2],
+    approvals: [Value; 2],
+}
+
+impl PendingPair {
+    async fn start() -> Self {
         let store = super::super::deletion::Store::new();
         let gate = Arc::new(HeldTool::default());
         let (server, _) = launch_with_model(
@@ -1580,54 +1590,151 @@ async fn only_an_accepted_permission_resumes_before_the_second_decision() {
         );
         assert_eq!(peer.states(), ["running", "requires_action"]);
         peer.updates.clear();
-        let answer = |request: &Value, decision: &str| {
-            json!({
-                "sessionId":id,"branchId":"main","requestId":request["requestId"],"decision":decision
-            })
-        };
+
+        Self {
+            store,
+            server,
+            gate,
+            native,
+            peer,
+            id,
+            requests,
+            approvals: [first, second],
+        }
+    }
+
+    async fn respond(&mut self, index: usize, decision: &str) {
+        let request = &self.approvals[index];
+        let params = json!({
+            "sessionId":self.id,"branchId":"main","requestId":request["requestId"],"decision":decision
+        });
+        assert_ok(&self.native.rpc("approval.respond", params).await);
+    }
+
+    async fn finish(self) {
+        self.peer.finish().await;
+        self.server.shutdown();
+        self.server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_accepted_permission_resumes_before_the_second_decision() {
+    for (local, allow) in [(true, true), (false, true), (false, false)] {
+        let mut pair = PendingPair::start().await;
         if local {
-            peer.answer_interaction(
-                &requests[0],
-                json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
-            )
-            .await;
+            pair.peer
+                .answer_interaction(
+                    &pair.requests[0],
+                    json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+                )
+                .await;
         } else {
             let decision = if allow { "allow" } else { "deny" };
-            assert_ok(
-                &native
-                    .rpc("approval.respond", answer(&first, decision))
-                    .await,
-            );
-            let withdrawn = peer.read().await;
+            pair.respond(0, decision).await;
+            let withdrawn = pair.peer.read().await;
             assert_eq!(withdrawn["method"], "$/cancel_request");
-            assert_eq!(withdrawn["params"]["requestId"], requests[0]["id"]);
+            assert_eq!(withdrawn["params"]["requestId"], pair.requests[0]["id"]);
         }
         if allow {
-            settled("first tool starts", gate.started.notified()).await;
+            settled("first tool starts", pair.gate.started.notified()).await;
         }
-        assert_ok(
-            &native
-                .rpc("approval.respond", answer(&second, "deny"))
-                .await,
-        );
+        pair.respond(1, "deny").await;
+        loop {
+            let frame = pair.peer.read().await;
+            if frame["method"] == "$/cancel_request" {
+                assert_eq!(frame["params"]["requestId"], pair.requests[1]["id"]);
+                break;
+            }
+            pair.peer.update(frame);
+        }
+        pair.gate.release.notify_one();
+        if allow {
+            assert_eq!(pair.peer.states(), ["running"]);
+        } else {
+            assert!(pair.peer.states().is_empty(), "{:?}", pair.peer.updates);
+        }
+        pair.peer.ended(1).await;
+        assert_eq!(pair.peer.states(), ["running", "idle"]);
+        pair.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_withdrawal_resumes_the_tool_before_its_result() {
+    let mut pair = PendingPair::start().await;
+    pair.respond(1, "deny").await;
+    assert_eq!(pair.peer.read().await["method"], "$/cancel_request");
+    let session = pair.server.agent().unwrap().get_session(&pair.id).unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
+        .unwrap()
+        .update(
+            0,
+            serde_json::from_value(json!({"preset":"workspace-write","allowedTools":["confirm"]}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ended = pair.native.notice("approval.cancelled").await;
+    assert_eq!(ended["params"]["requestId"], pair.approvals[0]["requestId"]);
+    settled("tool executing", pair.gate.started.notified()).await;
+    let withdrawn = pair.peer.read().await;
+    assert_eq!(withdrawn["method"], "$/cancel_request");
+    assert_eq!(withdrawn["params"]["requestId"], pair.requests[0]["id"]);
+    pair.peer.ok("session/list", json!({})).await;
+    pair.gate.release.notify_one();
+    assert_eq!(pair.peer.states(), ["running"]);
+    pair.peer.ended(1).await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attaching_during_two_approvals_tracks_the_first_tool_resuming() {
+    let mut pair = PendingPair::start().await;
+    let mut observer = Peer::connect(&pair.server).await;
+    observer.initialize().await;
+    observer
+        .ok(
+            "_test/attach",
+            json!({"sessionId":pair.id,"cwd":pair.store.0}),
+        )
+        .await;
+    for _ in 0..2 {
+        loop {
+            let frame = observer.read().await;
+            if frame["method"] == "session/request_permission" {
+                break;
+            }
+            observer.update(frame);
+        }
+    }
+    pair.respond(0, "allow").await;
+    settled("tool executing", pair.gate.started.notified()).await;
+    let withdrawn = observer.read().await;
+    assert_eq!(withdrawn["method"], "$/cancel_request", "{withdrawn}");
+    observer.ok("session/list", json!({})).await;
+    pair.respond(1, "deny").await;
+    pair.gate.release.notify_one();
+    let during = observer.states();
+    assert!(
+        during.ends_with(&["requires_action", "running"]),
+        "{during:?}"
+    );
+    for peer in [&mut pair.peer, &mut observer] {
         loop {
             let frame = peer.read().await;
             if frame["method"] == "$/cancel_request" {
-                assert_eq!(frame["params"]["requestId"], requests[1]["id"]);
+                continue;
+            }
+            let idle = frame["params"]["update"]["state"] == "idle";
+            peer.update(frame);
+            if idle {
                 break;
             }
-            peer.update(frame);
         }
-        gate.release.notify_one();
-        if allow {
-            assert_eq!(peer.states(), ["running"]);
-        } else {
-            assert!(peer.states().is_empty(), "{:?}", peer.updates);
-        }
-        peer.ended(1).await;
-        assert_eq!(peer.states(), ["running", "idle"]);
-        peer.finish().await;
-        server.shutdown();
-        server.join().await.unwrap();
     }
+    observer.finish().await;
+    pair.finish().await;
 }
