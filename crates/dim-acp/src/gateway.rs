@@ -4605,8 +4605,8 @@ impl Gateway {
                 session.switch_dirty = true;
             } else if session.projection.branch != change.branch || session.v2.switching.is_some() {
                 self.begin_switch(notice.session_id, Some(change.branch.clone()));
-                return Ok(());
             }
+            return Ok(());
         }
         if self.protocol == ProtocolVersion::V2
             && notice.branch_id == session.projection.branch

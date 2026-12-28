@@ -125,7 +125,7 @@ impl prompts::State {
         if !matches!(
             method,
             "session.event" | "session.display" | "session.model.progress"
-        ) || default_changed(method, params)
+        ) || !switch.reconnecting() && default_changed(method, params)
         {
             return Ok(false);
         }

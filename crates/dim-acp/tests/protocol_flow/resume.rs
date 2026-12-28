@@ -2444,3 +2444,50 @@ async fn interrupted_stop_never_targets_a_successor_on_either_branch() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn close_during_gap_then_default_change_keeps_final_text() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("t", 9, None));
+    h.state("running").await;
+    let gap = reconnect_read(&mut c, "fixture", 10).await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 4).await;
+    c.event("main", delta(11, "text", "live"));
+    c.event("main", changed("child", 12));
+    h.barrier(&mut c, 5).await;
+    c.ok(&gap, page(10, json!([delta(10, "text", "offline")])));
+    c.answer("session.branches",json!({"defaultBranchId":"child","branches":[{"branchId":"main","head":12,"state":"open"},{"branchId":"child","head":1,"state":"open"}]})).await;
+    c.clients(1).await;
+    c.clients(1).await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["branchId"], "main");
+    c.event("main", turn("t", 13, Some("cancelled")));
+    c.ok(&stop, json!({}));
+    c.answer("session.stop", json!({})).await;
+    for _ in 0..4 {
+        c.answer("session.idle", json!({})).await;
+    }
+    assert_eq!(c.next_method().await, "session.detach");
+    let mut seen = Vec::new();
+    loop {
+        let f = h.frame().await;
+        if f["id"] == 3 {
+            assert_eq!(f["result"], json!({}));
+            break;
+        }
+        let u = &f["params"]["update"];
+        if u["sessionUpdate"] == "agent_message_chunk" {
+            seen.push(u["content"]["text"].clone());
+        }
+        if u["state"] == "idle" {
+            seen.push(u["stopReason"].clone());
+        }
+    }
+    h.finish().await;
+    assert_eq!(
+        seen,
+        vec![json!("offline"), json!("live"), json!("cancelled")]
+    );
+}
