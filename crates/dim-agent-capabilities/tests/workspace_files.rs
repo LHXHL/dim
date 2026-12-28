@@ -1307,6 +1307,19 @@ async fn file_change_hunks_apply_to_the_original_bytes() {
         (Some("last\n"), "write", json!({"content":""})),
         (Some("old"), "write", json!({"content":"old\n"})),
         (Some("old\n"), "write", json!({"content":"old"})),
+        (Some("b\na\n"), "write", json!({"content":"a\na\n"})),
+        (Some("b\na\n"), "edit", json!({"oldText":"b","newText":"a"})),
+        (Some("a\na\na\n"), "write", json!({"content":"b\na\n"})),
+        (
+            Some("b\na\n1\n2\n3\n4\n5\n6\n7\n8\nb\na\n"),
+            "write",
+            json!({"content":"a\na\na\n1\n2\n3\n4\n5\n6\n7\n8\na\na\n"}),
+        ),
+        (
+            Some("a\na\n1\n2\n3\n4\n5\n6\n7\n8\nb\na\n"),
+            "write",
+            json!({"content":"a\n1\n2\n3\n4\n5\n6\n7\n8\na\na\n"}),
+        ),
         (
             Some("one\r\ntwo\r\n"),
             "write",

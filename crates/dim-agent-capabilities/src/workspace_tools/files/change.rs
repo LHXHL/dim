@@ -1,8 +1,10 @@
 use super::super::file_reads::TextEncoding;
 use serde::Serialize;
+use similar::ChangeTag;
 use std::{fmt::Write, path::Path, time::Duration};
 
 pub(super) const DIFF_MAX_BYTES: usize = 64 * 1024;
+const CONTEXT: usize = 3;
 
 #[derive(Serialize)]
 pub(super) struct FileChange<'a> {
@@ -34,12 +36,43 @@ pub(super) fn exact_hunks(encoding: &TextEncoding, before: &[u8], after: &[u8]) 
     let diff = similar::TextDiff::configure()
         .timeout(Duration::from_millis(100))
         .diff_slices(&before, &after);
+    let tags: Vec<_> = diff.iter_all_changes().map(|change| change.tag()).collect();
+    let mut edits = tags
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tag)| (*tag != ChangeTag::Equal).then_some(i))
+        .peekable();
     let mut hunks = String::new();
-    for hunk in diff.unified_diff().iter_hunks() {
-        writeln!(hunks, "{}", hunk.header()).unwrap();
-        for change in hunk.iter_changes() {
-            write!(hunks, "{}{}", change.tag(), change.value()).unwrap();
-            if !change.value().ends_with('\n') {
+    let (mut cursor, mut old, mut new) = (0, 0, 0);
+    while let Some(first) = edits.next() {
+        let start = first.saturating_sub(CONTEXT);
+        let mut end = first + 1 + CONTEXT;
+        while let Some(next) = edits.next_if(|&i| i <= end + CONTEXT) {
+            end = next + 1 + CONTEXT;
+        }
+        old += start - cursor;
+        new += start - cursor;
+        cursor = end.min(tags.len());
+        let body = &tags[start..cursor];
+        let old_len = body.iter().filter(|&&tag| tag != ChangeTag::Insert).count();
+        let new_len = body.iter().filter(|&&tag| tag != ChangeTag::Delete).count();
+        writeln!(
+            hunks,
+            "@@ -{} +{} @@",
+            range(old, old_len),
+            range(new, new_len)
+        )
+        .unwrap();
+        for &tag in body {
+            let line = if tag == ChangeTag::Insert {
+                after[new]
+            } else {
+                before[old]
+            };
+            old += usize::from(tag != ChangeTag::Insert);
+            new += usize::from(tag != ChangeTag::Delete);
+            write!(hunks, "{tag}{line}").unwrap();
+            if !line.ends_with('\n') {
                 hunks.push_str("\n\\ No newline at end of file\n");
             }
             if hunks.len() > DIFF_MAX_BYTES {
@@ -48,4 +81,12 @@ pub(super) fn exact_hunks(encoding: &TextEncoding, before: &[u8], after: &[u8]) 
         }
     }
     Some(hunks)
+}
+
+fn range(consumed: usize, len: usize) -> String {
+    match len {
+        0 => format!("{consumed},0"),
+        1 => (consumed + 1).to_string(),
+        _ => format!("{},{len}", consumed + 1),
+    }
 }
