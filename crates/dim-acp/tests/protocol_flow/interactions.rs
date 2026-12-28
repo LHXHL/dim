@@ -1675,6 +1675,39 @@ async fn file_changes_use_the_identity_from_a_permission_on_another_branch() {
 }
 
 #[tokio::test]
+async fn a_delivered_permission_marks_an_existing_write_as_mcp() {
+    let (mut h, mut c) = client(true, json!({})).await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.event(
+        "main",
+        batch(10, json!([{"id":"call","name":"write","input":{}}])),
+    );
+    h.tool_status("main", "call", "pending").await;
+    let mut request = approval("call", "write", json!({}));
+    request["call"]["mcp"] = json!({"serverId":"docs","toolName":"write"});
+    c.notice("approval.request", request);
+    let shown = h.blocked(PERMISSION).await;
+    h.respond(&shown, selected("allow_once")).await;
+    c.answer("approval.respond", json!({})).await;
+    c.resolve("approval-call", "allow");
+    h.state("running").await;
+    let mut end = result(11, "call");
+    end["data"]["results"][0]["result"]["structuredContent"] =
+        json!({"fileChange":{"path":"/file","operation":"add"}});
+    c.event("main", end);
+    let done = &h.frame().await["params"]["update"];
+    assert_eq!(
+        done["toolCallId"],
+        shown["params"]["subject"]["toolCall"]["toolCallId"]
+    );
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["content"].as_array().unwrap().len(), 1);
+    assert_eq!(done["content"][0]["content"]["text"], "done");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn a_permission_before_the_switch_snapshot_joins_the_same_tool_afterwards() {
     let (mut h, mut c) = client(true, json!({})).await;
     c.event(

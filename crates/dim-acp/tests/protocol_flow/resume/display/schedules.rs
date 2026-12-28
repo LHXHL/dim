@@ -521,6 +521,101 @@ async fn reconnect_close_keeps_results_before_history_arrives() {
     close_in_gap(false, false).await;
 }
 
+async fn file_result_during_recovery(tracked: bool, image: bool) {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.event(
+        "main",
+        step(
+            10,
+            "tool-call",
+            json!({"calls":[{"id":"a","name":"edit","input":{}}]}),
+        ),
+    );
+    let pending = update(&mut h, "tool_call_update").await;
+    let gap = if tracked {
+        c.event("main", changed("child", 11));
+        c.switched("child").await;
+        h.state("idle").await;
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        c.answer("session.attach", json!({"sequence":8})).await;
+        c.directory("child").await;
+        c.call("session.history").await
+    } else {
+        reconnect_read(&mut c, "fixture", 11).await
+    };
+    update(&mut h, "session_info_update").await;
+    let mut content = vec![json!({"type":"text","text":"edited"})];
+    if image {
+        content.push(json!({"type":"image","source":{
+            "type":"file","fileId":"photo","mediaType":"image/png"
+        }}));
+    }
+    let hunks = "@@ -1 +1 @@\n-old\n+new\n";
+    let mut end = result(if tracked { 12 } else { 11 }, json!(content), false);
+    end["data"]["results"][0]["result"]["structuredContent"] =
+        json!({"fileChange":{"path":"/note","operation":"modify","hunks":hunks}});
+    c.event("main", end.clone());
+    if image {
+        assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        close_externally(&c);
+    }
+    let done = update(&mut h, "tool_call_update").await;
+    assert_eq!(done["toolCallId"], pending["toolCallId"]);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["content"][0]["content"]["text"], "edited");
+    if image {
+        assert_eq!(
+            done["content"][1]["content"]["text"],
+            "[Image omitted: the stored file could not be read.]"
+        );
+    }
+    let diff = &done["content"][content.len()];
+    assert_eq!(diff["type"], "diff");
+    assert_eq!(diff["patch"]["format"], "git_patch");
+    assert_eq!(
+        diff["changes"],
+        json!([{"path":"/note","operation":"modify"}])
+    );
+    assert_eq!(
+        diff["patch"]["text"],
+        format!("diff --git /note /note\n--- /note\n+++ /note\n{hunks}")
+    );
+    if !image {
+        if tracked {
+            c.ok(&gap, page(8, json!([])));
+        } else {
+            c.ok(&gap, page(11, json!([end])));
+        }
+        update(&mut h, "config_option_update").await;
+        close_externally(&c);
+    }
+    let remaining = drain_updates(&mut h, &mut c).await;
+    assert!(
+        remaining
+            .iter()
+            .all(|u| u["sessionUpdate"] != "tool_call_update"),
+        "{remaining:?}"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_sends_the_file_patch_once_before_history_returns() {
+    for tracked in [false, true] {
+        file_result_during_recovery(tracked, false).await;
+    }
+}
+
+#[tokio::test]
+async fn closing_during_recovery_keeps_the_file_patch_without_the_pending_image() {
+    for tracked in [false, true] {
+        file_result_during_recovery(tracked, true).await;
+    }
+}
+
 async fn missed_handoff(failed: bool, during_gap: bool) {
     let (mut h, mut c) = open(false).await;
     c.event("main", turn("turn", 9, None));
