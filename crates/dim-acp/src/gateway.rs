@@ -4211,15 +4211,32 @@ impl Gateway {
                     .switching
                     .as_ref()
                     .is_some_and(|s| !s.reconnecting())
-                    && event["type"] == "step"
-                    && matches!(event["name"].as_str(), Some("tool-call" | "tool-result"))
+                    && matches!(
+                        (event["type"].as_str(), event["name"].as_str()),
+                        (Some("step"), Some("tool-call" | "tool-result"))
+                            | (Some("exec"), Some("started" | "ended"))
+                    )
                 {
-                    let notice = if method == "session.display" {
-                        decode_native::<DisplayNotice>(params)?.into()
-                    } else {
-                        decode_native(params)?
-                    };
+                    let mut notice = resume::decode_event(&method, &params)?;
                     self.observe_questions(&notice);
+                    if let Some(Slot::Ready(s)) = self.sessions.get_mut(&notice.session_id)
+                        && notice.branch_id == s.projection.branch
+                        && notice.event.sequence > s.projection.through
+                    {
+                        let mut images = Vec::new();
+                        let updates = s.v2.activity.tools.switch_result(
+                            &notice.branch_id,
+                            &s.cwd,
+                            &mut notice.event.content,
+                            &mut images,
+                        );
+                        for update in updates {
+                            self.update_v2(&notice.session_id, update)?;
+                        }
+                        for (input, read) in images {
+                            self.load_image(notice.session_id.clone(), input, read);
+                        }
+                    }
                 }
                 return Ok(());
             }

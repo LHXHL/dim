@@ -331,6 +331,31 @@ impl Tools {
         updates
     }
 
+    pub(in crate::gateway) fn switch_result(
+        &mut self,
+        branch: &str,
+        cwd: &str,
+        event: &mut EventContent,
+        images: &mut Vec<(String, ImageRead)>,
+    ) -> Vec<Update> {
+        match event {
+            EventContent::ExecStarted(d) => {
+                let id = tool_id(branch, &d.request_id, &d.call_id);
+                if self.open.contains_key(&id) {
+                    self.background.insert(d.task_id.clone(), id);
+                }
+                return Vec::new();
+            }
+            EventContent::ToolResult(d) => d.results.retain(|item| {
+                let id = tool_id(branch, &d.request_id, &item.call_id);
+                self.open.contains_key(&id) && !self.background.values().any(|call| *call == id)
+            }),
+            EventContent::ExecEnded(_) => {}
+            _ => return Vec::new(),
+        }
+        self.event(branch, cwd, event, images)
+    }
+
     pub(in crate::gateway) fn event(
         &mut self,
         branch: &str,

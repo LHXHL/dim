@@ -1078,3 +1078,116 @@ async fn child_replay_completes_the_detachment_and_keeps_the_parent_result_live(
     expect_built(&mut h, &id).await;
     h.finish().await;
 }
+
+fn close_externally(c: &Controls) {
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn switch_refresh_back_to_the_same_branch_preserves_the_result() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    let stale = c.call("session.turn.get").await;
+    c.event("child", permission(9, "full-access"));
+    c.event("main", changed("main", 12));
+    let fresh = c.call("session.turn.get").await;
+    assert_eq!(fresh["params"]["branchId"], "main");
+    c.event("main", delayed_result());
+    c.event("main", turn("turn", 14, Some("done")));
+    c.ok(
+        &fresh,
+        json!({"branchId":"main","through":14,
+            "turn":{"turnId":"turn","sequence":14,"ended":true}}),
+    );
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main",
+        "branches":[{"branchId":"main","head":14,"state":"open"}]}),
+    )
+    .await;
+    c.reject(&stale, "service_reloading");
+    expect_built(&mut h, &id).await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn overflow_during_switch_does_not_cancel_an_already_finished_tool() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    let read = c.call("session.turn.get").await;
+    c.event("main", delayed_result());
+    c.event("main", turn("turn", 14, Some("done")));
+    for seq in 1..=2 {
+        c.event("child", delta(seq, "text", &"x".repeat(4 * 1024 * 1024)));
+    }
+    c.ok(&read, json!({"branchId":"child","through":0,"turn":null}));
+    c.directory("child").await;
+    c.switched("child").await;
+    c.event("child", turn("next", 9, None));
+    expect_built(&mut h, &id).await;
+    assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    close_externally(&c);
+    assert_eq!(
+        update(&mut h, "state_update").await["stopReason"],
+        "cancelled"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn switching_reports_only_visible_results_before_the_snapshot_and_close() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    let _switch = c.call("session.turn.get").await;
+    c.event("main", delta(12, "text", "held"));
+    let mut result = delayed_result();
+    result["data"]["results"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"call_id":"other","result":{"content":"hidden"}}));
+    c.event("main", result);
+    expect_built(&mut h, &id).await;
+    close_externally(&c);
+    assert_eq!(
+        update(&mut h, "state_update").await["stopReason"],
+        "cancelled"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn switching_waits_for_the_command_result_after_detachment() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    let read = c.call("session.turn.get").await;
+    c.event("main",json!({"sequence":12,"create_at":1,"type":"exec","name":"started",
+        "data":{"turn_id":"turn","request_id":"request","call_id":"a","task_id":"task","description":"build","output_path":""}}));
+    c.event(
+        "main",
+        step(
+            13,
+            "tool-result",
+            json!({"results":[{"call_id":"a","result":{"content":"detached"}}]}),
+        ),
+    );
+    c.event(
+        "main",
+        json!({"sequence":14,"create_at":1,"type":"exec","name":"ended",
+        "data":{"task_id":"task","status":"completed","result":{"content":"built"}}}),
+    );
+    expect_built(&mut h, &id).await;
+    c.ok(&read, json!({"branchId":"child","through":0,"turn":null}));
+    c.directory("child").await;
+    assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+    c.event("child", turn("next", 9, None));
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    h.finish().await;
+}
