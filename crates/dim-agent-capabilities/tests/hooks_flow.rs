@@ -1282,8 +1282,20 @@ async fn hook_blocks(session: &Session, kind: &str) -> Vec<String> {
 }
 
 async fn wait_file(path: &Path, message: &str) {
+    wait_until(|| path.exists(), message).await;
+}
+
+fn has_complete_lines(path: &Path, minimum: usize) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| text.matches('\n').count() >= minimum)
+}
+
+async fn wait_lines(path: &Path, minimum: usize, message: &str) {
+    wait_until(|| has_complete_lines(path, minimum), message).await;
+}
+
+async fn wait_until(ready: impl Fn() -> bool, message: &str) {
     for _ in 0..500 {
-        if path.exists() {
+        if ready() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1902,23 +1914,8 @@ async fn a_context_only_stop_writes_no_follow_up_and_starts_no_turn() {
     let session = env.session().await;
     turn(&session, "first").await;
     turn(&session, "barrier").await;
-    for _ in 0..500 {
-        let count = std::fs::read_to_string(&runs)
-            .map(|text| text.lines().count())
-            .unwrap_or(0);
-        if count >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        std::fs::read_to_string(&runs)
-            .unwrap_or_default()
-            .lines()
-            .count(),
-        2,
-        "the second Stop point did not run"
-    );
+    wait_lines(&runs, 2, "the second Stop point did not run").await;
+    assert_eq!(line_count(&runs), 2);
     assert!(
         hook_blocks(&session, "follow-up").await.is_empty(),
         "a context-only Stop wrote a follow-up"
@@ -1945,23 +1942,8 @@ async fn a_stop_block_without_a_reason_writes_no_follow_up() {
     let session = env.session().await;
     turn(&session, "first").await;
     turn(&session, "barrier").await;
-    for _ in 0..500 {
-        let count = std::fs::read_to_string(&runs)
-            .map(|text| text.lines().count())
-            .unwrap_or(0);
-        if count >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        std::fs::read_to_string(&runs)
-            .unwrap_or_default()
-            .lines()
-            .count(),
-        2,
-        "the second Stop point did not run"
-    );
+    wait_lines(&runs, 2, "the second Stop point did not run").await;
+    assert_eq!(line_count(&runs), 2);
     assert!(
         hook_blocks(&session, "follow-up").await.is_empty(),
         "an empty-reason Stop block wrote a follow-up"
@@ -2184,7 +2166,7 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
         "PermissionRequest": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf '%s' $$ > {}; {}; printf 'late' > {}",
+                "printf '%s\\n' $$ > {}; {}; printf 'late' > {}",
                 pid.display(),
                 sleep(3000),
                 late.display()
@@ -2209,7 +2191,7 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
         _ => None,
     })
     .await;
-    wait_file(&pid, "the PermissionRequest hook did not start").await;
+    wait_lines(&pid, 1, "the PermissionRequest hook did not start").await;
     session
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
@@ -2302,12 +2284,7 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         _ => None,
     })
     .await;
-    for _ in 0..500 {
-        if std::fs::read_to_string(&order).is_ok_and(|text| text.contains("permission")) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_lines(&order, 1, "missing PermissionRequest marker").await;
     let seen = std::fs::read_to_string(&order).unwrap_or_default();
     assert!(
         seen.contains("permission"),
@@ -2328,12 +2305,7 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         .await
         .unwrap();
     std::fs::write(&release, "").unwrap();
-    for _ in 0..500 {
-        if std::fs::read_to_string(&order).is_ok_and(|text| text.contains("post-tool")) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_lines(&order, 2, "missing PostToolUse marker").await;
     assert_eq!(
         std::fs::read_to_string(&order).unwrap_or_default(),
         "permission\npost-tool\n"
@@ -2835,7 +2807,7 @@ async fn a_project_source_runs_nothing_until_the_user_enables_it() {
     env.sources.set_project(project.clone(), false);
     let session = env.session().await;
     turn(&session, "hello").await;
-    wait_file(&stopped, "the turn's Stop point did not run").await;
+    wait_lines(&stopped, 1, "the turn's Stop point did not run").await;
     assert!(!runs.exists(), "a disabled project source runs nothing");
     assert!(hook_blocks(&session, "session-start").await.is_empty());
 
@@ -2990,7 +2962,7 @@ async fn identical_commands_from_two_plugins_run_with_their_own_roots() {
         let context = format!("{id} context {}", dir.display());
         assert!(blocks[index].contains(&context), "{blocks:?}");
     }
-    wait_file(&runs, "the marker file").await;
+    wait_lines(&runs, plugins.len(), "missing plugin markers").await;
     let mut lines: Vec<String> = std::fs::read_to_string(&runs)
         .unwrap()
         .lines()
@@ -3043,21 +3015,13 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    let payloads = || -> Vec<serde_json::Value> {
-        std::fs::read_to_string(&seen)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    };
-    for _ in 0..500 {
-        if payloads().len() >= 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_lines(&seen, 3, "missing Stop payloads").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let payloads = payloads();
+    let payloads: Vec<serde_json::Value> = std::fs::read_to_string(&seen)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     let active: Vec<bool> = payloads
         .iter()
         .map(|payload| payload["stop_hook_active"].as_bool().unwrap())
@@ -4702,11 +4666,11 @@ async fn a_pasted_matcher_does_not_select_the_other_tool() {
         &format!("tool:read {{\"path\":{:?}}}", note.to_str().unwrap()),
     )
     .await;
-    wait_file(&read, "the Read matcher did not select read").await;
+    wait_lines(&read, 1, "the Read matcher did not select read").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!bash.exists(), "the Bash matcher selected read");
     turn(&session, "tool:exec {\"command\":\"true\"}").await;
-    wait_file(&bash, "the Bash matcher did not select exec").await;
+    wait_lines(&bash, 1, "the Bash matcher did not select exec").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         std::fs::read_to_string(&read).unwrap(),
@@ -5714,12 +5678,7 @@ async fn recovery_settlements_start_no_hook_but_new_tool_failures_do() {
     );
     turn(&session, "tool:exec {\"command\":\"exit 1\"}").await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while std::fs::read_to_string(&seen)
-            .unwrap_or_default()
-            .lines()
-            .count()
-            <= before
-        {
+        while !has_complete_lines(&seen, before + 1) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -5965,9 +5924,10 @@ async fn business_fields_named_like_settlement_marks_do_not_select_the_hooks() {
         Some("unoffered"),
         "the business field is returned unchanged"
     );
-    wait_file(&success, "the admitted success started no PostToolUse").await;
-    wait_file(
+    wait_lines(&success, 1, "the admitted success started no PostToolUse").await;
+    wait_lines(
         &failure,
+        1,
         "the admitted failure started no PostToolUseFailure",
     )
     .await;
