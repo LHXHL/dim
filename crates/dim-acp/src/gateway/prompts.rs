@@ -2,7 +2,7 @@ mod activity;
 mod receipts;
 mod tools;
 use super::*;
-pub(super) use activity::loaded_message;
+pub(super) use activity::ImageRead;
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;

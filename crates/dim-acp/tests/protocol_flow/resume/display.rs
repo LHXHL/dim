@@ -400,3 +400,60 @@ async fn detaching_a_command_keeps_the_same_entry_until_the_background_result() 
     );
     h.finish().await;
 }
+
+#[tokio::test]
+async fn stored_tool_images_arrive_with_the_whole_result_live_and_on_replay() {
+    let (mut h, mut c) = open(false).await;
+    let event = step(
+        9,
+        "tool-result",
+        json!({"results":[
+            {"call_id":"photo","result":{"content":[
+                {"type":"text","text":"before"},
+                {"type":"image","source":{"type":"file","fileId":"photo","mediaType":"image/png"}},
+                {"type":"image","source":{"type":"file","fileId":"missing","mediaType":"image/png"}},
+                {"type":"text","text":"after"}
+            ]}}
+        ]}),
+    );
+    let mut frames = Vec::new();
+    for live in [true, false] {
+        if live {
+            c.event("main", event.clone());
+        } else {
+            let page_request = begin(&mut h, &mut c, 4).await;
+            c.ok(&page_request, page(9, json!([event])));
+        }
+        let read = c.call("attachment.read").await;
+        assert_eq!(read["params"]["fileId"], "photo");
+        if live {
+            h.request(3, "session/list", json!({})).await;
+            c.answer("session.list", json!([])).await;
+            assert_eq!(h.frame().await["id"], 3);
+        }
+        c.ok(&read, json!({"data":"AQID","eof":false}));
+        c.answer("attachment.read", json!({"data":"","eof":true}))
+            .await;
+        let missing = c.call("attachment.read").await;
+        assert_eq!(missing["params"]["fileId"], "missing");
+        c.reject(&missing, "storage_failed");
+        let result = update(&mut h, "tool_call_update").await;
+        assert_eq!(result["status"], "completed");
+        let blocks = result["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0]["content"]["text"], "before");
+        assert_eq!(blocks[1]["content"]["data"], "AQID");
+        assert_eq!(
+            blocks[2]["content"]["text"],
+            "[Image omitted: the stored file could not be read.]"
+        );
+        assert_eq!(blocks[3]["content"]["text"], "after");
+        frames.push(result);
+    }
+    assert_eq!(frames[0], frames[1]);
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    update(&mut h, "state_update").await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}

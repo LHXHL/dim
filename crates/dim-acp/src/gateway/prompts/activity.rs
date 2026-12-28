@@ -104,18 +104,28 @@ async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) ->
     Ok(())
 }
 
-pub(in crate::gateway) async fn loaded_message(
-    rpc: &Rpc,
-    id: &str,
-    input: String,
-    mut user: UserInput,
-) -> Update {
-    let _ = load_images(rpc, id, &mut user, false).await;
-    Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
+#[derive(Clone)]
+pub(in crate::gateway) enum ImageRead {
+    User(UserInput),
+    Tool(v2::ToolCallStatus, Vec<dim_agent_types::ToolContentBlock>),
+}
+
+impl ImageRead {
+    pub(in crate::gateway) async fn load(self, rpc: &Rpc, id: &str, input: String) -> Update {
+        match self {
+            Self::User(mut user) => {
+                let _ = load_images(rpc, id, &mut user, false).await;
+                Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
+            }
+            Self::Tool(status, result) => {
+                tools::loaded_result(rpc, id, input, status, result).await
+            }
+        }
+    }
 }
 
 impl Session {
-    pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, UserInput)> {
+    pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, ImageRead)> {
         let input = image_input(event)?;
         let user = self.projection.inputs.get(input)?;
         if self.v2.activity.echoed.contains(input)
@@ -130,7 +140,7 @@ impl Session {
         user.content
             .iter()
             .any(stored_image)
-            .then(|| (input.to_owned(), user.clone()))
+            .then(|| (input.to_owned(), ImageRead::User(user.clone())))
     }
 
     pub(in crate::gateway) async fn hydrate_v2(
@@ -266,7 +276,11 @@ impl Session {
         std::mem::take(&mut self.v2.activity).tools.leave()
     }
 
-    pub(in crate::gateway) fn project_v2(&mut self, event: &Event) -> Vec<Update> {
+    pub(in crate::gateway) fn project_v2(
+        &mut self,
+        event: &Event,
+        images: &mut Vec<(String, ImageRead)>,
+    ) -> Vec<Update> {
         let active = self.active_v2();
         let mut updates = Vec::new();
         let mut settled = None;
@@ -355,7 +369,9 @@ impl Session {
             }
             event => {
                 let count = activity.tools.background.len();
-                updates = activity.tools.event(&projection.branch, &self.cwd, event);
+                updates = activity
+                    .tools
+                    .event(&projection.branch, &self.cwd, event, images);
                 if activity.tools.background.len() != count {
                     updates.extend(self.background_changed());
                 }

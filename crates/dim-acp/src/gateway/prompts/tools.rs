@@ -1,8 +1,6 @@
 use super::*;
 use crate::projection::{presentation, preview, tool_id};
-use dim_agent_types::{
-    ExecStatus, McpToolIdentity, PendingExec, ToolContent, ToolContentBlock, ToolResult,
-};
+use dim_agent_types::{ExecStatus, McpToolIdentity, PendingExec, ToolContent, ToolContentBlock};
 use std::collections::BTreeMap;
 use v2::{SessionUpdate as Update, ToolCallStatus as Status, ToolCallUpdate as Call, ToolKind};
 
@@ -49,26 +47,84 @@ fn describe(
     call
 }
 
+fn text(value: impl Into<String>) -> v2::ToolCallContent {
+    Block::Text(v2::TextContent::new(value)).into()
+}
+
+fn visible(block: &ToolContentBlock) -> Option<v2::ToolCallContent> {
+    match block {
+        ToolContentBlock::Text { text: value } => {
+            Some(text(preview(&ToolContent::Text(value.clone()))))
+        }
+        ToolContentBlock::Image { source } => match &source.data {
+            Some(data) => {
+                Some(Block::Image(v2::ImageContent::new(data, &source.media_type)).into())
+            }
+            None if source.file_id.is_some() => Some(text("[Loading image…]")),
+            None => None,
+        },
+    }
+}
+
 fn content(result: &ToolContent) -> Vec<v2::ToolCallContent> {
-    let text = |text: String| v2::ToolCallContent::from(Block::Text(v2::TextContent::new(text)));
     match result {
         ToolContent::Text(_) => vec![text(preview(result))],
-        ToolContent::Blocks(blocks) => blocks
-            .iter()
-            .filter_map(|block| match block {
-                ToolContentBlock::Text { text: value } => {
-                    Some(text(preview(&ToolContent::Text(value.clone()))))
-                }
-                ToolContentBlock::Image { source } => match &source.data {
-                    Some(data) => {
-                        Some(Block::Image(v2::ImageContent::new(data, &source.media_type)).into())
-                    }
-                    None if source.file_id.is_some() => Some(text("[Loading image…]".into())),
-                    None => None,
-                },
-            })
-            .collect(),
+        ToolContent::Blocks(blocks) => blocks.iter().filter_map(visible).collect(),
     }
+}
+
+pub(super) async fn loaded_result(
+    rpc: &Rpc,
+    id: &str,
+    input: String,
+    status: Status,
+    blocks: Vec<ToolContentBlock>,
+) -> Update {
+    let mut files = Vec::new();
+    let mut output = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            ToolContentBlock::Image {
+                source:
+                    dim_agent_types::ImageSource {
+                        file_id: Some(file),
+                        media_type,
+                        ..
+                    },
+            } => {
+                files.push((output.len(), file, media_type));
+                output.push(text(
+                    "[Image omitted: the result exceeds the output frame limit.]",
+                ));
+            }
+            block => output.extend(visible(&block)),
+        }
+    }
+    let call = Call::new(input).status(status);
+    let fallback = Update::ToolCallUpdate(call.clone().content(output.clone()));
+    let size = |part: &v2::ToolCallContent| {
+        serde_json::to_vec(part)
+            .expect("tool content is JSON")
+            .len()
+    };
+    let mut available = crate::FRAME_LIMIT.saturating_sub(
+        serde_json::to_vec(&v2::UpdateSessionNotification::new(id, fallback))
+            .expect("tool update is JSON")
+            .len()
+            + resume::UPDATE_OVERHEAD_BYTES,
+    );
+    for (index, file, media) in files {
+        let block = match image_data(rpc, id, &file).await {
+            Ok(data) => Block::Image(v2::ImageContent::new(data, media)).into(),
+            Err(_) => text(UNAVAILABLE_IMAGE),
+        };
+        let extra = size(&block).saturating_sub(size(&output[index]));
+        if extra <= available {
+            available -= extra;
+            output[index] = block;
+        }
+    }
+    Update::ToolCallUpdate(call.content(output))
 }
 
 fn omit_unchanged<T: Default + PartialEq>(field: &mut T, current: &T) {
@@ -98,52 +154,64 @@ impl Tools {
         if self.settled.contains(&id) {
             return None;
         }
-        if matches!(
-            patch.status.value(),
-            Some(Status::Completed | Status::Failed | Status::Cancelled)
-        ) {
-            self.open.remove(&id);
-            self.settled.insert(id);
-        } else {
-            let current = self
-                .open
-                .entry(id)
-                .or_insert_with(|| Call::new(patch.tool_call_id.clone()));
-            if patch.status.value() == Some(&Status::Pending) && current.status.is_value()
-                || patch.status == current.status
-            {
-                patch.status = Default::default();
-            }
-            omit_unchanged(&mut patch.name, &current.name);
-            omit_unchanged(&mut patch.title, &current.title);
-            omit_unchanged(&mut patch.kind, &current.kind);
-            omit_unchanged(&mut patch.locations, &current.locations);
-            omit_unchanged(&mut patch.raw_input, &current.raw_input);
-            omit_unchanged(&mut patch.content, &current.content);
-            if patch == Call::new(patch.tool_call_id.clone()) {
-                return None;
-            }
-            current.apply_update(patch.clone());
+        let current = self
+            .open
+            .entry(id)
+            .or_insert_with(|| Call::new(patch.tool_call_id.clone()));
+        if patch.status.value() == Some(&Status::Pending) && current.status.is_value()
+            || patch.status == current.status
+        {
+            patch.status = Default::default();
         }
+        omit_unchanged(&mut patch.name, &current.name);
+        omit_unchanged(&mut patch.title, &current.title);
+        omit_unchanged(&mut patch.kind, &current.kind);
+        omit_unchanged(&mut patch.locations, &current.locations);
+        omit_unchanged(&mut patch.raw_input, &current.raw_input);
+        omit_unchanged(&mut patch.content, &current.content);
+        if patch == Call::new(patch.tool_call_id.clone()) {
+            return None;
+        }
+        current.apply_update(patch.clone());
         Some(Update::ToolCallUpdate(patch))
     }
 
-    fn result(&mut self, id: String, result: &ToolResult, final_result: bool) -> Option<Update> {
-        let status = if !final_result || self.background.values().any(|call| *call == id) {
-            Status::InProgress
-        } else if result.is_error == Some(true) {
-            Status::Failed
-        } else {
-            Status::Completed
-        };
-        self.change(
-            Call::new(id)
-                .status(status)
-                .content(content(&result.content)),
-        )
+    fn result(
+        &mut self,
+        id: String,
+        status: Status,
+        result: &ToolContent,
+        images: &mut Vec<(String, ImageRead)>,
+    ) -> Option<Update> {
+        if status == Status::InProgress || self.background.values().any(|call| *call == id) {
+            return self.change(
+                Call::new(id)
+                    .status(Status::InProgress)
+                    .content(content(result)),
+            );
+        }
+        if !self.settled.insert(id.clone()) {
+            return None;
+        }
+        self.open.remove(&id);
+        if let ToolContent::Blocks(blocks) = result
+            && blocks.iter().any(|block| {
+                matches!(block,
+                ToolContentBlock::Image { source } if source.file_id.is_some())
+            })
+        {
+            images.push((id, ImageRead::Tool(status, blocks.clone())));
+            return None;
+        }
+        Some(Update::ToolCallUpdate(
+            Call::new(id).status(status).content(content(result)),
+        ))
     }
 
     fn detach(&mut self, task: &str, id: String, title: &str) -> Option<Update> {
+        if self.settled.contains(&id) {
+            return None;
+        }
         self.background.insert(task.into(), id.clone());
         let mut update = Call::new(id.clone()).status(Status::InProgress);
         if !self.open.contains_key(&id) {
@@ -167,6 +235,7 @@ impl Tools {
         branch: &str,
         cwd: &str,
         event: &EventContent,
+        images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
         let mut updates = Vec::new();
         let id = |request: &str, call: &str| tool_id(branch, request, call);
@@ -182,7 +251,11 @@ impl Tools {
         match event {
             EventContent::ToolUseStart(d) => {
                 let key = id(&d.request_id, &d.call_id);
-                if !self.open.contains_key(&key) {
+                if self
+                    .open
+                    .get(&key)
+                    .is_none_or(|call| call.name.is_undefined())
+                {
                     updates.extend(self.change(describe(
                         key,
                         Path::new(cwd),
@@ -201,15 +274,24 @@ impl Tools {
             EventContent::ToolStart(d) => updates.extend(
                 self.change(Call::new(id(&d.request_id, &d.call_id)).status(Status::InProgress)),
             ),
-            EventContent::ToolCompleted(d) => {
-                updates.extend(self.result(id(&d.request_id, &d.call_id), &d.result, false))
-            }
+            EventContent::ToolCompleted(d) => updates.extend(self.result(
+                id(&d.request_id, &d.call_id),
+                Status::InProgress,
+                &d.result.content,
+                images,
+            )),
             EventContent::ToolResult(d) => {
                 for item in &d.results {
+                    let status = if item.result.is_error == Some(true) {
+                        Status::Failed
+                    } else {
+                        Status::Completed
+                    };
                     updates.extend(self.result(
                         id(&d.request_id, &item.call_id),
-                        &item.result,
-                        true,
+                        status,
+                        &item.result.content,
+                        images,
                     ));
                 }
             }
@@ -225,13 +307,7 @@ impl Tools {
                         ExecStatus::Failed => Status::Failed,
                         ExecStatus::Cancelled => Status::Cancelled,
                     };
-                    updates.extend(
-                        self.change(
-                            Call::new(id)
-                                .status(status)
-                                .content(content(&d.result.content)),
-                        ),
-                    );
+                    updates.extend(self.result(id, status, &d.result.content, images));
                 }
             }
             _ => {}

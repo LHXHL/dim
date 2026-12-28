@@ -4,6 +4,7 @@ use dim_client::wire::BranchDirectory;
 use std::{collections::VecDeque, time::Duration};
 use v2::SessionUpdate as Update;
 
+pub(super) const UPDATE_OVERHEAD_BYTES: usize = 128;
 const HELD_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(PartialEq)]
@@ -172,7 +173,7 @@ impl Session {
             let size = serde_json::to_vec(&params)
                 .map_err(|_| Error::internal_error())?
                 .len()
-                + 128;
+                + UPDATE_OVERHEAD_BYTES;
             if !self.v2.delivery.frames.is_empty() || !outbox.replay_fits(size) {
                 self.v2.delivery.frames.push_back((size, params));
                 return Ok(());
@@ -456,11 +457,14 @@ impl<'a> Read<'a> {
                         | EventContent::ModelStart(_)
                         | EventContent::ModelEnd(_)
                 ) {
-                    let _ = s.project_v2(&event);
+                    let _ = s.project_v2(&event, &mut Vec::new());
                 } else {
-                    s.v2.activity
-                        .tools
-                        .event(self.branch_id, &s.cwd, &event.content);
+                    let _ = s.v2.activity.tools.event(
+                        self.branch_id,
+                        &s.cwd,
+                        &event.content,
+                        &mut Vec::new(),
+                    );
                 }
                 false
             },
@@ -809,7 +813,7 @@ struct Encoded {
 
 #[derive(Default)]
 pub(super) struct Images {
-    reads: HashMap<String, (UserInput, tokio_util::sync::DropGuard)>,
+    reads: HashMap<String, (prompts::ImageRead, tokio_util::sync::DropGuard)>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -902,13 +906,16 @@ impl Publisher {
     ) -> Result<(), Error> {
         let input = match &update {
             Update::UserMessage(message) => Some(message.message_id.to_string()),
+            Update::ToolCallUpdate(call) if matches!(self.source, Source::Image(_)) => {
+                Some(call.tool_call_id.to_string())
+            }
             _ => None,
         };
         let params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
         let size = serde_json::to_vec(&params)
             .map_err(|_| Error::internal_error())?
             .len()
-            + 128;
+            + UPDATE_OVERHEAD_BYTES;
         if size > crate::FRAME_LIMIT {
             return Err(Error::new(
                 -32001,
@@ -1039,7 +1046,12 @@ impl Publisher {
                         continue;
                     }
                     step(s.hydrate_v2(rpc, id, &event)).await?;
-                    for update in s.project_v2(&event) {
+                    let mut images = Vec::new();
+                    let mut updates = s.project_v2(&event, &mut images);
+                    for (input, read) in images {
+                        updates.push(step(async { Ok(read.load(rpc, id, input).await) }).await?);
+                    }
+                    for update in updates {
                         if matches!(update, Update::StateUpdate(_)) {
                             continue;
                         }
@@ -1162,7 +1174,7 @@ impl Gateway {
         }
     }
 
-    pub(super) fn load_image(&mut self, id: String, input: String, user: UserInput) {
+    pub(super) fn load_image(&mut self, id: String, input: String, read: prompts::ImageRead) {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -1172,7 +1184,7 @@ impl Gateway {
             .retain(|_, (_, read)| !read.token().is_cancelled());
         s.images
             .reads
-            .insert(input.clone(), (user.clone(), stop.clone().drop_guard()));
+            .insert(input.clone(), (read.clone(), stop.clone().drop_guard()));
         if s.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
             return;
         }
@@ -1190,7 +1202,7 @@ impl Gateway {
                     if publisher.generation != rpc.generation() {
                         return;
                     }
-                    let update=prompts::loaded_message(&rpc,&id,input,user).await;
+                    let update=read.load(&rpc,&id,input).await;
                     if publisher.emit(&id,update,None).await.is_err()
                         && publisher.generation==rpc.generation()
                     {
@@ -1481,8 +1493,8 @@ impl Gateway {
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
             && finished.reconnecting()
         {
-            for (input, (user, _)) in std::mem::take(&mut s.images.reads) {
-                self.load_image(id.clone(), input, user);
+            for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
+                self.load_image(id.clone(), input, read);
             }
         }
         self.questions(&id);

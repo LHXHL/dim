@@ -4784,8 +4784,8 @@ impl Gateway {
             EventContent::Configuration(_) | EventContent::PermissionChanged(_)
         );
         if self.protocol == ProtocolVersion::V2 {
-            let image = session.live_image(&notice.event);
-            let updates = session.project_v2(&notice.event);
+            let mut images: Vec<_> = session.live_image(&notice.event).into_iter().collect();
+            let updates = session.project_v2(&notice.event, &mut images);
             for update in updates {
                 if matches!(&update, v2::SessionUpdate::StateUpdate(_)) {
                     session.v2.activity.reported = true;
@@ -4794,8 +4794,8 @@ impl Gateway {
             }
             session.delivered_through(notice.event.sequence);
             session.v2.event(&notice)?;
-            if let Some((input, user)) = image {
-                self.load_image(notice.session_id.clone(), input, user);
+            for (input, read) in images {
+                self.load_image(notice.session_id.clone(), input, read);
             }
             return self.drive_v2(notice.session_id);
         }
