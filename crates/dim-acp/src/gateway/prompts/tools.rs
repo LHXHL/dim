@@ -40,6 +40,7 @@ pub(in crate::gateway) struct Tools {
     preparing: Vec<(Arc<OnceLock<bool>>, Record)>,
     records: BTreeMap<String, Record>,
     finished: HashMap<String, Status>,
+    finished_tasks: HashSet<(String, String)>,
     exits: HashMap<(String, String), (Status, ToolResult)>,
 }
 
@@ -235,15 +236,28 @@ impl Tools {
 
     pub(in crate::gateway) fn finish_replay(&mut self) -> Vec<Record> {
         self.replay = false;
-        self.records.retain(|id, r| {
-            if !terminal(&r.call) {
-                return true;
-            }
-            self.finished
-                .insert(id.clone(), r.call.status.value().unwrap().clone());
-            false
-        });
         self.records.values().cloned().collect()
+    }
+
+    pub(in crate::gateway) fn discard_snapshot_results(&mut self) {
+        let finished: Vec<_> = self
+            .records
+            .iter()
+            .filter(|(_, r)| terminal(&r.call))
+            .map(|(id, r)| (id.clone(), r.call.status.value().unwrap().clone()))
+            .collect();
+        for (id, status) in finished {
+            self.finish(id, status);
+        }
+    }
+
+    fn finish(&mut self, id: String, status: Status) {
+        if let Some(r) = self.records.remove(&id)
+            && let Some(task) = r.task
+        {
+            self.finished_tasks.insert((r.branch, task));
+        }
+        self.finished.insert(id, status);
     }
 
     fn pending_exec(&self, branch: &str) -> bool {
@@ -350,9 +364,7 @@ impl Tools {
             let current = self.merge(id, r);
             current.delivered = current.delivered.max(seq);
         } else if terminal(call) {
-            self.records.remove(&id);
-            self.finished
-                .insert(id, call.status.value().unwrap().clone());
+            self.finish(id, call.status.value().unwrap().clone());
         }
     }
 
@@ -620,10 +632,10 @@ impl Tools {
                 if let Some((id, turn)) = ending {
                     apply(&turn, Call::new(id).status(status), Some(&d.result));
                 } else if self.pending_exec(branch) {
-                    self.exits.insert(
-                        (branch.to_owned(), d.task_id.clone()),
-                        (status, d.result.clone()),
-                    );
+                    let task = (branch.to_owned(), d.task_id.clone());
+                    if !self.finished_tasks.contains(&task) {
+                        self.exits.insert(task, (status, d.result.clone()));
+                    }
                 }
             }
             _ => {}

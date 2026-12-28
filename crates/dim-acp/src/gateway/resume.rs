@@ -1398,6 +1398,9 @@ impl Replay {
                                 .filter_map(|(_, read)| read.clone().interrupted()),
                         )
                     {
+                        if let Update::ToolCallUpdate(call) = &update {
+                            s.v2.tools.delivered(call, None);
+                        }
                         let mut data = Encoded::new(id, update)?;
                         data.fact = Some(event.sequence);
                         publisher.send(id, data, None).await?;
@@ -2384,6 +2387,9 @@ impl Gateway {
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {
+                    if !pending.replay {
+                        session.v2.tools.discard_snapshot_results();
+                    }
                     session.usage_scope =
                         self.declarations.usage.then(crate::lody::UsageScope::new);
                     session.merge_questions(questions);

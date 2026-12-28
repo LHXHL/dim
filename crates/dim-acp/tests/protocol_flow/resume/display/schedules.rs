@@ -21,6 +21,66 @@ fn result(seq: u64, content: Value, failed: bool) -> Value {
     )
 }
 
+#[tokio::test]
+async fn replay_keeps_a_detached_command_until_its_exit_on_a_later_page() {
+    let (mut h, mut c) = initialized().await;
+    let first = begin(&mut h, &mut c, 2).await;
+    c.ok(
+        &first,
+        json!({"through":16,"nextAfter":11,"done":false,
+        "events":[turn("turn",9,None),command_call(),started(11)]}),
+    );
+    let other = step(
+        13,
+        "tool-call",
+        json!({"calls":[
+            {"id":"b","name":"exec","input":{"command":"other"}}
+        ]}),
+    );
+    c.answer(
+        "session.history",
+        json!({"through":16,"nextAfter":13,"done":false,
+        "events":[result(12,json!("detached"),false),other]}),
+    )
+    .await;
+    c.answer(
+        "session.history",
+        json!({"through":16,"nextAfter":14,"done":false,
+        "events":[ended(14,true)]}),
+    )
+    .await;
+    let exit = update(&mut h, "tool_call_update").await;
+    assert_eq!(
+        exit["toolCallId"],
+        json!(["main", "request", "a"]).to_string()
+    );
+    assert_eq!(exit["rawInput"]["command"], "build");
+    assert_eq!(exit["status"], "failed");
+    assert_eq!(exit["content"][0]["content"]["text"], "exit");
+    c.answer(
+        "session.history",
+        page(
+            16,
+            json!([ended(15, true), turn("turn", 16, Some("cancelled"))]),
+        ),
+    )
+    .await;
+    let cancelled = update(&mut h, "tool_call_update").await;
+    assert_eq!(
+        cancelled["toolCallId"],
+        json!(["main", "request", "b"]).to_string()
+    );
+    assert_eq!(cancelled["status"], "cancelled");
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    assert_eq!(
+        update(&mut h, "state_update").await["background"],
+        json!([])
+    );
+    assert_eq!(h.frame().await["id"], 2);
+    h.finish().await;
+}
+
 fn outcome(events: &[Value]) -> (&str, Option<&str>) {
     for e in events {
         let d = &e["data"];
