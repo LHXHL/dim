@@ -1193,6 +1193,8 @@ async fn a_late_instruction_read_never_restores_a_disabled_source() {
             )
             .await,
     );
+    std::fs::remove_file(&project).unwrap();
+    std::fs::write(&project, "CURRENT_RULE_AFTER_OFF").unwrap();
     writer.finish(b"LATE_PROJECT_RULE").unwrap();
     assert_ok(&client.response(refresh).await);
     let after = turn_messages(&mut client, &model, &id, "main", "after late read").await;
