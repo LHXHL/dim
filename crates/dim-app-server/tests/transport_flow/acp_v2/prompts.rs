@@ -1635,6 +1635,41 @@ async fn cancelled_retry_after_steer_leaves_the_next_turn_running() {
     }
 }
 
+async fn leave_running_branch(
+    f: &mut Fixture,
+    other: &mut Peer,
+    native: &mut Client,
+    branch: &str,
+) {
+    for peer in [&mut f.peer, &mut *other] {
+        peer.wait_update(|u| u["state"] == "running").await;
+    }
+    let params = json!({"sessionId":f.id,"branchId":branch});
+    assert_ok(&native.rpc("session.branch_set_default", params).await);
+    for peer in [&mut f.peer, other] {
+        peer.ended(1).await;
+        assert_eq!(peer.updates.last().unwrap()["stopReason"], "error");
+        peer.updates.clear();
+    }
+}
+
+async fn return_to_running_branch(
+    f: &mut Fixture,
+    other: &mut Peer,
+    native: &mut Client,
+    branch: &str,
+) {
+    for peer in [&mut f.peer, &mut *other] {
+        peer.ended(1).await;
+        peer.updates.clear();
+    }
+    let params = json!({"sessionId":f.id,"branchId":branch});
+    assert_ok(&native.rpc("session.branch_set_default", params).await);
+    for peer in [&mut f.peer, other] {
+        peer.wait_update(|u| u["state"] == "running").await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
     for redirect in [false, true] {
@@ -1664,10 +1699,10 @@ async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
         f.peer.ok("session/list", json!({})).await;
         let shared = other.ok("session/prompt", prompt(&f.id, "shared")).await;
         let model = f.call().await;
-        f.peer.wait_update(|u| u["state"] == "running").await;
         if let Some(branch) = &child {
-            let params = json!({"sessionId":f.id,"branchId":branch});
-            assert_ok(&native.rpc("session.branch_set_default", params).await);
+            leave_running_branch(&mut f, &mut other, &mut native, branch).await;
+        } else {
+            f.peer.wait_update(|u| u["state"] == "running").await;
         }
         release.send(()).unwrap();
         assert_eq!(f.peer.accepted(pending).await, shared["messageId"]);
@@ -1675,10 +1710,13 @@ async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
             f.peer.ok("session/prompt", prompt(&f.id, "next")).await;
             f.call().await.send(Ok(())).expect("new branch stopped");
             session.idle(&branch).await.unwrap();
+            other.ended(1).await;
+            assert_eq!(other.updates.last().unwrap()["stopReason"], "end_turn");
+            return_to_running_branch(&mut f, &mut other, &mut native, "main").await;
         }
         f.peer.ok("session/list", json!({})).await;
         model.send(Ok(())).expect("late release stopped");
-        f.peer.ended(if redirect { 2 } else { 1 }).await;
+        f.peer.ended(1).await;
         other.ended(1).await;
         assert_eq!(
             other.updates.iter().find_map(|u| u["stopReason"].as_str()),
@@ -1709,21 +1747,17 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
         session.idle(&child).await.unwrap();
         f.model.1.store(true, Ordering::SeqCst);
         let target = |branch: &str| json!({"sessionId":session.id(),"branchId":branch});
+        let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
+        f.cancel_idle().await;
+        f.peer.ok("session/list", json!({})).await;
         assert_ok(
             &native
                 .rpc("session.branch_set_default", target(&child))
                 .await,
         );
-        let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
-        f.cancel_idle().await;
-        f.peer.ok("session/list", json!({})).await;
         let shared = other.ok("session/prompt", prompt(&f.id, "shared")).await;
         let work = f.call().await;
-        assert_ok(
-            &native
-                .rpc("session.branch_set_default", target("main"))
-                .await,
-        );
+        leave_running_branch(&mut f, &mut other, &mut native, "main").await;
         assert_ok(
             &native
                 .rpc(
@@ -1734,6 +1768,7 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
         );
         let mut separate = f.call().await;
         f.peer.wait_update(|u| u["state"] == "running").await;
+        other.wait_update(|u| u["state"] == "running").await;
         if twice {
             f.peer
                 .notify("session/cancel", json!({"sessionId":f.id}))
@@ -1748,8 +1783,11 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
         release.send(()).unwrap();
         assert_eq!(f.peer.accepted(pending).await, shared["messageId"]);
         f.peer.ok("session/list", json!({})).await;
+        return_to_running_branch(&mut f, &mut other, &mut native, &child).await;
         work.send(Ok(()))
             .expect("child stopped by cancellation on main");
+        f.peer.ended(1).await;
+        assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
         other.ended(1).await;
         let reason = other
             .updates
