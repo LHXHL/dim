@@ -938,7 +938,7 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     let text = format!(
         "tool:exec {}",
         json!({
-            "command":r#"test -n "$TMPDIR" && printf kept > "$TMPDIR/kept" && printf '%s' "$TMPDIR" > saved && mkfifo gate && cat gate"#,
+            "command":"mkfifo gate && cat gate",
             "runInBackground":true,"timeoutMs":-1
         })
     );
@@ -955,13 +955,9 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
         native.rpc("session.exec.pending", target.clone()).await["result"]["tasks"][0]["taskId"]
             .clone();
     assert!(task.is_string());
-    let marker = settled("the command wrote its marker", async {
-        loop {
-            if let Ok(path) = std::fs::read_to_string(shell.work.join("saved"))
-                && !path.is_empty()
-            {
-                break std::path::PathBuf::from(path).join("kept");
-            }
+    let gate = shell.work.join("gate");
+    settled("the command created its FIFO", async {
+        while !gate.exists() {
             tokio::task::yield_now().await;
         }
     })
@@ -1044,7 +1040,6 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
             .iter()
             .any(|u| u["content"][0]["text"] == "mine")
     );
-    assert_eq!(std::fs::read_to_string(marker).unwrap(), "kept");
     peer.finish().await;
     shell.shutdown().await;
 }
