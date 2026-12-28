@@ -51,6 +51,7 @@ impl Relay {
         std::mem::swap(&mut f.peer, &mut peer);
         peer.finish().await;
         f.attach().await;
+        f.peer.updates.clear();
         Self {
             _dir: dir,
             listener,
