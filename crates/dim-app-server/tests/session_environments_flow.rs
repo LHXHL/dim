@@ -426,25 +426,27 @@ impl Client {
         .expect("rpc timed out")
     }
 
-    async fn next_notice(&mut self, predicate: impl Fn(&Value) -> bool) -> Value {
-        if let Some(pos) = self.notices.iter().position(&predicate) {
-            return self.notices.remove(pos);
-        }
-        let stream = &mut self.stream;
-        let notices = &mut self.notices;
-        tokio::time::timeout(WAIT_TIMEOUT, async move {
-            loop {
-                let mut line = String::new();
-                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                let message: Value = serde_json::from_str(&line).unwrap();
-                if predicate(&message) {
-                    return message;
-                }
-                notices.push(message);
+    #[track_caller]
+    fn next_notice(&mut self, predicate: impl Fn(&Value) -> bool) -> impl Future<Output = Value> {
+        let caller = std::panic::Location::caller();
+        async move {
+            if let Some(pos) = self.notices.iter().position(&predicate) {
+                return self.notices.remove(pos);
             }
-        })
-        .await
-        .expect("timed out waiting for notice")
+            tokio::time::timeout(WAIT_TIMEOUT, async move {
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(self.stream.read_line(&mut line).await.unwrap(), 0);
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if predicate(&message) {
+                        return message;
+                    }
+                    self.notices.push(message);
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for notice requested at {caller}"))
+        }
     }
 }
 
@@ -3356,7 +3358,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
         .await
         .expect("client_y get parked on parked target refresh");
 
-    slow_release.notify_waiters();
+    slow_release.notify_one();
     let ready_while_parked = client
         .next_notice(|msg| notice_target_online(msg, "failing") == Some(true))
         .await;
@@ -3375,7 +3377,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
         "disconnect during parked get must emit offline notice exactly once"
     );
 
-    parked_release.notify_waiters();
+    parked_release.notify_one();
     let (mut client_y, parked_reply) = tokio::time::timeout(WAIT_TIMEOUT, parked_get)
         .await
         .unwrap()
