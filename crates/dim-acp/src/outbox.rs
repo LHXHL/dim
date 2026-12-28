@@ -1,5 +1,6 @@
 use agent_client_protocol::{
-    Client, ConnectionTo, Error, ErrorCode, RequestCancellation, Responder, UntypedMessage,
+    Client, ConnectionTo, Error, ErrorCode, RequestCancellation, RequestCancellationHandle,
+    Responder, UntypedMessage,
 };
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +10,29 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const REPLAY_RESERVE: usize = 4 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct ClientRequest {
+    pub stop: CancellationToken,
+    handle: Arc<Mutex<Option<RequestCancellationHandle>>>,
+}
+
+impl ClientRequest {
+    pub(crate) fn new(stop: CancellationToken) -> Self {
+        Self {
+            stop,
+            handle: Arc::default(),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut handle = self.handle.lock().unwrap();
+        if let Some(request) = handle.take() {
+            let _ = request.cancel();
+        }
+        self.stop.cancel();
+    }
+}
 
 #[derive(Default)]
 struct Pending {
@@ -143,13 +167,26 @@ impl Outbox {
     }
     pub(crate) async fn request(
         &self,
+        pending: &ClientRequest,
         cx: &ConnectionTo<Client>,
         method: &str,
         params: Value,
     ) -> Result<Value, Error> {
-        let request = cx.send_request(UntypedMessage::new(method, params.clone())?);
-        self.reserve(&json!({"jsonrpc":"2.0","id":request.id(),"method":method,"params":params}))?;
-        request.block_task().await
+        let request = cx.prepare_request(UntypedMessage::new(method, params.clone())?);
+        let response = {
+            let mut handle = pending.handle.lock().unwrap();
+            if pending.stop.is_cancelled() {
+                return Err(Error::request_cancelled());
+            }
+            self.reserve(
+                &json!({"jsonrpc":"2.0","id":request.id(),"method":method,"params":params}),
+            )?;
+            if cx.protocol_version() == Some(agent_client_protocol::schema::ProtocolVersion::V2) {
+                *handle = Some(request.cancellation_handle());
+            }
+            request.block_task()
+        };
+        response.await
     }
     fn register(&self, responder: Arc<Mutex<Option<Responder>>>) -> Option<u64> {
         let mut inflight = self.inflight.lock().unwrap();

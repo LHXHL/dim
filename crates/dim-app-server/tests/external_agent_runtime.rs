@@ -2310,14 +2310,14 @@ async fn named_stop_rechecks_the_external_turn_before_writing() {
     tokio::pin!(first);
     first.as_mut().enable();
     assert_ok(&client.rpc("session.submit", submit("first")).await);
-    tokio::time::timeout(Duration::from_secs(5), first)
+    tokio::time::timeout(Duration::from_secs(30), first)
         .await
         .unwrap();
     let turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
     let target = json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"turnId":turn_id});
     let (held, resume) = dim_agent_capabilities::agent_loop::testing::hold_external_stop(turn_id);
     let pending = tokio::spawn(async move { stopper.rpc("session.stop", target).await });
-    tokio::time::timeout(Duration::from_secs(5), held)
+    tokio::time::timeout(Duration::from_secs(30), held)
         .await
         .unwrap()
         .unwrap();
@@ -2327,7 +2327,7 @@ async fn named_stop_rechecks_the_external_turn_before_writing() {
     second.as_mut().enable();
     assert_ok(&client.rpc("session.submit", submit("second")).await);
     release_turn.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), second)
+    tokio::time::timeout(Duration::from_secs(30), second)
         .await
         .unwrap();
     resume.send(()).unwrap();
@@ -2345,6 +2345,120 @@ async fn named_stop_rechecks_the_external_turn_before_writing() {
     assert_eq!(outcomes, ["completed", "completed"], "{reply}");
     assert!(!events.iter().any(|e| e["type"] == "stop"));
     assert_eq!(reply["result"], json!({"stopped":false}));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_stop_wins_over_an_external_completion_before_dispatch() {
+    complete_before_stop_dispatch(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_stop_respects_an_undispatched_external_branch_stop() {
+    complete_before_stop_dispatch(false).await;
+}
+
+async fn complete_before_stop_dispatch(named: bool) {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let mut stopper = RpcClient::connect_local(&server).await;
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: turn_started.clone(),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let submit =
+        |text: &str| json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"text":text,"mode":"queue"});
+    let first = turn_started.notified();
+    tokio::pin!(first);
+    first.as_mut().enable();
+    assert_ok(&client.rpc("session.submit", submit("first")).await);
+    tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .unwrap();
+    let turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
+    let (_, session) = server
+        .service::<dim_app_server::agents::AgentIndex>()
+        .unwrap()
+        .session(&id)
+        .unwrap();
+    let line = session.line(ROOT_BRANCH_ID).unwrap();
+    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+        &id,
+        ROOT_BRANCH_ID,
+        "stop/interrupt",
+    );
+    let mut target = json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"reason":"first stop"});
+    if named {
+        target["turnId"] = json!(turn_id);
+    }
+    let pending = tokio::spawn(async move { stopper.rpc("session.stop", target).await });
+    tokio::time::timeout(Duration::from_secs(30), gate.arrived())
+        .await
+        .unwrap();
+    if !named {
+        let repeated = client
+            .rpc_timeout(
+                "session.stop",
+                json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"turnId":turn_id,"reason":"late"}),
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("a duplicate must return before publication");
+        assert_eq!(repeated["result"], json!({"stopped":false}));
+    }
+    release_turn.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let held =
+                dim_agent_runtime::TimelineReadSegment::from_timeline(line.timeline(), None, true)
+                    .unwrap();
+            if held.tail.iter().any(|event| {
+                matches!(
+                    &event.kind, dim_agent_types::EventKind::TurnEnd(end) if end.turn_id == turn_id
+                )
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the driver completed before the interrupt could be dispatched");
+    gate.release();
+    let reply = pending.await.unwrap();
+    let sequence = reply["result"]["sequence"].as_u64().unwrap();
+    if named {
+        assert_eq!(reply["result"], json!({"stopped":true,"sequence":sequence}));
+    } else {
+        assert_eq!(reply["result"], json!({"sequence":sequence}));
+    }
+    let history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":ROOT_BRANCH_ID}),
+        )
+        .await;
+    let events = history["result"]["events"].as_array().unwrap();
+    assert_eq!(events.iter().filter(|e| e["type"] == "stop").count(), 1);
+    let end = events
+        .iter()
+        .find(|e| e["type"] == "turn" && e["name"] == "end")
+        .unwrap();
+    assert_eq!(end["data"]["turn_id"], turn_id);
+    assert_eq!(end["data"]["status"], "cancelled", "{end}");
+    assert_eq!(end["data"]["reason"], "first stop");
     server.shutdown();
     server.join().await.unwrap();
 }

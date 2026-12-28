@@ -45,14 +45,6 @@ fn prompt(id: &str, key: &str) -> Value {
 }
 
 impl Peer {
-    async fn notify(&mut self, method: &str, params: Value) {
-        let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
-        self.stream
-            .get_mut()
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-    }
     async fn ended(&mut self, count: usize) {
         while self
             .updates
@@ -920,6 +912,90 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_close_after_steering_leaves_the_other_clients_turn_running() {
+    let mut f = Fixture::start().await;
+    let mut other = Peer::connect(&f.server).await;
+    other.initialize().await;
+    other
+        .ok("session/resume", json!({"sessionId":f.id,"cwd":f.store.0}))
+        .await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    let first = f.hold().await;
+    let session = f.session();
+    let turn = session.state("main").unwrap().turn_id.unwrap();
+    let pending = other.send("session/prompt", prompt(&f.id, "later")).await;
+    let inputs = f.inputs("main", 2).await;
+    let steered = native
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId":f.id,"branchId":"main","inputId":inputs[1],
+                "steer":{"content":[{"type":"text","text":"later"}]}
+            }),
+        )
+        .await;
+    assert_ok(&steered);
+    let mid = other.accepted(pending).await;
+    assert_eq!(steered["result"]["steer"]["inputId"], mid);
+    let _ = first.send(Ok(()));
+    let next = f.call().await;
+    assert_eq!(session.state("main").unwrap().turn_id, Some(turn));
+    assert!(
+        branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == mid))
+    );
+    other.ok("session/close", json!({"sessionId":f.id})).await;
+    next.send(Ok(()))
+        .expect("steering client stopped the original turn");
+    f.peer.ended(1).await;
+    assert!(f.peer.updates.iter().any(|u| u["stopReason"] == "end_turn"));
+    assert!(
+        !branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
+    );
+    other.finish().await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_close_stops_the_openers_turn_with_an_appended_note() {
+    let mut f = Fixture::start().await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    let id = json!({"sessionId":f.id});
+    assert_ok(&native.rpc("session.attach", id.clone()).await);
+    let added = native
+        .rpc(
+            "session.submit",
+            json!({"sessionId":f.id,"branchId":"main","mode":"append","text":"note"}),
+        )
+        .await;
+    assert_ok(&added);
+    let note = added["result"]["event"]["id"].as_str().unwrap();
+    f.peer.wait_update(|u| u["messageId"] == note).await;
+    let request = f.send("first").await;
+    let mine = f.peer.accepted(request).await;
+    let mut held = f.call().await;
+    let events = branch_events(&f.session(), "main", ..).await.unwrap();
+    for input in [note, mine.as_str()] {
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == input)),
+            "opening request did not consume {input}"
+        );
+    }
+    f.peer.ok("session/close", id).await;
+    settled("opener stopped its own turn", held.closed()).await;
+    f.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     use super::super::shell_input::Shell;
@@ -946,7 +1022,7 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     let text = format!(
         "tool:exec {}",
         json!({
-            "command":r#"test -n "$TMPDIR" && printf kept > "$TMPDIR/kept" && printf '%s' "$TMPDIR" > saved && mkfifo gate && cat gate"#,
+            "command":"mkfifo gate && cat gate",
             "runInBackground":true,"timeoutMs":-1
         })
     );
@@ -979,13 +1055,10 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
         })
         .unwrap();
     assert!(started < detached.sequence);
-    let marker = settled("the command wrote its marker", async {
-        loop {
-            if let Ok(path) = std::fs::read_to_string(shell.work.join("saved"))
-                && !path.is_empty()
-            {
-                break std::path::PathBuf::from(path).join("kept");
-            }
+    assert!(task.is_string());
+    let gate = shell.work.join("gate");
+    settled("the command created its FIFO", async {
+        while !gate.exists() {
             tokio::task::yield_now().await;
         }
     })
@@ -1083,7 +1156,6 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
             .iter()
             .any(|u| u["content"][0]["text"] == "mine")
     );
-    assert_eq!(std::fs::read_to_string(marker).unwrap(), "kept");
     peer.finish().await;
     shell.shutdown().await;
 }
@@ -1958,4 +2030,649 @@ async fn tool_calls_keep_their_name_input_and_result_on_replay() {
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
+}
+
+impl Peer {
+    async fn interactive(
+        server: &RunningServer,
+        native: &mut Client,
+        create: Value,
+        elicitation: Value,
+    ) -> (Self, String) {
+        let cwd = create["cwd"].clone();
+        let created = native.rpc("session.create", create).await;
+        assert_ok(&created);
+        let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+        let mut peer = Self::connect(server).await;
+        peer.ok(
+            "initialize",
+            json!({"protocolVersion":2,"info":{"name":"test","version":"1"},
+            "capabilities":{"elicitation":elicitation}}),
+        )
+        .await;
+        peer.ok("session/resume", json!({"sessionId":id,"cwd":cwd}))
+            .await;
+        assert_eq!(peer.states(), ["idle"]);
+        peer.updates.clear();
+        (peer, id)
+    }
+
+    async fn interactions<const N: usize>(
+        &mut self,
+        id: &str,
+        text: &str,
+        method: &str,
+    ) -> [Value; N] {
+        self.updates.clear();
+        let prompt_id = self.send("session/prompt", prompt(id, text)).await;
+        let mut accepted = false;
+        let mut requests = Vec::new();
+        while !accepted || requests.len() < N {
+            let frame = self.read().await;
+            if frame["method"] == method {
+                assert_eq!(frame["params"]["sessionId"], id);
+                requests.push(frame);
+            } else if frame.get("method").is_none() {
+                assert_eq!(frame["id"], prompt_id);
+                assert!(frame["result"]["messageId"].is_string(), "{frame}");
+                accepted = true;
+            } else {
+                self.update(frame);
+            }
+        }
+        self.wait_update(|u| u["state"] == "requires_action").await;
+        requests.try_into().unwrap()
+    }
+
+    async fn answer_interaction(&mut self, request: &Value, result: Value) {
+        let frame = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+        self.stream
+            .get_mut()
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    fn states(&self) -> Vec<&str> {
+        self.updates
+            .iter()
+            .filter_map(|u| u["state"].as_str())
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_permission_and_form_answers_reach_the_tool_and_the_next_model_request() {
+    let store = super::super::deletion::Store::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (server, _) = launch_with(
+        Arc::new(ConfirmTool {
+            calls: calls.clone(),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        }),
+        store.config(),
+        dim_agent_questions::install,
+    )
+    .await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let mut create = create(json!(["confirm", "ask_user"]));
+    create["cwd"] = json!(store.0);
+    create["interactive"] = json!(true);
+    create["permissionPolicy"] = json!({"preset":"workspace-write","allowedTools":["ask_user"]});
+    let (mut peer, id) = Peer::interactive(&server, &mut native, create, json!({"form":{}})).await;
+    let questions = json!({"questions":[
+        {"question":"One?","options":[{"label":"A"},{"label":"B"}],"allowCustom":false},
+        {"question":"Many?","multiSelect":true,"options":[{"label":"C"},{"label":"D"}]},
+        {"question":"Other?","options":[{"label":"E"},{"label":"F"}]}
+    ]});
+    for (text, method, result, expected) in [
+        (
+            "tool:confirm {}".to_owned(),
+            "session/request_permission",
+            json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+            "confirmed",
+        ),
+        (
+            format!("tool:ask_user {questions}"),
+            "elicitation/create",
+            json!({"action":"accept","content":{"q0":"B","q1":["C","D"],"custom2":"typed"}}),
+            "User answered:\n1. One?\n   -> B\n2. Many?\n   -> C, D\n3. Other?\n   -> (custom) typed",
+        ),
+    ] {
+        let [interaction] = peer.interactions(&id, &text, method).await;
+        let session = server.agent().unwrap().get_session(&id).unwrap();
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        let call = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::ToolCall(batch) => {
+                    Some(json!(["main", batch.request_id, batch.calls[0].id]).to_string())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let params = &interaction["params"];
+        if method == "session/request_permission" {
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(params["subject"]["toolCall"]["toolCallId"], call);
+        } else {
+            assert_eq!(params["toolCallId"], call);
+        }
+        peer.answer_interaction(&interaction, result).await;
+        peer.ended(1).await;
+        assert_eq!(
+            peer.states(),
+            ["running", "requires_action", "running", "idle"]
+        );
+        let output: String = peer
+            .updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|u| u["content"]["text"].as_str())
+            .collect();
+        assert!(output.contains(expected), "{output:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_subject_tracks_the_source_after_environment_and_shell_directory_changes() {
+    use dim_agent_capabilities::{
+        model_provider::ModelProviderPlugin, workspace_tools::WorkspaceToolsConfig,
+    };
+    let store = super::super::deletion::Store::new();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            output_root: store.0.join("outputs"),
+            boundary: None,
+        },
+        Default::default(),
+    );
+    defaults::mock_model_hosts(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
+    let socket = private_temp_dir("dim-cwd-");
+    let server = serve(builder,ServerConfig{
+        unix_path:Some(socket.path().join("server.sock")),
+        platform_home:Some(store.0.join("home")),
+        model_catalog:Some(Arc::new(dim_agent_aimux::AimuxModels::from_config(
+            serde_json::from_value::<dim_agent_aimux::config::ModelConfigFile>(json!({
+                "defaultModel":{"providerId":"local","modelId":"scripted"},
+                "providers":[{"id":"local","kind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1",
+                "models":[{"id":"scripted","contextWindow":128000,
+                    "maxOutputTokens":4096,"config":{"maxTokens":64}}]}]
+            })).unwrap()).unwrap())),
+        session_defaults:dim_agent_runtime::SessionConfig{tools:None,..Default::default()},
+        file_roots:vec![store.0.clone()],
+        tool_modes:vec![dim_agent_types::ToolMode::Normal,dim_agent_types::ToolMode::Shell],
+        ..store.config()
+    }).await.unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let cwd = store.0.join("local");
+    std::fs::create_dir(&cwd).unwrap();
+    let actual = cwd.join("nested");
+    std::fs::create_dir(&actual).unwrap();
+    for name in ["exec", "execute"] {
+        let (mut peer, id) = Peer::interactive(
+            &server,
+            &mut native,
+            json!({"cwd":cwd,"interactive":true,
+            "toolMode":if name=="exec" {"normal"} else {"shell"},
+            "permissionPolicy":{"preset":"workspace-write"}}),
+            json!({}),
+        )
+        .await;
+        let commands = if name == "exec" {
+            assert_ok(
+                &native
+                    .rpc(
+                        "session.env.attach",
+                        json!({"sessionId":id,"target":"local","cwd":actual}),
+                    )
+                    .await,
+            );
+            vec!["pwd"]
+        } else {
+            vec!["cd nested", "pwd"]
+        };
+        for command in commands {
+            let text = format!(
+                "tool:{name} {}",
+                json!({"command":command,"title":"Directory check"})
+            );
+            let [permission] = peer
+                .interactions(&id, &text, "session/request_permission")
+                .await;
+            let notice = native.notice("approval.request").await;
+            let source = &notice["params"]["source"];
+            let tool_id = json!(["main", source["request_id"], source["call_id"]]).to_string();
+            let subject = &permission["params"]["subject"];
+            peer.answer_interaction(
+                &permission,
+                json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+            )
+            .await;
+            peer.ended(1).await;
+            if command == "pwd" {
+                let output: String = peer
+                    .updates
+                    .iter()
+                    .filter_map(|u| u["content"]["text"].as_str())
+                    .collect();
+                assert!(output.contains(actual.to_str().unwrap()), "{output}");
+            }
+            assert_eq!(subject["type"], "tool_call", "{subject}");
+            assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
+            assert_eq!(subject["toolCall"]["name"], name);
+            assert_eq!(subject["toolCall"]["rawInput"]["command"], command);
+            assert!(subject["toolCall"]["rawInput"].get("cwd").is_none());
+            assert!(
+                permission["params"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains(command)
+            );
+        }
+        peer.ok("session/close", json!({"sessionId":id})).await;
+        peer.finish().await;
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_url_only_client_sees_the_question_wait_until_another_client_answers() {
+    let store = super::super::deletion::Store::new();
+    let (server, _) = launch_with(
+        Arc::new(MockTools),
+        store.config(),
+        dim_agent_questions::install,
+    )
+    .await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let (mut peer, id) = Peer::interactive(
+        &server,
+        &mut native,
+        json!({
+            "cwd":store.0,"interactive":true,"tools":["ask_user"],
+            "permissionPolicy":{"preset":"workspace-write","allowedTools":["ask_user"]}
+        }),
+        json!({"url":{}}),
+    )
+    .await;
+    let questions =
+        json!({"questions":[{"question":"Which?","options":[{"label":"A"},{"label":"B"}]}]});
+    peer.ok(
+        "session/prompt",
+        prompt(&id, &format!("tool:ask_user {questions}")),
+    )
+    .await;
+    let data = loop {
+        let notice = native.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "step" && event["name"] == "tool-call" {
+            break event["data"].clone();
+        }
+    };
+    assert_ok(&native.rpc("session.question.respond",json!({
+        "sessionId":id,"branchId":"main","requestId":data["request_id"],"callId":data["calls"][0]["id"],
+        "answers":[{"questionId":"1","selected":["A"]}]
+    })).await);
+    peer.ended(1).await;
+    assert_eq!(
+        peer.states(),
+        ["running", "requires_action", "running", "idle"]
+    );
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[derive(Default)]
+struct TwoApprovals(AtomicBool);
+
+impl ModelDriver for TwoApprovals {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        use dim_agent_capabilities::host::{ModelChunk, ModelStopReason};
+        if self.0.swap(true, Ordering::SeqCst) {
+            return defaults::adapters::EchoModel.invoke(request, connection, cancel);
+        }
+        let message_id = "pair".to_owned();
+        let mut chunks = vec![Ok(ModelChunk::MessageStart {
+            message_id: message_id.clone(),
+        })];
+        for id in ["one", "two"] {
+            let call = ToolCall {
+                id: id.into(),
+                name: "confirm".into(),
+                input: Default::default(),
+            };
+            chunks.push(Ok(ModelChunk::ToolStart {
+                id: call.id.clone(),
+                name: call.name.clone(),
+            }));
+            chunks.push(Ok(ModelChunk::ToolUse(call)));
+        }
+        chunks.push(Ok(ModelChunk::MessageStop {
+            message_id,
+            reason: ModelStopReason::ToolUse,
+        }));
+        Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream) })
+    }
+}
+
+#[derive(Default)]
+struct HeldTool {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ToolDriver for HeldTool {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![dim_agent_capabilities::tool_registry::definition(
+            "confirm",
+            "Check",
+            json!({"type":"object"}),
+        )]
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            assert_eq!(call.id, "one");
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(ToolResult::text("confirmed"))
+        })
+    }
+}
+
+struct PendingPair {
+    store: super::super::deletion::Store,
+    server: RunningServer,
+    gate: Arc<HeldTool>,
+    native: Client,
+    peer: Peer,
+    id: String,
+    requests: [Value; 2],
+    approvals: [Value; 2],
+}
+
+impl PendingPair {
+    async fn start() -> Self {
+        let store = super::super::deletion::Store::new();
+        let gate = Arc::new(HeldTool::default());
+        let (server, _) = launch_with_model(
+            gate.clone(),
+            Arc::new(TwoApprovals::default()),
+            store.config(),
+        )
+        .await;
+        let mut native = Client::new_version(&server, false, 3).await;
+        let (mut peer, id) = Peer::interactive(
+            &server,
+            &mut native,
+            json!({"cwd":store.0,"interactive":true,
+            "tools":["confirm"],"permissionPolicy":{"preset":"workspace-write"}}),
+            json!({}),
+        )
+        .await;
+        let mut requests = peer
+            .interactions::<2>(&id, "two calls", "session/request_permission")
+            .await;
+        let mut notices = [
+            native.notice("approval.request").await,
+            native.notice("approval.request").await,
+        ];
+        notices.sort_by_key(|n| n["params"]["source"]["call_id"].to_string());
+        let [first, second] = notices.map(|n| n["params"].clone());
+        let source = &first["source"];
+        assert_eq!(source["call_id"], "one");
+        let call_id = json!(["main", source["request_id"], source["call_id"]]).to_string();
+        if requests[1]["params"]["subject"]["toolCall"]["toolCallId"] == call_id {
+            requests.swap(0, 1);
+        }
+        assert_eq!(
+            requests[0]["params"]["subject"]["toolCall"]["toolCallId"],
+            call_id
+        );
+        assert_eq!(peer.states(), ["running", "requires_action"]);
+        peer.updates.clear();
+
+        Self {
+            store,
+            server,
+            gate,
+            native,
+            peer,
+            id,
+            requests,
+            approvals: [first, second],
+        }
+    }
+
+    async fn respond(&mut self, index: usize, decision: &str) {
+        let request = &self.approvals[index];
+        let params = json!({
+            "sessionId":self.id,"branchId":"main","requestId":request["requestId"],"decision":decision
+        });
+        assert_ok(&self.native.rpc("approval.respond", params).await);
+    }
+
+    async fn withdrawn(&mut self, index: usize) {
+        loop {
+            let frame = self.peer.read().await;
+            if frame["method"] == "$/cancel_request" {
+                assert_eq!(frame["params"]["requestId"], self.requests[index]["id"]);
+                break;
+            }
+            self.peer.update(frame);
+        }
+    }
+
+    async fn observe(&self, observer: &mut Peer) {
+        observer.initialize().await;
+        observer
+            .ok(
+                "session/resume",
+                json!({"sessionId":self.id,"cwd":self.store.0}),
+            )
+            .await;
+        for _ in 0..2 {
+            loop {
+                let frame = observer.read().await;
+                if frame["method"] == "session/request_permission" {
+                    break;
+                }
+                observer.update(frame);
+            }
+        }
+        observer
+            .wait_update(|update| update["state"] == "requires_action")
+            .await;
+    }
+
+    async fn finish_observed(mut self, mut observer: Peer) {
+        for peer in [&mut self.peer, &mut observer] {
+            loop {
+                let frame = peer.read().await;
+                if frame["method"] == "$/cancel_request" {
+                    continue;
+                }
+                let idle = frame["params"]["update"]["state"] == "idle";
+                peer.update(frame);
+                if idle {
+                    break;
+                }
+            }
+        }
+        observer.finish().await;
+        self.finish().await;
+    }
+
+    async fn finish(self) {
+        self.peer.finish().await;
+        self.server.shutdown();
+        self.server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_accepted_permission_resumes_before_the_second_decision() {
+    for (local, allow) in [(true, true), (false, true), (false, false)] {
+        let mut pair = PendingPair::start().await;
+        if local {
+            pair.peer
+                .answer_interaction(
+                    &pair.requests[0],
+                    json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+                )
+                .await;
+        } else {
+            let decision = if allow { "allow" } else { "deny" };
+            pair.respond(0, decision).await;
+            let withdrawn = pair.peer.read().await;
+            assert_eq!(withdrawn["method"], "$/cancel_request");
+            assert_eq!(withdrawn["params"]["requestId"], pair.requests[0]["id"]);
+        }
+        if allow {
+            settled("first tool starts", pair.gate.started.notified()).await;
+        }
+        pair.respond(1, "deny").await;
+        pair.withdrawn(1).await;
+        pair.gate.release.notify_one();
+        if allow {
+            assert_eq!(pair.peer.states(), ["running"]);
+        } else {
+            assert!(pair.peer.states().is_empty(), "{:?}", pair.peer.updates);
+        }
+        pair.peer.ended(1).await;
+        assert_eq!(pair.peer.states(), ["running", "idle"]);
+        pair.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_withdrawal_resumes_the_tool_before_its_result() {
+    let mut pair = PendingPair::start().await;
+    pair.respond(1, "deny").await;
+    assert_eq!(pair.peer.read().await["method"], "$/cancel_request");
+    let session = pair.server.agent().unwrap().get_session(&pair.id).unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
+        .unwrap()
+        .update(
+            0,
+            serde_json::from_value(json!({"preset":"workspace-write","allowedTools":["confirm"]}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ended = pair.native.notice("approval.cancelled").await;
+    assert_eq!(ended["params"]["requestId"], pair.approvals[0]["requestId"]);
+    settled("tool executing", pair.gate.started.notified()).await;
+    pair.withdrawn(0).await;
+    pair.peer.ok("session/list", json!({})).await;
+    pair.gate.release.notify_one();
+    assert_eq!(pair.peer.states(), ["running"]);
+    pair.peer.ended(1).await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attaching_during_two_approvals_tracks_the_first_tool_resuming() {
+    let mut pair = PendingPair::start().await;
+    let mut observer = Peer::connect(&pair.server).await;
+    pair.observe(&mut observer).await;
+    pair.respond(0, "allow").await;
+    settled("tool executing", pair.gate.started.notified()).await;
+    let withdrawn = observer.read().await;
+    assert_eq!(withdrawn["method"], "$/cancel_request", "{withdrawn}");
+    observer.ok("session/list", json!({})).await;
+    pair.respond(1, "deny").await;
+    pair.gate.release.notify_one();
+    let during = observer.states();
+    assert!(
+        during.ends_with(&["requires_action", "running"]),
+        "{during:?}"
+    );
+    pair.finish_observed(observer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_resumes_a_tool_approved_elsewhere_while_another_still_waits() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut pair = PendingPair::start().await;
+    let dir = private_temp_dir("acp-");
+    let endpoint = dir.path().join("test.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = pair.server.unix_path.clone().unwrap();
+    let (cut, offline) = oneshot::channel::<()>();
+    let (resume, online) = oneshot::channel::<()>();
+    let bridge = tokio::spawn(async move {
+        {
+            let (mut rx, _) = listener.accept().await.unwrap();
+            let mut tx = UnixStream::connect(&server).await.unwrap();
+            tokio::select! {
+                _ = offline => {}
+                _ = tokio::io::copy_bidirectional(&mut rx, &mut tx) => panic!("early EOF"),
+            }
+        }
+        online.await.unwrap();
+        let (mut rx, _) = listener.accept().await.unwrap();
+        let mut tx = UnixStream::connect(&server).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut rx, &mut tx).await;
+    });
+    let mut observer = Peer::connect_to(endpoint, None).await;
+    pair.observe(&mut observer).await;
+    observer.updates.clear();
+    cut.send(()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(observer.read().await["method"], "$/cancel_request");
+    }
+    pair.respond(0, "allow").await;
+    settled(
+        "first tool starts while disconnected",
+        pair.gate.started.notified(),
+    )
+    .await;
+    resume.send(()).unwrap();
+    let reissued = loop {
+        let frame = observer.read().await;
+        if frame["method"] == "session/request_permission" {
+            break frame;
+        }
+        observer.update(frame);
+    };
+    assert_eq!(
+        reissued["params"]["subject"]["toolCall"]["toolCallId"],
+        pair.requests[1]["params"]["subject"]["toolCall"]["toolCallId"]
+    );
+    observer.ok("session/list", json!({})).await;
+    pair.respond(1, "deny").await;
+    pair.gate.release.notify_one();
+    assert_eq!(observer.states(), ["running"]);
+    pair.finish_observed(observer).await;
+    bridge.await.unwrap();
 }

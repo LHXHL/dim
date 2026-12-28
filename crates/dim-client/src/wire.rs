@@ -17,6 +17,7 @@ pub struct EventNotice {
     pub session_id: String,
     pub branch_id: String,
     pub event: Event,
+    pub usage_source: Option<UsageSource>,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +34,7 @@ impl From<DisplayNotice> for EventNotice {
             session_id: notice.session_id,
             branch_id: notice.branch_id,
             event: notice.item,
+            usage_source: None,
         }
     }
 }

@@ -763,6 +763,8 @@ async fn overlapping_work_reports_the_strongest_reason_once_then_resets() {
 async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
     for (instance, outcome) in [
         ("fixture", Some("failed")),
+        ("replacement", Some("failed")),
+        ("replacement", Some("completed")),
         ("replacement", None),
         ("fixture", None),
     ] {
@@ -789,13 +791,20 @@ async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
             "session_info_update"
         );
         let history = tokio::select! {
-            frame=h.frame(),if instance=="fixture"=>panic!("recovered without checking the omitted compaction: {frame}"),
+            frame=h.frame()=>panic!("recovered without checking the omitted compaction: {frame}"),
             history=c.call("session.history")=>history,
         };
         assert_eq!(history["params"]["after"], 9);
         assert!(history["params"]["through"].is_null());
+        c.ok(
+            &history,
+            json!({"through":20,"nextAfter":12,"done":false,"events":[]}),
+        );
+        let history = c.call("session.history").await;
+        assert_eq!(history["params"]["after"], 12);
+        assert_eq!(history["params"]["through"], 20);
         let events: Vec<_> = outcome
-            .map(|status| compacted(10, 9, status))
+            .map(|status| compacted(14, 9, status))
             .into_iter()
             .collect();
         c.ok(&history, page(20, json!(events)));
@@ -813,10 +822,10 @@ async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
         let idle = h.state("idle").await;
         assert_eq!(
             idle["stopReason"],
-            if outcome.is_some() {
-                "error"
-            } else {
-                "cancelled"
+            match outcome {
+                Some("failed") => "error",
+                Some("completed") => "end_turn",
+                _ => "cancelled",
             }
         );
         h.request(
@@ -2273,6 +2282,34 @@ async fn compact_reply_settles_without_a_start_notification() {
 }
 
 #[tokio::test]
+async fn cancellation_after_compaction_does_not_stop_the_branch_while_awaiting_the_reply() {
+    for shared in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        if shared {
+            c.event("main", compacting(10));
+            h.state("running").await;
+        }
+        h.unkeyed(3, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(3).await;
+        if shared {
+            h.cancel().await;
+            assert_eq!(collect_stops(&mut h, &mut c, 7).await, ["main"]);
+        } else {
+            h.state("running").await;
+            c.event("main", compacting(10));
+        }
+        c.event("main", compacted(11, 10, "completed"));
+        h.barrier(&mut c, 4).await;
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+        c.ok(&compact, json!({"status":"completed","sequence":11}));
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn shared_compaction_finishes_with_either_reply_order() {
     for first in [true, false] {
         let (mut h, mut c) = open(false).await;
@@ -3375,6 +3412,18 @@ async fn cancelling_an_unannounced_compaction_skips_the_old_branch_after_redirec
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
+    cancel_after_redirect(h, c, compact, false).await;
+}
+
+#[tokio::test]
+async fn cancellation_after_compaction_leaves_a_new_turn_on_the_old_branch_running() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    cancel_after_redirect(h, c, compact, true).await;
+}
+
+async fn cancel_after_redirect(mut h: Harness, mut c: Controls, compact: Value, completed: bool) {
     h.answer(3).await;
     h.state("running").await;
     h.unkeyed(4, "next").await;
@@ -3384,6 +3433,20 @@ async fn cancelling_an_unannounced_compaction_skips_the_old_branch_after_redirec
     c.switched("other").await;
     let retry = c.call("session.submit").await;
     assert_eq!(retry["params"]["branchId"], "other");
+    if completed {
+        c.event("main", compacting(10));
+        c.event("main", compacted(11, 10, "completed"));
+        c.event("main", turn("another-client", 12, None));
+        h.barrier(&mut c, 5).await;
+        c.reject(&retry, "input_blocked");
+        assert!(h.answer(4).await["error"].is_object());
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+        c.ok(&compact, json!({"status":"completed","sequence":11}));
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.finish().await;
+        return;
+    }
     h.cancel().await;
     assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
     c.reject(&compact, "compaction_cancelled");
@@ -3392,3 +3455,5 @@ async fn cancelling_an_unannounced_compaction_skips_the_old_branch_after_redirec
     assert!(h.answer(4).await["error"].is_object());
     h.finish().await;
 }
+
+mod interactions;

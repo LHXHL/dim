@@ -1003,9 +1003,14 @@ async fn run_acp(
     locale: locale::Locale,
 ) -> Result<i32> {
     let mut signals = client::Signals::listen()?;
-    let linked = client::connect_inner(options, true, locale)
-        .await?
-        .ok_or("App Server did not start")?;
+    let linked = client::connect_inner_with_features(
+        options,
+        true,
+        locale,
+        &[dim_agent_types::USAGE_SOURCE_FEATURE],
+    )
+    .await?
+    .ok_or("App Server did not start")?;
     if let Some(notice) = &linked.notice {
         eprintln!("{}", daemon_notice(locale, notice));
     }

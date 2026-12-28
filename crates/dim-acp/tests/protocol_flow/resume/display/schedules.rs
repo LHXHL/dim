@@ -1,0 +1,752 @@
+use super::*;
+
+fn started(seq: u64) -> Value {
+    json!({"sequence":seq,"create_at":1,"type":"exec","name":"started","data":{
+        "turn_id":"turn","request_id":"request","call_id":"a",
+        "task_id":"job","description":"build","output_path":""}})
+}
+
+fn ended(seq: u64, failed: bool) -> Value {
+    json!({"sequence":seq,"create_at":1,"type":"exec","name":"ended","data":{
+        "task_id":"job","status":if failed {"failed"} else {"completed"},
+        "result":{"content":"exit"}}})
+}
+
+fn result(seq: u64, content: Value, failed: bool) -> Value {
+    step(
+        seq,
+        "tool-result",
+        json!({"call_event_id":"step-10","results":[
+        {"call_id":"a","result":{"content":content,"isError":failed}}]}),
+    )
+}
+
+fn outcome(events: &[Value]) -> (&str, Option<&str>) {
+    for e in events {
+        let d = &e["data"];
+        if e["type"] == "exec" && e["name"] == "ended" {
+            return (
+                d["status"].as_str().unwrap(),
+                d["result"]["content"].as_str(),
+            );
+        }
+        if e["name"] == "tool-result" && !events.iter().any(|x| x["type"] == "exec") {
+            let r = &d["results"][0]["result"];
+            return (
+                if r["isError"] == true {
+                    "failed"
+                } else {
+                    "completed"
+                },
+                r["content"]
+                    .as_str()
+                    .or_else(|| r["content"][0]["text"].as_str()),
+            );
+        }
+        if e["type"] == "turn" && e["name"] == "end" && d["status"] != "completed" {
+            return (d["status"].as_str().unwrap(), None);
+        }
+    }
+    panic!("no result in {events:?}")
+}
+
+async fn read(h: &mut Harness) -> Value {
+    let f = h.frame().await;
+    eprintln!("received {f}");
+    f
+}
+
+async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize, loaded: bool) {
+    let id = json!(["main", "request", "a"]).to_string();
+    let (status, text) = outcome(events);
+    let sentinel_id = json!(["child", "request", "sentinel"]).to_string();
+    let mut sentinel = false;
+    let mut listed = group == 4;
+    let mut reply = (group == 5).then_some(-32002);
+    let mut barrier = false;
+    let mut waiting = matches!(group, 3 | 5 | 7);
+    let mut warnings = if group == 0 {
+        vec![
+            "An attachment was omitted.",
+            "A referenced thread is unavailable.",
+        ]
+    } else {
+        Vec::new()
+    };
+    let mut done = false;
+    let mut running = listed;
+    h.request(90, "session/list", json!({})).await;
+    loop {
+        let request = timeout_at(c.deadline, c.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!("barrier request {request}");
+        if group == 2 && request["method"] == "attachment.read" {
+            continue;
+        }
+        assert_eq!(request["method"], "session.list");
+        c.ok(&request, json!([]));
+        break;
+    }
+    while !barrier || waiting {
+        let f = read(h).await;
+        if f["id"] == 90 {
+            barrier = true;
+            continue;
+        }
+        if f["id"] == 3 {
+            assert!(done);
+            assert_eq!(f["error"]["code"], reply.take().unwrap());
+            continue;
+        }
+        let u = &f["params"]["update"];
+        match u["sessionUpdate"].as_str().unwrap() {
+            "tool_call_update" => {
+                if loaded && u["toolCallId"] == sentinel_id {
+                    assert!(done && !sentinel);
+                    assert_eq!(u["status"], "completed");
+                    sentinel = true;
+                    continue;
+                }
+                assert_eq!(u["toolCallId"], id);
+                assert!(!done, "reopened {u}");
+                if u["status"] == "in_progress" {
+                    running = true;
+                }
+                if matches!(
+                    u["status"].as_str(),
+                    Some("completed" | "cancelled" | "failed")
+                ) {
+                    assert_eq!(u["status"], status);
+                    assert_eq!(u["content"][0]["content"]["text"].as_str(), text);
+                    if group == 2 {
+                        let block = &u["content"][1]["content"];
+                        if loaded {
+                            assert_eq!(block["data"], "AQID");
+                        } else {
+                            assert_eq!(
+                                block["text"],
+                                "[Image omitted: the stored file could not be read.]"
+                            );
+                        }
+                    }
+                    done = true;
+                }
+            }
+            "state_update" => {
+                if matches!(group, 3 | 5) && u["state"] == "idle" {
+                    assert!(done && reply.is_none());
+                    waiting = false;
+                }
+                let items = u["background"].as_array().unwrap();
+                assert!(items.len() <= 1);
+                if !items.is_empty() {
+                    assert_eq!(items[0]["toolCallId"], id);
+                    assert!(running && !done);
+                } else if listed {
+                    assert!(done);
+                }
+                listed = !items.is_empty();
+            }
+            "notice" => {
+                assert_eq!(u["severity"], "warning");
+                assert_eq!(u["description"], warnings.pop().unwrap());
+            }
+            "agent_message_chunk" if matches!(group, 0 | 2 | 6) => {
+                assert_eq!(u["content"]["text"], "other")
+            }
+            "config_option_update" if group == 7 => {
+                waiting = false;
+            }
+            _ => panic!("unexpected update {u}"),
+        }
+    }
+    assert_eq!(sentinel, loaded);
+    assert!(done && !listed && reply.is_none() && warnings.is_empty());
+}
+
+async fn child_read(h: &mut Harness, c: &mut Controls, head: u64) -> Value {
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[
+            {"branchId":"main","state":"open","head":11},
+            {"branchId":"child","state":"open","head":head,"parentBranchId":"main","branchPoint":8}
+        ]}),
+    )
+    .await;
+    c.call("session.history").await
+}
+
+async fn schedule(seed: u64, group: usize, bits: usize) {
+    let mut pick = choices(seed);
+    let failed = bits & 1 != 0;
+    let early = bits & 2 != 0;
+    let alternate = bits & 4 != 0;
+    let events = match group {
+        0 | 7 => {
+            let mut log = vec![
+                started(12),
+                result(13, json!("detached"), false),
+                ended(14, failed),
+            ];
+            if early {
+                log.swap(1, 2);
+                log[1]["sequence"] = json!(13);
+                log[2]["sequence"] = json!(14);
+            }
+            log
+        }
+        2 => vec![result(
+            13,
+            json!([{"type":"text","text":"photo"},{"type":"image","source":{
+            "type":"file","fileId":"photo","mediaType":"image/png"}}]),
+            failed,
+        )],
+        4 => vec![ended(16, failed)],
+        6 => {
+            let mut end = turn("turn", 13, Some("cancelled"));
+            if failed {
+                end["data"] = json!({"turn_id":"turn","status":"failed","error":"interrupted"});
+            }
+            vec![end]
+        }
+        _ => vec![result(13, json!("built"), failed)],
+    };
+    let split = pick(events.len() + 1);
+    let overlap = pick(3);
+    let hidden = |c: &Controls, seq| {
+        let mut event = step(
+            seq,
+            "tool-use-start",
+            json!({"call_id":"hidden","name":"read"}),
+        );
+        event["data"]["turn_id"] = json!("hidden");
+        event["data"]["request_id"] = json!("other");
+        eprintln!("main hidden {event}");
+        c.event("main", event);
+    };
+    eprintln!(
+        "seed={seed} group={group} bits={bits} split={split} overlap={overlap} events={events:?}"
+    );
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("turn", 9, None));
+    assert_eq!(read(&mut h).await["params"]["update"]["state"], "running");
+    if group != 5 {
+        c.event(
+            "main",
+            if group == 6 {
+                step(10, "tool-use-start", json!({"call_id":"a","name":"exec"}))
+            } else {
+                command_call()
+            },
+        );
+        let f = read(&mut h).await;
+        assert_eq!(f["params"]["update"]["status"], "pending");
+        assert_eq!(
+            f["params"]["update"]["toolCallId"],
+            json!(["main", "request", "a"]).to_string()
+        );
+    }
+    if matches!(group, 0 | 1 | 2 | 6) {
+        c.event("main", changed("child", 11));
+        c.switched("child").await;
+        assert_eq!(
+            read(&mut h).await["params"]["update"]["stopReason"],
+            "error"
+        );
+    }
+
+    match group {
+        0 | 2 | 6 => {
+            let receipt = if group == 0 {
+                h.prompt(7, "key").await;
+                c.unseen().await;
+                let submit = c.call("session.submit").await;
+                let message = input(&submit, "message", 9);
+                c.event("child", message.clone());
+                c.event("child", terminal("message", 10, "applied"));
+                assert_eq!(
+                    read(&mut h).await["params"]["update"]["sessionUpdate"],
+                    "user_message"
+                );
+                assert_eq!(read(&mut h).await["result"]["messageId"], "message");
+                Some((submit, message))
+            } else {
+                None
+            };
+            let head = if receipt.is_some() { 10 } else { 8 };
+            let request = child_read(&mut h, &mut c, head).await;
+            eprintln!("held history {request}, child head {head}");
+            c.event("child", turn("t", head + 1, None));
+            let other = |c: &Controls| {
+                if let Some((submit, message)) = &receipt {
+                    c.ok(submit, warned(inserted(submit, message.clone())));
+                }
+                c.event("child", delta(head + 2, "text", "other"));
+            };
+            for (i, e) in events.iter().enumerate() {
+                if i == split {
+                    other(&c);
+                }
+                eprintln!("main notice {e}");
+                c.event("main", e.clone());
+            }
+            if split == events.len() {
+                other(&c);
+            }
+            if group != 6 {
+                c.event("main", turn("turn", 15, Some("done")));
+            }
+            c.event("main", turn("hidden", 16, None));
+            hidden(&c, 17);
+            if group == 2 && early {
+                let image = c.call("attachment.read").await;
+                if alternate {
+                    complete_image(&mut c, &image, "AQID").await;
+                    let mut sentinel = result(
+                        head + 3,
+                        json!([{"type":"image","source":{
+                        "type":"file","fileId":"second","mediaType":"image/png"}}]),
+                        false,
+                    );
+                    sentinel["data"]["turn_id"] = json!("t");
+                    sentinel["data"]["results"][0]["call_id"] = json!("sentinel");
+                    c.event("child", sentinel);
+                    let next = c.call("attachment.read").await;
+                    assert_eq!(next["params"]["fileId"], "second");
+                }
+            }
+            if group == 0 {
+                h.request(88, "session/list", json!({})).await;
+                c.answer("session.list", json!([])).await;
+                assert_eq!(read(&mut h).await["id"], 88);
+            }
+            if group == 2 || alternate {
+                close_externally(&c);
+                assert_eq!(read(&mut h).await["error"]["code"], -32002);
+            } else {
+                c.reject(&request, "service_reloading");
+                assert_eq!(read(&mut h).await["error"]["code"], -32001);
+            }
+        }
+        1 => {
+            c.event("main", changed("main", 12));
+            let read_back = c.call("session.turn.get").await;
+            if alternate {
+                c.ok(
+                    &read_back,
+                    json!({"branchId":"main","through":12,
+            "turn":{"turnId":"turn","sequence":9,"ended":false}}),
+                );
+                c.call("session.history").await;
+            }
+            if overlap == 0 {
+                c.event("child", turn("other", 9, None));
+            }
+            c.event("main", events[0].clone());
+            if overlap == 1 {
+                c.event("child", turn("other", 9, None));
+            }
+            if early {
+                c.event("main", turn("turn", 14, Some("done")));
+                c.event("main", turn("hidden", 15, None));
+                hidden(&c, 16);
+            }
+            close_externally(&c);
+        }
+        3 => {
+            c.event("main", changed("child", 11));
+            let stale = c.call("session.turn.get").await;
+            c.event("child", permission(9, "full-access"));
+            c.event("main", changed("main", 12));
+            let fresh = c.call("session.turn.get").await;
+            let cut = if early { 12 } else { 13 };
+            eprintln!("snapshot through {cut}");
+            c.ok(
+                &fresh,
+                json!({"branchId":"main","through":cut,
+            "turn":{"turnId":"turn","sequence":9,"ended":false}}),
+            );
+            let mut page_events = vec![command_call(), changed("child", 11), changed("main", 12)];
+            if !early {
+                page_events.extend(events.clone());
+            }
+            if alternate {
+                c.event("main", events[0].clone());
+            }
+            if overlap == 0 {
+                c.reject(&stale, "service_reloading");
+            }
+            c.answer("session.history", page(cut, json!(page_events)))
+                .await;
+            let verify = c.call("session.branches").await;
+            if !alternate {
+                c.event("main", events[0].clone());
+            }
+            if overlap == 1 {
+                c.reject(&stale, "service_reloading");
+            }
+            c.ok(
+                &verify,
+                json!({"defaultBranchId":"main",
+                "branches":[{"branchId":"main","state":"open","head":13}]}),
+            );
+            if overlap == 2 {
+                c.reject(&stale, "service_reloading");
+            }
+            c.event("main", turn("turn", 14, Some("done")));
+        }
+        4 => {
+            c.event("main", started(11));
+            c.event("main", result(12, json!("detached"), false));
+            c.event("main", turn("turn", 13, Some("done")));
+            assert_eq!(
+                read(&mut h).await["params"]["update"]["status"],
+                "in_progress"
+            );
+            assert_eq!(
+                read(&mut h).await["params"]["update"]["background"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                read(&mut h).await["params"]["update"]["content"][0]["content"]["text"],
+                "detached"
+            );
+            assert_eq!(read(&mut h).await["params"]["update"]["state"], "idle");
+            c.event("main", changed("child", 15));
+            let req = c.call("session.turn.get").await;
+            if early && alternate {
+                c.event("main", events[0].clone());
+            }
+            c.ok(&req, json!({"branchId":"child","through":0,"turn":null}));
+            if early && !alternate {
+                c.event("main", events[0].clone());
+            }
+            c.directory("child").await;
+            if !early {
+                c.event("main", events[0].clone());
+            }
+        }
+        5 => {
+            let read_page = begin(&mut h, &mut c, 3).await;
+            if early {
+                c.event("main", command_call());
+            }
+            c.ok(
+                &read_page,
+                page(
+                    13,
+                    json!([turn("turn", 9, None), command_call(), events[0]]),
+                ),
+            );
+            let verify = c.call("session.branches").await;
+            if !early {
+                c.event("main", command_call());
+            }
+            if alternate {
+                c.event("main", events[0].clone());
+            }
+            c.reject(&verify, "session_closed");
+        }
+        7 => {
+            let cut = if alternate { 13 } else { 14 };
+            let req = reconnect_read(&mut c, "fixture", cut).await;
+            eprintln!("reconnect {req}, notify from {split}, cut {cut}");
+            for e in &events[split.min((cut - 11) as usize)..] {
+                c.event("main", e.clone());
+            }
+            c.ok(&req, page(cut, json!(events[..(cut - 11) as usize])));
+            assert_eq!(
+                read(&mut h).await["params"]["update"]["sessionUpdate"],
+                "session_info_update"
+            );
+        }
+        _ => unreachable!(),
+    }
+    check(
+        &mut h,
+        &mut c,
+        &events,
+        group,
+        group == 2 && early && alternate,
+    )
+    .await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn tool_notification_schedules() {
+    let count = if std::env::var_os("DIM_ACP_EXTENDED_SCHEDULES").is_some() {
+        512
+    } else {
+        64
+    };
+    let mut seen = [0u8; 8];
+    for i in 0..count {
+        let group = i % 8;
+        let bits = (i / 8) % 8;
+        seen[group] |= 1 << bits;
+        schedule(3278001 + i as u64, group, bits).await;
+    }
+    assert_eq!(seen, [255; 8]);
+}
+
+async fn close_in_gap(failed: bool, end: bool) {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    let _gap = reconnect_read(&mut c, "fixture", 10).await;
+    update(&mut h, "session_info_update").await;
+    c.event("main", result(13, json!("finished"), failed));
+    if end {
+        c.event("main", turn("turn", 14, Some("done")));
+    }
+    close_externally(&c);
+    let call = update(&mut h, "tool_call_update").await;
+    assert_eq!(call["toolCallId"], id);
+    assert_eq!(call["status"], if failed { "failed" } else { "completed" });
+    assert_eq!(call["content"][0]["content"]["text"], "finished");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_close_keeps_results_before_history_arrives() {
+    close_in_gap(false, false).await;
+}
+
+async fn missed_handoff(failed: bool, during_gap: bool) {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("turn", 9, None));
+    update(&mut h, "state_update").await;
+    let mut calls = command_call();
+    calls["data"]["calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"b","name":"read","input":{"path":"notes"}}));
+    c.event("main", calls);
+    let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+    let other = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    update(&mut h, "state_update").await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.directory("child").await;
+    let gap = c.call("session.history").await;
+    update(&mut h, "session_info_update").await;
+    let metadata = json!({"type":"running","taskId":"job"});
+    let batch = step(
+        13,
+        "tool-result",
+        json!({"call_event_id":"step-10","results":[
+            {"call_id":"a","result":{"content":"background","structuredContent":metadata}},
+            {"call_id":"b","result":{"content":"notes","structuredContent":metadata}}
+        ]}),
+    );
+    if during_gap {
+        c.event("main", batch.clone());
+    }
+    c.ok(&gap, page(8, json!([])));
+    update(&mut h, "config_option_update").await;
+    if !during_gap {
+        c.event("main", batch);
+    }
+    let handoff = update(&mut h, "tool_call_update").await;
+    assert_eq!(handoff["toolCallId"], id);
+    assert_eq!(handoff["status"], "in_progress");
+    assert_eq!(handoff["content"][0]["content"]["text"], "background");
+    let read = update(&mut h, "tool_call_update").await;
+    assert_eq!(read["toolCallId"], other);
+    assert_eq!(read["status"], "completed");
+    let list = update(&mut h, "state_update").await;
+    assert_eq!(list["background"].as_array().unwrap().len(), 1);
+    assert_eq!(list["background"][0]["toolCallId"], id);
+    c.event("main", ended(14, failed));
+    let exit = update(&mut h, "tool_call_update").await;
+    assert_eq!(exit["toolCallId"], id);
+    assert_eq!(exit["status"], if failed { "failed" } else { "completed" });
+    assert_eq!(exit["content"][0]["content"]["text"], "exit");
+    assert_eq!(
+        update(&mut h, "state_update").await["background"],
+        json!([])
+    );
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_recovers_only_the_exec_handoff_on_another_branch() {
+    missed_handoff(true, false).await;
+}
+
+async fn complete_image(c: &mut Controls, image: &Value, data: &str) -> Value {
+    c.ok(image, json!({"data":data,"eof":false}));
+    c.answer("attachment.read", json!({"data":"","eof":true}))
+        .await;
+    image["params"]["fileId"].clone()
+}
+
+async fn release_large_images(cancel: bool, size: usize, early: usize) {
+    let (mut h, mut c) = held_images(3).await;
+    let mut image = c.call("attachment.read").await;
+    let history = begin(&mut h, &mut c, 3).await;
+    let data = "A".repeat(size);
+    let mut events = Vec::new();
+    for n in 0..3 {
+        let id = format!("old-{n}");
+        let mut input = message(&id, 2 * n + 1);
+        input["data"]["user"]["content"][0]["text"] = json!(data);
+        events.extend([input, terminal(&id, 2 * n + 2, "applied")]);
+    }
+    let mut ids = Vec::new();
+    for _ in 0..early {
+        ids.push(complete_image(&mut c, &image, &data).await);
+        image = c.call("attachment.read").await;
+    }
+    c.ok(
+        &history,
+        json!({"through":8,"events":events,"nextAfter":6,"done":false}),
+    );
+    let next = c.call("session.history").await;
+    for _ in early..2 {
+        ids.push(complete_image(&mut c, &image, &data).await);
+        image = c.call("attachment.read").await;
+    }
+    if cancel {
+        h.cancel_request(3).await;
+    } else {
+        c.reject(&next, "service_reloading");
+    }
+    for n in 0..3 {
+        let old = update(&mut h, "user_message").await;
+        assert_eq!(old["messageId"], format!("old-{n}"));
+    }
+    let error = h.frame().await;
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["error"]["code"], if cancel { -32800 } else { -32001 });
+    for id in ids {
+        let result = update(&mut h, "user_message").await;
+        assert_eq!(result["messageId"], id);
+        assert_eq!(result["content"][0]["data"].as_str().unwrap().len(), size);
+    }
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancelled_replay_waits_for_image_capacity() {
+    release_large_images(true, 3584 * 1024, 0).await;
+}
+
+async fn close_at_handoff(shared: Option<bool>, handoff: bool) {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    let switch = c.call("session.turn.get").await;
+    c.event("main", started(12));
+    if handoff {
+        c.event("main", result(13, json!("background"), false));
+    }
+    if let Some(shared) = shared {
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 4).await;
+        c.reject(&switch, "busy");
+        c.directory("child").await;
+        if shared {
+            c.clients(2).await;
+        } else {
+            c.clients(1).await;
+            c.clients(1).await;
+            for method in ["session.stop", "session.idle", "session.idle"] {
+                c.answer(method, json!({})).await;
+            }
+        }
+        assert_eq!(c.next_method().await, "session.detach");
+    } else {
+        close_externally(&c);
+    }
+    let command = update(&mut h, "tool_call_update").await;
+    assert_eq!(command["toolCallId"], id);
+    assert_eq!(command["status"], "in_progress");
+    if handoff {
+        assert_eq!(command["content"][0]["content"]["text"], "background");
+    }
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["background"][0]["toolCallId"], id);
+    if shared.is_some() {
+        assert_eq!(h.frame().await["id"], 3);
+    }
+    h.barrier(&mut c, 5).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn close_during_switch_reports_deferred_background_calls() {
+    close_at_handoff(Some(true), true).await;
+}
+
+fn choices(mut seed: u64) -> impl FnMut(usize) -> usize {
+    move |n| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize % n
+    }
+}
+
+#[tokio::test]
+async fn recovery_schedules_close_before_catch_up() {
+    for seed in 3278001..3278005 {
+        let mut pick = choices(seed);
+        let fail = pick(2) == 1;
+        let end = pick(2) == 1;
+        eprintln!("seed={seed} reconnect, result failed={fail}, turn end={end}, external close");
+        close_in_gap(fail, end).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_schedules_missing_exec_started() {
+    for seed in 3278005..3278009 {
+        let mut pick = choices(seed);
+        let fail = pick(2) == 1;
+        let early = pick(2) == 1;
+        eprintln!(
+            "seed={seed} reconnect on child, handoff during history={early}, exit failed={fail}"
+        );
+        missed_handoff(fail, early).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_schedules_image_pressure() {
+    let seed = 3278009;
+    let mut pick = choices(seed);
+    let size = (3420 + pick(500)) * 1024;
+    let early = 1 + pick(2);
+    eprintln!(
+        "seed={seed} hold {early} of two before replaying three frames of {size} bytes, reject page"
+    );
+    release_large_images(false, size, early).await;
+}
+
+#[tokio::test]
+async fn recovery_schedules_close_before_switch() {
+    for seed in 3278010..3278016 {
+        let mut pick = choices(seed);
+        let shared = [None, Some(false), Some(true)][pick(3)];
+        let handoff = pick(2) == 1;
+        eprintln!("seed={seed} switch, exec started, handoff={handoff}, local shared={shared:?}");
+        close_at_handoff(shared, handoff).await;
+    }
+}

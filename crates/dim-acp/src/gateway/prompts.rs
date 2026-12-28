@@ -1,8 +1,8 @@
 mod activity;
 mod receipts;
-mod tools;
+pub(super) mod tools;
 use super::*;
-pub(super) use activity::ImageRead;
+pub(super) use activity::{ImageRead, InteractionChange};
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -12,7 +12,7 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) activity: activity::Activity,
-    pub(super) previous_tools: HashMap<String, (u64, tools::Tools)>,
+    pub(super) tools: tools::Tools,
     pub(super) switching: Option<resume::Switch>,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
@@ -51,6 +51,15 @@ struct Stop {
     branch: String,
     target: StopTarget,
     stage: StopStage,
+}
+
+impl Stop {
+    fn turn(&self) -> Option<(&str, &str)> {
+        match &self.target {
+            StopTarget::Turn(turn) => Some((&self.branch, turn)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -179,7 +188,7 @@ impl Pending {
 pub(crate) enum Action {
     Cancel(Uuid),
     Command(Uuid, Result<Option<String>, Error>),
-    Stopped(Uuid),
+    Stopped(Uuid, Result<(), Error>),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
 }
@@ -506,6 +515,22 @@ impl State {
 }
 
 impl Session {
+    fn active_turn(&self) -> Option<(&str, &str)> {
+        if let Some(next) = &self.v2.destination {
+            return Some((next.branch.as_deref()?, next.turn.as_deref()?));
+        }
+        Some((&self.projection.branch, self.projection.turn.as_deref()?))
+    }
+
+    pub(super) fn cancelling_turn(&self) -> Option<(&str, &str)> {
+        let active = self.active_turn()?;
+        self.v2
+            .stops
+            .iter()
+            .filter_map(Stop::turn)
+            .find(|target| *target == active)
+    }
+
     pub(super) fn cancel_v2(&mut self) {
         let v = &mut self.v2;
         v.cancel_pending();
@@ -558,16 +583,20 @@ impl Session {
 
     pub(super) fn closing_tools(&mut self) -> Vec<v2::SessionUpdate> {
         let mut updates = self.images.interrupt();
-        for tools in std::iter::once(&mut self.v2.activity.tools)
-            .chain(self.v2.previous_tools.values_mut().map(|(_, tools)| tools))
-        {
-            updates.extend(tools.finish_foreground(v2::ToolCallStatus::Cancelled));
-        }
+        updates.extend(
+            self.v2
+                .tools
+                .finish_foreground(None, v2::ToolCallStatus::Cancelled),
+        );
         updates
     }
 
     pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
-        let mut updates = self.closing_tools();
+        let mut updates = self.closing_recovery()?;
+        let background = self.v2.tools.release();
+        let announced = !background.is_empty();
+        updates.extend(background);
+        updates.extend(self.closing_tools());
         let report = self.v2.close_report.take();
         let running = report
             .as_ref()
@@ -577,7 +606,7 @@ impl Session {
         self.v2.activity.compacting.clear();
         updates.extend(if running {
             self.snapshot(Some(v2::StopReason::Cancelled))
-        } else if report == Some(CloseReport::BackgroundChanged) {
+        } else if announced || report == Some(CloseReport::BackgroundChanged) {
             self.snapshot(None)
         } else {
             None
@@ -596,6 +625,7 @@ impl Session {
             .commands
             .front()
             .map(|local| local.cancel.is_cancelled());
+        std::mem::take(&mut self.images.connection).cancel();
         self.v2.lost();
         let reason = if command? {
             v2::StopReason::Cancelled
@@ -714,6 +744,11 @@ impl Gateway {
     }
 
     pub(super) fn drive_v2(&mut self, id: String) -> Result<(), Error> {
+        self.interaction_state(&id)?;
+        self.drive_prompts_v2(id)
+    }
+
+    pub(super) fn drive_prompts_v2(&mut self, id: String) -> Result<(), Error> {
         'drive: loop {
             let rpc = self.rpc.clone();
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
@@ -792,8 +827,8 @@ impl Gateway {
                 let args = encode_native(request)?;
                 let session = id.clone();
                 self.spawn(async move {
-                    let _ = rpc.call("session.stop", args).await;
-                    Work::PromptV2(session, Action::Stopped(token))
+                    let result = rpc.call("session.stop", args).await.map(drop);
+                    Work::PromptV2(session, Action::Stopped(token, result))
                 });
                 continue;
             }
@@ -943,7 +978,7 @@ impl Gateway {
                             v2::StopReason::EndTurn
                         }
                         Err(e)
-                            if local.compact_branch.is_some()
+                            if local.name == "compact"
                                 && e.data.as_ref().is_some_and(|data| {
                                     matches!(
                                         data["nativeAppError"].as_str(),
@@ -967,9 +1002,24 @@ impl Gateway {
                     p.cancel()
                 }
             }
-            Action::Stopped(token) => {
-                v.stops
-                    .retain(|stop| !matches!(stop.stage, StopStage::Sent(id) if id == token));
+            Action::Stopped(token, result) => {
+                if let Some(i) = v
+                    .stops
+                    .iter()
+                    .position(|stop| matches!(stop.stage, StopStage::Sent(id) if id == token))
+                {
+                    let stop = v.stops.remove(i);
+                    if result.is_err()
+                        && self.rpc.ready()
+                        && s.removal.is_none()
+                        && let Some((branch, turn)) = stop.turn()
+                        && s.active_turn() == Some((branch, turn))
+                    {
+                        self.reopen_interactions(&id, |request| {
+                            request.foreground(&id, branch, turn)
+                        });
+                    }
+                }
             }
             Action::Retry(op) => {
                 if let Some(p) = v
@@ -1053,11 +1103,14 @@ impl Gateway {
                             v2::UserMessage::new(mid.clone())
                                 .content(std::mem::take(&mut v.pending[i].blocks)),
                         );
-                        notify(update)?;
-                        v.finish(i, Ok(mid))?;
                         let active = s.active_v2();
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
+                        if let Some(running) = s.waiting_v2(false) {
+                            notify(running)?;
+                        }
+                        notify(update)?;
+                        s.v2.finish(i, Ok(mid))?;
                         if !active && let Some(update) = s.snapshot(None) {
                             notify(update)?;
                         }

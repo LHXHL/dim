@@ -286,7 +286,10 @@ async fn drive(
             let mut delay = Duration::from_millis(250);
             loop {
                 tokio::time::sleep(delay).await;
-                if let Ok(client) = Client::connect(&config).await {
+                if let Ok(client) =
+                    Client::connect_with_features(&config, &[dim_agent_types::USAGE_SOURCE_FEATURE])
+                        .await
+                {
                     return client;
                 }
                 delay = (delay * 2).min(Duration::from_secs(2));
