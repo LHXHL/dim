@@ -893,24 +893,36 @@ impl ContextPreparationOwner {
         cancel: CancellationToken,
     ) -> std::result::Result<(), HostError> {
         validate_capability_snapshot(&request)?;
-        match &self.policy {
-            Some(policy) => {
-                let reference =
-                    self.references
-                        .lock()
-                        .unwrap()
-                        .get(request_id)
-                        .and_then(|prepared| {
-                            prepared
-                                .request
-                                .upgrade()
-                                .filter(|expected| Arc::ptr_eq(expected, &request))
-                                .map(|_| prepared.estimate.clone())
-                        });
-                policy.validate(request, reference.as_ref(), cancel).await
-            }
-            None => Ok(()),
-        }
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        let reference = self
+            .references
+            .lock()
+            .unwrap()
+            .get(request_id)
+            .map(|prepared| {
+                let unchanged = prepared
+                    .request
+                    .upgrade()
+                    .is_some_and(|expected| Arc::ptr_eq(&expected, &request));
+                (prepared.estimate.clone(), unchanged)
+            });
+        let model = policy
+            .resolver
+            .resolve(request.clone(), cancel.clone())
+            .await?;
+        crate::context::policy::check_cancel(&cancel)?;
+        let input = reference
+            .and_then(|(prepared, unchanged)| {
+                let Some(input) = prepared.input(model.as_ref()) else {
+                    self.usage.exclude_calibration(request_id);
+                    return None;
+                };
+                unchanged.then_some(input)
+            })
+            .unwrap_or_else(|| model.count_tokens(&request));
+        ContextPolicy::validate_input_budget(input, model.as_ref())
     }
 
     fn ensure_open(&self) -> std::result::Result<(), ContextUsageError> {

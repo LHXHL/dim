@@ -61,7 +61,7 @@ pub(crate) struct LastEntry {
 
 #[derive(Clone)]
 pub(crate) struct PreparedEstimate {
-    estimate: Estimate,
+    input: f64,
     algorithm: Option<String>,
     replays: bool,
     limits: Limits,
@@ -70,7 +70,7 @@ pub(crate) struct PreparedEstimate {
 impl PreparedEstimate {
     pub(crate) fn new(estimate: Estimate, model: &dyn ContextModel) -> Self {
         Self {
-            estimate,
+            input: estimate.input,
             algorithm: model
                 .contribution_counter()
                 .map(|counter| counter.algorithm().to_owned()),
@@ -87,7 +87,7 @@ impl PreparedEstimate {
 
     pub(crate) fn budget_facts(&self) -> ProviderOutputBudgetFacts {
         ProviderOutputBudgetFacts {
-            input_tokens: self.estimate.input,
+            input_tokens: self.input,
             context_window: self.limits.window,
             requested_max_tokens: self.limits.output,
             allowed_max_tokens: 0.,
@@ -95,14 +95,14 @@ impl PreparedEstimate {
         }
     }
 
-    pub(crate) fn estimate(&self, model: &dyn ContextModel) -> Option<Estimate> {
+    pub(crate) fn input(&self, model: &dyn ContextModel) -> Option<f64> {
         matches_model(
             model,
             self.algorithm.as_deref()?,
             self.replays,
             &self.limits,
         )
-        .then(|| self.estimate.clone())
+        .then_some(self.input)
     }
 }
 
@@ -311,8 +311,7 @@ pub(crate) struct ContextUsage {
 }
 
 pub(crate) struct InitialHistory {
-    through: u64,
-    algorithm: String,
+    machine: Box<Machine>,
     summary: Summary,
 }
 
@@ -661,22 +660,37 @@ impl ContextUsage {
         model: &dyn ContextModel,
         cancel: CancellationToken,
     ) -> std::result::Result<Option<(InitialHistory, Estimate)>, HostError> {
-        let _ = self.at(0, cancel).await;
-        let state = {
+        let _ = self.at(0, cancel.clone()).await;
+        let branches = {
             let progress = self.progress.borrow();
             if !progress.needs_history {
                 return Ok(None);
             }
-            progress.state.clone().expect("pending usage state")
+            progress
+                .state
+                .as_ref()
+                .expect("pending usage state")
+                .branches
+                .clone()
         };
         let Some(counter) = model.contribution_counter() else {
+            return Ok(None);
+        };
+        let machine = tokio::select! {
+            result = self.initial_machine(through, branches, model) => {
+                result.map_err(|error| HostError::failed(error.to_string()))?
+            }
+            _ = cancel.cancelled() => return Err(HostError::Cancelled("Usage initialization cancelled".into())),
+            _ = self.cancel.cancelled() => return Err(HostError::Cancelled("Usage owner closed".into())),
+        };
+        let Some(machine) = machine else {
             return Ok(None);
         };
         let summary = history_summary(
             history,
             source.compaction.as_deref(),
             source.compaction_cut.as_ref(),
-            &state,
+            &machine.state,
             counter,
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
@@ -693,11 +707,7 @@ impl ContextUsage {
             .map_err(|error| HostError::failed(error.to_string()))?,
         );
         Ok(Some((
-            InitialHistory {
-                through,
-                algorithm: counter.algorithm().to_owned(),
-                summary,
-            },
+            InitialHistory { machine, summary },
             Estimate {
                 input,
                 source: BaselineSource::FullEstimate,
@@ -715,7 +725,7 @@ impl ContextUsage {
         if !self.progress.borrow().needs_history {
             return Ok(false);
         }
-        let through = initial.through;
+        let through = initial.machine.source_through;
         *self.initial_history.lock().unwrap() = Some(initial);
         self.wake.notify_one();
         let mut progress = self.progress.subscribe();

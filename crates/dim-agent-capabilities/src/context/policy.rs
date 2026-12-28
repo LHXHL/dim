@@ -1858,22 +1858,8 @@ impl ContextPolicy {
         }
     }
 
-    pub async fn validate(
-        &self,
-        request: Arc<ModelRequest>,
-        reference: Option<&crate::context::usage::PreparedEstimate>,
-        cancel: CancellationToken,
-    ) -> Result<(), HostError> {
-        let model = self
-            .resolver
-            .resolve(request.clone(), cancel.clone())
-            .await?;
-        check_cancel(&cancel)?;
-        let input = reference
-            .and_then(|reference| reference.estimate(model.as_ref()))
-            .unwrap_or_else(|| Self::local_estimate(&request, model.as_ref()))
-            .input;
-        if input <= input_budget(model.as_ref()) {
+    pub fn validate_input_budget(input: f64, model: &dyn ContextModel) -> Result<(), HostError> {
+        if input <= input_budget(model) {
             return Ok(());
         }
         Err(HostError::Failed {
