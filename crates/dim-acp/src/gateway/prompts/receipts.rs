@@ -69,23 +69,6 @@ pub(super) async fn lookup_after_reload(rpc: &Rpc, id: &str, sid: &str) -> Resul
     }
 }
 
-pub(super) fn input_args(id: &str, branch: &str, input: &str) -> Result<Value, Error> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct InputTarget<'a> {
-        #[serde(flatten)]
-        target: Target<'a>,
-        input_id: &'a str,
-    }
-    encode_native(InputTarget {
-        target: Target {
-            session_id: id,
-            branch_id: branch,
-        },
-        input_id: input,
-    })
-}
-
 pub(super) async fn withdraw(
     rpc: &Rpc,
     id: &str,
@@ -93,7 +76,20 @@ pub(super) async fn withdraw(
     branch: &str,
     input: &str,
 ) -> Result<Delivery, Error> {
-    let args = input_args(id, branch, input)?;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Withdraw<'a> {
+        #[serde(flatten)]
+        target: Target<'a>,
+        input_id: &'a str,
+    }
+    let args = encode_native(Withdraw {
+        target: Target {
+            session_id: id,
+            branch_id: branch,
+        },
+        input_id: input,
+    })?;
     let mut unchecked = false;
     for retry in [false, true] {
         let result = rpc.call("session.input.withdraw", args.clone()).await;

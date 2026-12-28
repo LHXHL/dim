@@ -156,6 +156,30 @@ impl Fixture {
         self.peer.accepted(first).await;
         self.call().await
     }
+    async fn cancel_idle(&mut self) {
+        let session = self.session();
+        let mut dispatched = session.dispatch_watch("main").unwrap();
+        let before = session.sequence("main").unwrap();
+        self.peer
+            .notify("session/cancel", json!({"sessionId":self.id}))
+            .await;
+        settled("idle stop recorded", async {
+            loop {
+                if branch_events(&session, "main", ..)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|event| {
+                        event.sequence > before && matches!(event.kind, EventKind::StopInterrupt(_))
+                    })
+                {
+                    return;
+                }
+                dispatched.changed().await.unwrap();
+            }
+        })
+        .await;
+    }
     async fn inputs(&self, branch: &str, count: usize) -> Vec<String> {
         let session = self.session();
         let mut dispatched = session.dispatch_watch(branch).unwrap();
@@ -807,9 +831,7 @@ async fn cancelling_after_another_client_released_the_key_returns_its_id() {
     let inserted = other.ok("session/prompt", prompt(&f.id, "shared")).await;
     other.ended(1).await;
     f.peer.ended(1).await;
-    f.peer
-        .notify("session/cancel", json!({"sessionId":f.id}))
-        .await;
+    f.cancel_idle().await;
     f.peer.ok("session/list", json!({})).await;
     release.send(()).unwrap();
     let reply = f.peer.reply(pending).await;
@@ -854,9 +876,7 @@ async fn cancelled_retry_leaves_another_clients_later_turn_running() {
     let original = other.ok("session/prompt", prompt(&f.id, "shared")).await;
     other.ended(1).await;
     f.peer.ended(1).await;
-    f.peer
-        .notify("session/cancel", json!({"sessionId":f.id}))
-        .await;
+    f.cancel_idle().await;
     f.peer.ok("session/list", json!({})).await;
     f.model.1.store(true, Ordering::SeqCst);
     other.ok("session/prompt", prompt(&f.id, "later")).await;
@@ -878,5 +898,271 @@ async fn cancelled_retry_leaves_another_clients_later_turn_running() {
         ["end_turn", "end_turn"]
     );
     other.finish().await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_retry_after_steer_leaves_the_next_turn_running() {
+    for cancel_retry in [false, true] {
+        let mut f = Fixture::start().await;
+        let mut native = Client::new_version(f.server(), false, 3).await;
+        let mut params = create(json!(["wait"]));
+        params["cwd"] = json!(f.store.0);
+        let created = native.rpc("session.create", params).await;
+        assert_ok(&created);
+        f.id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        f.attach().await;
+        f.model.1.store(false, Ordering::SeqCst);
+        let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
+        other
+            .ok(
+                "session/prompt",
+                prompt(&f.id, r#"tool:wait {"millis":15000}"#),
+            )
+            .await;
+        let session = f.session();
+        let events = || branch_events(&session, "main", ..);
+        let mut dispatched = session.dispatch_watch("main").unwrap();
+        settled("wait tool call", async {
+            while !events()
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::ToolCall(_)))
+            {
+                dispatched.changed().await.unwrap();
+            }
+        })
+        .await;
+        let shared = other.send("session/prompt", prompt(&f.id, "shared")).await;
+        let inputs = f.inputs("main", 2).await;
+        let steer = json!({
+            "sessionId":f.id, "branchId":"main", "inputId":inputs[1],
+            "steer":{"content":[{"type":"text","text":"shared"}]}
+        });
+        let steered = native.rpc("session.input.withdraw", steer).await;
+        assert_ok(&steered);
+        let mid = other.accepted(shared).await;
+        assert_eq!(steered["result"]["steer"]["inputId"], mid);
+        f.peer.wait_update(|u| u["messageId"] == mid).await;
+
+        if cancel_retry {
+            f.peer
+                .notify("session/cancel", json!({"sessionId":f.id}))
+                .await;
+        } else {
+            assert_ok(
+                &native
+                    .rpc("session.stop", json!({"sessionId":f.id, "branchId":"main"}))
+                    .await,
+            );
+        }
+        other.ended(1).await;
+        f.peer.ended(1).await;
+        let history = events().await.unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::InputApplied(d) if d.input_id == mid))
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == mid))
+        );
+        release.send(()).unwrap();
+        assert_eq!(f.peer.accepted(pending).await, mid);
+        f.model.1.store(true, Ordering::SeqCst);
+        other.ok("session/prompt", prompt(&f.id, "later")).await;
+        tokio::select! {
+            reply = f.call() => {
+                f.peer.ok("session/prompt", prompt(&f.id, "/usage")).await;
+                let _ = reply.send(Ok(()));
+            }
+            () = other.ended(2) => {}
+        }
+        other.ended(2).await;
+        f.peer.ended(2).await;
+        let reasons: Vec<_> = other
+            .updates
+            .iter()
+            .filter_map(|u| u["stopReason"].as_str())
+            .collect();
+        let history = events().await.unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == mid))
+        );
+        assert_eq!(reasons, ["cancelled", "end_turn"]);
+        other.finish().await;
+        f.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
+    for redirect in [false, true] {
+        let mut f = Fixture::start().await;
+        let session = f.session();
+        let mut native = Client::new_version(f.server(), false, 3).await;
+        let child = if redirect {
+            f.model.1.store(false, Ordering::SeqCst);
+            let branch = json!({
+                "sessionId":f.id,"parentBranchId":"main",
+                "at":session.sequence("main").unwrap(),"prompt":"branch"
+            });
+            let result = native.rpc("session.branch_create", branch).await;
+            assert_ok(&result);
+            let id = result["result"]["branch"]["branchId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            session.idle(&id).await.unwrap();
+            f.model.1.store(true, Ordering::SeqCst);
+            Some(id)
+        } else {
+            None
+        };
+        let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
+        f.cancel_idle().await;
+        f.peer.ok("session/list", json!({})).await;
+        let shared = other.ok("session/prompt", prompt(&f.id, "shared")).await;
+        let model = f.call().await;
+        f.peer.wait_update(|u| u["state"] == "running").await;
+        if let Some(branch) = &child {
+            let params = json!({"sessionId":f.id,"branchId":branch});
+            assert_ok(&native.rpc("session.branch_set_default", params).await);
+        }
+        release.send(()).unwrap();
+        assert_eq!(f.peer.accepted(pending).await, shared["messageId"]);
+        if let Some(branch) = child {
+            f.peer.ok("session/prompt", prompt(&f.id, "next")).await;
+            f.call().await.send(Ok(())).expect("new branch stopped");
+            session.idle(&branch).await.unwrap();
+        }
+        f.peer.ok("session/list", json!({})).await;
+        model.send(Ok(())).expect("late release stopped");
+        f.peer.ended(if redirect { 2 } else { 1 }).await;
+        other.ended(1).await;
+        assert_eq!(
+            other.updates.iter().find_map(|u| u["stopReason"].as_str()),
+            Some("end_turn")
+        );
+        other.finish().await;
+        f.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
+    for twice in [false, true] {
+        let mut f = Fixture::start().await;
+        let session = f.session();
+        let mut native = Client::new_version(f.server(), false, 3).await;
+        f.model.1.store(false, Ordering::SeqCst);
+        let branch = json!({
+            "sessionId":f.id,"parentBranchId":"main",
+            "at":session.sequence("main").unwrap(),"prompt":"branch"
+        });
+        let result = native.rpc("session.branch_create", branch).await;
+        assert_ok(&result);
+        let child = result["result"]["branch"]["branchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        session.idle(&child).await.unwrap();
+        f.model.1.store(true, Ordering::SeqCst);
+        let target = |branch: &str| json!({"sessionId":session.id(),"branchId":branch});
+        assert_ok(
+            &native
+                .rpc("session.branch_set_default", target(&child))
+                .await,
+        );
+        let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
+        f.cancel_idle().await;
+        f.peer.ok("session/list", json!({})).await;
+        let shared = other.ok("session/prompt", prompt(&f.id, "shared")).await;
+        let work = f.call().await;
+        assert_ok(
+            &native
+                .rpc("session.branch_set_default", target("main"))
+                .await,
+        );
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":f.id,"branchId":"main","text":"independent"}),
+                )
+                .await,
+        );
+        let mut separate = f.call().await;
+        f.peer.wait_update(|u| u["state"] == "running").await;
+        if twice {
+            f.peer
+                .notify("session/cancel", json!({"sessionId":f.id}))
+                .await;
+        } else {
+            assert_ok(&native.rpc("session.stop", target("main")).await);
+        }
+        tokio::time::timeout(Duration::from_secs(5), separate.closed())
+            .await
+            .expect("main did not stop");
+        f.peer.ended(1).await;
+        release.send(()).unwrap();
+        assert_eq!(f.peer.accepted(pending).await, shared["messageId"]);
+        f.peer.ok("session/list", json!({})).await;
+        work.send(Ok(()))
+            .expect("child stopped by cancellation on main");
+        other.ended(1).await;
+        let reason = other
+            .updates
+            .iter()
+            .find_map(|u| u["stopReason"].as_str())
+            .unwrap()
+            .to_owned();
+        let trace = branch_events(&session, &child, ..).await.unwrap();
+        let stopped = trace
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
+            .count();
+        assert_eq!(reason, "end_turn");
+        assert_eq!(stopped, 0);
+        other.finish().await;
+        f.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_cancel_after_append_preserves_the_next_model_error() {
+    let mut f = Fixture::start().await;
+    let mut native = Client::new_version(f.server(), false, 3).await;
+    let added = native
+        .rpc(
+            "session.submit",
+            json!({"sessionId":f.id,"branchId":"main","mode":"append","text":"note"}),
+        )
+        .await;
+    assert_ok(&added);
+    f.peer
+        .wait_update(|u| u["sessionUpdate"] == "user_message")
+        .await;
+    f.cancel_idle().await;
+    let next = f.send("later").await;
+    f.peer.accepted(next).await;
+    f.call()
+        .await
+        .send(Err(HostError::failed("unexpected real error")))
+        .unwrap();
+    f.peer.ended(1).await;
+    let idle = f
+        .peer
+        .updates
+        .iter()
+        .find(|u| u["state"] == "idle")
+        .unwrap();
+    assert_eq!(idle["stopReason"], "error", "{idle}");
+    assert_eq!(idle["error"]["message"], "unexpected real error");
     f.finish().await;
 }

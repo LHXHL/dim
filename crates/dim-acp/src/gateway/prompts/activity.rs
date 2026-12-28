@@ -1,18 +1,30 @@
 use super::*;
-use dim_agent_types::{ContentBlock, ContextCompactionResult, ExecStatus, markup};
+use dim_agent_types::{
+    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
+};
 use std::collections::BTreeSet;
 use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
 
 #[derive(Default)]
 pub(super) struct Activity {
+    pub(super) stop_pending: bool,
+    pub(super) cancelled_turn: Option<String>,
     pub(super) echoed: HashSet<String>,
-    pub(super) released: HashSet<String>,
-    pub(super) compacting: HashSet<u64>,
+    pub(super) compacting: HashMap<u64, CompactionTrigger>,
     background: BTreeSet<String>,
     model: LastModel,
     deferred: Option<Reason>,
-    pub(super) ended_through: u64,
-    pub(super) stop_inputs: HashMap<String, Option<Uuid>>,
+    ended_through: u64,
+}
+
+impl Activity {
+    fn finish_compaction(&mut self, start: Option<u64>) -> bool {
+        let trigger = start.and_then(|start| self.compacting.remove(&start));
+        if matches!(trigger, None | Some(CompactionTrigger::Manual)) {
+            self.stop_pending = false;
+        }
+        trigger.is_some()
+    }
 }
 
 fn text(value: String) -> Block {
@@ -88,6 +100,9 @@ impl Session {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
+        let activity = &mut self.v2.activity;
+        activity.stop_pending = false;
+        let cancelled = activity.cancelled_turn.take().as_deref() == Some(id);
         let mut updates = Vec::new();
         if !self.active_v2() {
             self.projection.turn = Some(id.into());
@@ -98,7 +113,7 @@ impl Session {
             TurnOutcome::Completed { reason } if reason == "output_limit" => Reason::MaxTokens,
             TurnOutcome::Completed { .. } => Reason::EndTurn,
             TurnOutcome::Cancelled { .. } => Reason::Cancelled,
-            TurnOutcome::Failed { .. } if self.v2.stop != Stop::None => Reason::Cancelled,
+            TurnOutcome::Failed { .. } if cancelled => Reason::Cancelled,
             TurnOutcome::Failed { error } => failure(
                 error,
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
@@ -109,7 +124,10 @@ impl Session {
     }
 
     pub(in crate::gateway) fn replay_from(&self) -> (u64, HashSet<u64>) {
-        (self.projection.through, self.v2.activity.compacting.clone())
+        (
+            self.projection.through,
+            self.v2.activity.compacting.keys().copied().collect(),
+        )
     }
     pub(in crate::gateway) fn retire_compactions(
         &mut self,
@@ -121,26 +139,18 @@ impl Session {
         self.v2
             .activity
             .compacting
-            .retain(|start| !starts.contains(start));
+            .retain(|start, _| !starts.contains(start));
         self.settle_v2(Reason::Cancelled)
     }
 
     pub(in crate::gateway) fn sync_v2(
         &mut self,
         tasks: &[dim_agent_types::PendingExec],
-        inputs: &[dim_agent_types::PendingInput],
         turn: Option<String>,
         moved: bool,
     ) -> Vec<Update> {
         let active = self.active_v2();
         self.projection.turn = turn;
-        if self.config.methods.contains("session.input.pending") {
-            self.v2.activity.released = inputs
-                .iter()
-                .filter(|i| i.applied)
-                .map(|i| i.input_id.clone())
-                .collect();
-        }
         let mut updates = Vec::new();
         let mut current = BTreeSet::new();
         for task in tasks {
@@ -220,19 +230,10 @@ impl Session {
                     projection.inputs.insert(event.id.clone(), user.clone());
                 }
             }
-            EventContent::InputConsumed(d) => {
-                activity.released.remove(&d.input_id);
-                if let Some(check) = activity.stop_inputs.get_mut(&d.input_id) {
-                    *check = None;
-                }
-            }
             EventContent::InputDeleted(d) => {
-                activity.stop_inputs.remove(&d.input_id);
-                activity.released.remove(&d.input_id);
                 projection.inputs.remove(&d.input_id);
             }
             EventContent::InputApplied(d) => {
-                activity.released.insert(d.input_id.clone());
                 let user = projection.inputs.remove(&d.input_id);
                 if activity.echoed.remove(&d.input_id) {
                     return updates;
@@ -265,40 +266,30 @@ impl Session {
                 true,
             )),
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
-            EventContent::TurnStart(d) => projection.turn = Some(d.turn_id.clone()),
+            EventContent::TurnStart(d) => {
+                activity.stop_pending = false;
+                projection.turn = Some(d.turn_id.clone());
+            }
             EventContent::TurnEnd(d) => {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
             EventContent::CompactionStart(data) => {
-                activity.compacting.insert(event.sequence);
-                if data.command.is_some()
-                    && self
-                        .v2
-                        .commands
-                        .front()
-                        .is_some_and(|local| local.server_compact && local.cancel.is_cancelled())
-                {
-                    match self.v2.stop {
-                        Stop::Returned => self.v2.stop = Stop::Withdraw,
-                        Stop::Sent(_) => self.v2.stop = Stop::RepeatCompact(event.sequence),
-                        _ => {}
-                    }
+                if data.trigger == CompactionTrigger::Manual {
+                    activity.stop_pending = false;
                 }
+                activity.compacting.insert(event.sequence, data.trigger);
             }
-            EventContent::Compaction(d)
-                if d.start
-                    .is_some_and(|start| activity.compacting.remove(&start)) =>
-            {
+            EventContent::Compaction(d) => {
+                if !activity.finish_compaction(d.start) {
+                    return updates;
+                }
                 settled = Some(match &d.outcome {
                     ContextCompactionResult::Cancelled { .. } => Reason::Cancelled,
                     ContextCompactionResult::Failed { error, .. } => failure(error, false),
                     _ => Reason::EndTurn,
                 });
             }
-            EventContent::CompactionSummary(d)
-                if d.start
-                    .is_some_and(|start| activity.compacting.remove(&start)) =>
-            {
+            EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
                 settled = Some(Reason::EndTurn);
             }
             EventContent::ExecStarted(d) => {
