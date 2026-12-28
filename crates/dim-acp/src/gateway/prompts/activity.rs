@@ -9,10 +9,10 @@ use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status
 pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) reported: bool,
     pub(in crate::gateway) config_through: u64,
-    pub(super) stop_pending: bool,
-    pub(super) cancelled_turn: Option<String>,
+    pub(in crate::gateway) stop_pending: bool,
+    pub(in crate::gateway) cancelled_turn: Option<String>,
     pub(super) echoed: HashSet<String>,
-    pub(super) compacting: HashMap<u64, CompactionTrigger>,
+    pub(in crate::gateway) compacting: HashMap<u64, CompactionTrigger>,
     background: BTreeMap<String, String>,
     model: LastModel,
     deferred: Option<Reason>,

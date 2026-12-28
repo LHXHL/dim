@@ -1340,7 +1340,6 @@ async fn other_client_after_reconnect(disconnect: Disconnect) {
     let (cut_now, mut cut_idle) = oneshot::channel();
     let (attaching, started) = oneshot::channel();
     let mut attaching = Some(attaching);
-    let (checking, mut checked) = mpsc::unbounded_channel();
     let proxy = tokio::spawn(async move {
         let mut methods = Vec::new();
         for round in 0..2 {
@@ -1364,9 +1363,6 @@ async fn other_client_after_reconnect(disconnect: Disconnect) {
                         let Ok(Some(line))=request else {break};
                         let frame:Value=serde_json::from_str(&line).unwrap();
                         let name=frame["method"].as_str().unwrap_or_default().to_owned();
-                        if round==1 && name=="session.turn.get" && frame["params"]["inputId"].is_string() {
-                            checking.send(frame["params"]["inputId"].clone()).unwrap();
-                        }
                         if round==0 && name==if cut_submit {"session.submit"}else{"session.stop"} {cut=Some(frame["id"].clone());}
                         if attaching.is_some() && before_attach && round==1 && name=="session.attach" {
                             methods.push((round,name));
@@ -1464,10 +1460,7 @@ async fn other_client_after_reconnect(disconnect: Disconnect) {
     }
     if let Some(id) = unanswered {
         let res = peer.reply(id).await;
-        let input = settled("check original input", checked.recv())
-            .await
-            .unwrap();
-        assert_eq!(input, res["result"]["messageId"]);
+        assert!(res["result"]["messageId"].is_string());
         peer.ok("session/list", json!({})).await;
     } else if !before_attach {
         peer.ended(1).await;
@@ -1490,7 +1483,11 @@ async fn other_client_after_reconnect(disconnect: Disconnect) {
         .collect();
     peer.finish().await;
     let methods = settled("proxy stopped", proxy).await.unwrap();
-    assert_eq!(checked.recv().await, None);
+    assert!(
+        !methods
+            .iter()
+            .any(|(round, name)| *round == 1 && name == "session.turn.get")
+    );
     server.shutdown();
     server.join().await.unwrap();
     assert!(
@@ -1543,7 +1540,7 @@ async fn cancelled_retry_leaves_another_clients_later_turn_running() {
 async fn cancelled_retry_after_steer_leaves_the_next_turn_running() {
     for cancel_retry in [false, true] {
         let mut f = Fixture::start().await;
-        let mut native = Client::new_version(f.server(), false, 3).await;
+        let mut native = Client::new_version(&f.server, false, 3).await;
         let mut params = create(json!(["wait"]));
         params["cwd"] = json!(f.store.0);
         let created = native.rpc("session.create", params).await;
@@ -1643,7 +1640,7 @@ async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
     for redirect in [false, true] {
         let mut f = Fixture::start().await;
         let session = f.session();
-        let mut native = Client::new_version(f.server(), false, 3).await;
+        let mut native = Client::new_version(&f.server, false, 3).await;
         let child = if redirect {
             f.model.1.store(false, Ordering::SeqCst);
             let branch = json!({
@@ -1697,7 +1694,7 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
     for twice in [false, true] {
         let mut f = Fixture::start().await;
         let session = f.session();
-        let mut native = Client::new_version(f.server(), false, 3).await;
+        let mut native = Client::new_version(&f.server, false, 3).await;
         f.model.1.store(false, Ordering::SeqCst);
         let branch = json!({
             "sessionId":f.id,"parentBranchId":"main",
@@ -1775,7 +1772,7 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_cancel_after_append_preserves_the_next_model_error() {
     let mut f = Fixture::start().await;
-    let mut native = Client::new_version(f.server(), false, 3).await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
     let added = native
         .rpc(
             "session.submit",

@@ -181,6 +181,15 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
 }
 
 impl State {
+    pub(super) fn command_returned(&mut self, token: Uuid) {
+        if self
+            .commands
+            .front()
+            .is_some_and(|c| c.token == token && c.server_compact)
+        {
+            self.activity.stop_pending = false;
+        }
+    }
     pub(super) fn recheck(&mut self) {
         for p in &mut self.pending {
             match p.stage {
@@ -797,9 +806,6 @@ impl Gateway {
                     return Ok(());
                 }
                 let local = v.commands.pop_front().unwrap();
-                if local.server_compact {
-                    v.activity.stop_pending = false;
-                }
                 let mut output = None;
                 let reason = if local.cancel.is_cancelled() {
                     v2::StopReason::Cancelled

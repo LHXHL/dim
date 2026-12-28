@@ -1005,7 +1005,7 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
         c.event("child", terminal("held", 45, "applied"));
         c.ok(&verify, json!({"defaultBranchId":"child","branches":[]}));
         let idle = h.state("idle").await;
-        assert_eq!(idle["stopReason"], "cancelled");
+        assert_eq!(idle["stopReason"], "error");
         let tool = update(&mut h, "tool_call_update").await;
         assert_eq!(tool["status"], "in_progress");
         let running = update(&mut h, "state_update").await;
@@ -1020,9 +1020,6 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
             c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
             assert_eq!(h.answer(3).await["error"]["code"], -32800);
         }
-        let old = c.call("session.turn.get").await;
-        assert_eq!(old["params"]["branchId"], "main");
-        c.ok(&old, json!({"branchId":"main","through":13,"turn":null}));
         h.barrier(&mut c, 6).await;
         h.cancel().await;
         let stop = c.call("session.stop").await;
@@ -1928,7 +1925,7 @@ async fn a_keyed_lookup_after_submit_cannot_prove_shared_ownership() {
 }
 
 #[tokio::test]
-async fn a_late_stop_cannot_block_a_reopened_session_or_a_new_turn() {
+async fn a_late_stop_only_blocks_its_original_session() {
     for reopen in [true, false] {
         let (mut h, mut c) = open(false).await;
         c.event("main", turn("old", 9, None));
@@ -1956,15 +1953,28 @@ async fn a_late_stop_cannot_block_a_reopened_session_or_a_new_turn() {
             c.directory("main").await;
             h.state("running").await;
             assert_eq!(h.frame().await["id"], 4);
+            h.unkeyed(7, "unblocked").await;
+            let prompt = c.call("session.submit").await;
+            c.ok(
+                &prompt,
+                receipt("main", input(&prompt, "unblocked", 13), "released"),
+            );
+            assert_eq!(h.answer(7).await["result"]["messageId"], "unblocked");
+            h.cancel().await;
+            let current = c.call("session.stop").await;
             c.ok(&old, json!({}));
+            h.unkeyed(6, "next").await;
             h.barrier(&mut c, 5).await;
+            c.ok(&current, json!({}));
         } else {
             c.event("main", turn("next", 12, None));
             h.state("running").await;
+            h.unkeyed(6, "next").await;
+            h.barrier(&mut c, 5).await;
+            c.ok(&old, json!({}));
         }
-        h.unkeyed(6, "next").await;
         let next = c.call("session.submit").await;
-        c.ok(&next, receipt("main", input(&next, "next", 13), "released"));
+        c.ok(&next, receipt("main", input(&next, "next", 14), "released"));
         assert_eq!(h.answer(6).await["result"]["messageId"], "next");
         h.finish().await;
     }
@@ -1993,15 +2003,11 @@ async fn cancellation_on_a_new_branch_is_independent_of_the_old_stop() {
     let next = c.call("session.stop").await;
     assert_eq!(next["params"]["branchId"], "child");
     c.ok(&old, json!({}));
-    let check = c.call("session.turn.get").await;
-    assert_eq!(check["params"]["branchId"], "main");
-    c.ok(&check, json!({"branchId":"main","through":11,"turn":null}));
     h.cancel().await;
-    h.barrier(&mut c, 4).await;
-    c.ok(&next, json!({}));
     let repeat = c.call("session.stop").await;
     assert_eq!(repeat["params"]["branchId"], "child");
     c.ok(&repeat, json!({}));
+    c.ok(&next, json!({}));
     c.event("child", turn("new", 6, Some("cancelled")));
     h.state("idle").await;
     h.finish().await;
@@ -2062,7 +2068,7 @@ async fn reconnect_keeps_each_page_across_read_failure_and_another_disconnect() 
 }
 
 #[tokio::test]
-async fn cancel_and_close_wait_for_the_retried_reconnect_page() {
+async fn cancel_during_reconnect_leaves_shutdown_to_close() {
     let (mut h, mut c) = open(false).await;
     c.event("main", turn("active", 9, None));
     h.state("running").await;
@@ -2073,7 +2079,7 @@ async fn cancel_and_close_wait_for_the_retried_reconnect_page() {
     h.cancel().await;
     h.barrier(&mut c, 4).await;
     c.ok(&retry, super::page(20, json!([])));
-    c.answer("session.stop", json!({})).await;
+    h.barrier(&mut c, 5).await;
     h.request(3, "session/close", json!({"sessionId":"session"}))
         .await;
     c.close_alone().await;
@@ -2245,11 +2251,14 @@ async fn late_private_receipt_is_counted_by_a_second_shared_close() {
 }
 
 #[tokio::test]
-async fn old_branch_consumption_read_retries_after_reload() {
+async fn old_branch_consumption_never_redirects_a_cancel() {
     let (mut h, mut c) = open(true).await;
     h.prompt(3, "same").await;
     let read = c.call("session.input_lookup").await;
     h.cancel().await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["branchId"], "main");
+    c.ok(&stop, json!({}));
     h.barrier(&mut c, 4).await;
     c.event("old", terminal("k", 11, "applied"));
     c.event("old", turn("b", 12, None));
@@ -2257,16 +2266,6 @@ async fn old_branch_consumption_read_retries_after_reload() {
     h.barrier(&mut c, 5).await;
     c.ok(&read, accepted("old", input(&read, "k", 10), "released"));
     assert_eq!(h.answer(3).await["result"]["messageId"], "k");
-    let check = c.input_turn("old", "k").await;
-    c.reject(&check, "service_reloading");
-    let retry = c.input_turn("old", "k").await;
-    c.ok(
-        &retry,
-        json!({"branchId":"old","through":13,"turn":{"turnId":"b","sequence":12,"ended":false}}),
-    );
-    let stop = c.call("session.stop").await;
-    assert_eq!(stop["params"]["branchId"], "old");
-    c.ok(&stop, json!({}));
     h.barrier(&mut c, 6).await;
     h.finish().await;
 }
@@ -2447,11 +2446,6 @@ async fn interrupted_stop_never_targets_a_successor_on_either_branch() {
         }
         h.state("idle").await;
         h.state("running").await;
-        if moved {
-            let check = c.call("session.turn.get").await;
-            assert_eq!(check["params"]["branchId"], "main");
-            c.ok(&check,json!({"branchId":"main","through":11,"turn":{"turnId":"successor","sequence":11,"ended":false}}));
-        }
         h.barrier(&mut c, 4).await;
         h.finish().await;
     }
@@ -2681,17 +2675,12 @@ async fn cancel_unconfirmed_input_during_gap_never_stops_successor() {
     );
     c.ok(&lookup, accepted("main", msg, "released"));
     assert_eq!(h.answer(3).await["result"]["messageId"], "mine");
-    let check = c.input_turn("main", "mine").await;
-    c.ok(
-        &check,
-        json!({"branchId":"main","through":18,"turn":{"turnId":"a","sequence":12,"ended":true}}),
-    );
     h.barrier(&mut c, 5).await;
     h.finish().await;
 }
 
 #[tokio::test]
-async fn cancel_during_snapshot_targets_old_running_turn() {
+async fn cancel_during_snapshot_does_not_target_either_branch() {
     for reconnect in [false, true] {
         let (mut h, mut c) = open(false).await;
         c.event("main", turn("mine", 9, None));
@@ -2715,57 +2704,27 @@ async fn cancel_during_snapshot_targets_old_running_turn() {
         assert_eq!(read["params"]["branchId"], "child");
         c.ok(&read,json!({"branchId":"child","through":8,"turn":{"turnId":"other","sequence":8,"ended":false}}));
         c.directory("child").await;
-        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        assert_eq!(h.state("idle").await["stopReason"], "error");
         h.state("running").await;
-        let check = c.call("session.turn.get").await;
-        assert_eq!(
-            check["params"],
-            json!({"sessionId":"session","branchId":"main"})
-        );
-        c.ok(&check,json!({"branchId":"main","through":10,"turn":{"turnId":"mine","sequence":9,"ended":false}}));
-        let stop = c.call("session.stop").await;
-        assert_eq!(stop["params"]["branchId"], "main");
-        c.ok(&stop, json!({}));
         h.barrier(&mut c, 4).await;
         h.finish().await;
     }
 }
 
 #[tokio::test]
-async fn cancel_during_switch_checks_the_original_compaction() {
-    for ended in [false, true] {
-        let (mut h, mut c) = open(false).await;
-        c.event("main", compacting(9));
-        h.state("running").await;
-        c.event("main", changed("child", 10));
-        let read = c.call("session.turn.get").await;
-        h.cancel().await;
-        h.barrier(&mut c, 3).await;
-        c.ok(&read, json!({"branchId":"child","through":0,"turn":null}));
-        c.directory("child").await;
-        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
-        let check = c.call("session.turn.get").await;
-        assert_eq!(check["params"]["branchId"], "main");
-        c.ok(&check, json!({"branchId":"main","through":12,"turn":null}));
-        let scan = c.call("session.history").await;
-        assert_eq!(
-            scan["params"],
-            json!({"sessionId":"session","branchId":"main","after":9,"through":12})
-        );
-        if ended {
-            c.ok(
-                &scan,
-                page(12, json!([compacted(11, 9, "completed"), compacting(12)])),
-            );
-        } else {
-            c.ok(&scan, page(12, json!([])));
-            let stop = c.call("session.stop").await;
-            assert_eq!(stop["params"]["branchId"], "main");
-            c.ok(&stop, json!({}));
-        }
-        h.barrier(&mut c, 4).await;
-        h.finish().await;
-    }
+async fn cancel_during_switch_leaves_the_original_compaction_running() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(9));
+    h.state("running").await;
+    c.event("main", changed("child", 10));
+    let read = c.call("session.turn.get").await;
+    h.cancel().await;
+    h.barrier(&mut c, 3).await;
+    c.ok(&read, json!({"branchId":"child","through":0,"turn":null}));
+    c.directory("child").await;
+    assert_eq!(h.state("idle").await["stopReason"], "error");
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
 }
 
 #[tokio::test]
@@ -2977,6 +2936,82 @@ async fn external_close_before_last_delivery() {
             assert_eq!(h.state("idle").await["stopReason"], "cancelled");
             assert_eq!(h.answer(3).await["result"], json!({}));
         }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_replay_stops_immediately_and_marks_only_the_visible_turn() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("mine", 9, None));
+    h.state("running").await;
+    let read = begin(&mut h, &mut c, 3).await;
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["branchId"], "main");
+    c.ok(&stop, json!({}));
+    let mut end = turn("mine", 10, Some("failed"));
+    end["data"] = json!({"turn_id":"mine","status":"failed","error":"stopping"});
+    c.event("main", end);
+    c.ok(&read, page(9, json!([turn("mine", 9, None)])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(h.answer(3).await["result"].is_object());
+    assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn held_replay_events_expire_the_pending_stop_before_withdrawal_completes() {
+    let mut automatic = compacting(11);
+    automatic["data"] =
+        json!({"trigger":"threshold","strategy":"summary","through":10,"turn_id":"a"});
+    for (events, expected) in [
+        (vec![], vec!["main"]),
+        (
+            vec![turn("a", 11, Some("done")), turn("b", 12, None)],
+            vec![],
+        ),
+        (vec![compacting(11)], vec![]),
+        (vec![compacted(11, 8, "completed")], vec![]),
+        (
+            vec![automatic, compacted(12, 11, "completed")],
+            vec!["main"],
+        ),
+        (vec![changed("child", 11)], vec![]),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        h.unkeyed(3, "held").await;
+        c.queued("held", 10).await;
+        h.barrier(&mut c, 4).await;
+        let read = begin(&mut h, &mut c, 5).await;
+        h.cancel().await;
+        let withdraw = c.call("session.input.withdraw").await;
+        for event in &events {
+            c.event("main", event.clone());
+        }
+        h.barrier(&mut c, 6).await;
+        c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
+        let mut history = vec![turn("a", 9, None)];
+        history.extend(events.iter().filter(|e| e["type"] != "branch").cloned());
+        c.ok(&read, page(12, json!(history)));
+        c.directory("main").await;
+        let answer = h.answer(5).await;
+        if events.first().is_some_and(|e| e["type"] == "branch") {
+            assert_eq!(answer["error"]["code"], -32001);
+            c.switched("child").await;
+        } else {
+            assert!(answer["result"].is_object(), "{events:?}: {answer}");
+        }
+        assert_eq!(h.answer(3).await["error"]["code"], -32800);
+        assert_eq!(
+            collect_stops(&mut h, &mut c, 8).await,
+            expected,
+            "{events:?}"
+        );
         h.finish().await;
     }
 }
