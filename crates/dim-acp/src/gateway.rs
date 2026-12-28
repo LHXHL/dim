@@ -2782,6 +2782,10 @@ impl Gateway {
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,
             Work::PromptV2(id, action) => {
+                #[cfg(feature = "testing")]
+                if matches!(action, prompts::Action::Command(..)) {
+                    crate::lookup_gate::pause(&format!("command-reply:{id}")).await;
+                }
                 self.action_v2(id.clone(), action)?;
                 self.check_resume_buffer(&id).await?;
             }
@@ -4480,7 +4484,7 @@ impl Gateway {
                 reply.respond_with_error(rpc::unavailable())?;
             }
             if self.protocol == ProtocolVersion::V2
-                && let Some(update) = session.disconnected_v2()
+                && let Some(update) = session.disconnected_v2(session.removal.is_some())
             {
                 self.update_v2(&id, update)?;
             }

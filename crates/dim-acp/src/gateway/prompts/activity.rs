@@ -14,7 +14,7 @@ pub(in crate::gateway) struct Activity {
     manual_resolved_through: u64,
     pub(in crate::gateway) manual_ended_at: u64,
     pub(super) echoed: HashSet<String>,
-    pub(super) compacting: HashMap<u64, CompactionTrigger>,
+    pub(super) compacting: HashMap<u64, Option<u64>>,
     retire_through: Option<u64>,
     background: BTreeMap<String, String>,
     model: LastModel,
@@ -24,12 +24,7 @@ pub(in crate::gateway) struct Activity {
 
 impl Activity {
     pub(super) fn manual(&self) -> Option<u64> {
-        self.compacting
-            .iter()
-            .filter_map(|(&start, trigger)| {
-                (*trigger == CompactionTrigger::Manual).then_some(start)
-            })
-            .max()
+        self.compacting.values().flatten().copied().max()
     }
 
     pub(in crate::gateway) fn mark_compactions_for_retirement(&mut self) {
@@ -64,13 +59,16 @@ impl Session {
         command: Option<u64>,
     ) -> bool {
         let activity = &mut self.v2.activity;
-        let trigger = start.and_then(|id| activity.compacting.remove(&id));
-        activity.resolve_manual(command);
-        if command.is_some() || trigger == Some(CompactionTrigger::Manual) {
-            activity.manual_ended_at = sequence;
-            self.v2.discard_compaction_stop(&self.projection.branch);
+        let operation = start.and_then(|id| activity.compacting.remove(&id));
+        if command == activity.pending_manual {
+            activity.pending_manual = None;
         }
-        trigger.is_some()
+        if command.is_some() || operation.flatten().is_some() {
+            activity.manual_ended_at = sequence;
+            self.v2
+                .discard_compaction_stop(&self.projection.branch, |_| true);
+        }
+        operation.is_some()
     }
 }
 
@@ -464,8 +462,12 @@ impl Session {
             }
             EventContent::Compact => activity.pending_manual = Some(event.sequence),
             EventContent::CompactionStart(data) => {
-                activity.resolve_manual(data.command);
-                activity.compacting.insert(event.sequence, data.trigger);
+                let manual = (data.trigger == CompactionTrigger::Manual).then(|| {
+                    data.command
+                        .or(activity.pending_manual.take())
+                        .unwrap_or(event.sequence)
+                });
+                activity.compacting.insert(event.sequence, manual);
             }
             EventContent::Compaction(d) => {
                 if !self.finish_compaction(event.sequence, d.start, d.command) {
