@@ -653,9 +653,22 @@ fn reasoning_metadata(
 }
 
 fn usage_chunk(usage: NativeUsage) -> Option<Usage> {
+    let prompt = u64::from(usage.input_tokens.total?);
+    let mut completion = u64::from(usage.output_tokens.total?);
+    if let Some(reasoning) = usage.output_tokens.reasoning.map(u64::from)
+        && reasoning > 0
+        && let Some(total) = usage
+            .raw
+            .as_ref()
+            .and_then(|raw| raw.get("total_tokens"))
+            .and_then(Value::as_u64)
+        && total == prompt + completion + reasoning
+    {
+        completion += reasoning;
+    }
     Some(Usage::from_token_counts(
-        f64::from(usage.input_tokens.total?),
-        f64::from(usage.output_tokens.total?),
+        prompt as f64,
+        completion as f64,
         usage.input_tokens.cache_read.map(f64::from),
         usage.input_tokens.cache_write.map(f64::from),
         usage.output_tokens.reasoning.map(f64::from),
