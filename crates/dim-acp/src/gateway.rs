@@ -1226,6 +1226,10 @@ impl Gateway {
                 {
                     return reply.respond_with_error(rpc::unavailable());
                 }
+                self.form = init
+                    .capabilities
+                    .elicitation
+                    .is_some_and(|support| support.form.is_some());
                 init.capabilities
                     .auth
                     .is_some_and(|auth| auth.terminal.is_some())

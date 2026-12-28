@@ -1,7 +1,7 @@
 use crate::projection::{approval_presentation, argument, presentation, tool_id};
-use agent_client_protocol::{Client, ConnectionTo, v1::schema as acp};
+use agent_client_protocol::{Client, ConnectionTo, v1::schema as acp, v2::schema as v2};
 use dim_agent_types::{
-    ApprovalCallView, ApprovalToolMeta, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
+    ApprovalCallView, ApprovalToolMeta, BranchSource, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
     MemberApprovalDetail, grant::SessionGrant,
 };
 use dim_client::question::{self, Answer, Call};
@@ -19,6 +19,7 @@ pub(crate) struct Approval {
     pub session_id: String,
     pub branch_id: String,
     pub request_id: String,
+    pub source: Option<BranchSource>,
     pub call: ApprovalCallView,
     pub reason: String,
     #[serde(default)]
@@ -29,6 +30,47 @@ pub(crate) struct Approval {
     pub tool: Option<ApprovalToolMeta>,
     #[serde(skip)]
     pub retry: Option<String>,
+}
+
+impl Approval {
+    pub(crate) fn source_tool(&self) -> Option<(&str, String)> {
+        match self.source.as_ref()? {
+            BranchSource::Tool {
+                turn_id,
+                request_id,
+                call_id,
+            } => Some((turn_id, tool_id(&self.branch_id, request_id, call_id))),
+            BranchSource::Host { .. } | BranchSource::User { .. } => None,
+        }
+    }
+
+    fn subject(
+        &self,
+        cwd: &Path,
+        member: Option<&ApprovalCallView>,
+    ) -> v2::RequestPermissionSubject {
+        let call = member.unwrap_or(&self.call);
+        let id = self.source_tool().map(|(_, id)| id);
+        if matches!(call.name.as_str(), "exec" | "execute")
+            && let Some(command) = call.input.get("command").and_then(Value::as_str)
+        {
+            let cwd = match call.input.get("cwd").and_then(Value::as_str) {
+                Some(path) => cwd.join(path),
+                None => cwd.to_owned(),
+            };
+            if cwd.is_absolute() {
+                let mut subject = v2::CommandPermissionSubject::new(command, cwd);
+                if member.is_none() {
+                    subject = subject.tool_call_id(id.map(v2::ToolCallId::new));
+                }
+                return subject.into();
+            }
+        }
+        v2::ToolCallUpdate::new(id.unwrap_or_else(|| approval_key(self)))
+            .name(self.call.name.clone())
+            .raw_input(Value::Object(self.call.input.clone()))
+            .into()
+    }
 }
 
 fn permission_meta(name: &str, tool: Option<&ApprovalToolMeta>) -> Map<String, Value> {
@@ -211,14 +253,39 @@ pub(crate) async fn approval(
         let params = if cx.protocol_version()
             == Some(agent_client_protocol::schema::ProtocolVersion::V2)
         {
-            use agent_client_protocol::v2::schema as v2;
+            let mut description = Vec::new();
+            if let Some(env) = &approval.env {
+                description.push(format!("Target environment: {env}"));
+            }
+            if let Some(error) = &retry {
+                description.push(format!("Previous attempt failed: {error}"));
+            }
+            if !approval.reason.trim().is_empty() {
+                description.push(approval.reason.clone());
+            }
+            let member_call = match &detail {
+                Some(Ok(MemberApprovalDetail::Pending { descriptor, .. })) => {
+                    description.push(descriptor.reason.clone());
+                    Some(&descriptor.call)
+                }
+                _ => None,
+            };
+            let call = member_call.unwrap_or(&approval.call);
+            description.push(format!("Tool: {}", call.name));
+            for (name, value) in &call.input {
+                let value = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                description.push(format!("{name}: {value}"));
+            }
             serde_json::to_value(
                 v2::RequestPermissionRequest::new(
                     approval.session_id.as_str(),
                     title,
                     options!(v2),
                 )
-                .description(serde_json::to_string_pretty(&input).ok()?),
+                .description(description.join("\n"))
+                .subject(approval.subject(cwd, member_call)),
             )
         } else {
             let mut fields = acp::ToolCallUpdateFields::new()
@@ -309,56 +376,70 @@ pub(crate) async fn question(
     call: &Call,
     lody: bool,
 ) -> Option<Value> {
-    let mut schema = acp::ElicitationSchema::new();
-    for (index, question) in call.questions.iter().enumerate() {
-        let choices: Vec<_> = question
-            .options
-            .iter()
-            .map(|choice| {
-                acp::EnumOption::new(choice.label.as_str(), choice.label.as_str())
-                    .description(choice.description.clone())
-            })
-            .collect();
-        let title = question.header.as_deref().unwrap_or(&question.question);
-        let property = if question.multi_select {
-            acp::ElicitationPropertySchema::Array(
-                acp::MultiSelectPropertySchema::titled(choices)
-                    .title(title)
-                    .description(question.question.as_str())
-                    .min_items(1)
-                    .max_items(question.options.len() as u64),
+    macro_rules! form {
+        ($wire:ident, $id:expr) => {{
+            let mut schema = $wire::ElicitationSchema::new();
+            for (index, question) in call.questions.iter().enumerate() {
+                let choices: Vec<_> = question
+                    .options
+                    .iter()
+                    .map(|choice| {
+                        $wire::EnumOption::new(choice.label.as_str(), choice.label.as_str())
+                            .description(choice.description.clone())
+                    })
+                    .collect();
+                let title = question.header.as_deref().unwrap_or(&question.question);
+                let property = if question.multi_select {
+                    $wire::ElicitationPropertySchema::Array(
+                        $wire::MultiSelectPropertySchema::titled(choices)
+                            .title(title)
+                            .description(question.question.as_str())
+                            .min_items(1)
+                            .max_items(question.options.len() as u64),
+                    )
+                } else {
+                    $wire::ElicitationPropertySchema::String(
+                        $wire::StringPropertySchema::new()
+                            .title(title)
+                            .description(question.question.as_str())
+                            .one_of(choices),
+                    )
+                };
+                schema = schema.property(format!("q{index}"), property, !question.allow_custom);
+                if question.allow_custom {
+                    let mut custom = $wire::StringPropertySchema::new()
+                        .title(format!("Custom answer: {}", question.question));
+                    if lody {
+                        custom =
+                            custom.meta(crate::lody::elicitation_meta(Some(&format!("q{index}"))));
+                    }
+                    schema = schema.property(format!("custom{index}"), custom, false);
+                }
+            }
+            schema.required.get_or_insert_default();
+            let mut request = $wire::CreateElicitationRequest::new(
+                $wire::ElicitationFormMode::new(
+                    $wire::ElicitationSessionScope::new($wire::SessionId::new(session))
+                        .tool_call_id($id),
+                    schema,
+                ),
+                "Answer the agent's questions",
+            );
+            if lody {
+                request = request.meta(crate::lody::elicitation_meta(None));
+            }
+            serde_json::to_value(request).ok()?
+        }};
+    }
+    let mut params =
+        if cx.protocol_version() == Some(agent_client_protocol::schema::ProtocolVersion::V2) {
+            form!(
+                v2,
+                v2::ToolCallId::new(tool_id(&call.branch_id, &call.request_id, &call.call_id))
             )
         } else {
-            acp::ElicitationPropertySchema::String(
-                acp::StringPropertySchema::new()
-                    .title(title)
-                    .description(question.question.as_str())
-                    .one_of(choices),
-            )
+            form!(acp, tool_call_id(call))
         };
-        schema = schema.property(format!("q{index}"), property, !question.allow_custom);
-        if question.allow_custom {
-            let mut custom = acp::StringPropertySchema::new()
-                .title(format!("Custom answer: {}", question.question));
-            if lody {
-                custom = custom.meta(crate::lody::elicitation_meta(Some(&format!("q{index}"))));
-            }
-            schema = schema.property(format!("custom{index}"), custom, false);
-        }
-    }
-    schema.required.get_or_insert_default();
-    let mut request = acp::CreateElicitationRequest::new(
-        acp::ElicitationFormMode::new(
-            acp::ElicitationSessionScope::new(acp::SessionId::new(session))
-                .tool_call_id(tool_call_id(call)),
-            schema,
-        ),
-        "Answer the agent's questions",
-    );
-    if lody {
-        request = request.meta(crate::lody::elicitation_meta(None));
-    }
-    let mut params = serde_json::to_value(request).ok()?;
     let serialized = params["requestedSchema"]["properties"]
         .as_object_mut()
         .expect("a serialized schema carries its properties as an object");
