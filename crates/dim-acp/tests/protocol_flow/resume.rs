@@ -2039,7 +2039,7 @@ async fn reconnect_keeps_each_page_across_read_failure_and_another_disconnect() 
 }
 
 #[tokio::test]
-async fn a_failed_reconnect_page_keeps_the_native_session_cancellable_and_closable() {
+async fn cancel_and_close_wait_for_the_retried_reconnect_page() {
     let (mut h, mut c) = open(false).await;
     c.event("main", turn("active", 9, None));
     h.state("running").await;
@@ -2048,6 +2048,8 @@ async fn a_failed_reconnect_page_keeps_the_native_session_cancellable_and_closab
     let retry = c.call("session.history").await;
     assert_eq!(retry["params"], page["params"]);
     h.cancel().await;
+    h.barrier(&mut c, 4).await;
+    c.ok(&retry, super::page(20, json!([])));
     c.answer("session.stop", json!({})).await;
     h.request(3, "session/close", json!({"sessionId":"session"}))
         .await;
@@ -2125,5 +2127,30 @@ async fn close_waits_for_a_failed_reattach_to_succeed() {
     c.clients(2).await;
     assert_eq!(c.next_method().await, "session.detach");
     assert_eq!(h.answer(3).await["result"], json!({}));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn close_publishes_the_buffered_turn_end_after_a_retried_page() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("t", 9, None));
+    h.state("running").await;
+    let first = reconnect_read(&mut c, "fixture", 10).await;
+    c.reject(&first, "service_reloading");
+    let retry = c.call("session.history").await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 4).await;
+    c.event("main", delta(11, "text", "last fragment"));
+    c.event("main", turn("t", 12, Some("cancelled")));
+    c.ok(&retry, page(10, json!([])));
+    c.close_alone().await;
+    update(&mut h, "config_option_update").await;
+    assert_eq!(
+        update(&mut h, "agent_message_chunk").await["content"]["text"],
+        "last fragment"
+    );
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert_eq!(h.frame().await["id"], 3);
     h.finish().await;
 }

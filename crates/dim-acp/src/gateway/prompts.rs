@@ -590,13 +590,7 @@ impl Gateway {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                 return Ok(());
             };
-            if !rpc.ready()
-                || s.v2.switching.as_ref().is_some_and(|sync| {
-                    sync.attaching()
-                        || !sync.reconnecting()
-                        || !s.removing && s.v2.stop == Stop::None
-                })
-            {
+            if !rpc.ready() || s.v2.switching.is_some() {
                 return Ok(());
             }
             let v = &mut s.v2;
@@ -735,7 +729,6 @@ impl Gateway {
                 _ if !active
                     && v.commands.is_empty()
                     && !self.resumes.contains_key(&id)
-                    && v.switching.is_none()
                     && !s.switch_dirty =>
                 {
                     v.stop = Stop::None
@@ -743,7 +736,7 @@ impl Gateway {
                 Stop::None => {}
                 _ => return Ok(()),
             }
-            if s.removing || v.switching.is_some() || self.resumes.contains_key(&id) {
+            if s.removing || self.resumes.contains_key(&id) {
                 return Ok(());
             }
             let Some(i) = v.pending.iter().position(|p| {

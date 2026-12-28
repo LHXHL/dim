@@ -112,9 +112,6 @@ pub(crate) enum SyncResult {
 }
 
 impl Switch {
-    pub(super) fn attaching(&self) -> bool {
-        matches!(self.reconnect, Some(Reconnect::Attach(_)))
-    }
     pub(super) fn reconnecting(&self) -> bool {
         self.reconnect.is_some()
     }
@@ -1177,7 +1174,7 @@ impl Gateway {
                 )
                 .await;
         }
-        if s.removing && !switch.attaching() {
+        if s.removing && !switch.reconnecting() {
             s.switch_dirty = true;
         } else if switch.stale {
             let branch = match result {
