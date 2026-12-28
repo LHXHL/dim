@@ -1,3 +1,4 @@
+mod stops;
 use super::*;
 use dim_agent_capabilities::host::{HostError, ModelConnection, ModelStream};
 use dim_agent_runtime::{Session, testing::branch_events};
@@ -153,27 +154,19 @@ impl Fixture {
     }
     async fn cancel_idle(&mut self) {
         let session = self.session();
-        let mut dispatched = session.dispatch_watch("main").unwrap();
         let before = session.sequence("main").unwrap();
         self.peer
             .notify("session/cancel", json!({"sessionId":self.id}))
             .await;
-        settled("idle stop recorded", async {
-            loop {
-                if branch_events(&session, "main", ..)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .any(|event| {
-                        event.sequence > before && matches!(event.kind, EventKind::StopInterrupt(_))
-                    })
-                {
-                    return;
-                }
-                dispatched.changed().await.unwrap();
-            }
-        })
-        .await;
+        self.peer.ok("session/list", json!({})).await;
+        assert!(
+            !branch_events(&session, "main", ..)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event.sequence > before
+                    && matches!(event.kind, EventKind::StopInterrupt(_)))
+        );
     }
     async fn inputs(&self, branch: &str, count: usize) -> Vec<String> {
         let session = self.session();
@@ -328,6 +321,15 @@ async fn session_cancel_does_not_cover_a_following_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_withdraws_before_pipelined_resume() {
+    check_withdrawal_after_close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_withdrawal_survives_server_restart() {
+    check_withdrawal_after_close(true).await;
+}
+
+async fn check_withdrawal_after_close(restart: bool) {
     let mut f = Fixture::start().await;
     let mut first = f.hold().await;
     let old = f.send("again").await;
@@ -336,8 +338,12 @@ async fn close_withdraws_before_pipelined_resume() {
         .peer
         .send("session/close", json!({"sessionId":f.id}))
         .await;
-    let request = f.replay_request();
-    let reopen = f.peer.send("session/resume", request).await;
+    let reopen = if restart {
+        None
+    } else {
+        let request = f.replay_request();
+        Some(f.peer.send("session/resume", request).await)
+    };
     assert_eq!(f.peer.reply(old).await["error"]["code"], -32800);
     assert_eq!(f.peer.reply(close).await["result"], json!({}));
     assert!(
@@ -348,6 +354,20 @@ async fn close_withdraws_before_pipelined_resume() {
     );
     f.peer.updates.clear();
     settled("first model cancelled", first.closed()).await;
+    let reopen = match reopen {
+        Some(request) => request,
+        None => {
+            f.peer.finish().await;
+            f.server.shutdown();
+            f.server.join().await.unwrap();
+            (f.server, _) =
+                launch_with_model(Arc::new(MockTools), f.model.clone(), f.store.config()).await;
+            f.peer = Peer::connect(&f.server).await;
+            f.peer.initialize().await;
+            let request = f.replay_request();
+            f.peer.send("session/resume", request).await
+        }
+    };
     assert!(f.peer.reply(reopen).await["result"].is_object());
     let replay = history(&f.peer.updates);
     assert!(replay.iter().any(|u| u["messageId"] == ids[0]));
@@ -1248,6 +1268,15 @@ async fn joining_manual_compaction_finishes_once_and_allows_more_prompts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_during_manual_compaction_reports_a_single_cancelled_end() {
+    finish_manual_compaction(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_stops_manual_compaction_without_a_turn() {
+    finish_manual_compaction(false).await;
+}
+
+async fn finish_manual_compaction(close: bool) {
     let gate = Arc::new(super::super::branch_context::CompactionGate::default());
     let server = super::super::branch_context::launch_context(Some(gate.clone())).await;
     let mut peer = Peer::connect(&server).await;
@@ -1260,7 +1289,20 @@ async fn close_during_manual_compaction_reports_a_single_cancelled_end() {
     peer.updates.clear();
     peer.ok("session/prompt", prompt(id, "/compact")).await;
     settled("compaction started", gate.ready.notified()).await;
-    peer.ok("session/close", json!({"sessionId":id})).await;
+    if close {
+        peer.ok("session/close", json!({"sessionId":id})).await;
+    } else {
+        peer.notify("session/cancel", json!({"sessionId":id})).await;
+        peer.ended(1).await;
+        let session = server.agent().unwrap().get_session(id).unwrap();
+        assert!(
+            branch_events(&session, "main", ..)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
+        );
+    }
     let states: Vec<_> = peer
         .updates
         .iter()
@@ -1296,7 +1338,6 @@ async fn cancelling_after_another_client_released_the_key_returns_its_id() {
     other.ended(1).await;
     f.peer.ended(1).await;
     f.cancel_idle().await;
-    f.peer.ok("session/list", json!({})).await;
     release.send(()).unwrap();
     let reply = f.peer.reply(pending).await;
     let retry = f.send("shared").await;
@@ -1543,7 +1584,6 @@ async fn cancelled_retry_leaves_another_clients_later_turn_running() {
     other.ended(1).await;
     f.peer.ended(1).await;
     f.cancel_idle().await;
-    f.peer.ok("session/list", json!({})).await;
     f.model.1.store(true, Ordering::SeqCst);
     other.ok("session/prompt", prompt(&f.id, "later")).await;
     let later = f.call().await;
@@ -1666,6 +1706,41 @@ async fn cancelled_retry_after_steer_leaves_the_next_turn_running() {
     }
 }
 
+async fn leave_running_branch(
+    f: &mut Fixture,
+    other: &mut Peer,
+    native: &mut Client,
+    branch: &str,
+) {
+    for peer in [&mut f.peer, &mut *other] {
+        peer.wait_update(|u| u["state"] == "running").await;
+    }
+    let params = json!({"sessionId":f.id,"branchId":branch});
+    assert_ok(&native.rpc("session.branch_set_default", params).await);
+    for peer in [&mut f.peer, other] {
+        peer.ended(1).await;
+        assert_eq!(peer.updates.last().unwrap()["stopReason"], "error");
+        peer.updates.clear();
+    }
+}
+
+async fn return_to_running_branch(
+    f: &mut Fixture,
+    other: &mut Peer,
+    native: &mut Client,
+    branch: &str,
+) {
+    for peer in [&mut f.peer, &mut *other] {
+        peer.ended(1).await;
+        peer.updates.clear();
+    }
+    let params = json!({"sessionId":f.id,"branchId":branch});
+    assert_ok(&native.rpc("session.branch_set_default", params).await);
+    for peer in [&mut f.peer, other] {
+        peer.wait_update(|u| u["state"] == "running").await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
     for redirect in [false, true] {
@@ -1692,13 +1767,12 @@ async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
         };
         let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
         f.cancel_idle().await;
-        f.peer.ok("session/list", json!({})).await;
         let shared = other.ok("session/prompt", prompt(&f.id, "shared")).await;
         let model = f.call().await;
-        f.peer.wait_update(|u| u["state"] == "running").await;
         if let Some(branch) = &child {
-            let params = json!({"sessionId":f.id,"branchId":branch});
-            assert_ok(&native.rpc("session.branch_set_default", params).await);
+            leave_running_branch(&mut f, &mut other, &mut native, branch).await;
+        } else {
+            f.peer.wait_update(|u| u["state"] == "running").await;
         }
         release.send(()).unwrap();
         assert_eq!(f.peer.accepted(pending).await, shared["messageId"]);
@@ -1706,10 +1780,13 @@ async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
             f.peer.ok("session/prompt", prompt(&f.id, "next")).await;
             f.call().await.send(Ok(())).expect("new branch stopped");
             session.idle(&branch).await.unwrap();
+            other.ended(1).await;
+            assert_eq!(other.updates.last().unwrap()["stopReason"], "end_turn");
+            return_to_running_branch(&mut f, &mut other, &mut native, "main").await;
         }
         f.peer.ok("session/list", json!({})).await;
         model.send(Ok(())).expect("late release stopped");
-        f.peer.ended(if redirect { 2 } else { 1 }).await;
+        f.peer.ended(1).await;
         other.ended(1).await;
         assert_eq!(
             other.updates.iter().find_map(|u| u["stopReason"].as_str()),
@@ -1740,21 +1817,17 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
         session.idle(&child).await.unwrap();
         f.model.1.store(true, Ordering::SeqCst);
         let target = |branch: &str| json!({"sessionId":session.id(),"branchId":branch});
+        let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
+        f.cancel_idle().await;
+        f.peer.ok("session/list", json!({})).await;
         assert_ok(
             &native
                 .rpc("session.branch_set_default", target(&child))
                 .await,
         );
-        let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
-        f.cancel_idle().await;
-        f.peer.ok("session/list", json!({})).await;
         let shared = other.ok("session/prompt", prompt(&f.id, "shared")).await;
         let work = f.call().await;
-        assert_ok(
-            &native
-                .rpc("session.branch_set_default", target("main"))
-                .await,
-        );
+        leave_running_branch(&mut f, &mut other, &mut native, "main").await;
         assert_ok(
             &native
                 .rpc(
@@ -1765,6 +1838,7 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
         );
         let mut separate = f.call().await;
         f.peer.wait_update(|u| u["state"] == "running").await;
+        other.wait_update(|u| u["state"] == "running").await;
         if twice {
             f.peer
                 .notify("session/cancel", json!({"sessionId":f.id}))
@@ -1779,8 +1853,11 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
         release.send(()).unwrap();
         assert_eq!(f.peer.accepted(pending).await, shared["messageId"]);
         f.peer.ok("session/list", json!({})).await;
+        return_to_running_branch(&mut f, &mut other, &mut native, &child).await;
         work.send(Ok(()))
             .expect("child stopped by cancellation on main");
+        f.peer.ended(1).await;
+        assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
         other.ended(1).await;
         let reason = other
             .updates

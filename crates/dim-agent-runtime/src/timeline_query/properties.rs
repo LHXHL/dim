@@ -527,7 +527,9 @@ fn validate_field(path: &str, array: bool) -> Result<()> {
         | "data" => Ok(()),
         _ => match path.strip_prefix("data.") {
             Some(path) => validate_path(path, array, false),
-            None => invalid("a property must name an event field or position"),
+            None => invalid(
+                "a property must name kind, id, create_at, tags, position, position.branch_id, position.sequence, context.render, context.state, parent_call_id, data, or data.<field>",
+            ),
         },
     }
 }

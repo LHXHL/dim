@@ -14,6 +14,57 @@ pub(crate) struct RpcService {
     pub(crate) unloading: CancellationToken,
 }
 
+impl Connection {
+    async fn stop(
+        &self,
+        rpc: &RpcService,
+        params: Stop,
+        delivery: Option<Arc<subscription::Delivery>>,
+    ) -> Result<Reply, RpcError> {
+        use dim_agent_capabilities::agent_loop::{AgentLoop, LoopOperationError};
+
+        let session = self.session(rpc, &params.session_id)?;
+        let branch = match params.branch_id {
+            Some(branch) => branch,
+            None => self.unnamed_branch(&session)?,
+        };
+        let line = self.line_ended_aware(&session, &branch)?;
+        let reason = params
+            .reason
+            .unwrap_or_else(|| "User interrupted the run.".into());
+        let Some(turn_id) = params.turn_id else {
+            let sequence = line.context().stop(reason).await.map_err(|error| {
+                tracing::error!(%error, session_id=%params.session_id, "Session stop failed");
+                RpcError::from(error)
+            })?;
+            return self.barrier(sequence, delivery, &rpc.unloading).await;
+        };
+        let interrupt = line
+            .service::<AgentLoop>()?
+            .stop_turn(turn_id.clone(), reason)
+            .map_err(|error| match error {
+                LoopOperationError::Closed { .. } => RpcError::closed(),
+                LoopOperationError::Reloading { .. } => RpcError::reloading(),
+                LoopOperationError::Commit { .. } => {
+                    tracing::error!(%error, session_id=%params.session_id, "Turn stop failed");
+                    RpcError::wire(-32603, "Session operation failed")
+                }
+            })?;
+        let sequence = match interrupt {
+            Some(interrupt) => {
+                let sequence = line.wait_turn_stopped(&turn_id, interrupt).await?;
+                self.barrier(sequence, delivery, &rpc.unloading).await?;
+                Some(sequence)
+            }
+            None => None,
+        };
+        Ok(Reply::StopTurn(StopTurnResult {
+            stopped: sequence.is_some(),
+            sequence,
+        }))
+    }
+}
+
 impl RpcService {
     pub(super) fn supports_submission(
         &self,
@@ -701,41 +752,7 @@ impl RpcService {
             Call::BranchRename(params) => connection.branch_rename(self, params).await,
             Call::ModelGet(params) => connection.model_get(self, params).await,
             Call::Keys(params) => connection.keys(self, params).await,
-            Call::Stop(params) => match connection.session(self, &params.session_id) {
-                Ok(session) => {
-                    let branch = match params.branch_id {
-                        Some(branch) => branch,
-                        None => match connection.unnamed_branch(&session) {
-                            Ok(branch) => branch,
-                            Err(error) => return Some(Err(error.into())),
-                        },
-                    };
-                    let stopped = match connection.line_ended_aware(&session, &branch) {
-                        Ok(line) => line.context(),
-                        Err(error) => return Some(Err(error)),
-                    };
-                    let result = stopped
-                        .stop(
-                            params
-                                .reason
-                                .unwrap_or_else(|| "User interrupted the run.".into()),
-                        )
-                        .await
-                        .map_err(|error| {
-                            tracing::error!(%error, session_id=%params.session_id, "Session stop failed");
-                            RpcError::from(error)
-                        });
-                    match result {
-                        Ok(sequence) => {
-                            connection
-                                .barrier(sequence, delivery, &self.unloading)
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(e) => Err(e),
-            },
+            Call::Stop(params) => connection.stop(self, params, delivery).await,
             Call::Idle(params) => match connection.session(self, &params.session_id) {
                 Ok(session) => {
                     let branch = match params.branch_id {

@@ -337,6 +337,7 @@ pub async fn serve_links(config: EndpointLinksConfig) -> Result<(), EndpointErro
 }
 
 enum CliAction {
+    Help,
     Version,
     ServeStdio(EndpointConfig),
     ServeLinks(EndpointLinksConfig),
@@ -344,7 +345,7 @@ enum CliAction {
 
 pub fn run_cli(args: impl IntoIterator<Item = String>) -> Result<(), EndpointError> {
     let action = parse_cli_action(args)?;
-    if !matches!(action, CliAction::Version) {
+    if !matches!(action, CliAction::Help | CliAction::Version) {
         let filter = std::env::var("RUST_LOG")
             .map(tracing_subscriber::EnvFilter::new)
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error,dim_endpoint=warn"));
@@ -356,6 +357,15 @@ pub fn run_cli(args: impl IntoIterator<Item = String>) -> Result<(), EndpointErr
     }
 
     match action {
+        CliAction::Help => {
+            println!(
+                "dim-endpoint --stdio --name NAME --root DIR [--root DIR ...] [--home DIR]\n\
+                 dim-endpoint --links FILE --name NAME --root DIR [--root DIR ...] (--go-plugins DIR [--go-plugins DIR ...] | --home DIR) [--peer-id ID]\n\
+                 dim-endpoint --version\n\
+                 dim-endpoint --help"
+            );
+            Ok(())
+        }
         CliAction::Version => {
             println!("dim-endpoint {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -382,6 +392,12 @@ fn parse_cli_action(args: impl IntoIterator<Item = String>) -> Result<CliAction,
         let _ = iter.next();
     }
     let collected: Vec<String> = iter.collect();
+    if matches!(
+        collected.as_slice(),
+        [flag] if flag == "--help" || flag == "-h"
+    ) {
+        return Ok(CliAction::Help);
+    }
     if matches!(
         collected.as_slice(),
         [flag] if flag == "--version" || flag == "-V"

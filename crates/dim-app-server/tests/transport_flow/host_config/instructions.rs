@@ -4662,6 +4662,7 @@ async fn child_open_env_keep_case(attach: bool, move_cwd: bool, disable: bool) {
         "---\nname: docs-style\ndescription: OPEN_ENV_SKILL_DESCRIPTION\n---\n\nFollow docs-style.\n",
     )
     .unwrap();
+    super::skills::enable_project_skill_in_settings(&root, "docs-style");
     let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
     let first = turn_messages(&mut client, &model, &id, "main", "first").await;

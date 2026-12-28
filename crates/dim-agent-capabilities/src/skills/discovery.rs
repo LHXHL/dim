@@ -101,26 +101,123 @@ impl Scan<'_> {
     }
 }
 
-fn skill_id(skill_dir: &Path, root: &Path, kind: &RootKind) -> String {
+fn encode_os(value: &std::ffi::OsStr, escape_colon: bool) -> String {
+    let mut out = String::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for chunk in value.as_bytes().utf8_chunks() {
+            for ch in chunk.valid().chars() {
+                match ch {
+                    '%' => out.push_str("%25"),
+                    ':' if escape_colon => out.push_str("%3A"),
+                    '\\' if escape_colon => out.push_str("%5C"),
+                    '\\' => out.push('/'),
+                    other => out.push(other),
+                }
+            }
+            for byte in chunk.invalid() {
+                use std::fmt::Write;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        for decoded in char::decode_utf16(value.encode_wide()) {
+            match decoded {
+                Ok('%') => out.push_str("%25"),
+                Ok(':') if escape_colon => out.push_str("%3A"),
+                Ok('\\') if escape_colon => out.push_str("%5C"),
+                Ok('\\') => out.push('/'),
+                Ok(other) => out.push(other),
+                Err(unpaired) => {
+                    use std::fmt::Write;
+                    let _ = write!(out, "%u{:04X}", unpaired.unpaired_surrogate());
+                }
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        for ch in value.to_string_lossy().chars() {
+            match ch {
+                '%' => out.push_str("%25"),
+                ':' if escape_colon => out.push_str("%3A"),
+                '\\' if escape_colon => out.push_str("%5C"),
+                '\\' => out.push('/'),
+                other => out.push(other),
+            }
+        }
+    }
+    out
+}
+
+fn encode_project_root(root: &Path) -> String {
+    let mut out = String::new();
+    for component in root.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                out.push_str(&encode_os(prefix.as_os_str(), false));
+            }
+            std::path::Component::RootDir => {
+                if !out.ends_with('/') {
+                    out.push('/');
+                }
+            }
+            std::path::Component::CurDir => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push('.');
+            }
+            std::path::Component::ParentDir => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str("..");
+            }
+            std::path::Component::Normal(part) => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(&encode_os(part, true));
+            }
+        }
+    }
+    out
+}
+
+fn lossy_rel(skill_dir: &Path, root: &Path) -> String {
     let rel = skill_dir
         .trim_prefix(root)
         .components()
         .map(|part| part.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/");
-    let rel = if rel.trim().is_empty() {
+    if rel.trim().is_empty() {
         ".".into()
     } else {
         rel
-    };
+    }
+}
+
+fn skill_id(skill_dir: &Path, root: &Path, kind: &RootKind) -> String {
     match kind {
-        RootKind::User => format!("user:{rel}"),
-        RootKind::Project => format!(
-            "workspace:{}:{rel}",
-            root.to_string_lossy().replace('\\', "/")
-        ),
-        RootKind::Plugin(plugin) => format!("plugin:{plugin}:{rel}"),
-        RootKind::Preview => format!("preview:{rel}"),
+        RootKind::Project => {
+            let rel = skill_dir
+                .trim_prefix(root)
+                .components()
+                .map(|part| encode_os(part.as_os_str(), true))
+                .collect::<Vec<_>>()
+                .join("/");
+            let rel = if rel.is_empty() { ".".into() } else { rel };
+            format!("workspace:{}:{rel}", encode_project_root(root))
+        }
+        RootKind::User => format!("user:{}", lossy_rel(skill_dir, root)),
+        RootKind::Plugin(plugin) => format!("plugin:{plugin}:{}", lossy_rel(skill_dir, root)),
+        RootKind::Preview => format!("preview:{}", lossy_rel(skill_dir, root)),
     }
 }
 
@@ -364,5 +461,94 @@ fn unquote(s: &str) -> &str {
         &s[1..s.len() - 1]
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_id_encodes_non_utf8_and_delimiters_losslessly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root_one = Path::new(OsStr::from_bytes(b"/tmp/proj-\xff/.agents/skills"));
+        let root_two = Path::new(OsStr::from_bytes(b"/tmp/proj-\xfe/.agents/skills"));
+        let root_utf8 = Path::new("/tmp/proj-\u{fffd}/.agents/skills");
+        assert_eq!(root_one.to_string_lossy(), root_two.to_string_lossy());
+        assert_eq!(root_one.to_string_lossy(), root_utf8.to_string_lossy());
+
+        let one = skill_id(&root_one.join("check"), root_one, &RootKind::Project);
+        let two = skill_id(&root_two.join("check"), root_two, &RootKind::Project);
+        let utf8 = skill_id(&root_utf8.join("check"), root_utf8, &RootKind::Project);
+        assert_ne!(one, two);
+        assert_ne!(one, utf8);
+        assert_ne!(two, utf8);
+
+        let root = Path::new("/repo/.agents/skills");
+        assert_eq!(
+            skill_id(&root.join("check"), root, &RootKind::Project),
+            "workspace:/repo/.agents/skills:check"
+        );
+        let rel_one = root.join(OsStr::from_bytes(b"lossy-\xff"));
+        let rel_two = root.join(OsStr::from_bytes(b"lossy-\xfe"));
+        let rel_utf8 = root.join("lossy-\u{fffd}");
+        assert_ne!(
+            skill_id(&rel_one, root, &RootKind::Project),
+            skill_id(&rel_two, root, &RootKind::Project)
+        );
+        assert_ne!(
+            skill_id(&rel_one, root, &RootKind::Project),
+            skill_id(&rel_utf8, root, &RootKind::Project)
+        );
+        assert_ne!(
+            skill_id(&root.join("a%FF"), root, &RootKind::Project),
+            skill_id(
+                &root.join(OsStr::from_bytes(b"a\xff")),
+                root,
+                &RootKind::Project
+            )
+        );
+        assert_eq!(
+            skill_id(&root.join("a:b"), root, &RootKind::Project),
+            "workspace:/repo/.agents/skills:a%3Ab"
+        );
+        assert_ne!(
+            skill_id(&root.join("a\\b"), root, &RootKind::Project),
+            skill_id(&root.join("a/b"), root, &RootKind::Project)
+        );
+        assert_ne!(
+            skill_id(&root.join(" "), root, &RootKind::Project),
+            skill_id(root, root, &RootKind::Project)
+        );
+    }
+
+    #[test]
+    fn non_project_skill_ids_preserve_legacy_opt_out_keys() {
+        let user_root = Path::new("/home/.agents/skills");
+        assert_eq!(
+            skill_id(&user_root.join("review%notes"), user_root, &RootKind::User),
+            "user:review%notes"
+        );
+        let plugin_root = Path::new("/plugins/kit/skills");
+        assert_eq!(
+            skill_id(
+                &plugin_root.join("review%notes"),
+                plugin_root,
+                &RootKind::Plugin("kit".into())
+            ),
+            "plugin:kit:review%notes"
+        );
+        let preview_root = Path::new("/tmp/preview");
+        assert_eq!(
+            skill_id(
+                &preview_root.join("review%notes"),
+                preview_root,
+                &RootKind::Preview
+            ),
+            "preview:review%notes"
+        );
     }
 }

@@ -230,10 +230,16 @@ impl SkillsCatalog {
                         SkillStatus::Active
                     }
                 };
+                let enabled = match &source {
+                    SkillSource::Project => settings.enabled_project.contains(&skill.id),
+                    SkillSource::User | SkillSource::Plugin(_) => {
+                        !settings.disabled.contains(&skill.id)
+                    }
+                };
                 entries.push(CatalogEntry {
                     definition: skill.clone(),
                     source: source.clone(),
-                    enabled: !settings.disabled.contains(&skill.id),
+                    enabled,
                     status,
                 });
             }
@@ -290,12 +296,14 @@ impl SkillsCatalog {
         let changed = state.settings.as_ref().map(|settings| {
             (
                 &settings.disabled,
+                &settings.enabled_project,
                 &settings.plugins,
                 &settings.installations,
             )
         }) != snapshot.as_ref().map(|settings| {
             (
                 &settings.disabled,
+                &settings.enabled_project,
                 &settings.plugins,
                 &settings.installations,
             )
@@ -1078,6 +1086,7 @@ impl Default for MemorySkillSettings {
             state: Mutex::new(SkillSettingsSnapshot {
                 version: "0".into(),
                 disabled: BTreeSet::new(),
+                enabled_project: BTreeSet::new(),
                 plugins: BTreeMap::new(),
                 installations: BTreeMap::new(),
             }),
@@ -1104,7 +1113,14 @@ impl SkillSettings for MemorySkillSettings {
             if state.version != expected {
                 return Err(SkillSettingsError::Conflict);
             }
-            if enabled {
+            if id.starts_with("workspace:") {
+                state.disabled.remove(&id);
+                if enabled {
+                    state.enabled_project.insert(id);
+                } else {
+                    state.enabled_project.remove(&id);
+                }
+            } else if enabled {
                 state.disabled.remove(&id);
             } else {
                 state.disabled.insert(id);

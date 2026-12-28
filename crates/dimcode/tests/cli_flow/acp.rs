@@ -1951,59 +1951,72 @@ fn prompt_for_queued_replacement(home: &Home) -> Peer {
 #[test]
 fn acp_queued_replacement_survives_late_submit_and_cancel_racing_another_edit() {
     let home = Home::new();
-    let daemon =
-        home.daemon(move |wire| {
-            let (submit, input) = queued_replacement_submit(wire, true);
-            session_event(wire, input.clone());
-            for (seq, old, new) in [(10, "original", "second"), (12, "second", "third")] {
-                session_event(
-                    wire,
-                    event(
-                        seq,
-                        new,
-                        "input",
-                        "message",
-                        json!({"user":{"content":[{"type":"text","text":new}]},"mode":"queue"}),
-                    ),
-                );
-                let mut deleted = event(
-                    seq + 1,
-                    "deleted",
-                    "input",
-                    "deleted",
-                    json!({"input_id":old}),
-                );
-                deleted["replacedBy"] = json!(new);
-                session_event(wire, deleted);
-            }
-            wire.reply(&submit, json!({"event":input}));
-            session_event(
-                wire,
-                event(14, "start", "turn", "start", json!({"turn_id":"other"})),
-            );
+    let daemon = home.daemon(move |wire| {
+        let (submit, input) = queued_replacement_submit(wire, true);
+        session_event(wire, input.clone());
+        for (seq, old, new) in [(10, "original", "second"), (12, "second", "third")] {
             session_event(
                 wire,
                 event(
-                    15,
-                    "text",
-                    "step",
-                    "text",
-                    json!({"turn_id":"other","request_id":"model","delta":"still running"}),
+                    seq,
+                    new,
+                    "input",
+                    "message",
+                    json!({"user":{"content":[{"type":"text","text":new}]},"mode":"queue"}),
                 ),
             );
-            let withdraw = wire.read("session.input.withdraw");
-            assert_eq!(withdraw["params"]["inputId"], "third");
-            wire.reply(&withdraw, json!({"status":"notHeld"}));
-            let read = wire.read("session.turn.get");
-            assert_eq!(read["params"]["inputId"], "third");
-            wire.reply(&read,json!({
-            "branchId":"main","through":17,"turn":null,"inputDeleted":true,"replacedBy":"fourth"
-        }));
-            let retry = wire.read("session.input.withdraw");
-            assert_eq!(retry["params"]["inputId"], "fourth");
-            wire.reply(&retry, json!({"status":"deleted","sequence":19}));
-            detached_eof(wire);
-        });
+            let mut deleted = event(
+                seq + 1,
+                "deleted",
+                "input",
+                "deleted",
+                json!({"input_id":old}),
+            );
+            deleted["replacedBy"] = json!(new);
+            session_event(wire, deleted);
+        }
+        wire.reply(&submit, json!({"event":input}));
+        session_event(
+            wire,
+            event(14, "start", "turn", "start", json!({"turn_id":"other"})),
+        );
+        session_event(
+            wire,
+            event(
+                15,
+                "text",
+                "step",
+                "text",
+                json!({"turn_id":"other","request_id":"model","delta":"still running"}),
+            ),
+        );
+        let withdraw = wire.read("session.input.withdraw");
+        assert_eq!(withdraw["params"]["inputId"], "third");
+        wire.reply(&withdraw, json!({"status":"notHeld"}));
+        session_event(
+            wire,
+            event(
+                16,
+                "fourth",
+                "input",
+                "message",
+                json!({"user":{"content":[{"type":"text","text":"fourth"}]},"mode":"queue"}),
+            ),
+        );
+        let mut deleted = event(
+            17,
+            "deleted",
+            "input",
+            "deleted",
+            json!({"input_id":"third"}),
+        );
+        deleted["replacedBy"] = json!("fourth");
+        session_event(wire, deleted);
+        let retry = wire.read("session.input.withdraw");
+        assert_eq!(retry["params"]["inputId"], "fourth");
+        wire.reply(&retry, json!({"status":"deleted","sequence":19}));
+        detached_eof(wire);
+    });
     let mut peer = prompt_for_queued_replacement(&home);
     peer.wait_update("edits before cancellation", &|frame| {
         frame["params"]["update"]["content"]["text"] == "still running"
@@ -2230,9 +2243,9 @@ fn acp_queued_turn_replays_consumption_without_start_for_original_input() {
 
 #[derive(Clone, Copy)]
 enum CancelAt {
-    KnownTurn,
-    EndedDuringLookup,
-    LookupFailure,
+    ConsumedBeforeCancel,
+    EndedDuringWithdraw,
+    WithdrawFailure,
 }
 
 fn cancel_queued_turn(at: CancelAt) {
@@ -2248,14 +2261,11 @@ fn cancel_queued_turn(at: CancelAt) {
         session_event(wire,deleted);
         session_event(wire,event(12,"start","turn","start",json!({"turn_id":"owned"})));
         let consumed = |seq| event(seq,"consume","input","consumed",json!({"input_id":"edited"}));
-        if matches!(at,CancelAt::KnownTurn) {
+        if matches!(at,CancelAt::ConsumedBeforeCancel) {
             session_event(wire,consumed(13));
         }
         session_event(wire,event(14,"text","step","text",
             json!({"turn_id":"owned","request_id":"first","delta":"before cancel"})));
-        let withdraw = wire.read("session.input.withdraw");
-        assert_eq!(withdraw["params"]["inputId"],"edited");
-        wire.reply(&withdraw,json!({"status":"notHeld"}));
         wire.2 = false;
         let mut calls = Vec::new();
         while let Some(line) = wire.trailing_request() {
@@ -2266,31 +2276,25 @@ fn cancel_queued_turn(at: CancelAt) {
                     wire.reply(&request,json!({}));
                     continue;
                 }
-                "session.turn.get" => {
+                "session.input.withdraw" => {
                     assert_eq!(request["params"]["inputId"],"edited");
                     match at {
-                        CancelAt::EndedDuringLookup => {
+                        CancelAt::EndedDuringWithdraw => {
                             session_event(wire,consumed(15));
                             finish_queued_turn(wire,16);
-                            wire.reply(&request,json!({"branchId":"main","through":18,"turn":{
-                                "turnId":"owned","sequence":16,"ended":true,
-                                "outcome":{"status":"completed","reason":"end_turn"}
-                            }}));
+                            wire.reply(&request,json!({"status":"notHeld"}));
                         }
-                        CancelAt::KnownTurn => wire.reply(&request,json!({
-                            "branchId":"main","through":14,
-                            "turn":{"turnId":"owned","sequence":12,"ended":false}
-                        })),
-                        CancelAt::LookupFailure => wire.send(json!({
+                        CancelAt::WithdrawFailure => wire.send(json!({
                             "jsonrpc":"2.0","id":request["id"],"error":{
                                 "code":-32000,"message":"Reloading","data":{"appError":"service_reloading"}
                             }
                         })),
+                        CancelAt::ConsumedBeforeCancel => panic!("unexpected withdrawal after consumption"),
                     }
                 }
                 "session.stop" => {
                     wire.reply(&request,json!({}));
-                    if matches!(at,CancelAt::KnownTurn) {
+                    if matches!(at,CancelAt::ConsumedBeforeCancel) {
                         session_event(wire,event(15,"end","turn","end",
                             json!({"turn_id":"owned","status":"cancelled","reason":"interrupted"})));
                     }
@@ -2300,10 +2304,10 @@ fn cancel_queued_turn(at: CancelAt) {
             calls.push(method.to_owned());
         }
         let expected = match at {
-            CancelAt::KnownTurn => "session.stop",
-            CancelAt::EndedDuringLookup | CancelAt::LookupFailure => "session.turn.get",
+            CancelAt::ConsumedBeforeCancel => "session.stop",
+            CancelAt::EndedDuringWithdraw | CancelAt::WithdrawFailure => "session.input.withdraw",
         };
-        assert_eq!(calls, [expected], "requests after notHeld");
+        assert_eq!(calls, [expected], "cancel requests");
     });
     let mut peer = prompt_for_queued_replacement(&home);
     peer.wait_update("before cancel", &|frame| {
@@ -2318,7 +2322,7 @@ fn cancel_queued_turn(at: CancelAt) {
     peer.input.flush().unwrap();
     let reply = response_within(&mut peer, 3, PATIENCE);
     assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
-    if matches!(at, CancelAt::LookupFailure) {
+    if matches!(at, CancelAt::WithdrawFailure) {
         assert_eq!(
             reply["result"]["_meta"]["dim"]["nativeCancellation"],
             "unconfirmed"
@@ -2329,18 +2333,233 @@ fn cancel_queued_turn(at: CancelAt) {
 }
 
 #[test]
-fn acp_queued_turn_cancel_skips_lookup_after_consumption() {
-    cancel_queued_turn(CancelAt::KnownTurn);
+fn acp_queued_turn_cancel_stops_the_consuming_turn() {
+    cancel_queued_turn(CancelAt::ConsumedBeforeCancel);
 }
 
 #[test]
-fn acp_queued_turn_cancel_does_not_stop_another_turn_after_lookup() {
-    cancel_queued_turn(CancelAt::EndedDuringLookup);
+fn acp_queued_turn_cancel_spares_the_next_turn_when_the_first_ends_during_withdrawal() {
+    cancel_queued_turn(CancelAt::EndedDuringWithdraw);
 }
 
 #[test]
-fn acp_queued_turn_cancel_reports_unconfirmed_on_lookup_error_without_stopping() {
-    cancel_queued_turn(CancelAt::LookupFailure);
+fn acp_queued_turn_cancel_reports_unconfirmed_on_withdrawal_error_without_stopping() {
+    cancel_queued_turn(CancelAt::WithdrawFailure);
+}
+
+fn race_steered_prompt_withdrawal(reply_first: bool) {
+    let home = Home::new();
+    let model = session_goal::Model::new(&home);
+    let (mut a, id, question) = session_goal::waiting_question(&home, &model);
+    let mut c = session_goal::observer(&home, &model, &id);
+    let proxy = Home::new();
+    let listener = session_goal::listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (withdraw, waiting) = std::sync::mpsc::sync_channel(0);
+    let (release, ready) = std::sync::mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let mut client = listener.accept().unwrap().0;
+        let mut server = UnixStream::connect(endpoint).unwrap();
+        let requests = BufReader::new(client.try_clone().unwrap());
+        let replies = BufReader::new(server.try_clone().unwrap());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut first = true;
+                for line in requests.lines().map_while(Result::ok) {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if first && frame["method"] == "session.input.withdraw" {
+                        first = false;
+                        withdraw.send(frame["params"]["inputId"].clone()).unwrap();
+                        ready.recv_timeout(PATIENCE).unwrap();
+                    }
+                    if writeln!(server, "{line}").is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(Shutdown::Both);
+            });
+            let mut held = Vec::new();
+            let mut replaced = false;
+            let mut answered = false;
+            for line in replies.lines().map_while(Result::ok) {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                replaced |= frame["params"]["event"]["replacedBy"].is_string();
+                answered |= frame["result"]["status"] == "notHeld";
+                if (reply_first && replaced && !answered) || (!reply_first && answered && !replaced)
+                {
+                    held.push(line);
+                    continue;
+                }
+                if writeln!(client, "{line}").is_err() {
+                    break;
+                }
+                for line in held.drain(..) {
+                    writeln!(client, "{line}").unwrap();
+                }
+            }
+            assert!(replaced && answered && held.is_empty());
+        });
+    });
+    let mut b = session_goal::load_via_proxy(&home, &proxy, &id);
+    b.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Queued prompt"}]}),
+    );
+    let mut queued = None;
+    let deadline = Instant::now() + PATIENCE;
+    while Instant::now() < deadline {
+        let queue = session_goal::native(&model, &mut c, "session.input.pending", &id, json!({}));
+        if let Some(found) = queue["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["mode"] == "queue")
+        {
+            queued = Some(found["inputId"].clone());
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(queued.is_some());
+    session_goal::cancel(&mut b, &id);
+    let old = waiting.recv_timeout(PATIENCE).unwrap();
+    session_goal::steer(&model, &mut c, &id, &old);
+    release.send(()).unwrap();
+    let response = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+    assert_eq!(
+        response["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+        "{response}"
+    );
+    let pending = session_goal::native(&model, &mut c, "session.question.pending", &id, json!({}));
+    assert_eq!(pending["batches"].as_array().unwrap().len(), 1, "{pending}");
+    a.answer(&question, json!({"action":"accept","content":{"q0":"A"}}));
+    session_goal::answer(model.next("Steered answer"), "Answered");
+    session_goal::expect_stop(&mut a, 3, "end_turn");
+    session_goal::close(b);
+    daemon.join().unwrap();
+    session_goal::close(a);
+}
+
+#[test]
+fn acp_steered_prompt_replacement_before_not_held_keeps_the_question_open() {
+    race_steered_prompt_withdrawal(false);
+}
+
+#[test]
+fn acp_steered_prompt_not_held_before_replacement_keeps_the_question_open() {
+    race_steered_prompt_withdrawal(true);
+}
+
+fn cancel_steered_prompt_after_consumption(reconnect: bool) {
+    let home = Home::new();
+    let model = session_goal::Model::new(&home);
+    let (mut a, id, question) = session_goal::waiting_question(&home, &model);
+    let mut c = session_goal::observer(&home, &model, &id);
+    let proxy = Home::new();
+    let listener = session_goal::listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (go, ready) = std::sync::mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        tx.send(stream.try_clone().unwrap()).unwrap();
+        session_goal::bridge(stream, &endpoint);
+        if reconnect {
+            let stream = listener.accept().unwrap().0;
+            ready.recv_timeout(PATIENCE).unwrap();
+            session_goal::bridge(stream, &endpoint);
+        }
+    });
+    let mut b = session_goal::load_via_proxy(&home, &proxy, &id);
+    b.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Queued prompt"}]}),
+    );
+    let deadline = Instant::now() + PATIENCE;
+    let old = loop {
+        assert!(Instant::now() < deadline, "queued prompt never appeared");
+        let queue = session_goal::native(&model, &mut c, "session.input.pending", &id, json!({}));
+        if let Some(found) = queue["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["mode"] == "queue")
+        {
+            break found["inputId"].clone();
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    if reconnect {
+        session_goal::native(
+            &model,
+            &mut c,
+            "session.rename",
+            &id,
+            json!({"title":"Before disconnect"}),
+        );
+        b.wait_update("title before disconnect", &|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["title"] == "Before disconnect"
+        });
+        rx.recv_timeout(PATIENCE)
+            .unwrap()
+            .shutdown(Shutdown::Both)
+            .unwrap();
+    }
+    let new = session_goal::steer(&model, &mut c, &id, &old);
+    a.answer(&question, json!({"action":"accept","content":{"q0":"A"}}));
+    let running = model.next("Steered answer");
+    let count = if reconnect { 12 } else { 1 };
+    for i in 1..=count {
+        session_goal::native(
+            &model,
+            &mut c,
+            "session.rename",
+            &id,
+            json!({"title":format!("Orbit {i}")}),
+        );
+    }
+    if reconnect {
+        go.send(()).unwrap();
+    }
+    b.wait_update("title after consumption", &|f| {
+        f["params"]["update"]["sessionUpdate"] == "session_info_update"
+            && f["params"]["update"]["title"] == format!("Orbit {count}")
+    });
+    let turn = |c: &mut dim_client::Client| {
+        session_goal::native(&model, c, "session.turn.get", &id, json!({"inputId":new}))["turn"]
+            .clone()
+    };
+    let before = turn(&mut c);
+    assert_eq!(before["ended"], false, "{before}");
+    session_goal::cancel(&mut b, &id);
+    let reply = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    assert!(
+        reply["result"]["_meta"]["dim"]["nativeCancellation"].is_null(),
+        "{reply}"
+    );
+    let after = turn(&mut c);
+    assert_eq!(after["turnId"], before["turnId"]);
+    assert_eq!(after["ended"], true, "{after}");
+    session_goal::expect_stop(&mut a, 3, "cancelled");
+    drop(running);
+    session_goal::close(b);
+    daemon.join().unwrap();
+    session_goal::close(a);
+}
+
+#[test]
+fn acp_steered_prompt_consumed_while_connected_stops_its_turn() {
+    cancel_steered_prompt_after_consumption(false);
+}
+
+#[test]
+fn acp_steered_prompt_consumed_outside_replay_stops_its_turn() {
+    cancel_steered_prompt_after_consumption(true);
 }
 
 #[test]

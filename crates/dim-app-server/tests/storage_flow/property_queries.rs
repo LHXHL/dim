@@ -4335,7 +4335,7 @@ async fn invalid_queries_are_rejected_in_sqlite_and_memory() {
             "invalid root field name",
             fields(&["unknown"]),
             Some(some_page.clone()),
-            "a property must name an event field or position",
+            "a property must name kind, id, create_at, tags, position, position.branch_id, position.sequence, context.render, context.state, parent_call_id, data, or data.<field>",
         ),
         (
             "invalid array index",

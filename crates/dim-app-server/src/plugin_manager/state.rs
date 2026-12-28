@@ -345,12 +345,18 @@ pub(in crate::plugin_manager) fn row_value(
     code: &record::Code,
     config: Value,
 ) -> Value {
-    json!({
+    let mut row = json!({
         "id": row_id(name),
         "name": module(name, id, dir, code),
         "inject": code.inject,
         "config": config,
-    })
+    });
+    if !code.provides.is_empty() {
+        row.as_object_mut()
+            .expect("row value is an object")
+            .insert("provides".to_owned(), Value::Object(code.provides.clone()));
+    }
+    row
 }
 
 pub(in crate::plugin_manager) fn names(

@@ -876,6 +876,7 @@ impl Projection {
             | EventContent::InputWithdraw(_)
             | EventContent::ModelUsage(_)
             | EventContent::ToolStart(_)
+            | EventContent::StopInterrupt
             | EventContent::Other => {}
         }
         if matches!(

@@ -272,7 +272,7 @@ pub enum ModelConnection {
     Http(HttpModelConnection),
     Bedrock(BedrockModelConnection),
 }
-pub use dim_agent_types::ModelProtocol;
+pub use dim_agent_types::{ModelProtocol, ModelRequest};
 pub fn reasoning_config(
     base: &ModelConfig,
     snapshot: &ModelCapabilitySnapshot,

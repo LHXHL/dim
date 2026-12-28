@@ -757,7 +757,16 @@ impl Connection {
                     }
                 },
             };
-            let request = match decode(&frame) {
+            let bound_writes = if hello {
+                self.submission_authorization.get().map(|auth| {
+                    self.hub
+                        .with_rpc(|rpc| rpc.supports_submission(auth))
+                        .unwrap_or(false)
+                })
+            } else {
+                None
+            };
+            let request = match decode_checked(&frame, bound_writes) {
                 Ok(request) => request,
                 Err((id, error)) => {
                     let _ = self.sender.send(
@@ -930,6 +939,7 @@ impl Connection {
                                                 "session.submit.requireDefault",
                                                 "session.input.acrossBranches",
                                                 "session.stop",
+                                                "session.stop.turnId",
                                                 "session.keys",
                                                 "session.input_lookup",
                                                 "session.create",
