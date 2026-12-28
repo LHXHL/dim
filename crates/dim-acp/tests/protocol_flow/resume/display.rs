@@ -80,6 +80,9 @@ async fn released_prompts_keep_late_warnings_out_of_replay() {
 
         let first = begin(&mut h, &mut c, id + 1).await;
         c.ok(&submit, warned(inserted(&submit, event.clone())));
+        h.request(id + 10, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], id + 10);
         if id == 3 {
             c.reject(&first, "failed");
             assert_eq!(h.frame().await["error"]["code"], -32001);
@@ -88,10 +91,12 @@ async fn released_prompts_keep_late_warnings_out_of_replay() {
             c.directory("main").await;
             update(&mut h, "user_message").await;
             update(&mut h, "replay_complete").await;
+        }
+        warnings(&mut h).await;
+        if id == 5 {
             update(&mut h, "state_update").await;
             assert_eq!(h.frame().await["id"], id + 1);
         }
-        warnings(&mut h).await;
     }
     let first = begin(&mut h, &mut c, 7).await;
     c.ok(
