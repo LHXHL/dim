@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 const BASE: &str = "http://127.0.0.1:1/v1";
 const ROUTE: &str = "http://127.0.0.1:2/routed/v1";
 
-struct Peer {
+pub(super) struct Peer {
     stream: BufReader<DuplexStream>,
     root: rutis::Ctx,
     mounted: FiberView,
@@ -146,7 +146,48 @@ impl Peer {
         }
     }
 
-    async fn finish(mut self) {
+    pub(super) async fn observe_files(
+        server: &RunningServer,
+        session: &str,
+        cwd: &std::path::Path,
+    ) -> Self {
+        let mut peer = Self::connect(server).await;
+        peer.initialize().await;
+        peer.ok("session/resume", json!({"sessionId":session,"cwd":cwd}))
+            .await;
+        peer
+    }
+
+    pub(super) async fn live_file_diff(&mut self) -> Value {
+        self.wait_update(|u| {
+            u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed"
+        })
+        .await;
+        let diff = self.updates.last().unwrap()["content"][1].clone();
+        self.updates.clear();
+        assert_eq!(diff["type"], "diff");
+        diff
+    }
+
+    pub(super) async fn replay_files(
+        &mut self,
+        session: &str,
+        cwd: &std::path::Path,
+    ) -> Vec<Value> {
+        self.updates.clear();
+        self.ok(
+            "session/resume",
+            json!({"sessionId":session,"cwd":cwd,"replayFrom":{"type":"start"}}),
+        )
+        .await;
+        self.updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed")
+            .map(|u| u["content"][1].clone())
+            .collect()
+    }
+
+    pub(super) async fn finish(mut self) {
         self.stream.get_mut().shutdown().await.unwrap();
         settled("gateway shutdown", self.finished)
             .await

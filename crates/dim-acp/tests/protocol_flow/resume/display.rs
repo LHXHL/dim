@@ -1319,3 +1319,312 @@ async fn interrupted_replay_releases_received_submission_warnings_once() {
         h.finish().await;
     }
 }
+
+async fn file_result(name: &str, change: Value) -> Value {
+    let (mut h, c) = open(false).await;
+    c.event(
+        "main",
+        step(
+            9,
+            "tool-call",
+            json!({"calls":[
+                {"id":"a","name":name,"input":{"path":"other"}}
+            ]}),
+        ),
+    );
+    update(&mut h, "tool_call_update").await;
+    let result =
+        json!({"content":"done","structuredContent":{"fileChange":change,"diff":"display"}});
+    c.event(
+        "main",
+        step(
+            10,
+            "tool-completed",
+            json!({
+                "call_event_id":"step-9","call_id":"a","result":result
+            }),
+        ),
+    );
+    let early = update(&mut h, "tool_call_update").await;
+    assert_eq!(early["content"].as_array().unwrap().len(), 1);
+    c.event(
+        "main",
+        step(
+            11,
+            "tool-result",
+            json!({"results":[{"call_id":"a","result":result}]}),
+        ),
+    );
+    let done = update(&mut h, "tool_call_update").await;
+    assert_eq!(done["content"][0]["content"]["text"], "done");
+    h.finish().await;
+    done["content"][1].clone()
+}
+
+#[tokio::test]
+async fn file_patches_apply_without_changing_the_hunks_or_resolving_the_input_path() {
+    use std::{fs, process::Command};
+    for (before, hunks, after) in [
+        (None, "@@ -0,0 +1 @@\n+first\n", "first\n"),
+        (Some("old\n"), "@@ -1 +1 @@\n-old\n+new\n", "new\n"),
+        (Some("old\r\n"), "@@ -1 +1 @@\n-old\r\n+new\r\n", "new\r\n"),
+        (
+            Some("old"),
+            "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n",
+            "new",
+        ),
+        (
+            Some("a\n1\n2\n3\n4\n5\n6\n7\nb\n"),
+            "@@ -1,4 +1,4 @@\n-a\n+A\n 1\n 2\n 3\n@@ -6,4 +6,4 @@\n 5\n 6\n 7\n-b\n+B\n",
+            "A\n1\n2\n3\n4\n5\n6\n7\nB\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("note");
+        let (name, operation) = if let Some(old) = before {
+            fs::write(&file, old).unwrap();
+            ("edit", "modify")
+        } else {
+            ("write", "add")
+        };
+        let diff = file_result(
+            name,
+            json!({"path":file,"operation":operation,"hunks":hunks}),
+        )
+        .await;
+        assert_eq!(diff["type"], "diff");
+        assert_eq!(
+            diff["changes"],
+            json!([{"path":file,"operation":operation}])
+        );
+        assert_eq!(diff["patch"]["format"], "git_patch");
+        let patch = diff["patch"]["text"].as_str().unwrap();
+        assert_eq!(&patch[patch.find("@@ ").unwrap()..], hunks);
+        let path = file.to_str().unwrap();
+        assert!(patch.starts_with(&format!("diff --git {path} {path}\n")));
+        fs::write(root.join("change.patch"), patch).unwrap();
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args(["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn"])
+            .arg(format!("-p{}", root.components().count()))
+            .arg("change.patch")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&file).unwrap(), after.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn file_patch_headers_match_git_quoting() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "two words",
+        "tab\tquote\"\\\n",
+        "中文",
+        " \x01\x07\x08\x0b\x0c\r\x1b\x7f",
+    ] {
+        let path = dir.path().canonicalize().unwrap().join(name);
+        std::fs::write(&path, "added\n").unwrap();
+        let git = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args([
+                "-c",
+                "core.quotePath=true",
+                "diff",
+                "--no-index",
+                "--src-prefix=/",
+                "--dst-prefix=/",
+                "/dev/null",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(git.status.code(), Some(1));
+        let expected = String::from_utf8(git.stdout).unwrap();
+        let diff = file_result(
+            "write",
+            json!({
+                "path":path,"operation":"add","hunks":"@@ -0,0 +1 @@\n+added\n"
+            }),
+        )
+        .await;
+        let patch = diff["patch"]["text"].as_str().unwrap();
+        for marker in ["diff --git ", "--- ", "+++ "] {
+            let header = expected
+                .lines()
+                .find(|line| line.starts_with(marker))
+                .unwrap();
+            assert!(
+                patch.lines().any(|line| line == header),
+                "{patch:?} lacks {header:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_changes_use_execution_side_paths_and_omit_absent_patches() {
+    let long = format!(r"\\?\C:\{}\file", "x\\".repeat(130));
+    for (raw, path) in [
+        (r"\\?\C:\one", r"C:\one"),
+        (r"\\?\UNC\host\share\file", r"\\host\share\file"),
+        (r"\\?\C:\dir.\one", r"\\?\C:\dir.\one"),
+        (r"\\?\C:\file ", r"\\?\C:\file "),
+        (long.as_str(), long.as_str()),
+    ] {
+        let mut change = json!({"path":raw,"operation":"modify"});
+        let plain = file_result("edit", change.clone()).await;
+        assert_eq!(
+            plain["changes"],
+            json!([{"path":path,"operation":"modify"}])
+        );
+        assert!(plain.get("patch").is_none());
+        change["hunks"] = json!("@@ -1 +1 @@\n-x\n+y\n");
+        let diff = file_result("edit", change).await;
+        assert_eq!(diff["changes"], plain["changes"]);
+        let quoted = serde_json::to_string(path).unwrap();
+        let header = format!("diff --git {quoted} {quoted}\n--- {quoted}\n+++ {quoted}\n");
+        assert!(diff["patch"]["text"].as_str().unwrap().starts_with(&header));
+    }
+    for change in [
+        json!({"path":"relative","operation":"add"}),
+        json!({"path":"C:relative","operation":"modify"}),
+        json!({"path":"/file","operation":"delete"}),
+        json!({"path":"/file","operation":"modify","hunks":null}),
+        json!({"path":"/file","operation":"modify","hunks":"display only"}),
+    ] {
+        assert!(file_result("write", change).await.is_null());
+    }
+}
+
+#[tokio::test]
+async fn file_changes_require_a_successful_matching_call_without_mcp_identity() {
+    let (mut h, c) = open(false).await;
+    c.event(
+        "main",
+        step(
+            9,
+            "tool-call",
+            json!({"calls":[
+                {"id":"m","name":"write","input":{},"mcp":{"serverId":"server","toolName":"write"}},
+                {"id":"e","name":"edit","input":{}},
+                {"id":"r","name":"read","input":{}},
+                {"id":"l","name":"write","input":{"path":"new","content":"created"}}
+            ]}),
+        ),
+    );
+    for _ in 0..4 {
+        update(&mut h, "tool_call_update").await;
+    }
+    let fields = json!({"fileChange":{"path":"/file","operation":"add"}});
+    c.event("main", step(10,"tool-result", json!({"results":[
+        {"call_id":"m","result":{"content":"mcp","structuredContent":fields}},
+        {"call_id":"e","result":{"content":"failure","isError":true,"structuredContent":fields}},
+        {"call_id":"r","result":{"content":"read","structuredContent":fields}},
+        {"call_id":"l","result":{"content":"legacy","structuredContent":{"diff":"--- /dev/null\n"}}},
+        {"call_id":"unknown","result":{"content":"unknown","structuredContent":fields}}
+    ]})));
+    for _ in 0..5 {
+        let done = update(&mut h, "tool_call_update").await;
+        assert_eq!(done["content"].as_array().unwrap().len(), 1);
+        assert!(done["content"][0]["content"]["text"].is_string());
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn file_changes_follow_open_calls_across_resume_and_branch_switches() {
+    let (mut h, mut c) = initialized().await;
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":10})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":10,
+        "turn":{"sequence":9,"turnId":"turn","ended":false}}),
+    )
+    .await;
+    let calls = step(
+        10,
+        "tool-call",
+        json!({"calls":[{"id":"a","name":"write","input":{}}]}),
+    );
+    c.answer("session.history", page(10, json!([calls]))).await;
+    c.directory("main").await;
+    let pending = update(&mut h, "tool_call_update").await;
+    h.state("running").await;
+    assert_eq!(h.frame().await["id"], 2);
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+    let mut result = delayed_result();
+    result["sequence"] = json!(12);
+    result["data"]["results"][0]["result"]["structuredContent"] = json!({
+        "fileChange":{"path":"/remote/a","operation":"add","hunks":"@@ -0,0 +1 @@\n+a\n"}
+    });
+    c.event("main", result);
+    let done = update(&mut h, "tool_call_update").await;
+    assert_eq!(done["toolCallId"], pending["toolCallId"]);
+    assert_eq!(done["content"][1]["changes"][0]["path"], "/remote/a");
+    assert_eq!(done["content"][1]["patch"]["format"], "git_patch");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn file_patch_bytes_count_against_the_tool_image_budget() {
+    let (mut h, mut c) = open(false).await;
+    c.event(
+        "main",
+        step(
+            9,
+            "tool-call",
+            json!({"calls":[{"id":"a","name":"write","input":{}}]}),
+        ),
+    );
+    update(&mut h, "tool_call_update").await;
+    let hunks = format!("@@ -0,0 +1 @@\n+{}\n", "a".repeat(4096));
+    let data = "A".repeat(4 * 1024 * 1024 - 1024);
+    c.event("main",step(10,"tool-result",json!({"results":[{"call_id":"a","result":{
+        "content":[
+            {"type":"image","source":{"type":"base64","mediaType":"image/png","data":data}},
+            {"type":"image","source":{"type":"file","fileId":"photo","mediaType":"image/png"}}
+        ],
+        "structuredContent":{"fileChange":{"path":"/a","operation":"add","hunks":hunks}}
+    }}]})));
+    c.answer("attachment.read", json!({"data":data,"eof":false}))
+        .await;
+    c.answer("attachment.read", json!({"data":"","eof":true}))
+        .await;
+    let done = update(&mut h, "tool_call_update").await;
+    assert_eq!(
+        done["content"][0]["content"]["data"]
+            .as_str()
+            .unwrap()
+            .len(),
+        data.len()
+    );
+    assert!(
+        done["content"][1]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("frame limit")
+    );
+    assert!(
+        done["content"][2]["patch"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(&hunks)
+    );
+    h.finish().await;
+}

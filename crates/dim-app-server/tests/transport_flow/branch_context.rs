@@ -689,6 +689,7 @@ async fn a_stored_line_without_configuration_adopts_it_on_resume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_changes_match_live_results_after_compaction_and_restart() {
+    use super::acp_v2::Peer;
     use super::deletion::{Store, turn};
     use dim_agent_capabilities::host_platform::testing;
     use dim_agent_capabilities::workspace_tools::{self, WorkspaceToolsConfig};
@@ -743,6 +744,8 @@ async fn file_changes_match_live_results_after_compaction_and_restart() {
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap();
     assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    let mut peer = Peer::observe_files(&server, sid, &work).await;
+    let mut diffs = Vec::new();
     let mut live = Vec::new();
     for (tool, input, operation) in [
         ("write", json!({"path":"note","content":"a\r\nold"}), "add"),
@@ -767,12 +770,25 @@ async fn file_changes_match_live_results_after_compaction_and_restart() {
                         .unwrap()
                         .contains("\\ No newline at end of file")
                 );
+                let diff = peer.live_file_diff().await;
+                assert_eq!(
+                    diff["changes"],
+                    json!([{"path":change["path"],"operation":operation}])
+                );
+                assert!(
+                    diff["patch"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(change["hunks"].as_str().unwrap())
+                );
+                diffs.push(diff);
                 live.push(change.clone());
                 break;
             }
         }
     }
     std::fs::remove_file(work.join("note")).unwrap();
+    assert_eq!(peer.replay_files(sid, &work).await, diffs);
     turn(&mut client, sid, "last turn").await;
     gate.proceed.notify_one();
     let compacted = client
@@ -783,6 +799,8 @@ async fn file_changes_match_live_results_after_compaction_and_restart() {
         .await;
     assert_eq!(compacted["result"]["status"], "completed", "{compacted}");
     assert_eq!(changes(&mut client, sid).await, live);
+    assert_eq!(peer.replay_files(sid, &work).await, diffs);
+    peer.finish().await;
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -791,6 +809,9 @@ async fn file_changes_match_live_results_after_compaction_and_restart() {
     let mut client = Client::new_version(&server, true, 3).await;
     assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
     assert_eq!(changes(&mut client, sid).await, live);
+    let mut peer = Peer::observe_files(&server, sid, &work).await;
+    assert_eq!(peer.replay_files(sid, &work).await, diffs);
+    peer.finish().await;
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
