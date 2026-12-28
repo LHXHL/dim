@@ -14,6 +14,10 @@ path = "src/bin/dim_windows_sandbox_helper.rs"
 name = "capabilities_flow"
 path = "tests/capabilities_flow.rs"
 
+[[test]]
+name = "headless_embed_flow"
+path = "tests/headless_embed_flow.rs"
+
 [dependencies]
 dim-agent-types.workspace = true
 dim-agent-runtime.workspace = true
