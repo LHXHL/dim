@@ -131,6 +131,7 @@ pub(crate) enum Work {
         args: Option<Value>,
     },
     AnswerResult {
+        stop: CancellationToken,
         key: String,
         result: Result<Value, Error>,
     },
@@ -925,13 +926,16 @@ impl Gateway {
     }
 
     fn request_approval(&mut self, mut approval: crate::interaction::Approval) {
-        let Some(Slot::Ready(session)) = self.sessions.get(&approval.session_id) else {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(&approval.session_id) else {
             return;
         };
         let (cwd, grantable) = (session.cwd.clone(), session.grantable);
         let key = crate::interaction::approval_key(&approval);
         if self.interactions.contains_key(&key) {
             return;
+        }
+        if self.protocol == ProtocolVersion::V2 {
+            session.awaiting_permission(&approval);
         }
         if let Some((_, error)) = self.refused.get(&key) {
             approval.retry = Some(error.clone());
@@ -3166,6 +3170,7 @@ impl Gateway {
                             self.notice(method, params).await?;
                         }
                         self.questions(&id);
+                        self.interaction_state(&id)?;
                         self.usage(&id);
                         self.ask_refused(&id);
                     }
@@ -3473,6 +3478,7 @@ impl Gateway {
                     {
                         self.spawn_generation(generation, async move {
                             Work::AnswerResult {
+                                stop,
                                 key,
                                 result: rpc.call(method, args).await,
                             }
@@ -3485,13 +3491,11 @@ impl Gateway {
                     }
                 }
             }
-            Work::AnswerResult { key, result } => {
+            Work::AnswerResult { stop, key, result } => {
                 if let Err(error) = result
                     && crate::interaction::retryable(&error)
-                    && let Some(interaction) = self
-                        .interactions
-                        .get(&key)
-                        .filter(|interaction| !interaction.token.stop.is_cancelled())
+                    && !stop.is_cancelled()
+                    && let Some(interaction) = self.interactions.get(&key)
                 {
                     let session = interaction.session.clone();
                     self.refused.insert(key, (session.clone(), error.message));
@@ -4000,6 +4004,7 @@ impl Gateway {
                     self.request_approval(approval);
                 }
                 self.questions(id);
+                self.interaction_state(id)?;
             }
             for reply in close.replies {
                 match &result {
@@ -4134,7 +4139,10 @@ impl Gateway {
                 }
             }
             "approval.request" => {
-                self.request_approval(decode_native(params)?);
+                let approval: crate::interaction::Approval = decode_native(params)?;
+                let id = approval.session_id.clone();
+                self.request_approval(approval);
+                self.interaction_state(&id)?;
             }
             "approval.resolved" | "approval.cancelled" => {
                 #[derive(Deserialize)]
@@ -4156,6 +4164,7 @@ impl Gateway {
                     interaction.token.cancel();
                 }
                 self.refused.remove(&key);
+                self.interaction_state(&settled.session_id)?;
             }
             "session.notice" => {
                 #[derive(Deserialize)]
@@ -4208,6 +4217,7 @@ impl Gateway {
                             }
                         }
                     }
+                    self.interaction_state(&notice.session_id)?;
                 } else if notice.source == "SessionStore" && notice.kind == "title" {
                     let title: Title = decode_native(notice.data)?;
                     self.title(
@@ -4572,7 +4582,10 @@ impl Gateway {
                     interaction.token.cancel();
                 }
             }
-            self.questions(&notice.session_id);
+            if self.protocol != ProtocolVersion::V2 || notice.branch_id != session.projection.branch
+            {
+                self.questions(&notice.session_id);
+            }
         }
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) else {
             return Ok(());
@@ -4689,7 +4702,8 @@ impl Gateway {
                 return self.update_configured(&notice.session_id).await;
             }
             let updates = session.project_v2(&notice.event);
-            for update in updates {
+            let state = session.interaction_update(&notice.session_id, &self.interactions);
+            for update in state.into_iter().chain(updates) {
                 self.outbox.notify(
                     &self.cx,
                     "session/update",
@@ -4700,6 +4714,7 @@ impl Gateway {
                 )?;
             }
             session.v2.event(&notice)?;
+            self.questions(&notice.session_id);
             return self.drive_v2(notice.session_id);
         }
         let updates = session.projection.event(&notice.event);

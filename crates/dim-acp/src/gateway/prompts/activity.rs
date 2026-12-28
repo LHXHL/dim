@@ -1,4 +1,5 @@
 use super::*;
+use crate::projection::tool_id;
 use dim_agent_types::{
     CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
 };
@@ -12,6 +13,8 @@ pub(super) struct Activity {
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, CompactionTrigger>,
     background: BTreeSet<String>,
+    independent_tools: HashSet<String>,
+    requires_action: bool,
     model: LastModel,
     deferred: Option<Reason>,
     ended_through: u64,
@@ -73,7 +76,57 @@ fn started(id: String, title: String) -> Update {
     )
 }
 
+impl Gateway {
+    pub(in crate::gateway) fn interaction_state(&mut self, id: &str) -> Result<(), Error> {
+        if self.protocol == ProtocolVersion::V2
+            && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+            && let Some(update) = s.interaction_update(id, &self.interactions)
+        {
+            self.update_v2(id, update)?;
+        }
+        Ok(())
+    }
+}
+
 impl Session {
+    pub(in crate::gateway) fn interaction_update(
+        &mut self,
+        id: &str,
+        interactions: &HashMap<String, Interaction>,
+    ) -> Option<Update> {
+        let turn = self.projection.turn.as_ref()?;
+        let branch = &self.projection.branch;
+        if self.removing || self.recovery.is_some() || self.cancelling(branch) {
+            return None;
+        }
+        let waiting = self.v2.commands.is_empty()
+            && self.v2.activity.compacting.is_empty()
+            && self.v2.activity.independent_tools.is_empty()
+            && interactions
+                .values()
+                .any(|request| request.foreground(id, branch, turn));
+        self.waiting_v2(waiting)
+    }
+
+    pub(super) fn waiting_v2(&mut self, waiting: bool) -> Option<Update> {
+        if self.v2.activity.requires_action == waiting {
+            return None;
+        }
+        self.v2.activity.requires_action = waiting;
+        self.snapshot(None)
+    }
+
+    pub(in crate::gateway) fn awaiting_permission(
+        &mut self,
+        approval: &crate::interaction::Approval,
+    ) {
+        if let Some((turn, id)) = approval.source_tool()
+            && self.projection.turn.as_deref() == Some(turn)
+        {
+            self.v2.activity.independent_tools.remove(&id);
+        }
+    }
+
     pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {
         let reason = match (self.v2.activity.deferred.take(), reason) {
             (Some(previous @ Reason::Error(_)), _) => previous,
@@ -100,6 +153,8 @@ impl Session {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
+        self.v2.activity.independent_tools.clear();
+        self.v2.activity.requires_action = false;
         let activity = &mut self.v2.activity;
         activity.stop_pending = false;
         let cancelled = activity.cancelled_turn.take().as_deref() == Some(id);
@@ -150,6 +205,10 @@ impl Session {
         moved: bool,
     ) -> Vec<Update> {
         let active = self.active_v2();
+        if self.projection.turn != turn {
+            self.v2.activity.independent_tools.clear();
+            self.v2.activity.requires_action = false;
+        }
         self.projection.turn = turn;
         let mut updates = Vec::new();
         let mut current = BTreeSet::new();
@@ -207,15 +266,21 @@ impl Session {
             .iter()
             .map(|id| v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(id.clone())))
             .collect();
-        Some(Update::StateUpdate(if running {
-            v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(background))
-        } else {
-            v2::StateUpdate::Idle(
-                v2::IdleStateUpdate::new()
-                    .stop_reason(reason)
-                    .background(background),
-            )
-        }))
+        Some(Update::StateUpdate(
+            if running && self.v2.activity.requires_action {
+                v2::StateUpdate::RequiresAction(
+                    v2::RequiresActionStateUpdate::new().background(background),
+                )
+            } else if running {
+                v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(background))
+            } else {
+                v2::StateUpdate::Idle(
+                    v2::IdleStateUpdate::new()
+                        .stop_reason(reason)
+                        .background(background),
+                )
+            },
+        ))
     }
     pub(in crate::gateway) fn project_v2(&mut self, event: &Event) -> Vec<Update> {
         let active = self.active_v2();
@@ -291,6 +356,40 @@ impl Session {
             }
             EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
                 settled = Some(Reason::EndTurn);
+            }
+            EventContent::ToolCall(batch) => {
+                if let Some(parent) = &event.parent_call_id {
+                    activity.independent_tools.remove(&tool_id(
+                        &projection.branch,
+                        &batch.request_id,
+                        parent,
+                    ));
+                }
+                for call in &batch.calls {
+                    if call.name != dim_client::question::TOOL {
+                        activity.independent_tools.insert(tool_id(
+                            &projection.branch,
+                            &batch.request_id,
+                            &call.id,
+                        ));
+                    }
+                }
+            }
+            EventContent::ToolCompleted(d) => {
+                activity.independent_tools.remove(&tool_id(
+                    &projection.branch,
+                    &d.request_id,
+                    &d.call_id,
+                ));
+            }
+            EventContent::ToolResult(d) => {
+                for result in &d.results {
+                    activity.independent_tools.remove(&tool_id(
+                        &projection.branch,
+                        &d.request_id,
+                        &result.call_id,
+                    ));
+                }
             }
             EventContent::ExecStarted(d) => {
                 let id = json!(["background", d.task_id]).to_string();

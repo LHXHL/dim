@@ -460,6 +460,7 @@ impl Gateway {
     }
 
     pub(super) fn drive_v2(&mut self, id: String) -> Result<(), Error> {
+        self.interaction_state(&id)?;
         'drive: loop {
             let rpc = self.rpc.clone();
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
@@ -762,11 +763,14 @@ impl Gateway {
                             v2::UserMessage::new(mid.clone())
                                 .content(std::mem::take(&mut v.pending[i].blocks)),
                         );
-                        notify(update)?;
-                        v.finish(i, Ok(mid))?;
                         let active = s.active_v2();
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
+                        if let Some(running) = s.waiting_v2(false) {
+                            notify(running)?;
+                        }
+                        notify(update)?;
+                        s.v2.finish(i, Ok(mid))?;
                         if !active && let Some(update) = s.snapshot(None) {
                             self.update_v2(&id, update)?;
                         }
