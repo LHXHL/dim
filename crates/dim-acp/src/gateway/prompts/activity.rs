@@ -6,6 +6,12 @@ use dim_agent_types::{
 use std::collections::BTreeSet;
 use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
 
+pub(in crate::gateway) enum InteractionChange<'a> {
+    Refresh,
+    Event(&'a EventContent),
+    Resumed,
+}
+
 enum ToolActivity {
     Runnable,
     AwaitingPermission,
@@ -92,7 +98,8 @@ impl Gateway {
     pub(in crate::gateway) fn interaction_state(&mut self, id: &str) -> Result<(), Error> {
         if self.protocol == ProtocolVersion::V2
             && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
-            && let Some(update) = s.interaction_update(id, &self.interactions, None)
+            && let Some(update) =
+                s.interaction_update(id, &self.interactions, InteractionChange::Refresh)
         {
             self.update_v2(id, update)?;
         }
@@ -138,15 +145,29 @@ impl Session {
         &mut self,
         id: &str,
         interactions: &HashMap<String, Interaction>,
-        event: Option<&EventContent>,
+        change: InteractionChange<'_>,
     ) -> Option<Update> {
         let turn = self.projection.turn.as_ref()?;
         let branch = &self.projection.branch;
         if self.removing || self.cancelling_branch().is_some() {
             return None;
         }
+        let resumed = match change {
+            InteractionChange::Refresh => false,
+            InteractionChange::Resumed => true,
+            InteractionChange::Event(event) => match event {
+                EventContent::ToolResult(data) => &data.turn_id == turn,
+                EventContent::ModelStart(data) => &data.turn_id == turn,
+                EventContent::Text(data) | EventContent::Thinking(data) => &data.turn_id == turn,
+                _ => false,
+            },
+        };
         if self.recovery.is_some() {
-            return self.resume_on_progress(event?);
+            return if resumed {
+                self.waiting_v2(false)
+            } else {
+                None
+            };
         }
         if !self.v2.commands.is_empty()
             || !self.v2.activity.compacting.is_empty()
@@ -168,23 +189,12 @@ impl Session {
                 .is_some_and(|approval| approval.source.is_some())
                 && request.foreground(id, branch, turn)
         });
-        if question || permission {
-            return self.waiting_v2(true);
+        let waiting = question || permission;
+        if waiting || resumed {
+            self.waiting_v2(waiting)
+        } else {
+            None
         }
-        self.resume_on_progress(event?)
-    }
-
-    fn resume_on_progress(&mut self, event: &EventContent) -> Option<Update> {
-        let resumed_turn = match event {
-            EventContent::ToolResult(data) => &data.turn_id,
-            EventContent::ModelStart(data) => &data.turn_id,
-            EventContent::Text(data) | EventContent::Thinking(data) => &data.turn_id,
-            _ => return None,
-        };
-        if Some(resumed_turn) != self.projection.turn.as_ref() {
-            return None;
-        }
-        self.waiting_v2(false)
     }
 
     pub(super) fn waiting_v2(&mut self, waiting: bool) -> Option<Update> {
@@ -224,7 +234,11 @@ impl Session {
             ) {
                 self.v2.activity.tools.remove(&id);
             }
-            return self.interaction_update(&approval.session_id, interactions, None);
+            return self.interaction_update(
+                &approval.session_id,
+                interactions,
+                InteractionChange::Refresh,
+            );
         }
         if let Some(tool) = self.v2.activity.tools.get_mut(&id) {
             *tool = ToolActivity::Runnable;

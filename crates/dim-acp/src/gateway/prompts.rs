@@ -1,7 +1,7 @@
 mod activity;
 mod receipts;
 use super::*;
-pub(super) use activity::recover_gap;
+pub(super) use activity::{InteractionChange, recover_gap};
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -461,6 +461,10 @@ impl Gateway {
 
     pub(super) fn drive_v2(&mut self, id: String) -> Result<(), Error> {
         self.interaction_state(&id)?;
+        self.drive_prompts_v2(id)
+    }
+
+    pub(super) fn drive_prompts_v2(&mut self, id: String) -> Result<(), Error> {
         'drive: loop {
             let rpc = self.rpc.clone();
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {

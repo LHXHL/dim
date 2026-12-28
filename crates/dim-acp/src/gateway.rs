@@ -3818,7 +3818,9 @@ impl Gateway {
                             }
                         }
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                            session.recovery = None;
+                            if !v2 {
+                                session.recovery = None;
+                            }
                             if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
                             {
                                 for (old, latest, read) in goal_inputs {
@@ -3922,12 +3924,24 @@ impl Gateway {
                     }
                 };
                 for (method, params) in buffered {
-                    self.notice(method, params).await?;
+                    self.apply_notice(method, params).await?;
+                }
+                if self.protocol == ProtocolVersion::V2
+                    && let Some(Slot::Ready(session)) = self.sessions.get_mut(&id)
+                {
+                    session.recovery = None;
+                    if let Some(update) = session.interaction_update(
+                        &id,
+                        &self.interactions,
+                        prompts::InteractionChange::Resumed,
+                    ) {
+                        self.update_v2(&id, update)?;
+                    }
                 }
                 self.goal_read(&id, goal)?;
                 self.questions(&id);
                 if self.protocol == ProtocolVersion::V2 {
-                    self.drive_v2(id.clone())?;
+                    self.drive_prompts_v2(id)?;
                 }
                 self.finish_recovery();
             }
@@ -4120,6 +4134,10 @@ impl Gateway {
             buffered.push((method, params));
             return Ok(());
         }
+        self.apply_notice(method, params).await
+    }
+
+    async fn apply_notice(&mut self, method: String, params: Value) -> Result<(), Error> {
         match method.as_str() {
             "session.event" => self.event_notice(decode_native(params)?).await?,
             "session.display" => {
@@ -4135,6 +4153,15 @@ impl Gateway {
                     }
                     if self.protocol == ProtocolVersion::V2 {
                         if let Some(update) = session.progress_v2(progress) {
+                            if session.recovery.is_some()
+                                && let Some(state) = session.interaction_update(
+                                    &id,
+                                    &self.interactions,
+                                    prompts::InteractionChange::Resumed,
+                                )
+                            {
+                                self.update_v2(&id, state)?;
+                            }
                             self.update_v2(&id, update)?;
                         }
                         return Ok(());
@@ -4731,7 +4758,7 @@ impl Gateway {
             let state = session.interaction_update(
                 &notice.session_id,
                 &self.interactions,
-                Some(&notice.event.content),
+                prompts::InteractionChange::Event(&notice.event.content),
             );
             for update in state.into_iter().chain(updates) {
                 self.outbox.notify(
@@ -4745,7 +4772,7 @@ impl Gateway {
             }
             session.v2.event(&notice)?;
             self.questions(&notice.session_id);
-            return self.drive_v2(notice.session_id);
+            return self.drive_prompts_v2(notice.session_id);
         }
         let updates = session.projection.event(&notice.event);
         let snapshots = session.subagents.event(

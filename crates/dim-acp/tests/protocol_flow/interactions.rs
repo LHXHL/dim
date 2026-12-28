@@ -1023,7 +1023,7 @@ async fn reconnect_uses_tool_results_from_earlier_pages_before_reporting_a_new_w
 
 #[tokio::test]
 async fn reconnect_only_keeps_waiting_for_a_reissued_permission() {
-    for reissued in [true, false] {
+    for (reissued, progress) in [(true, false), (false, false), (false, true)] {
         let (mut h, mut c) = client(true, json!({})).await;
         let start = turn("turn", 9, None);
         c.event("main", start.clone());
@@ -1040,6 +1040,14 @@ async fn reconnect_only_keeps_waiting_for_a_reissued_permission() {
         .await;
         if reissued {
             c.notice("approval.request", external);
+        }
+        if progress {
+            c.notice(
+                "session.model.progress",
+                json!({"sessionId":"session","branchId":"main","turnId":"turn",
+                    "requestId":"next","text":"streaming","textOffset":0,
+                    "thinking":"","thinkingOffset":0}),
+            );
         }
         c.directory("main").await;
         c.answer("session.history", page(9, json!([start]))).await;
@@ -1059,6 +1067,8 @@ async fn reconnect_only_keeps_waiting_for_a_reissued_permission() {
         let states = updates_until_list(&mut h, &mut c).await;
         if reissued {
             assert!(states.is_empty(), "{states:?}");
+        } else if progress {
+            assert_eq!(states, ["running", "streaming"]);
         } else {
             assert_eq!(states, ["running"]);
         }
