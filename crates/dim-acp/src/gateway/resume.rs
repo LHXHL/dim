@@ -1478,7 +1478,10 @@ impl Gateway {
                         s.question_through.clear();
                     }
                     switch.reconnect = Some(Reconnect::History(None));
-                    let retired = (!same && !moved).then(|| s.retire_compactions()).flatten();
+                    if !same && !moved {
+                        let activity = &mut s.v2.activity;
+                        activity.retire_through = activity.compacting.keys().copied().max();
+                    }
                     self.title(
                         &id,
                         attached.title,
@@ -1486,9 +1489,6 @@ impl Gateway {
                         attached.title_source,
                     )
                     .await?;
-                    if let Some(idle) = retired {
-                        self.update_v2(&id, idle)?;
-                    }
                     if moved {
                         self.begin_switch(id, Some(branch));
                     } else {
@@ -1540,6 +1540,9 @@ impl Gateway {
                         ));
                         self.sync(id, None, false);
                         return Ok(());
+                    }
+                    if let Some(idle) = s.retire_compactions() {
+                        self.update_v2(&id, idle)?;
                     }
                     self.update_configured(&id).await?;
                 }
