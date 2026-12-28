@@ -49,6 +49,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "当前模型不支持剪贴板图片，草稿已保留"
         }
         "Details unavailable; collapse and expand to retry" => "详情不可用；收起后展开重试",
+        "The context window is full." => "上下文窗口已满。",
         "The response above is incomplete." => "以上响应不完整。",
         "Could not reach the provider, or the connection dropped" => "无法连接提供方，或连接中断",
         "The provider is rate limiting requests" => "提供方正在限流",

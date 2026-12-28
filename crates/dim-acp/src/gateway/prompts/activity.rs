@@ -1,5 +1,7 @@
 use super::*;
-use dim_agent_types::{ContentBlock, ContextCompactionResult, ExecStatus, markup};
+use dim_agent_types::{
+    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
+};
 use std::collections::BTreeMap;
 use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
 
@@ -7,13 +9,24 @@ use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status
 pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) reported: bool,
     pub(in crate::gateway) config_through: u64,
+    pub(super) stop_pending: bool,
+    pub(super) cancelled_turn: Option<String>,
     pub(super) echoed: HashSet<String>,
-    pub(super) released: HashSet<String>,
-    pub(super) compacting: HashSet<u64>,
+    pub(super) compacting: HashMap<u64, CompactionTrigger>,
     background: BTreeMap<String, String>,
     model: LastModel,
     deferred: Option<Reason>,
     ended_through: u64,
+}
+
+impl Activity {
+    fn finish_compaction(&mut self, start: Option<u64>) -> bool {
+        let trigger = start.and_then(|start| self.compacting.remove(&start));
+        if matches!(trigger, None | Some(CompactionTrigger::Manual)) {
+            self.stop_pending = false;
+        }
+        trigger.is_some()
+    }
 }
 
 fn text(value: String) -> Block {
@@ -64,22 +77,6 @@ fn started(id: String, title: String) -> Update {
             .kind(v2::ToolKind::Execute)
             .status(Status::InProgress),
     )
-}
-
-impl State {
-    pub(in crate::gateway) fn sync_inputs(
-        &mut self,
-        inputs: &[dim_agent_types::PendingInput],
-        config: &Config,
-    ) {
-        if config.methods.contains("session.input.pending") {
-            self.activity.released = inputs
-                .iter()
-                .filter(|i| i.applied && i.user.is_some())
-                .map(|i| i.input_id.clone())
-                .collect();
-        }
-    }
 }
 
 fn image_input(event: &Event) -> Option<&str> {
@@ -188,6 +185,9 @@ impl Session {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
+        let activity = &mut self.v2.activity;
+        activity.stop_pending = false;
+        let cancelled = activity.cancelled_turn.take().as_deref() == Some(id);
         let mut updates = Vec::new();
         if !self.active_v2() {
             self.projection.turn = Some(id.into());
@@ -198,14 +198,7 @@ impl Session {
             TurnOutcome::Completed { reason } if reason == "output_limit" => Reason::MaxTokens,
             TurnOutcome::Completed { .. } => Reason::EndTurn,
             TurnOutcome::Cancelled { .. } => Reason::Cancelled,
-            TurnOutcome::Failed { .. }
-                if self.v2.stops.iter().any(|stop| {
-                    stop.branch == self.projection.branch
-                        && matches!(&stop.target, Subject::Turn(turn) if turn == id)
-                }) =>
-            {
-                Reason::Cancelled
-            }
+            TurnOutcome::Failed { .. } if cancelled => Reason::Cancelled,
             TurnOutcome::Failed { error } => failure(
                 error,
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
@@ -226,12 +219,10 @@ impl Session {
     pub(in crate::gateway) fn sync_v2(
         &mut self,
         tasks: &[dim_agent_types::PendingExec],
-        inputs: &[dim_agent_types::PendingInput],
         turn: Option<String>,
     ) -> Vec<Update> {
         let active = self.active_v2();
         self.projection.turn = turn;
-        self.v2.sync_inputs(inputs, &self.config);
         let mut updates = Vec::new();
         let mut current = BTreeMap::new();
         for task in tasks {
@@ -253,11 +244,8 @@ impl Session {
         updates
     }
     pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
-        let cancelled = self
-            .v2
-            .stops
-            .iter()
-            .any(|stop| stop.visible(&self.projection, &self.v2.activity));
+        let cancelled = self.projection.turn.is_some()
+            && self.projection.turn == self.v2.activity.cancelled_turn;
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         self.v2.activity = Activity::default();
@@ -342,7 +330,6 @@ impl Session {
                 }
             }
             EventContent::InputConsumed(d) => {
-                activity.released.remove(&d.input_id);
                 if let Some(content) = projection
                     .inputs
                     .remove(&d.input_id)
@@ -355,13 +342,11 @@ impl Session {
                 }
             }
             EventContent::InputDeleted(d) => {
-                activity.released.remove(&d.input_id);
                 projection.inputs.remove(&d.input_id);
             }
             EventContent::InputApplied(d) => {
                 let user = projection.inputs.remove(&d.input_id);
                 if activity.echoed.remove(&d.input_id) {
-                    activity.released.insert(d.input_id.clone());
                     return updates;
                 }
                 let blocks = self
@@ -376,7 +361,6 @@ impl Session {
                     .map(|p| p.blocks.clone())
                     .or_else(|| user.map(external));
                 if let Some(content) = blocks.filter(|b| !b.is_empty()) {
-                    activity.released.insert(d.input_id.clone());
                     updates.push(Update::UserMessage(
                         v2::UserMessage::new(d.input_id.clone()).content(content),
                     ));
@@ -393,40 +377,30 @@ impl Session {
                 true,
             )),
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
-            EventContent::TurnStart(d) => projection.turn = Some(d.turn_id.clone()),
+            EventContent::TurnStart(d) => {
+                activity.stop_pending = false;
+                projection.turn = Some(d.turn_id.clone());
+            }
             EventContent::TurnEnd(d) => {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
             EventContent::CompactionStart(data) => {
-                activity.compacting.insert(event.sequence);
-                if data.command.is_some()
-                    && self
-                        .v2
-                        .commands
-                        .front()
-                        .is_some_and(|local| local.server_compact && local.cancel.is_cancelled())
-                {
-                    Stop::request(
-                        &mut self.v2.stops,
-                        &projection.branch,
-                        Subject::Compact(event.sequence),
-                    );
+                if data.trigger == CompactionTrigger::Manual {
+                    activity.stop_pending = false;
                 }
+                activity.compacting.insert(event.sequence, data.trigger);
             }
-            EventContent::Compaction(d)
-                if d.start
-                    .is_some_and(|start| activity.compacting.remove(&start)) =>
-            {
+            EventContent::Compaction(d) => {
+                if !activity.finish_compaction(d.start) {
+                    return updates;
+                }
                 settled = Some(match &d.outcome {
                     ContextCompactionResult::Cancelled { .. } => Reason::Cancelled,
                     ContextCompactionResult::Failed { error, .. } => failure(error, false),
                     _ => Reason::EndTurn,
                 });
             }
-            EventContent::CompactionSummary(d)
-                if d.start
-                    .is_some_and(|start| activity.compacting.remove(&start)) =>
-            {
+            EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
                 settled = Some(Reason::EndTurn);
             }
             EventContent::ExecStarted(d) => {

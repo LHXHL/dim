@@ -48,6 +48,8 @@ struct Approval {
     reason: String,
     #[serde(default)]
     env: Option<String>,
+    #[serde(default)]
+    grant: Option<dim_agent_types::grant::SessionGrant>,
     #[serde(skip)]
     once: bool,
     #[serde(skip)]
@@ -1170,6 +1172,20 @@ async fn wait_turn(
                 if let Some(Value::String(value)) = approval.call.input.get(key) {
                     display.record(&format!("  {key}: {value}"))?;
                 }
+            }
+            let input_path = approval
+                .call
+                .input
+                .get("path")
+                .or_else(|| approval.call.input.get("filePath"))
+                .and_then(Value::as_str);
+            if let Some(resolved) =
+                crate::model::view::resolved_grant_path(input_path, approval.grant.as_ref())
+            {
+                display.record(&format!(
+                    "  resolves to: {}",
+                    crate::sanitize::safe_line(&resolved)
+                ))?;
             }
             let always = rules_available
                 && !approval.once

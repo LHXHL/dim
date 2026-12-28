@@ -1,12 +1,14 @@
 use dim_agent_capabilities::{
     agent_loop::external_agent::{QuestionAnswer, QuestionItem},
     host::session_broadcast::AttentionSource,
-    host::{CancelledFn, HostError, HostFuture, ToolExecutionContext, call_until_cancelled},
+    host::{
+        CancelledFn, HostError, HostFuture, ToolConcurrency, ToolExecutionContext,
+        call_until_cancelled,
+    },
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
     timeline_tree::TimelineTree,
     tool_registry::{
-        ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution, ToolHandler,
-        ToolRegistry, definition,
+        ToolCallPublication, ToolClaim, ToolContribution, ToolHandler, ToolRegistry, definition,
     },
 };
 use dim_agent_runtime::{AgentBuilder, CAPABILITY_RELOADING, Names, SessionConfig, SessionScope};

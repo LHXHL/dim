@@ -657,3 +657,38 @@ test("auto-review protocol readers decode preset, extension events, and usage to
   assert.equal(totals.total.totalTokens, 250)
   assert.equal(totals.approvalReview.totalTokens, 50)
 })
+
+test("approval.request decodes optional grant and rejects malformed grant", () => {
+  assert.deepEqual(readNotification("approval.request", {
+    sessionId: "s1",
+    branchId: "main",
+    requestId: "r-grant",
+    source: { kind: "tool", call_id: "c1" },
+    call: { name: "write", input: { path: "./data" } },
+    reason: "PreToolUse hook asked for review",
+    env: "local",
+    grant: { path: "/outside/real-secret.txt", kind: "file", mode: "write" },
+  }), {
+    method: "approval.request",
+    request: {
+      sessionId: "s1",
+      branchId: "main",
+      requestId: "r-grant",
+      callId: "c1",
+      call: { name: "write", input: { path: "./data" } },
+      reason: "PreToolUse hook asked for review",
+      env: "local",
+      grant: { path: "/outside/real-secret.txt", kind: "file", mode: "write" },
+    },
+  })
+
+  assert.throws(() => readNotification("approval.request", {
+    sessionId: "s1",
+    branchId: "main",
+    requestId: "r-bad-grant",
+    source: { kind: "tool", call_id: "c1" },
+    call: { name: "write", input: { path: "./data" } },
+    reason: "review",
+    grant: { path: "/outside/real-secret.txt", kind: "socket", mode: "write" },
+  }))
+})

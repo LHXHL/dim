@@ -262,6 +262,7 @@ impl Worker {
                             tool_input: Value::Object(notice.call.input),
                             always,
                             env: notice.env,
+                            grant: notice.grant,
                         });
                     self.changed();
                     if member {

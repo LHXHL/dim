@@ -2032,7 +2032,17 @@ impl Gateway {
                             sent = true;
                             let change = change_goal(&rpc, &id, &conversation, action,
                                 control.objective);
-                            return change.await.map(Submission::Goal);
+                            return change.await.map(Submission::Goal).map_err(|mut error| {
+                                if action == ActionName::Resume
+                                    && error
+                                        .data
+                                        .as_ref()
+                                        .is_some_and(|data| data["nativeAppError"] == "no_goal")
+                                {
+                                    error.code = agent_client_protocol::ErrorCode::INVALID_PARAMS;
+                                }
+                                error
+                            });
                         }
                         let user = tokio::select! {
                             () = uploading.cancelled() => return Err(Error::new(-32800, "Request cancelled before submission")),
@@ -2570,7 +2580,7 @@ impl Gateway {
             if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                    s.cancel_v2();
+                    s.cancel_v2(!self.recovering && self.rpc.ready());
                     self.release_interactions(&id);
                     return self.drive_v2(id);
                 }

@@ -1,11 +1,11 @@
 use crate::host_platform::execution_settings::{ExecutionSettings, SOURCE, Switches};
 use crate::{
     agent_loop::branch_input::{append_own, append_own_dispatched},
-    host::{ToolExecutionContext, cancelled_on},
+    host::{ToolConcurrency, ToolExecutionContext, cancelled_on},
     host_platform::{HostPlatform, LaunchBoundary, Os, RefusalKind},
     permission::Permission,
     settings::{SettingsChanged, settings_changes},
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
+    tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
     BRANCH_GROUP, BranchLifecycle, BranchOpening, BranchPhase, Dispatcher, Names, OpeningKind,

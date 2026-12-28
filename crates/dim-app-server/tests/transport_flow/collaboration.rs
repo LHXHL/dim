@@ -1,7 +1,7 @@
 use super::deletion::Store;
 use super::*;
 use dim_agent_capabilities::host::{
-    ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream,
+    ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream, ToolConcurrency,
 };
 use dim_agent_capabilities::prompt::state::PromptSnapshot;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
@@ -4138,14 +4138,11 @@ impl GateTools {
     }
 }
 impl ToolDriver for GateTools {
-    fn concurrency(
-        &self,
-        call: &ToolCall,
-    ) -> dim_agent_capabilities::tool_registry::ToolConcurrency {
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
         if call.name == "hold" {
-            dim_agent_capabilities::tool_registry::ToolConcurrency::Concurrent
+            ToolConcurrency::Concurrent
         } else {
-            dim_agent_capabilities::tool_registry::ToolConcurrency::Exclusive
+            ToolConcurrency::Exclusive
         }
     }
     fn definitions(&self) -> Vec<ToolDefinition> {

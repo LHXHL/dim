@@ -26,18 +26,8 @@ pub(crate) fn tilde(path: &str) -> String {
     {
         return format!("~{rest}");
     }
-    if cfg!(windows)
-        && let Some(tail) = path.strip_prefix(r"\\?\")
-    {
-        if let Some(unc) = tail.strip_prefix(r"UNC\") {
-            return format!(r"\\{unc}");
-        }
-        if matches!(
-            tail.as_bytes(),
-            [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
-        ) {
-            return tail.to_owned();
-        }
+    if cfg!(windows) {
+        return dim_agent_capabilities::host_platform::strip_windows_verbatim(path);
     }
     path.to_owned()
 }

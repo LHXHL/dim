@@ -1038,10 +1038,13 @@ async fn a6_a_failed_inherited_read_writes_no_clear_and_a_reload_clears_once() {
             },
         )
         .await;
-    assert!(
-        env.refusing().refused() > 0,
-        "the opening's inherited read was refused"
-    );
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while env.refusing().refused() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the opening's inherited read was refused");
     assert!(
         env.settled(&line).await.is_empty(),
         "a failed inherited read writes no clear"
@@ -1414,5 +1417,143 @@ async fn a_restored_generation_takes_a_change_and_a_read_through_its_line() {
     env.goal("pause", json!({})).await.unwrap();
     let read = env.goal("get", json!({})).await.unwrap();
     assert_eq!(read["goal"]["status"]["kind"], json!("paused"));
+    env.close().await;
+}
+
+#[tokio::test]
+async fn resume_without_a_goal_returns_no_goal_and_writes_nothing() {
+    let env = Env::start().await;
+    let before = env.timeline("main").committed();
+    let error = env
+        .goal("resume", json!({}))
+        .await
+        .expect_err("resuming without a goal is refused");
+    assert_eq!(error.code, -32000, "{error:?}");
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("no_goal"),
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains("No goal on main."),
+        "clear error message: {error:?}"
+    );
+    assert_eq!(env.timeline("main").committed(), before);
+    assert!(env.settled("main").await.is_empty());
+
+    env.set("ship it").await;
+    env.goal("clear", json!({})).await.expect("clear writes");
+    let clear = env.wait_for("main", r#"op="clear""#).await;
+    env.dispatched("main", clear.sequence).await;
+    let after_clear = env.timeline("main").committed();
+
+    let error = env
+        .goal("resume", json!({}))
+        .await
+        .expect_err("resuming after clear is refused");
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("no_goal"),
+        "{error:?}"
+    );
+    assert_eq!(env.timeline("main").committed(), after_clear);
+    assert!(
+        env.settled("main")
+            .await
+            .iter()
+            .all(|block| !block.marker.contains(r#"op="resume""#))
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_refuses_when_goal_is_cleared_before_commit() {
+    let env = Env::start().await;
+    env.set("ship it").await;
+    env.goal("pause", json!({})).await.expect("pause writes");
+    let pause = env.wait_for("main", r#"op="pause""#).await;
+    env.dispatched("main", pause.sequence).await;
+    let head = env.timeline("main").committed();
+    env.dispatched("main", head).await;
+
+    let mut batch = dim_goal::testing::hold_stage(
+        env.session_id(),
+        "main",
+        dim_goal::testing::Stage::Batch,
+        head,
+        Some(head),
+    );
+    let resume = env.goal("resume", json!({}));
+    let (resume, cleared) = tokio::join!(resume, async {
+        assert_eq!(batch.arrived().await, head);
+        let cleared = env
+            .write_message(
+                "main",
+                vec![raw(&texts::clear("main"), None, false)],
+                InputMode::Append,
+            )
+            .sequence;
+        env.dispatched("main", cleared).await;
+        batch.release();
+        cleared
+    });
+    let error = resume.expect_err("a concurrent clear stops resume from committing");
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("no_goal"),
+        "{error:?}"
+    );
+    assert_eq!(env.timeline("main").committed(), cleared);
+    assert!(
+        env.settled("main")
+            .await
+            .iter()
+            .all(|block| !block.marker.contains(r#"op="resume""#)),
+        "no resume trigger is written after a concurrent clear"
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn resume_works_for_paused_blocked_and_completed_goals() {
+    let env = Env::start().await;
+    env.set("ship it").await;
+
+    env.goal("pause", json!({})).await.expect("pause writes");
+    env.goal("resume", json!({}))
+        .await
+        .expect("resuming a paused goal succeeds");
+    assert_eq!(
+        env.goal("get", json!({})).await.unwrap()["goal"]["status"]["kind"],
+        json!("active")
+    );
+
+    env.tool("main", json!({"status": "blocked", "summary": "need key"}))
+        .await;
+    assert_eq!(
+        env.goal("get", json!({})).await.unwrap()["goal"]["status"]["kind"],
+        json!("blocked")
+    );
+    env.goal("resume", json!({}))
+        .await
+        .expect("resuming a blocked goal succeeds");
+    assert_eq!(
+        env.goal("get", json!({})).await.unwrap()["goal"]["status"]["kind"],
+        json!("active")
+    );
+
+    env.tool("main", json!({"status": "completed", "summary": "done"}))
+        .await;
+    assert_eq!(
+        env.goal("get", json!({})).await.unwrap()["goal"]["status"]["kind"],
+        json!("completed")
+    );
+    env.goal("resume", json!({}))
+        .await
+        .expect("resuming a completed goal succeeds");
+    assert_eq!(
+        env.goal("get", json!({})).await.unwrap()["goal"]["status"]["kind"],
+        json!("active")
+    );
     env.close().await;
 }

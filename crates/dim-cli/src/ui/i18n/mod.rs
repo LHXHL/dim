@@ -352,6 +352,7 @@ mod tests {
             }
             for key in [
                 "The response above is incomplete.",
+                "The context window is full.",
                 "This period's credits are used up.",
                 "Your plan has expired.",
                 "No active plan.",
@@ -663,6 +664,26 @@ mod tests {
                 )
                 .contains("120"),
                 "{code} drops limit"
+            );
+        }
+        set(previous);
+    }
+
+    #[test]
+    fn every_locale_translates_the_approval_resolved_path_string() {
+        let previous = active();
+        let key = "Resolves to: {path}";
+        for (locale, code, _) in LOCALES {
+            if locale == Locale::En {
+                continue;
+            }
+            let translated = table(locale, key);
+            assert!(translated.is_some(), "{code} lacks {key:?}");
+            assert_ne!(translated.unwrap(), key, "{code} copies {key:?}");
+            set(locale);
+            assert!(
+                tf(key, &[("path", "/outside/target")]).contains("/outside/target"),
+                "{code} drops path"
             );
         }
         set(previous);

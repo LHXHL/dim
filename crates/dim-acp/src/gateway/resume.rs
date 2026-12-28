@@ -372,9 +372,8 @@ impl<'a> Read<'a> {
             }
         }
         let updates = if let Some(tasks) = tasks {
-            s.sync_v2(&tasks, &inputs, s.projection.turn.clone())
+            s.sync_v2(&tasks, s.projection.turn.clone())
         } else {
-            s.v2.sync_inputs(&inputs, &s.config);
             Vec::new()
         };
         for input in inputs {

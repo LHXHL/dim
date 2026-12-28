@@ -4476,26 +4476,41 @@ async fn a_tool_call_on_main_opens_a_line_before_its_own_request() {
 }
 
 async fn tool_call(session: &Session, branch: &str, arguments: &str) -> ToolResult {
-    let before = tool_results(session, branch).await.len();
-    session
+    let input = session
         .submit(format!("tool:branch {arguments}"), InputMode::Queue, branch)
         .await
         .unwrap();
-    soon(session.idle(branch)).await.unwrap();
-    soon(async {
-        loop {
-            if let Some(result) = tool_results(session, branch)
-                .await
-                .into_iter()
-                .skip(before)
-                .last()
-            {
-                return result;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
+    let idle = soon(session.idle(branch)).await;
+    let events = soon(until_events(session, branch, |events| {
+        events.iter().any(|event| {
+            event.sequence > input.sequence && matches!(event.kind, EventKind::ToolResult(_))
+        })
+    }))
+    .await;
+    assert!(!session.is_closing(), "session closed during tool call");
+    let result = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(&data.results[0]),
+            _ => None,
+        })
+        .unwrap();
+    if let Err(error) = idle {
+        let ended_itself = events.iter().any(|event| {
+            matches!(&event.kind, EventKind::BranchEnd(BranchEndData {
+                source: BranchSource::Tool { call_id, .. },
+                ancestor: None,
+                ..
+            }) if call_id == &result.call_id)
+        });
+        assert!(
+            ended_itself
+                && matches!(&error, AgentError::Closed(id) | AgentError::BranchEnded(id) if id == branch),
+            "waiting for branch {branch} to become idle: {error:?}"
+        );
+    }
+    result.result.clone()
 }
 
 async fn tool_results(session: &Session, branch: &str) -> Vec<ToolResult> {
@@ -6199,7 +6214,8 @@ async fn the_branch_tool_declares_its_actions_and_modes() {
         "- read: show a page of the activity of the line you were cut from, or of a line you opened, also after it ended.",
         "With no after, a read continues after your last read of that line: from your cut for the line you were cut from, and from its first event for a line you opened.",
         "Pass after to read from another point.",
-        "Reuse a check you saw pass on that line without rerunning it or rewriting the work if its scope is independent and its inputs and dependencies are unchanged.",
+        "When a line's <dim-branch-activity> or read record shows a matching commandRun with status=ok and exitCode=0, rely on it without re-reading unchanged files that line already owned and verified, re-running disjoint checks, or rewriting the work if its inputs and dependencies have not changed since.",
+        "Follow up on failures, signals, unknown, pending, or pipeline-masked exits, later changes, overlaps, and cross-line integration.",
         "In tool_result effects, commandRun with exitCode 0 shows only that command passed then.",
         "Tool status alone cannot tell you whether the command passed.",
         "- end: on a line opened with create, end your own line.",
@@ -17901,6 +17917,559 @@ async fn recovery_final_delivery_attaches_recorded_child_activity() {
     assert!(
         final_blocks[1]
             .contains("- exec (status=ok): commandRun (exitCode=0) sh verify.sh discount"),
+        "{}",
+        final_blocks[1]
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+struct BackgroundExecTools {
+    probe: Arc<Probe>,
+}
+
+impl ToolDriver for BackgroundExecTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![
+            ToolDefinition {
+                risk: Some("session".into()),
+                ..dim_agent_capabilities::tool_registry::definition(
+                    "exec",
+                    "Start a background command on the child timeline for testing.",
+                    serde_json::json!({
+                        "type": "object",
+                        "additionalProperties": true
+                    }),
+                )
+            },
+            ToolDefinition {
+                risk: Some("session".into()),
+                ..dim_agent_capabilities::tool_registry::definition(
+                    "record",
+                    "Emit declared effects and status for testing.",
+                    serde_json::json!({
+                        "type": "object",
+                        "additionalProperties": true
+                    }),
+                )
+            },
+        ]
+    }
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        let probe = self.probe.clone();
+        Box::pin(async move {
+            if call.name == "record" {
+                let effects: Option<Vec<ToolEffect>> = call
+                    .input
+                    .get("effects")
+                    .cloned()
+                    .map(|value| serde_json::from_value(value).expect("valid test effects"));
+                let mut result = ToolResult::text("recorded");
+                result.effects = effects;
+                return Ok(result);
+            }
+            let command = call
+                .input
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .expect("command")
+                .to_owned();
+            let task_id = call
+                .input
+                .get("taskId")
+                .and_then(serde_json::Value::as_str)
+                .expect("taskId")
+                .to_owned();
+            let timeline = probe
+                .child_timeline
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("child timeline");
+            let started = timeline
+                .append(
+                    EventKind::ExecStarted(ExecStartedData {
+                        turn_id: context.turn_id,
+                        request_id: context.request_id,
+                        call_id: call.id,
+                        task_id: task_id.clone(),
+                        description: command.clone(),
+                        title: None,
+                        output_path: format!("/tmp/{task_id}.log"),
+                        env: None,
+                    })
+                    .into(),
+                )
+                .expect("exec/started appended");
+            timeline
+                .published(started.sequence)
+                .await
+                .expect("exec/started published");
+            let mut result = ToolResult::text(format!(
+                "Command started in background.\nTask ID: {task_id}"
+            ));
+            result.structured_content = serde_json::json!({
+                "type": "running",
+                "status": "running",
+                "taskId": task_id,
+                "command": command,
+            })
+            .as_object()
+            .cloned();
+            result.effects = Some(vec![ToolEffect::CommandRun {
+                command,
+                exit_code: None,
+                signal: None,
+            }]);
+            Ok(result)
+        })
+    }
+}
+
+fn exec_ended_event(
+    task_id: &str,
+    status: ExecStatus,
+    structured: serde_json::Value,
+    is_error: Option<bool>,
+) -> EventDraft {
+    let mut result = ToolResult::text("finished");
+    result.is_error = is_error;
+    result.structured_content = structured.as_object().cloned();
+    EventKind::ExecEnded(ExecEndedData {
+        task_id: task_id.into(),
+        status,
+        result,
+    })
+    .into()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_delivery_reconciles_settled_background_exec_outcomes() {
+    let probe = Arc::new(Probe::default());
+    let agent = MinimalHost::start(&builder_with_tools(
+        &probe,
+        Arc::new(BackgroundExecTools {
+            probe: probe.clone(),
+        }),
+    ))
+    .await
+    .unwrap();
+    let session = soon(agent.create_session(
+        SessionConfig {
+            tools: Some(vec!["branch".into(), "exec".into(), "record".into()]),
+            ..SessionConfig::default()
+        },
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+
+    let child = open_line(&session, "run background verifiers").await;
+    soon(session.idle("main")).await.unwrap();
+    soon(session.idle(&child)).await.unwrap();
+
+    for (task_id, command) in [
+        ("bg-pass", "sh verify.sh discount"),
+        ("bg-fail", "sh verify.sh shipping"),
+        ("bg-signal", "sh hang.sh"),
+        ("bg-timeout", "sh timeout.sh"),
+        ("bg-writefail", "sh writefail.sh"),
+        ("bg-cancelled", "sh stopped.sh"),
+        ("bg-running", "sh still-running.sh"),
+    ] {
+        soon(session.submit(
+            format!(
+                "tool:exec {}",
+                serde_json::json!({ "taskId": task_id, "command": command })
+            ),
+            InputMode::Queue,
+            &child,
+        ))
+        .await
+        .unwrap();
+        soon(session.idle(&child)).await.unwrap();
+    }
+
+    let child_timeline = probe
+        .child_timeline
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("child timeline");
+    for event in [
+        exec_ended_event(
+            "bg-pass",
+            ExecStatus::Completed,
+            serde_json::json!({"type": "finished", "status": "completed", "taskId": "bg-pass", "exitCode": 0}),
+            None,
+        ),
+        exec_ended_event(
+            "bg-fail",
+            ExecStatus::Failed,
+            serde_json::json!({"type": "finished", "status": "failed", "taskId": "bg-fail", "exitCode": 2}),
+            Some(true),
+        ),
+        exec_ended_event(
+            "bg-signal",
+            ExecStatus::Failed,
+            serde_json::json!({"type": "finished", "status": "failed", "taskId": "bg-signal", "signal": "SIGKILL"}),
+            Some(true),
+        ),
+        exec_ended_event(
+            "bg-timeout",
+            ExecStatus::Failed,
+            serde_json::json!({"type": "finished", "status": "timed_out", "taskId": "bg-timeout", "timedOut": true}),
+            Some(true),
+        ),
+        exec_ended_event(
+            "bg-writefail",
+            ExecStatus::Failed,
+            serde_json::json!({"type": "finished", "status": "failed", "taskId": "bg-writefail", "exitCode": 0}),
+            Some(true),
+        ),
+        exec_ended_event(
+            "bg-cancelled",
+            ExecStatus::Cancelled,
+            serde_json::json!({"type": "finished", "status": "cancelled", "taskId": "bg-cancelled"}),
+            Some(true),
+        ),
+    ] {
+        let written = child_timeline.append(event).unwrap();
+        soon(child_timeline.published(written.sequence))
+            .await
+            .unwrap();
+    }
+
+    soon(session.submit(
+        r#"tool:branch {"action":"end","content":"background checks done"}"#.into(),
+        InputMode::Queue,
+        &child,
+    ))
+    .await
+    .unwrap();
+    let (final_blocks, _) = wait_final_delivery(&session, &child).await;
+    assert_eq!(final_blocks.len(), 2, "{final_blocks:?}");
+    let bullets: Vec<&str> = final_blocks[1]
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert_eq!(
+        bullets,
+        vec![
+            "- exec (status=ok): commandRun (exitCode=0) sh verify.sh discount",
+            "- exec (status=error): commandRun (exitCode=2) sh verify.sh shipping",
+            "- exec (status=error): commandRun (signal=SIGKILL) sh hang.sh",
+            "- exec (status=error): commandRun (exit=unknown) sh timeout.sh",
+            "- exec (status=error): commandRun (exit=unknown) sh writefail.sh",
+            "- exec (status=error): commandRun (exit=unknown) sh stopped.sh",
+            "- exec (status=ok): commandRun (exit=unknown) sh still-running.sh",
+        ],
+        "{}",
+        final_blocks[1]
+    );
+    soon(session.idle("main")).await.unwrap();
+
+    let cap_child = open_line(&session, "truncation priority for reconciled exec").await;
+    soon(session.idle("main")).await.unwrap();
+    soon(session.idle(&cap_child)).await.unwrap();
+    for (task_id, command) in [
+        ("cap-pass", "sh early-bg-pass.sh"),
+        ("cap-fail", "sh early-bg-fail.sh"),
+    ] {
+        soon(session.submit(
+            format!(
+                "tool:exec {}",
+                serde_json::json!({ "taskId": task_id, "command": command })
+            ),
+            InputMode::Queue,
+            &cap_child,
+        ))
+        .await
+        .unwrap();
+        soon(session.idle(&cap_child)).await.unwrap();
+    }
+    let cap_timeline = probe
+        .child_timeline
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("cap child timeline");
+    for event in [
+        exec_ended_event(
+            "cap-pass",
+            ExecStatus::Completed,
+            serde_json::json!({"type": "finished", "status": "completed", "taskId": "cap-pass", "exitCode": 0}),
+            None,
+        ),
+        exec_ended_event(
+            "cap-fail",
+            ExecStatus::Failed,
+            serde_json::json!({"type": "finished", "status": "failed", "taskId": "cap-fail", "exitCode": 1}),
+            Some(true),
+        ),
+    ] {
+        let written = cap_timeline.append(event).unwrap();
+        soon(cap_timeline.published(written.sequence))
+            .await
+            .unwrap();
+    }
+    let filler_effects: Vec<serde_json::Value> = (1..=33)
+        .map(|index| {
+            serde_json::json!({
+                "kind": "fileWritten",
+                "path": format!("g{index:02}.rs")
+            })
+        })
+        .collect();
+    soon(session.submit(
+        format!(
+            "tool:record {}",
+            serde_json::json!({ "effects": filler_effects })
+        ),
+        InputMode::Queue,
+        &cap_child,
+    ))
+    .await
+    .unwrap();
+    soon(session.idle(&cap_child)).await.unwrap();
+    soon(session.submit(
+        r#"tool:branch {"action":"end","content":"cap test done"}"#.into(),
+        InputMode::Queue,
+        &cap_child,
+    ))
+    .await
+    .unwrap();
+    let (cap_blocks, _) = wait_final_delivery(&session, &cap_child).await;
+    assert_eq!(cap_blocks.len(), 2, "{cap_blocks:?}");
+    let cap_bullets: Vec<&str> = cap_blocks[1]
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert_eq!(cap_bullets.len(), 32, "{}", cap_blocks[1]);
+    assert_eq!(
+        cap_bullets[0],
+        "- exec (status=error): commandRun (exitCode=1) sh early-bg-fail.sh"
+    );
+    assert!(
+        !cap_blocks[1].contains("early-bg-pass.sh"),
+        "reconciled exitCode=0 background exec should not keep attention priority: {}",
+        cap_blocks[1]
+    );
+    assert!(
+        cap_blocks[1].contains(
+            "omitted 3 of 35 recorded entries due to entry/byte limit; latest entries and all failures/unknown outcomes kept."
+        ),
+        "{}",
+        cap_blocks[1]
+    );
+
+    soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_final_delivery_reconciles_background_exec_up_to_child_head() {
+    let store = Arc::new(MemoryTimelineStore::default());
+    store
+        .create_session("saved-bg-activity", &SessionConfig::default())
+        .await
+        .unwrap();
+    let root = || rutis::Ctx::root().unwrap();
+    let main = Timeline::new(
+        root(),
+        TimelineKey {
+            session_id: "saved-bg-activity".into(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        store.clone(),
+    );
+    let create = main
+        .append(
+            EventKind::BranchCreate(BranchCreateData {
+                replace: false,
+                at: BranchCreateAt::Create {},
+                source: BranchSource::Tool {
+                    turn_id: "turn".into(),
+                    request_id: "request".into(),
+                    call_id: "call".into(),
+                },
+                branch: "child".into(),
+                prompt: "verify restored background activity".into(),
+                title: None,
+                creation_key: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    let child = Timeline::new(
+        root(),
+        TimelineKey {
+            session_id: "saved-bg-activity".into(),
+            branch_id: "child".into(),
+        },
+        vec![("main".into(), create.sequence)],
+        store.clone(),
+    );
+    child
+        .append(
+            EventKind::BranchStart(BranchStartData {
+                parent: Some("main".into()),
+                create_event: Some(create.sequence),
+            })
+            .into(),
+        )
+        .unwrap();
+    let call_event = child
+        .append(
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "turn-c".into(),
+                request_id: "req-c".into(),
+                calls: vec![
+                    ToolCall {
+                        id: "call-pass".into(),
+                        name: "exec".into(),
+                        input: serde_json::json!({"command": "sh verify.sh settled"})
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    },
+                    ToolCall {
+                        id: "call-fail".into(),
+                        name: "exec".into(),
+                        input: serde_json::json!({"command": "sh verify.sh failed"})
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    },
+                    ToolCall {
+                        id: "call-pending".into(),
+                        name: "exec".into(),
+                        input: serde_json::json!({"command": "sh verify.sh pending"})
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    },
+                ],
+            })
+            .into(),
+        )
+        .unwrap();
+    for (call_id, task_id, command) in [
+        ("call-pass", "task-pass", "sh verify.sh settled"),
+        ("call-fail", "task-fail", "sh verify.sh failed"),
+        ("call-pending", "task-pending", "sh verify.sh pending"),
+    ] {
+        child
+            .append(
+                EventKind::ExecStarted(ExecStartedData {
+                    turn_id: "turn-c".into(),
+                    request_id: "req-c".into(),
+                    call_id: call_id.into(),
+                    task_id: task_id.into(),
+                    description: command.into(),
+                    title: None,
+                    output_path: format!("/tmp/{task_id}.log"),
+                    env: None,
+                })
+                .into(),
+            )
+            .unwrap();
+    }
+    let bg_result = |command: &str| {
+        let mut result = ToolResult::text("Command started in background.");
+        result.effects = Some(vec![ToolEffect::CommandRun {
+            command: command.into(),
+            exit_code: None,
+            signal: None,
+        }]);
+        result
+    };
+    child
+        .append(
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "turn-c".into(),
+                request_id: "req-c".into(),
+                call_event_id: Some(call_event.id.clone()),
+                results: vec![
+                    ToolCallResult {
+                        call_id: "call-pass".into(),
+                        result: bg_result("sh verify.sh settled"),
+                    },
+                    ToolCallResult {
+                        call_id: "call-fail".into(),
+                        result: bg_result("sh verify.sh failed"),
+                    },
+                    ToolCallResult {
+                        call_id: "call-pending".into(),
+                        result: bg_result("sh verify.sh pending"),
+                    },
+                ],
+            })
+            .into(),
+        )
+        .unwrap();
+    child
+        .append(exec_ended_event(
+            "task-pass",
+            ExecStatus::Completed,
+            serde_json::json!({"type": "finished", "status": "completed", "taskId": "task-pass", "exitCode": 0}),
+            None,
+        ))
+        .unwrap();
+    child
+        .append(exec_ended_event(
+            "task-fail",
+            ExecStatus::Failed,
+            serde_json::json!({"type": "finished", "status": "failed", "taskId": "task-fail", "exitCode": 1}),
+            Some(true),
+        ))
+        .unwrap();
+    child
+        .append(
+            EventKind::BranchEnd(BranchEndData {
+                source: BranchSource::Tool {
+                    turn_id: "turn-c".into(),
+                    request_id: "req-c".into(),
+                    call_id: "call-end".into(),
+                },
+                ancestor: None,
+                final_message: Some("restored background checks".into()),
+            })
+            .into(),
+        )
+        .unwrap();
+    for timeline in [&child, &main] {
+        dim_agent_runtime::core::close_timeline(timeline)
+            .await
+            .unwrap();
+    }
+
+    let agent = MinimalHost::start(&builder_with_store(
+        &Arc::new(Probe::default()),
+        store.clone(),
+    ))
+    .await
+    .unwrap();
+    let session = soon(agent.restore_session("saved-bg-activity".into(), Default::default()))
+        .await
+        .unwrap();
+    let (final_blocks, _) = wait_final_delivery(&session, "child").await;
+    assert_eq!(final_blocks.len(), 2, "{final_blocks:?}");
+    let bullets: Vec<&str> = final_blocks[1]
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert_eq!(
+        bullets,
+        vec![
+            "- exec (status=ok): commandRun (exitCode=0) sh verify.sh settled",
+            "- exec (status=error): commandRun (exitCode=1) sh verify.sh failed",
+            "- exec (status=ok): commandRun (exit=unknown) sh verify.sh pending",
+        ],
         "{}",
         final_blocks[1]
     );

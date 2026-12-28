@@ -1598,6 +1598,14 @@ async fn occupying_task_settles_after_large_output() {
     harness.shutdown().await;
 }
 
+const SHELL_RETAINED_KIB: usize = 64;
+
+fn occupying_burst() -> String {
+    const PTY_READ_KIB: usize = 4;
+    let kib_lines = SHELL_RETAINED_KIB + PTY_READ_KIB;
+    format!(r#"printf "%01023d\n" $(seq 1 {kib_lines}); sleep 1.2; echo burst-tail"#)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn occupying_task_settles_when_the_output_bursts_past_the_retained_window() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -1608,7 +1616,7 @@ async fn occupying_task_settles_when_the_output_bursts_past_the_retained_window(
             &[(
                 "execute",
                 json!({
-                    "command": "seq 1 400000; sleep 1.2; seq 400001 400100",
+                    "command": occupying_burst(),
                     "timeoutMs": 100
                 }),
             )],
@@ -1626,8 +1634,10 @@ async fn occupying_task_settles_when_the_output_bursts_past_the_retained_window(
         .unwrap()
         .to_owned();
     let output = std::fs::read_to_string(output_path).unwrap();
+    assert!(output.len() > SHELL_RETAINED_KIB * 1024);
+    assert!(output.lines().count() > SHELL_RETAINED_KIB);
     assert!(
-        output.ends_with("400100\n"),
+        output.ends_with("burst-tail\n"),
         "{}",
         &output[output.len() - 100..]
     );
@@ -1657,7 +1667,7 @@ async fn an_occupying_burst_settles_while_a_background_job_runs() {
             &[(
                 "execute",
                 json!({
-                    "command": "seq 1 400000; sleep 1.2; seq 400001 400100",
+                    "command": occupying_burst(),
                     "timeoutMs": 100
                 }),
             )],
@@ -1673,7 +1683,7 @@ async fn an_occupying_burst_settles_while_a_background_job_runs() {
 
     let events = until_settled(&session, "both ends", |events| ended(events).len() == 2).await;
     let ends = ended(&events);
-    for (task, expected) in [(&job, "done"), (&occupying, "400100\n")] {
+    for (task, expected) in [(&job, "done"), (&occupying, "burst-tail\n")] {
         let (_, end) = ends
             .iter()
             .find(|(_, data)| &data.task_id == task)

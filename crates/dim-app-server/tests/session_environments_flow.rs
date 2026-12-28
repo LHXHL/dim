@@ -3252,18 +3252,20 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
     );
 
     client.notices.clear();
-    fail_describe.store(false, std::sync::atomic::Ordering::SeqCst);
-    let control_wait = slow_entered.notified();
+    let control_entered = Arc::new(Notify::new());
+    let control_release = Arc::new(Notify::new());
+    let control_dropped = Arc::new(Notify::new());
+    let control_wait = control_entered.notified();
     tokio::pin!(control_wait);
     control_wait.as_mut().enable();
-    slow_once.store(true, std::sync::atomic::Ordering::SeqCst);
-    let failing_plugin_control = root.plugin(RecoverableEnvPlugin {
+    let dropped_wait = control_dropped.notified();
+    tokio::pin!(dropped_wait);
+    dropped_wait.as_mut().enable();
+    let failing_plugin_control = root.plugin(StalledEnvPlugin {
         target: "failing",
-        fail: fail_describe.clone(),
-        slow_once: slow_once.clone(),
-        slow_entered: slow_entered.clone(),
-        slow_release: slow_release.clone(),
-        describe_calls: describe_calls.clone(),
+        entered: control_entered.clone(),
+        release: control_release.clone(),
+        dropped: control_dropped.clone(),
     });
     wait_fiber_active(&failing_plugin_control).await;
     tokio::time::timeout(WAIT_TIMEOUT, control_wait)
@@ -3276,8 +3278,14 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
         !reply_target_online(&while_probing, "failing"),
         "Probing target must report offline until Ready: {while_probing}"
     );
-    let _ = tokio::time::timeout(WAIT_TIMEOUT, failing_plugin_control.dispose()).await;
-    slow_release.notify_waiters();
+    tokio::time::timeout(WAIT_TIMEOUT, failing_plugin_control.dispose())
+        .await
+        .expect("control plugin disposal timed out")
+        .unwrap();
+    tokio::time::timeout(WAIT_TIMEOUT, dropped_wait)
+        .await
+        .expect("unmounting the Probing target must cancel its pending describe");
+    control_release.notify_waiters();
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = client
         .rpc("session.env.get", json!({"sessionId": session_id}))
@@ -3314,6 +3322,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
     .expect("parked target reaches Unhealthy");
 
     client.notices.clear();
+    fail_describe.store(false, std::sync::atomic::Ordering::SeqCst);
     let pending_wait = slow_entered.notified();
     tokio::pin!(pending_wait);
     pending_wait.as_mut().enable();

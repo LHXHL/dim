@@ -1652,8 +1652,8 @@ async fn repeated_and_concurrent_requests_join_the_outstanding_command() {
         .unwrap()
         .sequence;
     consumed(&session, result).await;
+    assert_paired(&events);
     assert!(loop_service.compact().unwrap() > result);
-    assert_paired(&chain_events(&session, "main", ..).await.unwrap());
     agent.close().await.unwrap();
 }
 

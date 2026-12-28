@@ -174,6 +174,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Checked on background task" => "查看了后台任务",
         "Waiting…" => "等待中…",
         "… +{count} lines" => "… 还有 {count} 行",
+        "Resolves to: {path}" => "实际路径：{path}",
         _ => return None,
     })
 }

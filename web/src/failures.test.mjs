@@ -69,6 +69,19 @@ test("a failure after output starts with the incomplete sentence", () => {
   )
 })
 
+test("a full window suggests compaction while an output cap keeps its own action", () => {
+  const limit = { kind: "output_limit", attempts: 1, waitedMs: 0, cause: [] }
+  const full = { ...limit, providerCode: "model_context_window_exceeded" }
+  assert.equal(
+    failureLine(full, true),
+    "The response above is incomplete. The context window is full. Compact the conversation or start a new session.",
+  )
+  inLocale("zh-CN", () => {
+    assert.equal(failureLine(full, true), "以上响应不完整。 上下文窗口已满。 压缩对话或新开会话。")
+  })
+  assert.ok(failureLine(limit, false).endsWith("Increase the output token limit and retry."))
+})
+
 test("a single attempt has no tried suffix", () => {
   assert.equal(
     failureLine(failure({ attempts: 1, waitedMs: 0 }), false),

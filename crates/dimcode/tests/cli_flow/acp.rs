@@ -449,6 +449,41 @@ fn acp_goal_commands_read_the_owner_and_preserve_paused_shorthand_across_load() 
 }
 
 #[test]
+fn acp_goal_resume_without_a_goal_shows_no_goal() {
+    const GOAL_METHODS: &[&str] = &[
+        "session.goal.get",
+        "session.goal.set",
+        "session.goal.edit",
+        "session.goal.pause",
+        "session.goal.resume",
+        "session.goal.clear",
+    ];
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.hello(&[METHODS, &["session.methods"]].concat());
+        wire.created();
+        command_session(wire, GOAL_METHODS);
+        let read = wire.read("session.goal.get");
+        wire.reply(&read, json!({"branchId":"main","through":8,"goal":null}));
+        let write = wire.read("session.goal.resume");
+        wire.send(json!({
+            "jsonrpc":"2.0","id":write["id"],
+            "error":{"code":-32000,"message":"No goal on main.","data":{"appError":"no_goal"}}
+        }));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    assert!(peer.response(2).get("error").is_none());
+    let reply = peer.command(3, "session", "/goal resume");
+    assert!(reply.contains("No goal on main."), "{reply}");
+    assert!(!reply.contains("Command failed:"), "{reply}");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
 fn acp_usage_commands_follow_the_selected_account_without_losing_units_or_zero() {
     let home = Home::new();
     let daemon = home.daemon(|wire| {

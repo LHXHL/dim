@@ -2843,3 +2843,28 @@ fn steered_goal_consumed_while_connected_stops_its_turn() {
 fn steered_goal_consumed_outside_replay_stops_its_turn() {
     cancel_after_steer(true);
 }
+
+#[test]
+fn goal_control_resume_cleared_after_preread_returns_invalid_params() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        begin(wire, "user");
+        read(wire, 8, view("user"));
+        let resume = wire.read("session.goal.resume");
+        wire.send(json!({
+            "jsonrpc":"2.0","id":resume["id"],
+            "error":{"code":-32000,"message":"No goal on main.","data":{"appError":"no_goal"}}
+        }));
+        detached_eof(wire);
+    });
+    let mut b = mock(&home);
+    prompt(&mut b, 3, "session", "resume");
+    let response = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(
+        response["error"]["data"]["nativeAppError"], "no_goal",
+        "{response}"
+    );
+    close(b);
+    daemon.join().unwrap();
+}

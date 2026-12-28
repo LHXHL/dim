@@ -1,6 +1,6 @@
 use crate::{
     agent_loop::steer::{REPLACED_BY_STEER, SteerMark},
-    context::policy::ContextPolicy,
+    context::policy::{AppendedBasis, AppendedUsage, ContextPolicy},
     history::{HistoryRenderer, StreamedContext},
     host::*,
     prompt::guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
@@ -438,6 +438,7 @@ pub use ContextPreparationOwner as ContextPreparation;
 
 pub struct ContextPreparationOwner {
     projection: Mutex<Option<PreparedProjection>>,
+    appended: Mutex<AppendedUsage>,
     state: Mutex<PreparationState>,
     tasks: TaskTracker,
     errors: Mutex<Vec<AgentError>>,
@@ -740,21 +741,26 @@ impl ContextPreparationOwner {
     fn complete(
         &self,
         source: ContextPrepareData,
-        result: std::result::Result<Arc<ModelRequest>, HostError>,
+        result: std::result::Result<(Arc<ModelRequest>, Option<Arc<AppendedBasis>>), HostError>,
     ) -> RuntimeResult<()> {
         self.projection.lock().unwrap().take();
         if result.is_err() {
             self.references.lock().unwrap().remove(&source.request_id);
         }
         let kind = match result {
-            Ok(request) => EventKind::ModelCall(ModelCallData {
-                turn_id: source.turn_id,
-                request_id: source.request_id,
-                request,
-                configuration: source.configuration,
-                prompt: source.prompt,
-                failure_chain: source.failure_chain,
-            }),
+            Ok((request, basis)) => {
+                if let Some(basis) = basis {
+                    self.appended.lock().unwrap().call = Some(basis);
+                }
+                EventKind::ModelCall(ModelCallData {
+                    turn_id: source.turn_id,
+                    request_id: source.request_id,
+                    request,
+                    configuration: source.configuration,
+                    prompt: source.prompt,
+                    failure_chain: source.failure_chain,
+                })
+            }
             Err(error) => EventKind::ModelOutputEnd(ModelOutputEndData {
                 turn_id: source.turn_id,
                 request_id: source.request_id,
@@ -855,6 +861,11 @@ impl ContextPreparationOwner {
     }
     pub(crate) fn exclude_calibration(&self, request_id: &str) {
         self.usage.exclude_calibration(request_id);
+        self.appended
+            .lock()
+            .unwrap()
+            .call
+            .take_if(|call| call.request_id == request_id);
     }
 
     pub(crate) fn recovery_budget(&self, request_id: &str) -> Option<ProviderOutputBudgetFacts> {
@@ -882,24 +893,36 @@ impl ContextPreparationOwner {
         cancel: CancellationToken,
     ) -> std::result::Result<(), HostError> {
         validate_capability_snapshot(&request)?;
-        match &self.policy {
-            Some(policy) => {
-                let reference =
-                    self.references
-                        .lock()
-                        .unwrap()
-                        .get(request_id)
-                        .and_then(|prepared| {
-                            prepared
-                                .request
-                                .upgrade()
-                                .filter(|expected| Arc::ptr_eq(expected, &request))
-                                .map(|_| prepared.estimate.clone())
-                        });
-                policy.validate(request, reference.as_ref(), cancel).await
-            }
-            None => Ok(()),
-        }
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        let reference = self
+            .references
+            .lock()
+            .unwrap()
+            .get(request_id)
+            .map(|prepared| {
+                let unchanged = prepared
+                    .request
+                    .upgrade()
+                    .is_some_and(|expected| Arc::ptr_eq(&expected, &request));
+                (prepared.estimate.clone(), unchanged)
+            });
+        let model = policy
+            .resolver
+            .resolve(request.clone(), cancel.clone())
+            .await?;
+        crate::context::policy::check_cancel(&cancel)?;
+        let input = reference
+            .and_then(|(prepared, unchanged)| {
+                let Some(input) = prepared.input(model.as_ref()) else {
+                    self.usage.exclude_calibration(request_id);
+                    return None;
+                };
+                unchanged.then_some(input)
+            })
+            .unwrap_or_else(|| model.count_tokens(&request));
+        ContextPolicy::validate_input_budget(input, model.as_ref())
     }
 
     fn ensure_open(&self) -> std::result::Result<(), ContextUsageError> {
@@ -944,7 +967,7 @@ impl ContextPreparationOwner {
         source: ContextPrepareData,
         cancel: CancellationToken,
         generation: &CancellationToken,
-    ) -> std::result::Result<Arc<ModelRequest>, HostError> {
+    ) -> std::result::Result<(Arc<ModelRequest>, Option<Arc<AppendedBasis>>), HostError> {
         let projection = self.take_projection(&source);
         crate::context::policy::check_cancel(&cancel)?;
         let request = self
@@ -993,9 +1016,10 @@ impl ContextPreparationOwner {
                 .unwrap_or_else(|| "Operation cancelled".to_owned())
         };
         let Some(policy) = &self.policy else {
-            return Ok(request);
+            return Ok((request, None));
         };
         let crate::context::policy::PreparedRequest {
+            appended,
             request,
             estimate,
             model,
@@ -1006,6 +1030,7 @@ impl ContextPreparationOwner {
                 &source,
                 projection,
                 exact_prefix.then_some(self.usage.as_ref()),
+                &self.appended,
                 cancel,
                 &cancelled,
             )
@@ -1019,7 +1044,7 @@ impl ContextPreparationOwner {
                 recovered,
             },
         );
-        Ok(request)
+        Ok((request, appended))
     }
 }
 
@@ -1120,6 +1145,7 @@ impl DynPlugin for ContextPreparationPlugin {
             ctx.provide_at(self.publisher.clone(), publisher)?;
             let service = Arc::new(ContextPreparationOwner {
                 projection: Mutex::new(None),
+                appended: Mutex::default(),
                 state: Mutex::new(PreparationState::default()),
                 usage: ctx.require_at(&self.usage)?,
                 references: Mutex::new(std::collections::HashMap::new()),
@@ -1146,6 +1172,7 @@ impl DynPlugin for ContextPreparationPlugin {
                 owner.tasks.wait().await;
                 owner.projection.lock().unwrap().take();
                 owner.references.lock().unwrap().clear();
+                *owner.appended.lock().unwrap() = AppendedUsage::default();
                 AgentError::aggregate(owner.errors.lock().unwrap().clone()).map_err(Into::into)
             })?;
             let owner = service.clone();
@@ -1166,6 +1193,7 @@ impl DynPlugin for ContextPreparationPlugin {
                         "turn/start",
                         "turn/end",
                         "step/model-output-end",
+                        "model/usage",
                     ]
                     .map(String::from)
                     .to_vec(),
@@ -1178,6 +1206,16 @@ impl DynPlugin for ContextPreparationPlugin {
                         let failures = failures.clone();
                         let lifecycle = lifecycle.clone();
                         Box::pin(async move {
+                            if let EventKind::ModelUsage(data) = &event.kind {
+                                let mut appended = owner.appended.lock().unwrap();
+                                if let Some(call) = &appended.call
+                                    && call.request_id == data.request_id
+                                    && let Some(prompt) = super::usage::measured_prompt(&data.usage)
+                                {
+                                    appended.sample = Some((call.clone(), prompt));
+                                }
+                                return Ok(());
+                            }
                             if let EventKind::ModelOutputEnd(data) = &event.kind {
                                 owner.references.lock().unwrap().remove(&data.request_id);
                                 return Ok(());
@@ -1188,6 +1226,10 @@ impl DynPlugin for ContextPreparationPlugin {
                             }
                             if let EventKind::ContextCompaction(data) = &event.kind {
                                 let mut state = owner.state.lock().unwrap();
+                                if matches!(data.outcome, ContextCompactionResult::Completed { .. })
+                                {
+                                    *owner.appended.lock().unwrap() = AppendedUsage::default();
+                                }
                                 if state.compaction == data.start {
                                     state.compaction = None;
                                 }

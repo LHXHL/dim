@@ -231,10 +231,11 @@ pub(crate) fn windows_path(input: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(input))
 }
 
-#[cfg(any(test, windows))]
-fn display_text(text: &str) -> String {
+pub fn strip_windows_verbatim(text: &str) -> String {
     if let Some(tail) = text.strip_prefix(r"\\?\") {
-        if let Some(unc) = tail.strip_prefix(r"UNC\") {
+        if let Some((prefix, unc)) = tail.split_at_checked(4)
+            && prefix.eq_ignore_ascii_case(r"UNC\")
+        {
             return format!(r"\\{unc}");
         }
         if matches!(
@@ -250,7 +251,7 @@ fn display_text(text: &str) -> String {
 pub(crate) fn display_path(path: &Path) -> String {
     #[cfg(windows)]
     {
-        display_text(&path.to_string_lossy())
+        strip_windows_verbatim(&path.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
@@ -652,7 +653,7 @@ fn canonical_prefix_typed(path: PathBuf) -> Result<PathBuf, PathFailure> {
 
 #[cfg(test)]
 mod path_format_tests {
-    use super::{display_text, normalize_windows_path};
+    use super::{normalize_windows_path, strip_windows_verbatim};
 
     #[test]
     fn normalize_windows_path_accepts_every_absolute_spelling() {
@@ -718,14 +719,17 @@ mod path_format_tests {
     #[test]
     fn display_text_strips_only_drive_and_unc_prefixes() {
         assert_eq!(
-            display_text(r"\\?\D:\work\app\src\a.rs"),
+            strip_windows_verbatim(r"\\?\D:\work\app\src\a.rs"),
             r"D:\work\app\src\a.rs"
         );
         assert_eq!(
-            display_text(r"\\?\UNC\server\share\dir"),
+            strip_windows_verbatim(r"\\?\UNC\server\share\dir"),
             r"\\server\share\dir"
         );
-        assert_eq!(display_text(r"\\?\Volume{abc}\x"), r"\\?\Volume{abc}\x");
-        assert_eq!(display_text(r"D:\work\app"), r"D:\work\app");
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\Volume{abc}\x"),
+            r"\\?\Volume{abc}\x"
+        );
+        assert_eq!(strip_windows_verbatim(r"D:\work\app"), r"D:\work\app");
     }
 }

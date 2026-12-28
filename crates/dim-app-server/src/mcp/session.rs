@@ -12,11 +12,11 @@ use dim_agent_capabilities::{
         LOCAL_TARGET, SERVICE_HOST_PLATFORM, SessionEnvironments, parse_env_service_name,
         wait_for_version_change,
     },
-    host::{HostError, HostFuture, ToolExecutionContext},
+    host::{HostError, HostFuture, ToolConcurrency, ToolExecutionContext},
     methods::SessionMethods,
     tool_registry::{
-        McpBindingOwner, McpToolProvenance, ToolConcurrency, ToolContribution, ToolHandler,
-        ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
+        McpBindingOwner, McpToolProvenance, ToolContribution, ToolHandler, ToolProvider,
+        ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{

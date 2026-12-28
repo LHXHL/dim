@@ -42,7 +42,7 @@ pub mod testing;
 mod windows_sandbox;
 
 pub use output::{Decoder, OutputPage, OutputPageError, truncate_preview};
-pub use path::{FileToolBoundary, canonical_prefix};
+pub use path::{FileToolBoundary, canonical_prefix, strip_windows_verbatim};
 pub(crate) use task::{OutputRecord, TaskKind, TaskRecord, TaskStatus, Terminal};
 
 #[cfg(feature = "testing")]

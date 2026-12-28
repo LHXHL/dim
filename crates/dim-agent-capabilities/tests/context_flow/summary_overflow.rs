@@ -4,6 +4,7 @@ use tokio::sync::Notify;
 enum Reply {
     Reject(ModelFailureKind),
     CutOff,
+    FullWindow,
     Summary(String),
     Wait,
 }
@@ -40,7 +41,7 @@ impl ModelDriver for Provider {
             Summary("ok".into())
         };
         Box::pin(async move {
-            let (text, reason) = match reply {
+            let (text, stop) = match reply {
                 Reject(kind) => {
                     self.failures.lock().unwrap().push(kind);
                     let status = Some(if kind == ServerError { 503 } else { 400 });
@@ -63,15 +64,29 @@ impl ModelDriver for Provider {
                     cancel.cancelled().await;
                     return Err(HostError::Cancelled("stopped".into()));
                 }
-                CutOff => ("discard me".into(), ModelStopReason::MaxTokens),
-                Summary(text) => (text, ModelStopReason::EndTurn),
+                CutOff => ("discard me".into(), Ok(ModelStopReason::MaxTokens)),
+                FullWindow => (
+                    "discard me".into(),
+                    Err(HostError::Failed {
+                        message: "The context window is full".into(),
+                        budget: None,
+                        kind: HostErrorKind::Other,
+                        model: Some(Box::new(ModelFailureFacts {
+                            kind: ModelFailureKind::OutputLimit,
+                            provider_code: Some("model_context_window_exceeded".into()),
+                            ..ModelFailureFacts::unknown(None)
+                        })),
+                        presentation: None,
+                    }),
+                ),
+                Summary(text) => (text, Ok(ModelStopReason::EndTurn)),
             };
             Ok(Box::pin(futures_util::stream::iter([
                 Ok(ModelChunk::MessageStart {
                     message_id: "reply".into(),
                 }),
                 Ok(ModelChunk::Text(text)),
-                Ok(ModelChunk::MessageStop {
+                stop.map(|reason| ModelChunk::MessageStop {
                     message_id: "reply".into(),
                     reason,
                 }),
@@ -382,6 +397,43 @@ async fn the_second_pass_remembers_the_rejected_size() {
         diagnostics.strategy.details["chunkCount"],
         requests.len() - 1
     );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_window_discards_the_partial_summary_and_retries_both_halves() {
+    let (agent, session, provider) = seeded(
+        1_000_000,
+        8_000,
+        |n, _| match n {
+            0 => FullWindow,
+            1 => Summary("first half".into()),
+            _ => Summary("merged".into()),
+        },
+        &[&"x".repeat(8_000), &"y".repeat(8_000), "tail"],
+    )
+    .await;
+    let result = compact(&session).await;
+    let ContextCompactionResult::Completed {
+        diagnostics,
+        replacement,
+        ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(diagnostics.model_call_count, 3);
+    assert_eq!(diagnostics.strategy.details["cutOffCount"], 1);
+    assert_eq!(replacement, [summary_message("merged")]);
+    {
+        let requests = provider.requests.lock().unwrap();
+        let [whole, first, second] = requests.as_slice() else {
+            panic!("expected one full request and two halves")
+        };
+        assert_eq!([piece(first), piece(second)].join("\n\n"), piece(whole));
+        assert!(second.contains("first half"));
+        assert!(requests.iter().all(|text| !text.contains("discard me")));
+    }
     agent.close().await.unwrap();
 }
 

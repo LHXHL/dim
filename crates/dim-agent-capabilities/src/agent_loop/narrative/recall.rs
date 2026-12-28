@@ -1,8 +1,8 @@
 use super::{self as narrative, Person, Query};
 use crate::{
-    host::{HostError, HostFuture, ToolExecutionContext},
+    host::{HostError, HostFuture, ToolConcurrency, ToolExecutionContext},
     timeline_tree::TimelineTree,
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{AgentBuilder, Feature, Names};
 use dim_agent_types::*;

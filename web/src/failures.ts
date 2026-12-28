@@ -41,13 +41,16 @@ function bare(reason: string | undefined): string | undefined {
 
 /** `<meaning>: <reason>. <action>`, after the incomplete sentence once output showed. */
 export function failureLine(failure: ModelFailure, incomplete: boolean): string {
-  const reason = bare(failure.reason)
-  const meaning = translate(meaningKey(failure.kind))
-  const core = reason === undefined ? meaning : `${meaning}: ${reason}.`
   const prefix = incomplete ? `${translate("failure.incomplete")} ` : ""
   const attempts = failure.attempts > 1
     ? ` ${translate("failure.tried", { count: failure.attempts, seconds: Math.floor((failure.waitedMs + 500) / 1000) })}`
     : ""
+  if (failure.kind === "output_limit" && failure.providerCode === "model_context_window_exceeded") {
+    return `${prefix}${translate("failure.contextWindowFull")} ${translate("failure.kind.context_too_long.action")}${attempts}`
+  }
+  const reason = bare(failure.reason)
+  const meaning = translate(meaningKey(failure.kind))
+  const core = reason === undefined ? meaning : `${meaning}: ${reason}.`
   return `${prefix}${core} ${translate(actionKey(failure.kind))}${attempts}`
 }
 

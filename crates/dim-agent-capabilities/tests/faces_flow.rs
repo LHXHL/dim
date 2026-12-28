@@ -921,14 +921,11 @@ async fn tool_host_executes_as_the_typed_port_does() {
                 Ok(call)
             })
         }
-        fn concurrency(
-            &self,
-            call: &ToolCall,
-        ) -> dim_agent_capabilities::tool_registry::ToolConcurrency {
+        fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
             if call.name == "echo" {
-                dim_agent_capabilities::tool_registry::ToolConcurrency::Concurrent
+                ToolConcurrency::Concurrent
             } else {
-                dim_agent_capabilities::tool_registry::ToolConcurrency::Exclusive
+                ToolConcurrency::Exclusive
             }
         }
         fn execute(
@@ -2310,7 +2307,7 @@ async fn registration_faces_match_binding_and_wire_contracts() {
             SubmitCheckError, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
         },
         prompt::guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
-        tool_registry::{ResolveWrite, RunCall, ToolConcurrency, ToolRegistry, ToolSourcesView},
+        tool_registry::{ResolveWrite, RunCall, ToolRegistry, ToolSourcesView},
     };
 
     let Fixture {

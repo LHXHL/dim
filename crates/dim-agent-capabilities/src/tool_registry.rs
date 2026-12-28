@@ -56,13 +56,6 @@ pub fn tool_mode_changes(session: InstanceId) -> String {
     format!("dim/tools/{session}/mode-changed")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ToolConcurrency {
-    Concurrent,
-    Exclusive,
-}
-
 #[derive(Clone, Default)]
 pub struct ToolCallPublication(watch::Sender<Option<BatchPosition>>);
 
