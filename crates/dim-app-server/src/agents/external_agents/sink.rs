@@ -213,7 +213,7 @@ impl ActiveTurn {
         model_outcome: ModelOutputOutcome,
         turn_outcome: TurnOutcome,
         unresolved_reason: &str,
-    ) -> Vec<EventDraft> {
+    ) -> (Vec<EventDraft>, TurnEndData) {
         let mut state = self.commit_state.lock().unwrap();
         let mut drafts = Vec::new();
         if state.model_open {
@@ -272,11 +272,13 @@ impl ActiveTurn {
                 })));
             }
         }
-        drafts.push(EventDraft::from(EventKind::TurnEnd(TurnEndData {
-            turn_id: self.turn_id.clone(),
-            outcome: turn_outcome,
-        })));
-        drafts
+        (
+            drafts,
+            TurnEndData {
+                turn_id: self.turn_id.clone(),
+                outcome: turn_outcome,
+            },
+        )
     }
 
     fn current_request_id(&self) -> String {

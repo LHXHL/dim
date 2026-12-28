@@ -33,10 +33,9 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventDraft, EventKind, ExtensionEvent, FinishReason,
-    InputAppliedData, InputConsumedData, InputMessageData, InputMode, InterruptScope, Message,
-    MessageContent, MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role,
-    StopInterruptData, TimelinePosition, ToolCallResult, ToolResult, ToolResultData, TurnEndData,
-    TurnOutcome, TurnStartData, UserInput,
+    InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessageContent,
+    MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role, TimelinePosition,
+    ToolCallResult, ToolResult, ToolResultData, TurnEndData, TurnOutcome, TurnStartData, UserInput,
 };
 use futures_util::FutureExt;
 use rutis::Ctx;
@@ -137,15 +136,12 @@ impl RunnerState {
         }) else {
             return Ok(None);
         };
-        let interrupt = self.timeline.append(
-            EventKind::StopInterrupt(StopInterruptData {
-                reason: reason.clone(),
-                scope: InterruptScope::Turn,
-            })
-            .into(),
-        )?;
+        let Some(sequence) = dim_agent_runtime::core::try_interrupt_turn(&self.timeline, &reason)?
+        else {
+            return Ok(None);
+        };
         turn.interrupted = Some(reason);
-        Ok(Some(interrupt.sequence))
+        Ok(Some(sequence))
     }
 
     fn publish_loop(&self, slot: &Option<RunningTurn>) {
@@ -556,7 +552,7 @@ impl RunnerState {
                         },
                         &message,
                     );
-                    let _ = runner.settle_turn_drafts(&turn_id, drafts);
+                    let _ = runner.settle_turn_drafts(drafts);
                 } else {
                     runner.registry.unregister(&turn_id);
                     runner.progress_cell.set(ModelProgress::default());
@@ -1026,7 +1022,7 @@ impl RunnerState {
                             },
                             "Tool call ended without result",
                         );
-                        let _ = self.settle_turn_drafts(&turn_id, drafts);
+                        let _ = self.settle_turn_drafts(drafts);
                     }
                     ExternalTurnOutcome::Cancelled => {
                         let reason = interrupted_reason.unwrap_or_else(|| "Turn cancelled".into());
@@ -1039,7 +1035,7 @@ impl RunnerState {
                             },
                             &reason,
                         );
-                        let _ = self.settle_turn_drafts(&turn_id, drafts);
+                        let _ = self.settle_turn_drafts(drafts);
                     }
                 }
             }
@@ -1057,7 +1053,7 @@ impl RunnerState {
                         },
                         &error,
                     );
-                    let _ = self.settle_turn_drafts(&turn_id, drafts);
+                    let _ = self.settle_turn_drafts(drafts);
                 } else {
                     let reason = interrupted_reason.unwrap_or_else(|| {
                         if self.closed.load(Ordering::Acquire) {
@@ -1075,7 +1071,7 @@ impl RunnerState {
                         },
                         &reason,
                     );
-                    let _ = self.settle_turn_drafts(&turn_id, drafts);
+                    let _ = self.settle_turn_drafts(drafts);
                 }
             }
             TurnCallResult::DriverFailed => {
@@ -1094,7 +1090,7 @@ impl RunnerState {
                     },
                     &message,
                 );
-                let _ = self.settle_turn_drafts(&turn_id, drafts);
+                let _ = self.settle_turn_drafts(drafts);
             }
             TurnCallResult::Failed(error) => {
                 let message = failed_reason.unwrap_or(error);
@@ -1110,7 +1106,7 @@ impl RunnerState {
                     },
                     &message,
                 );
-                let _ = self.settle_turn_drafts(&turn_id, drafts);
+                let _ = self.settle_turn_drafts(drafts);
             }
         }
     }
@@ -1233,36 +1229,43 @@ impl RunnerState {
         model_outcome: ModelOutputOutcome,
         turn_outcome: TurnOutcome,
     ) -> dim_agent_runtime::Result<()> {
-        let drafts = vec![
-            EventDraft::from(EventKind::ModelOutputEnd(ModelOutputEndData {
-                turn_id: turn_id.to_owned(),
-                request_id: request_id.to_owned(),
-                outcome: model_outcome,
-            })),
-            EventDraft::from(EventKind::TurnEnd(TurnEndData {
+        self.settle_turn_drafts((
+            vec![
+                EventKind::ModelOutputEnd(ModelOutputEndData {
+                    turn_id: turn_id.to_owned(),
+                    request_id: request_id.to_owned(),
+                    outcome: model_outcome,
+                })
+                .into(),
+            ],
+            TurnEndData {
                 turn_id: turn_id.to_owned(),
                 outcome: turn_outcome,
-            })),
-        ];
-        self.settle_turn_drafts(turn_id, drafts)
+            },
+        ))
     }
 
     fn settle_turn_drafts(
         &self,
-        turn_id: &str,
-        drafts: Vec<EventDraft>,
+        (drafts, end): (Vec<EventDraft>, TurnEndData),
     ) -> dim_agent_runtime::Result<()> {
-        {
+        let result = {
             let mut slot = self.turn.lock().unwrap();
-            let Some(turn) = slot.as_mut().filter(|turn| turn.turn_id == turn_id) else {
+            let Some(turn) = slot
+                .as_mut()
+                .filter(|turn| turn.turn_id == end.turn_id && !turn.ending)
+            else {
                 return Ok(());
             };
-            if turn.ending {
-                return Ok(());
-            }
             turn.ending = true;
-        }
-        if let Err(error) = self.timeline.append_batch(drafts) {
+            dim_agent_runtime::core::append_turn_end(
+                &self.timeline,
+                drafts,
+                end,
+                turn.interrupted.as_deref(),
+            )
+        };
+        if let Err(error) = result {
             if !matches!(
                 error,
                 AgentError::Closed(_) | AgentError::Cancelled(_) | AgentError::BranchEnded(_)
