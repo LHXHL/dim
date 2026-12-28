@@ -124,6 +124,7 @@ async fn respond_responses(
         json!({"input_tokens":3,"output_tokens":6,"total_tokens":9})
     } else {
         json!({"input_tokens":3,"output_tokens":6,"total_tokens":9,
+            "input_tokens_details":{"cached_tokens":0},
             "output_tokens_details":{"reasoning_tokens":0}})
     };
     let body = sse_value(&[
@@ -758,19 +759,22 @@ async fn gemini_without_a_thoughts_count_records_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_without_output_details_records_zero() {
+async fn responses_records_only_reported_cache_and_reasoning_counts() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
-        let (agent, session) = protocol_session(&server, "openai-responses").await;
-        session
-            .submit("omitted".into(), InputMode::Queue, "main")
-            .await
-            .unwrap();
-        session.idle("main").await.unwrap();
-        let usage = recorded_usage(&session).await;
-        assert_eq!(usage["completionTokens"].as_f64(), Some(6.0));
-        assert_eq!(usage["reasoningTokens"].as_f64(), Some(0.0), "{usage}");
-        agent.close().await.unwrap();
+        for (prompt, expected) in [("omitted", None), ("zero", Some(json!(0.0)))] {
+            let (agent, session) = protocol_session(&server, "openai-responses").await;
+            session
+                .submit(prompt.into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+            let usage = recorded_usage(&session).await;
+            assert_eq!(usage["completionTokens"].as_f64(), Some(6.0));
+            assert_eq!(usage.get("cacheReadTokens"), expected.as_ref(), "{usage}");
+            assert_eq!(usage.get("reasoningTokens"), expected.as_ref(), "{usage}");
+            agent.close().await.unwrap();
+        }
         server.close().await;
     })
     .await

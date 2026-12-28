@@ -1,3 +1,5 @@
+mod usage;
+
 use std::{
     collections::VecDeque,
     future::Future,
