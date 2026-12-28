@@ -593,19 +593,18 @@ async fn closing_keeps_the_tool_result_without_a_late_image() {
     h.finish().await;
 }
 
+fn command_call() -> Value {
+    step(
+        10,
+        "tool-call",
+        json!({"calls":[{"id":"a","name":"exec","input":{"command":"build"}}]}),
+    )
+}
+
 async fn open_command(h: &mut Harness, c: &Controls) -> Value {
     c.event("main", turn("turn", 9, None));
     h.state("running").await;
-    c.event(
-        "main",
-        step(
-            10,
-            "tool-call",
-            json!({"calls":[
-                {"id":"a","name":"exec","input":{"command":"build"}}
-            ]}),
-        ),
-    );
+    c.event("main", command_call());
     let call = update(h, "tool_call_update").await;
     assert_eq!(call["status"], "pending");
     call["toolCallId"].clone()
@@ -1189,5 +1188,92 @@ async fn switching_waits_for_the_command_result_after_detachment() {
     assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
     c.event("child", turn("next", 9, None));
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn external_close_releases_received_results_before_cancelling_open_calls() {
+    for end in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        let id = open_command(&mut h, &c).await;
+        c.event(
+            "main",
+            step(
+                11,
+                "tool-call",
+                json!({"calls":[{"id":"b","name":"read","input":{}}]}),
+            ),
+        );
+        let other = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+        let _first = begin(&mut h, &mut c, 3).await;
+        c.event("main", delayed_result());
+        if end {
+            c.event("main", turn("turn", 14, Some("done")));
+        }
+        close_externally(&c);
+        let error = h.frame().await;
+        assert_eq!(error["id"], 3);
+        assert_eq!(error["error"]["code"], -32002);
+        expect_built(&mut h, &id).await;
+        let cancelled = update(&mut h, "tool_call_update").await;
+        assert_eq!(cancelled["toolCallId"], other);
+        assert_eq!(cancelled["status"], "cancelled");
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["state"], "idle");
+        assert_eq!(
+            idle["stopReason"],
+            if end { "end_turn" } else { "cancelled" }
+        );
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_result_is_final_even_if_the_session_closes_before_verification() {
+    for arrival in ["before", "after", "history only"] {
+        let (mut h, mut c) = open(false).await;
+        let id = open_command(&mut h, &c).await;
+        let first = begin(&mut h, &mut c, 3).await;
+        if arrival == "before" {
+            c.event("main", delayed_result());
+        }
+        c.ok(
+            &first,
+            page(
+                13,
+                json!([turn("turn", 9, None), command_call(), delayed_result()]),
+            ),
+        );
+        let _verify = c.call("session.branches").await;
+        expect_built(&mut h, &id).await;
+        if arrival == "after" {
+            c.event("main", delayed_result());
+        }
+        close_externally(&c);
+        let error = h.frame().await;
+        assert_eq!(error["id"], 3);
+        assert_eq!(error["error"]["code"], -32002);
+        assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_closed_replay_rpc_and_notice_settle_the_visible_call_once() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    let first = begin(&mut h, &mut c, 3).await;
+    c.reject(&first, "session_closed");
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["error"]["code"], -32002);
+    let closed = update(&mut h, "tool_call_update").await;
+    assert_eq!(closed["toolCallId"], id);
+    assert_eq!(closed["status"], "cancelled");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    close_externally(&c);
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
     h.finish().await;
 }

@@ -3399,22 +3399,29 @@ async fn replay_delivers_background_updates_once_and_keeps_state_changes_across_
         };
         c.ok(&read, page(through, json!(history)));
         c.directory("main").await;
-        let start = update(&mut h, "tool_call_update").await;
-        assert_eq!(start["status"], "in_progress");
-        let replayed_end = if through == 10 {
-            Some(update(&mut h, "tool_call_update").await)
-        } else {
-            None
-        };
+        let replayed = update(&mut h, "tool_call_update").await;
+        let id = json!(["main", "r", "c"]).to_string();
+        assert_eq!(replayed["toolCallId"], id);
+        assert_eq!(replayed["title"], "command");
+        assert_eq!(
+            replayed["status"],
+            if through == 10 {
+                "completed"
+            } else {
+                "in_progress"
+            }
+        );
         update(&mut h, "replay_complete").await;
         let state = update(&mut h, "state_update").await;
-        assert_eq!(state["background"][0]["toolCallId"], start["toolCallId"]);
-        let end = match replayed_end {
-            Some(end) => end,
-            None => update(&mut h, "tool_call_update").await,
+        assert_eq!(state["background"][0]["toolCallId"], id);
+        let end = if through == 10 {
+            replayed
+        } else {
+            update(&mut h, "tool_call_update").await
         };
-        assert_eq!(end["toolCallId"], start["toolCallId"]);
+        assert_eq!(end["toolCallId"], id);
         assert_eq!(end["status"], "completed");
+        assert_eq!(end["content"][0]["content"]["text"], "done");
         assert_eq!(
             update(&mut h, "state_update").await["background"],
             json!([])

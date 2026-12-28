@@ -198,6 +198,16 @@ impl Tools {
         self.view = View::Replay;
     }
 
+    pub(in crate::gateway) fn replayed(&mut self, id: &str) -> bool {
+        if self.settled.contains(id) {
+            return true;
+        }
+        if self.background.values().any(|call| call == id) || self.open.remove(id).is_none() {
+            return false;
+        }
+        self.settled.insert(id.to_owned())
+    }
+
     pub(in crate::gateway) fn finish_replay(&mut self) -> Vec<Update> {
         self.view = View::Live;
         self.current()

@@ -95,10 +95,16 @@ impl Pending {
                 }
                 return Ok(true);
             }
-            EventContent::Configuration(_)
-            | EventContent::PermissionChanged(_)
-            | EventContent::ToolCall(_)
-            | EventContent::ToolResult(_) => return Ok(false),
+            EventContent::Configuration(_) | EventContent::PermissionChanged(_) => {
+                return Ok(false);
+            }
+            EventContent::ToolCall(_)
+            | EventContent::ToolResult(_)
+            | EventContent::ExecEnded(_)
+                if notice.branch_id != s.projection.branch || seq <= s.received_through() =>
+            {
+                return Ok(false);
+            }
             _ => {}
         }
         if let Some(next) = &mut s.v2.destination {
@@ -122,6 +128,8 @@ impl Pending {
                 | EventContent::Text(_)
                 | EventContent::Thinking(_)
                 | EventContent::ModelEnd(_)
+                | EventContent::ToolCall(_)
+                | EventContent::ToolResult(_)
         ) {
             self.held
                 .output
@@ -1319,6 +1327,16 @@ impl Gateway {
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
             {
                 s.images.reads.remove(&input);
+                if matches!(frame.source, Source::Replay(_))
+                    && s.v2.activity.tools.replayed(&input)
+                    && let Some(pending) = self.resumes.get_mut(id)
+                {
+                    pending.held.output.retain(|item| {
+                        !matches!(item,
+                            Output::Tool(_, tool) if tool.tool_call_id.0.as_ref() == input
+                        )
+                    });
+                }
             }
             if let Some(position) = frame.position
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
@@ -1830,6 +1848,9 @@ impl Gateway {
                 Output::Image(stop, data) => {
                     if !stop.is_cancelled() {
                         if s.removal == Some(Removal::Closed) {
+                            if let Some(input) = data.input {
+                                s.images.reads.remove(&input);
+                            }
                             self.outbox
                                 .notify(&self.cx, "session/update", data.params)?;
                         } else {
@@ -1849,6 +1870,18 @@ impl Gateway {
                     self.update_v2(id, *update)?;
                 }
                 Output::Content(event) => {
+                    if matches!(
+                        event.content,
+                        EventContent::ToolCall(_) | EventContent::ToolResult(_)
+                    ) {
+                        let notice = EventNotice {
+                            session_id: id.to_owned(),
+                            branch_id: s.projection.branch.clone(),
+                            event: *event,
+                        };
+                        self.observe_questions(&notice);
+                        continue;
+                    }
                     if event.sequence <= s.projection.through {
                         continue;
                     }
