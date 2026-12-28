@@ -994,9 +994,10 @@ async fn cancelled_command_settles_before_the_next_command() {
     h.answer(3).await;
     h.state("running").await;
     h.cancel().await;
-    let stop = c.call("session.stop").await;
+    h.barrier(&mut c, 5).await;
     h.unkeyed(4, "/usage").await;
     c.event("main", compacting(10));
+    let stop = c.call("session.stop").await;
     c.event("main", compacted(11, 10, "cancelled"));
     c.reject(&compact, "compaction_cancelled");
     let first = h.frame().await;
@@ -1498,16 +1499,14 @@ async fn reconnect_replays_text_and_every_end_across_pages() {
     h.finish().await;
 }
 #[tokio::test]
-async fn cancelling_manual_compaction_when_stop_reaches_the_idle_branch_first() {
+async fn cancelling_manual_compaction_waits_for_the_start() {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
     assert!(h.answer(3).await["result"]["messageId"].is_string());
     h.state("running").await;
     h.cancel().await;
-    let first = c.call("session.stop").await;
-    assert_eq!(first["params"]["branchId"], "main");
-    c.ok(&first, json!({}));
+    h.barrier(&mut c, 5).await;
     c.event("main", compacting(11));
     let repeat = c.call("session.stop").await;
     assert_eq!(repeat["params"]["branchId"], "main");

@@ -174,7 +174,6 @@ impl Session {
             self.v2.activity.deferred = Some(reason);
             None
         } else {
-            self.v2.stop = Stop::None;
             self.snapshot(Some(reason))
         }
     }
@@ -199,7 +198,14 @@ impl Session {
             TurnOutcome::Completed { reason } if reason == "output_limit" => Reason::MaxTokens,
             TurnOutcome::Completed { .. } => Reason::EndTurn,
             TurnOutcome::Cancelled { .. } => Reason::Cancelled,
-            TurnOutcome::Failed { .. } if self.v2.stop != Stop::None => Reason::Cancelled,
+            TurnOutcome::Failed { .. }
+                if self.v2.stops.iter().any(|stop| {
+                    stop.branch == self.projection.branch
+                        && matches!(&stop.target, Subject::Turn(turn) if turn == id)
+                }) =>
+            {
+                Reason::Cancelled
+            }
             TurnOutcome::Failed { error } => failure(
                 error,
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
@@ -247,9 +253,17 @@ impl Session {
         updates
     }
     pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
+        let cancelled = self
+            .v2
+            .stops
+            .iter()
+            .any(|stop| stop.visible(&self.projection, &self.v2.activity));
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         self.v2.activity = Activity::default();
+        if cancelled {
+            return self.settle_v2(Reason::Cancelled);
+        }
         if running {
             return self.settle_v2(failure(
                 "The default branch changed. Work is still running on the previous branch.",
@@ -391,13 +405,11 @@ impl Session {
                         .front()
                         .is_some_and(|local| local.server_compact && local.cancel.is_cancelled())
                 {
-                    match self.v2.stop {
-                        Stop::Returned => self.v2.stop = Stop::Withdraw,
-                        Stop::Sent(token) => {
-                            self.v2.stop = Stop::RepeatCompact(token, event.sequence)
-                        }
-                        _ => {}
-                    }
+                    Stop::request(
+                        &mut self.v2.stops,
+                        &projection.branch,
+                        Subject::Compact(event.sequence),
+                    );
                 }
             }
             EventContent::Compaction(d)

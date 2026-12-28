@@ -1000,11 +1000,12 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
         c.ok(&pending, tasks("child", 43));
         let verify = c.call("session.branches").await;
         h.cancel().await;
+        h.barrier(&mut c, 5).await;
         c.event("child", message("held", 44));
         c.event("child", terminal("held", 45, "applied"));
         c.ok(&verify, json!({"defaultBranchId":"child","branches":[]}));
         let idle = h.state("idle").await;
-        assert_eq!(idle["stopReason"], "error");
+        assert_eq!(idle["stopReason"], "cancelled");
         let tool = update(&mut h, "tool_call_update").await;
         assert_eq!(tool["status"], "in_progress");
         let running = update(&mut h, "state_update").await;
@@ -1019,6 +1020,9 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
             c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
             assert_eq!(h.answer(3).await["error"]["code"], -32800);
         }
+        let old = c.call("session.turn.get").await;
+        assert_eq!(old["params"]["branchId"], "main");
+        c.ok(&old, json!({"branchId":"main","through":13,"turn":null}));
         h.barrier(&mut c, 6).await;
         h.cancel().await;
         let stop = c.call("session.stop").await;
@@ -1989,6 +1993,9 @@ async fn cancellation_on_a_new_branch_is_independent_of_the_old_stop() {
     let next = c.call("session.stop").await;
     assert_eq!(next["params"]["branchId"], "child");
     c.ok(&old, json!({}));
+    let check = c.call("session.turn.get").await;
+    assert_eq!(check["params"]["branchId"], "main");
+    c.ok(&check, json!({"branchId":"main","through":11,"turn":null}));
     h.cancel().await;
     h.barrier(&mut c, 4).await;
     c.ok(&next, json!({}));
@@ -2440,6 +2447,11 @@ async fn interrupted_stop_never_targets_a_successor_on_either_branch() {
         }
         h.state("idle").await;
         h.state("running").await;
+        if moved {
+            let check = c.call("session.turn.get").await;
+            assert_eq!(check["params"]["branchId"], "main");
+            c.ok(&check,json!({"branchId":"main","through":11,"turn":{"turnId":"successor","sequence":11,"ended":false}}));
+        }
         h.barrier(&mut c, 4).await;
         h.finish().await;
     }
@@ -2674,4 +2686,82 @@ async fn cancel_unconfirmed_input_during_gap_never_stops_successor() {
     );
     h.barrier(&mut c, 5).await;
     h.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_during_snapshot_targets_old_running_turn() {
+    for reconnect in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("mine", 9, None));
+        h.state("running").await;
+        let read = if reconnect {
+            c.frames.send(json!("fixture")).unwrap();
+            assert_eq!(c.next_method().await, "reconnected");
+            c.answer("session.attach", json!({"sequence":10})).await;
+            let directory = c.call("session.branches").await;
+            h.cancel().await;
+            h.barrier(&mut c, 3).await;
+            c.ok(&directory,json!({"defaultBranchId":"child","branches":[{"branchId":"main","head":10,"state":"open"},{"branchId":"child","head":8,"state":"open"}]}));
+            c.call("session.turn.get").await
+        } else {
+            c.event("main", changed("child", 10));
+            let read = c.call("session.turn.get").await;
+            h.cancel().await;
+            h.barrier(&mut c, 3).await;
+            read
+        };
+        assert_eq!(read["params"]["branchId"], "child");
+        c.ok(&read,json!({"branchId":"child","through":8,"turn":{"turnId":"other","sequence":8,"ended":false}}));
+        c.directory("child").await;
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.state("running").await;
+        let check = c.call("session.turn.get").await;
+        assert_eq!(
+            check["params"],
+            json!({"sessionId":"session","branchId":"main"})
+        );
+        c.ok(&check,json!({"branchId":"main","through":10,"turn":{"turnId":"mine","sequence":9,"ended":false}}));
+        let stop = c.call("session.stop").await;
+        assert_eq!(stop["params"]["branchId"], "main");
+        c.ok(&stop, json!({}));
+        h.barrier(&mut c, 4).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_switch_checks_the_original_compaction() {
+    for ended in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(9));
+        h.state("running").await;
+        c.event("main", changed("child", 10));
+        let read = c.call("session.turn.get").await;
+        h.cancel().await;
+        h.barrier(&mut c, 3).await;
+        c.ok(&read, json!({"branchId":"child","through":0,"turn":null}));
+        c.directory("child").await;
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        let check = c.call("session.turn.get").await;
+        assert_eq!(check["params"]["branchId"], "main");
+        c.ok(&check, json!({"branchId":"main","through":12,"turn":null}));
+        let scan = c.call("session.history").await;
+        assert_eq!(
+            scan["params"],
+            json!({"sessionId":"session","branchId":"main","after":9,"through":12})
+        );
+        if ended {
+            c.ok(
+                &scan,
+                page(12, json!([compacted(11, 9, "completed"), compacting(12)])),
+            );
+        } else {
+            c.ok(&scan, page(12, json!([])));
+            let stop = c.call("session.stop").await;
+            assert_eq!(stop["params"]["branchId"], "main");
+            c.ok(&stop, json!({}));
+        }
+        h.barrier(&mut c, 4).await;
+        h.finish().await;
+    }
 }
