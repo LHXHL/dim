@@ -344,7 +344,7 @@ impl ContextUsage {
                         (Some(Configuration::Ready { .. }), Err(error)) => {
                             unavailable = Some(error.clone());
                         }
-                        (Some(Configuration::Unavailable { .. }), Ok(_)) => {
+                        (Some(_), Ok(_)) => {
                             return Ok(self.uninitialized(through, saved.state.branches, true));
                         }
                         _ => return Err(fault("restored context counter changed its algorithm")),
