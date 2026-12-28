@@ -1167,6 +1167,74 @@ async fn idle_cancel_after_append_preserves_the_next_model_error() {
     f.finish().await;
 }
 
+impl Peer {
+    async fn interactive(
+        server: &RunningServer,
+        native: &mut Client,
+        create: Value,
+        elicitation: Value,
+    ) -> (Self, String) {
+        let cwd = create["cwd"].clone();
+        let created = native.rpc("session.create", create).await;
+        assert_ok(&created);
+        let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+        let mut peer = Self::connect(server).await;
+        peer.ok(
+            "initialize",
+            json!({"protocolVersion":2,"info":{"name":"test","version":"1"},
+            "capabilities":{"elicitation":elicitation}}),
+        )
+        .await;
+        peer.ok("_test/attach", json!({"sessionId":id,"cwd":cwd}))
+            .await;
+        (peer, id)
+    }
+
+    async fn interactions<const N: usize>(
+        &mut self,
+        id: &str,
+        text: &str,
+        method: &str,
+    ) -> [Value; N] {
+        self.updates.clear();
+        let prompt_id = self.send("session/prompt", prompt(id, text)).await;
+        let mut accepted = false;
+        let mut requests = Vec::new();
+        while !accepted || requests.len() < N {
+            let frame = self.read().await;
+            if frame["method"] == method {
+                assert_eq!(frame["params"]["sessionId"], id);
+                requests.push(frame);
+            } else if frame.get("method").is_none() {
+                assert_eq!(frame["id"], prompt_id);
+                assert!(frame["result"]["messageId"].is_string(), "{frame}");
+                accepted = true;
+            } else {
+                self.update(frame);
+            }
+        }
+        self.wait_update(|u| u["state"] == "requires_action").await;
+        requests.try_into().unwrap()
+    }
+
+    async fn answer_interaction(&mut self, request: &Value, result: Value) {
+        let frame = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+        self.stream
+            .get_mut()
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    fn states(&self) -> Vec<&str> {
+        self.updates
+            .iter()
+            .filter_map(|u| u["state"].as_str())
+            .collect()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_permission_and_form_answers_reach_the_tool_and_the_next_model_request() {
     let store = super::super::deletion::Store::new();
@@ -1185,18 +1253,7 @@ async fn v2_permission_and_form_answers_reach_the_tool_and_the_next_model_reques
     create["cwd"] = json!(store.0);
     create["interactive"] = json!(true);
     create["permissionPolicy"] = json!({"preset":"workspace-write","allowedTools":["ask_user"]});
-    let created = native.rpc("session.create", create).await;
-    assert_ok(&created);
-    let id = created["result"]["sessionId"].as_str().unwrap();
-    let mut peer = Peer::connect(&server).await;
-    peer.ok(
-        "initialize",
-        json!({"protocolVersion":2,"info":{"name":"test","version":"1"},
-        "capabilities":{"elicitation":{"form":{}}}}),
-    )
-    .await;
-    peer.ok("_test/attach", json!({"sessionId":id,"cwd":store.0}))
-        .await;
+    let (mut peer, id) = Peer::interactive(&server, &mut native, create, json!({"form":{}})).await;
     let questions = json!({"questions":[
         {"question":"One?","options":[{"label":"A"},{"label":"B"}],"allowCustom":false},
         {"question":"Many?","multiSelect":true,"options":[{"label":"C"},{"label":"D"}]},
@@ -1216,26 +1273,8 @@ async fn v2_permission_and_form_answers_reach_the_tool_and_the_next_model_reques
             "User answered:\n1. One?\n   -> B\n2. Many?\n   -> C, D\n3. Other?\n   -> (custom) typed",
         ),
     ] {
-        peer.updates.clear();
-        let prompt_id = peer.send("session/prompt", prompt(id, &text)).await;
-        let mut accepted = false;
-        let mut interaction = None;
-        while !accepted || interaction.is_none() {
-            let frame = peer.read().await;
-            if frame["method"] == method {
-                assert_eq!(frame["params"]["sessionId"], id);
-                assert!(interaction.replace(frame).is_none());
-            } else if frame.get("method").is_none() {
-                assert_eq!(frame["id"], prompt_id);
-                assert!(frame["result"]["messageId"].is_string(), "{frame}");
-                accepted = true;
-            } else {
-                peer.update(frame);
-            }
-        }
-        let interaction = interaction.unwrap();
-        peer.wait_update(|u| u["state"] == "requires_action").await;
-        let session = server.agent().unwrap().get_session(id).unwrap();
+        let [interaction] = peer.interactions(&id, &text, method).await;
+        let session = server.agent().unwrap().get_session(&id).unwrap();
         let events = branch_events(&session, "main", ..).await.unwrap();
         let call = events
             .iter()
@@ -1254,19 +1293,12 @@ async fn v2_permission_and_form_answers_reach_the_tool_and_the_next_model_reques
         } else {
             assert_eq!(params["toolCallId"], call);
         }
-        let response = json!({"jsonrpc":"2.0","id":interaction["id"],"result":result});
-        peer.stream
-            .get_mut()
-            .write_all(format!("{response}\n").as_bytes())
-            .await
-            .unwrap();
+        peer.answer_interaction(&interaction, result).await;
         peer.ended(1).await;
-        let states: Vec<_> = peer
-            .updates
-            .iter()
-            .filter_map(|u| u["state"].as_str())
-            .collect();
-        assert_eq!(states, ["running", "requires_action", "running", "idle"]);
+        assert_eq!(
+            peer.states(),
+            ["running", "requires_action", "running", "idle"]
+        );
         let output: String = peer
             .updates
             .iter()
@@ -1278,6 +1310,115 @@ async fn v2_permission_and_form_answers_reach_the_tool_and_the_next_model_reques
     }
     peer.ok("session/close", json!({"sessionId":id})).await;
     peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_subject_tracks_the_source_after_environment_and_shell_directory_changes() {
+    use dim_agent_capabilities::{
+        model_provider::ModelProviderPlugin, workspace_tools::WorkspaceToolsConfig,
+    };
+    let store = super::super::deletion::Store::new();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            output_root: store.0.join("outputs"),
+            boundary: None,
+        },
+        Default::default(),
+    );
+    defaults::mock_model_hosts(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
+    let socket = private_temp_dir("dim-cwd-");
+    let server = serve(builder,ServerConfig{
+        unix_path:Some(socket.path().join("server.sock")),
+        platform_home:Some(store.0.join("home")),
+        model_catalog:Some(Arc::new(dim_agent_aimux::AimuxModels::from_config(
+            serde_json::from_value::<dim_agent_aimux::config::ModelConfigFile>(json!({
+                "defaultModel":{"providerId":"local","modelId":"scripted"},
+                "providers":[{"id":"local","kind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1",
+                "models":[{"id":"scripted","contextWindow":128000,
+                    "maxOutputTokens":4096,"config":{"maxTokens":64}}]}]
+            })).unwrap()).unwrap())),
+        session_defaults:dim_agent_runtime::SessionConfig{tools:None,..Default::default()},
+        file_roots:vec![store.0.clone()],
+        tool_modes:vec![dim_agent_types::ToolMode::Normal,dim_agent_types::ToolMode::Shell],
+        ..store.config()
+    }).await.unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let cwd = store.0.join("local");
+    std::fs::create_dir(&cwd).unwrap();
+    let actual = cwd.join("nested");
+    std::fs::create_dir(&actual).unwrap();
+    for name in ["exec", "execute"] {
+        let (mut peer, id) = Peer::interactive(
+            &server,
+            &mut native,
+            json!({"cwd":cwd,"interactive":true,
+            "toolMode":if name=="exec" {"normal"} else {"shell"},
+            "permissionPolicy":{"preset":"workspace-write"}}),
+            json!({}),
+        )
+        .await;
+        let commands = if name == "exec" {
+            assert_ok(
+                &native
+                    .rpc(
+                        "session.env.attach",
+                        json!({"sessionId":id,"target":"local","cwd":actual}),
+                    )
+                    .await,
+            );
+            vec!["pwd"]
+        } else {
+            vec!["cd nested", "pwd"]
+        };
+        for command in commands {
+            let text = format!(
+                "tool:{name} {}",
+                json!({"command":command,"title":"Directory check"})
+            );
+            let [permission] = peer
+                .interactions(&id, &text, "session/request_permission")
+                .await;
+            let notice = native.notice("approval.request").await;
+            let source = &notice["params"]["source"];
+            let tool_id = json!(["main", source["request_id"], source["call_id"]]).to_string();
+            let subject = &permission["params"]["subject"];
+            peer.answer_interaction(
+                &permission,
+                json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+            )
+            .await;
+            peer.ended(1).await;
+            if command == "pwd" {
+                let output: String = peer
+                    .updates
+                    .iter()
+                    .filter_map(|u| u["content"]["text"].as_str())
+                    .collect();
+                assert!(output.contains(actual.to_str().unwrap()), "{output}");
+            }
+            assert_eq!(subject["type"], "tool_call", "{subject}");
+            assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
+            assert_eq!(subject["toolCall"]["name"], name);
+            assert_eq!(subject["toolCall"]["rawInput"]["command"], command);
+            assert!(subject["toolCall"]["rawInput"].get("cwd").is_none());
+            assert!(
+                permission["params"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains(command)
+            );
+        }
+        peer.ok("session/close", json!({"sessionId":id})).await;
+        peer.finish().await;
+    }
     server.shutdown();
     server.join().await.unwrap();
 }
