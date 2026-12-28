@@ -8,7 +8,7 @@ use dim_agent_types::{
 use dim_client::question::{self, Answer, Call};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 const REQUEST_RESOURCE_ACCESS: &str = "request_resource_access";
 const ALLOW_SESSION: &str = "allow_session";
@@ -44,42 +44,10 @@ impl Approval {
         }
     }
 
-    fn command_cwd(&self, cwd: &Path) -> Option<PathBuf> {
-        let Some(value) = self.call.input.get("cwd") else {
-            return cwd.is_absolute().then(|| cwd.to_owned());
-        };
-        let path = value.as_str()?;
-        if path.starts_with('~') || (cfg!(windows) && path.starts_with('/')) {
-            return None;
-        }
-        let mut resolved = PathBuf::new();
-        for component in cwd.join(path).components() {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    resolved.pop();
-                }
-                other => resolved.push(other),
-            }
-        }
-        resolved.is_absolute().then_some(resolved)
-    }
-
-    fn subject(&self, cwd: &Path, local: bool) -> Option<v2::RequestPermissionSubject> {
-        let id = self.source_tool().map(|(_, id)| id);
-        if local
-            && matches!(self.call.name.as_str(), "exec" | "execute")
-            && let Some(command) = self.call.input.get("command").and_then(Value::as_str)
-            && let Some(cwd) = self.command_cwd(cwd)
-        {
-            return Some(
-                v2::CommandPermissionSubject::new(command, cwd)
-                    .tool_call_id(id.map(v2::ToolCallId::new))
-                    .into(),
-            );
-        }
+    fn subject(&self) -> Option<v2::RequestPermissionSubject> {
+        let (_, id) = self.source_tool()?;
         Some(
-            v2::ToolCallUpdate::new(id?)
+            v2::ToolCallUpdate::new(id)
                 .name(self.call.name.clone())
                 .raw_input(Value::Object(self.call.input.clone()))
                 .into(),
@@ -299,7 +267,7 @@ pub(crate) async fn approval(
                     options!(v2),
                 )
                 .description(description.join("\n"))
-                .subject(approval.subject(cwd, local)),
+                .subject(approval.subject()),
             )
         } else {
             let mut fields = acp::ToolCallUpdateFields::new()
