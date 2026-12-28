@@ -15,6 +15,7 @@ pub type SettingsVersion = String;
 pub struct SkillSettingsSnapshot {
     pub version: SettingsVersion,
     pub disabled: BTreeSet<String>,
+    pub enabled_project: BTreeSet<String>,
     pub plugins: BTreeMap<String, PathBuf>,
     pub installations: BTreeMap<String, SkillInstallation>,
 }

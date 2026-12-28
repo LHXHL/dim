@@ -37,6 +37,38 @@ struct Layout {
     project: PathBuf,
 }
 
+async fn allow_project_skills(settings: &Arc<MemorySkillSettings>, project: &Path, rels: &[&str]) {
+    let root = project.to_string_lossy().replace('\\', "/");
+    for rel in rels {
+        let current = settings.skills(Default::default()).await.unwrap();
+        settings
+            .clone()
+            .update_skills(
+                current.version,
+                format!("workspace:{root}:{rel}"),
+                true,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn seeded_settings(project: &Path, extra: &[&str]) -> Arc<MemorySkillSettings> {
+    let settings = Arc::new(MemorySkillSettings::default());
+    let mut rels = vec!["a", "b", "nested/d"];
+    rels.extend_from_slice(extra);
+    allow_project_skills(&settings, project, &rels).await;
+    settings
+}
+
+async fn layout_options(layout: &Layout, extra: &[&str]) -> Options {
+    Options {
+        settings: seeded_settings(&layout.project, extra).await,
+        ..Options::default()
+    }
+}
+
 fn layout(dirs: &Dirs) -> Layout {
     let cwd = dirs.dir("work");
     let user = dirs.home.join(".agents/skills");
@@ -227,7 +259,7 @@ async fn load(env: &Env, session: &Session, name: &'static str) -> ToolResult {
 async fn discovery_precedence_and_list_injection() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let view = env.catalog().query(Some(&layout.cwd)).await.unwrap();
     let status = |id: &str| {
         view.entries
@@ -331,7 +363,7 @@ async fn parts_required_without_install_keep_the_builtin_instructions() {
 async fn load_returns_the_body_as_a_plain_tool_result() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     let result = load(&env, &session, "b").await;
     let content = result_text(&result);
@@ -371,7 +403,7 @@ async fn a_view_change_inside_a_turn_reaches_the_next_request() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
     let body = layout.project.join("b/SKILL.md");
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     run(&session, "first").await;
 
@@ -427,7 +459,7 @@ async fn skill_loads_the_latest_view_after_queue_and_steer_interleave() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
     let body = layout.project.join("b/SKILL.md");
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     env.model.push(Step::Tool("gate", serde_json::json!({})));
     session
@@ -503,7 +535,7 @@ async fn skill_loads_the_latest_view_after_queue_and_steer_interleave() {
 async fn enablement_changes_the_list_and_loading() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let (announced, mut seen) = tokio::sync::watch::channel(0);
     env.root
         .listen::<CatalogChanged>()
@@ -531,13 +563,9 @@ async fn enablement_changes_the_list_and_loading() {
     .await
     .unwrap()
     .unwrap();
-    let persisted = env
-        .settings
-        .skills(Default::default())
-        .await
-        .unwrap()
-        .disabled;
-    assert!(persisted.contains(&b));
+    let persisted = env.settings.skills(Default::default()).await.unwrap();
+    assert!(!persisted.enabled_project.contains(&b));
+    assert!(!persisted.disabled.contains(&b));
     wait_list_change(&session, &before).await;
     assert_eq!(
         result_text(&load(&env, &session, "b").await),
@@ -638,7 +666,22 @@ async fn invocation_flags_narrow_who_may_load_a_skill() {
         &layout.project.join("null-flags/SKILL.md"),
         "---\nname: null-flags\ndescription: No flag at all\ndisable-model-invocation: null\nuser-invocable: ~\n---\nNULL-FLAGS-BODY\n",
     );
-    let env = env(&dirs, Options::default()).await;
+    let env = env(
+        &dirs,
+        layout_options(
+            &layout,
+            &[
+                "model-only",
+                "user-only",
+                "broken",
+                "numeric-model",
+                "numeric-user",
+                "null-flags",
+            ],
+        )
+        .await,
+    )
+    .await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     run(&session, "first").await;
     run(&session, "second").await;
@@ -728,7 +771,12 @@ async fn invocation_flags_narrow_who_may_load_a_skill() {
         let issue = catalog
             .issues
             .iter()
-            .find(|issue| matches!(issue, SkillIssue::InvalidManifest { path, .. } if path.ends_with(file)))
+            .find(|issue| {
+                matches!(
+                    issue,
+                    SkillIssue::InvalidManifest { path, .. } if path.ends_with(file)
+                )
+            })
             .unwrap_or_else(|| panic!("the number in {file} is reported: {catalog:?}"));
         assert!(format!("{issue:?}").contains(flag), "{issue:?}");
     }
@@ -741,7 +789,7 @@ async fn an_unreadable_root_keeps_the_view() {
     use std::os::unix::fs::PermissionsExt;
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     run(&session, "first").await;
     std::fs::set_permissions(&layout.project, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -993,7 +1041,7 @@ async fn unavailable_settings_isolate_skills_and_refresh_recovers_existing_sessi
     let dirs = Dirs::new();
     let layout = layout(&dirs);
     let settings = Arc::new(FailingReads {
-        inner: Arc::default(),
+        inner: seeded_settings(&layout.project, &[]).await,
         failing: usize::MAX.into(),
     });
     let env = env(
@@ -1227,7 +1275,7 @@ async fn a_failed_read_back_is_reported_and_recovered_by_the_next_query() {
 async fn content_instances_are_session_owned_and_only_changed_content_is_replaced() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let first = env.session(&layout.cwd, "").await.unwrap();
     let second = env.session(&layout.cwd, "").await.unwrap();
     let content_ids = || {
@@ -1316,6 +1364,7 @@ async fn catalog_changes_during_assembly_wait_for_session_publication() {
         &dirs,
         Options {
             hold: Some(hold.clone()),
+            settings: seeded_settings(&layout.project, &[]).await,
             ..Options::default()
         },
     )
@@ -1406,7 +1455,7 @@ async fn catalog_changes_during_assembly_wait_for_session_publication() {
 async fn a_closing_session_creates_no_content_instances() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     let content = || {
         env.agent
@@ -2374,7 +2423,7 @@ async fn a_failed_record_write_restores_the_previous_installation() {
 async fn a_new_session_lists_and_loads_a_skill_installed_after_the_first_scan() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &["x"]).await).await;
     let first = env.session(&layout.cwd, "").await.unwrap();
     run(&first, "before").await;
 
@@ -2416,7 +2465,7 @@ async fn an_unknown_skill_tells_the_operator_to_reload_skills() {
 async fn an_unselected_name_is_refused_without_the_refresh_hint() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let session = env.session_offering(&layout.cwd, &["b"]).await.unwrap();
     run(&session, "first").await;
 
@@ -2460,11 +2509,21 @@ async fn a_first_view_rescans_only_the_sessions_own_project_root() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
     let other = dirs.dir("other");
+    let other_project = other.join(".agents/skills");
     dirs.write(
-        &other.join(".agents/skills/o/SKILL.md"),
+        &other_project.join("o/SKILL.md"),
         &skill_file("o", "other o", "BODY-O"),
     );
-    let env = env(&dirs, Options::default()).await;
+    let settings = seeded_settings(&layout.project, &[]).await;
+    allow_project_skills(&settings, &other_project, &["o"]).await;
+    let env = env(
+        &dirs,
+        Options {
+            settings,
+            ..Options::default()
+        },
+    )
+    .await;
     let first = env.session(&layout.cwd, "").await.unwrap();
     run(&first, "first").await;
     let before = env.catalog().query(Some(&layout.cwd)).await.unwrap();
@@ -2497,7 +2556,7 @@ async fn a_first_view_keeps_the_snapshot_of_an_unreadable_project_root() {
     use std::os::unix::fs::PermissionsExt;
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[]).await).await;
     let first = env.session(&layout.cwd, "").await.unwrap();
     run(&first, "first").await;
     std::fs::set_permissions(&layout.project, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -2546,7 +2605,7 @@ async fn a_first_view_records_an_unreadable_project_root_without_a_snapshot() {
 async fn an_explicit_refresh_still_lists_and_loads_a_later_skill() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &["x", "y"]).await).await;
     let first = env.session(&layout.cwd, "").await.unwrap();
     dirs.write(
         &layout.project.join("x/SKILL.md"),
@@ -2656,7 +2715,7 @@ async fn a_skill_that_cannot_start_keeps_the_others_and_recovers() {
         arm_content_start(&name, start);
         let attempts = content_attempts(&name);
 
-        let env = env(&dirs, Options::default()).await;
+        let env = env(&dirs, layout_options(&layout, &[&name]).await).await;
         let session = env.session(&layout.cwd, "").await.unwrap();
         let list = listed(&session).unwrap_or_else(|error| {
             panic!("{start:?}: one Skill that cannot start took the other Skills away: {error:?}")
@@ -2692,7 +2751,7 @@ async fn ready_skill_content_is_not_rebuilt_while_another_skill_retries() {
     arm_content_start(&name, ContentStart::Fail);
     let attempts = content_attempts(&name);
 
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[&name]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     assert!(
         listed(&session)
@@ -2725,7 +2784,7 @@ async fn closing_a_session_ends_a_retry_wait_at_once() {
     arm_content_start(&name, ContentStart::Fail);
     let attempts = content_attempts(&name);
 
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[&name]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     wait_attempts(attempts, 2).await;
     let mut waits = loop_waits(&layout.cwd);
@@ -2762,7 +2821,7 @@ async fn a_catalog_change_retries_at_once_instead_of_waiting_the_backoff() {
     let attempts = content_attempts(&name);
     let replaced = view_changes();
 
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[&name]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     wait_attempts(attempts, 2).await;
 
@@ -2793,7 +2852,7 @@ async fn a_skill_that_never_starts_leaves_the_others_and_stops_changing_the_list
     arm_content_start(&name, ContentStart::Fail);
     let attempts = content_attempts(&name);
 
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[&name]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     wait_attempts(attempts.clone(), 3).await;
     run(&session, "first").await;
@@ -2862,7 +2921,7 @@ async fn a_first_load_failure_that_succeeds_next_recovers() {
     let attempts = content_attempts(&name);
     let replaced = view_changes();
 
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[&name]).await).await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     wait_attempts(attempts, 1).await;
     wait_list(
@@ -2890,7 +2949,7 @@ async fn close_during_a_retry_query_does_not_wait_for_the_catalog() {
     let attempts = content_attempts(&name);
     let settings = Arc::new(SlowFirstResponse {
         pause_read: false.into(),
-        inner: Arc::default(),
+        inner: seeded_settings(&layout.project, &[&name]).await,
         first: false.into(),
         committed: Default::default(),
         release: Default::default(),
@@ -2943,12 +3002,21 @@ async fn close_during_a_retry_query_does_not_wait_for_the_catalog() {
 async fn a_retried_skill_reaches_the_next_prompt() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
+    let settings = seeded_settings(&layout.project, &[]).await;
+    let env = env(
+        &dirs,
+        Options {
+            settings: settings.clone(),
+            ..Options::default()
+        },
+    )
+    .await;
     let session = env.session(&layout.cwd, "").await.unwrap();
     run(&session, "before").await;
     let before = lists(&session).await;
     let ready = listed_skills(&session);
     let name = start_fault_skill(&dirs, &layout);
+    allow_project_skills(&settings, &layout.project, &[&name]).await;
     arm_content_start(&name, ContentStart::Fail);
     let attempts = content_attempts(&name);
     let replaced = view_changes();
@@ -2998,7 +3066,7 @@ async fn the_default_filter_keeps_one_named_line_per_failing_skill() {
     let name = start_fault_skill(&dirs, &layout);
     arm_content_start(&name, ContentStart::Fail);
     let attempts = content_attempts(&name);
-    let env = env(&dirs, Options::default()).await;
+    let env = env(&dirs, layout_options(&layout, &[&name]).await).await;
     let _session = env.session(&layout.cwd, "").await.unwrap();
     wait_attempts(attempts, 4).await;
     let lines: Vec<_> = logs()
@@ -3011,6 +3079,176 @@ async fn the_default_filter_keeps_one_named_line_per_failing_skill() {
         lines[0].contains("the test made this Skill content fail"),
         "the log line does not carry the error: {}",
         lines[0]
+    );
+    env.agent.close().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_utf8_colliding_project_skill_directories_keep_distinct_grants() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dirs = Dirs::new();
+    let cwd = dirs.dir("work");
+    let project = cwd.join(".agents/skills");
+    let dir_one = project.join(OsStr::from_bytes(b"lossy-\xff"));
+    let dir_two = project.join(OsStr::from_bytes(b"lossy-\xfe"));
+    let dir_utf8 = project.join("lossy-\u{fffd}");
+    assert_eq!(dir_one.to_string_lossy(), dir_two.to_string_lossy());
+    assert_eq!(dir_one.to_string_lossy(), dir_utf8.to_string_lossy());
+
+    dirs.write(
+        &dir_one.join("SKILL.md"),
+        &skill_file("lossy-one", "first colliding skill", "LOSSY-ONE"),
+    );
+    dirs.write(
+        &dir_two.join("SKILL.md"),
+        &skill_file("lossy-two", "second colliding skill", "LOSSY-TWO"),
+    );
+    dirs.write(
+        &dir_utf8.join("SKILL.md"),
+        &skill_file("lossy-utf8", "literal replacement skill", "LOSSY-UTF8"),
+    );
+
+    let env = env(&dirs, Options::default()).await;
+    let view = env.catalog().query(Some(&cwd)).await.unwrap();
+    let id_of = |name: &str| {
+        view.entries
+            .iter()
+            .find(|entry| entry.definition.name == name)
+            .unwrap_or_else(|| panic!("missing {name}: {view:?}"))
+    };
+    let one = id_of("lossy-one");
+    let two = id_of("lossy-two");
+    let utf8 = id_of("lossy-utf8");
+    assert_ne!(one.definition.id, two.definition.id);
+    assert_ne!(one.definition.id, utf8.definition.id);
+    assert_ne!(two.definition.id, utf8.definition.id);
+    assert!(!one.enabled && !two.enabled && !utf8.enabled);
+
+    let id_one = one.definition.id.clone();
+    env.catalog()
+        .set_enabled(&id_one, true, Some(&cwd))
+        .await
+        .unwrap();
+    let updated = env.catalog().query(Some(&cwd)).await.unwrap();
+    for (name, expected) in [
+        ("lossy-one", true),
+        ("lossy-two", false),
+        ("lossy-utf8", false),
+    ] {
+        let entry = updated
+            .entries
+            .iter()
+            .find(|entry| entry.definition.name == name)
+            .unwrap();
+        assert_eq!(entry.enabled, expected, "{name}: {entry:?}");
+    }
+
+    let session = env.session(&cwd, "").await.unwrap();
+    run(&session, "check").await;
+    let listed = lists(&session).await.pop().flatten().unwrap_or_default();
+    assert!(listed.contains("lossy-one"), "{listed}");
+    assert!(!listed.contains("lossy-two"), "{listed}");
+    assert!(!listed.contains("lossy-utf8"), "{listed}");
+    assert!(result_text(&load(&env, &session, "lossy-one").await).contains("LOSSY-ONE"));
+    assert_eq!(
+        result_text(&load(&env, &session, "lossy-two").await),
+        "Skill is disabled: lossy-two"
+    );
+    assert_eq!(
+        result_text(&load(&env, &session, "lossy-utf8").await),
+        "Skill is disabled: lossy-utf8"
+    );
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_user_and_plugin_opt_outs_with_percent_stay_disabled() {
+    let dirs = Dirs::new();
+    let user = dirs.home.join(".agents/skills");
+    dirs.write(
+        &user.join("plain/SKILL.md"),
+        &skill_file("plain", "plain user", "USER-PLAIN"),
+    );
+    dirs.write(
+        &user.join("review%notes/SKILL.md"),
+        &skill_file("review-notes", "percent user", "USER-PERCENT"),
+    );
+    let plugin_root = dirs.dir("kit-skills");
+    dirs.write(
+        &plugin_root.join("check%ops/SKILL.md"),
+        &skill_file("check-ops", "percent plugin", "PLUGIN-PERCENT"),
+    );
+    dirs.write(
+        &plugin_root.join("active-kit/SKILL.md"),
+        &skill_file("active-kit", "active plugin", "PLUGIN-ACTIVE"),
+    );
+    let cwd = dirs.dir("work");
+
+    let settings = Arc::new(MemorySkillSettings::default());
+    settings
+        .clone()
+        .set_plugin("kit".into(), Some(plugin_root), Default::default())
+        .await
+        .unwrap();
+    for id in ["user:plain", "user:review%notes", "plugin:kit:check%ops"] {
+        let ver = settings.skills(Default::default()).await.unwrap().version;
+        settings
+            .clone()
+            .update_skills(ver, id.into(), false, Default::default())
+            .await
+            .unwrap();
+    }
+
+    let env = env(
+        &dirs,
+        Options {
+            settings,
+            ..Options::default()
+        },
+    )
+    .await;
+    let session = env.session(&cwd, "").await.unwrap();
+    run(&session, "first").await;
+
+    let view = env.catalog().query(Some(&cwd)).await.unwrap();
+    for (id, expected) in [
+        ("user:plain", false),
+        ("user:review%notes", false),
+        ("plugin:kit:check%ops", false),
+        ("plugin:kit:active-kit", true),
+    ] {
+        let entry = view
+            .entries
+            .iter()
+            .find(|entry| entry.definition.id == id)
+            .unwrap_or_else(|| panic!("missing {id}: {view:?}"));
+        assert_eq!(entry.enabled, expected, "{id}: {entry:?}");
+    }
+
+    let summary_names: Vec<_> = listed_skills(&session)
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    assert!(summary_names.iter().any(|name| name == "active-kit"));
+    assert!(summary_names.iter().all(|name| name != "plain"));
+    assert!(summary_names.iter().all(|name| name != "review-notes"));
+    assert!(summary_names.iter().all(|name| name != "check-ops"));
+
+    let listed = lists(&session).await.pop().unwrap().unwrap();
+    assert!(listed.contains("- active-kit: active plugin"), "{listed}");
+    assert!(!listed.contains("review-notes"), "{listed}");
+    assert!(!listed.contains("check-ops"), "{listed}");
+
+    assert_eq!(
+        result_text(&load(&env, &session, "review-notes").await),
+        "Skill is disabled: review-notes"
+    );
+    assert_eq!(
+        result_text(&load(&env, &session, "check-ops").await),
+        "Skill is disabled: check-ops"
     );
     env.agent.close().await.unwrap();
 }

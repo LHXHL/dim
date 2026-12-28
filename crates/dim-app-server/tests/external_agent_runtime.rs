@@ -4767,6 +4767,31 @@ impl DynPlugin for HookProbePart {
     }
 }
 
+fn enable_project_skill(home: &std::path::Path, name: &str) {
+    let root = home.join("work/.agents/skills");
+    let root = root.canonicalize().unwrap_or(root);
+    let id = format!(
+        "workspace:{}:{name}",
+        root.to_string_lossy().replace('\\', "/")
+    );
+    let path = home.join("skills.json");
+    let mut document = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .unwrap_or_else(|| json!({"disabledSkillIds": []}));
+    let list = document
+        .as_object_mut()
+        .unwrap()
+        .entry("enabledProjectSkillIds")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap();
+    if !list.iter().any(|entry| entry.as_str() == Some(&id)) {
+        list.push(json!(id));
+    }
+    std::fs::write(path, serde_json::to_string(&document).unwrap()).unwrap();
+}
+
 async fn start_instruction_server(home: &std::path::Path) -> RunningServer {
     start_instruction_server_with(home, None).await
 }
@@ -5443,6 +5468,7 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
             format!("---\nname: {name}\ndescription: {description}\n---\n\nFollow {name}.\n"),
         )
         .unwrap();
+        enable_project_skill(&root, name);
     }
 
     let server = start_instruction_server(&root).await;
@@ -5682,6 +5708,7 @@ async fn external_agent_first_selection_drops_a_promotion_expansion_after_a_hook
             format!("---\nname: {name}\ndescription: {description}\n---\n\nFollow {name}.\n"),
         )
         .unwrap();
+        enable_project_skill(&root, name);
     }
 
     let probe = HookProbe::new();

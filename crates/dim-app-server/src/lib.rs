@@ -1266,9 +1266,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         move |_| Ok(Box::new(files.clone())),
     )?);
     let identity = dim_agent_aimux::ModelIdentity::new(config.user_agent.clone());
+    let model_recording = dim_agent_aimux::ModelRequestRecording::default();
     if config.model_catalog.is_some() || product_root.is_some() {
         let has_files = config.database_path.is_some();
         let plugin_identity = identity.clone();
+        let plugin_recording = model_recording.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1278,7 +1280,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 } else {
                     dim_agent_aimux::AimuxPlugin::default()
                 };
-                Ok(Box::new(plugin.with_identity(plugin_identity.clone())))
+                Ok(Box::new(
+                    plugin
+                        .with_identity(plugin_identity.clone())
+                        .with_recording(plugin_recording.clone()),
+                ))
             },
         )?);
     }
@@ -1600,13 +1606,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     )?))
                 },
             )?);
+            let log_recording = model_recording.clone();
             rows.push(register_part(
                 &mut builtins,
                 builder.catalog(),
                 move |names| {
-                    Ok(Box::new(provider::model_log::ModelLogPlugin::new(
-                        names, home_root,
-                    )?))
+                    Ok(Box::new(
+                        provider::model_log::ModelLogPlugin::new(names, home_root)?
+                            .with_recording(log_recording.clone()),
+                    ))
                 },
             )?);
         }
