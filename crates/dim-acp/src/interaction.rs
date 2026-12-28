@@ -8,7 +8,7 @@ use dim_agent_types::{
 use dim_client::question::{self, Answer, Call};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 const REQUEST_RESOURCE_ACCESS: &str = "request_resource_access";
 const ALLOW_SESSION: &str = "allow_session";
@@ -44,27 +44,39 @@ impl Approval {
         }
     }
 
-    fn subject(
-        &self,
-        cwd: &Path,
-        member: Option<&ApprovalCallView>,
-    ) -> Option<v2::RequestPermissionSubject> {
-        let call = member.unwrap_or(&self.call);
-        let id = self.source_tool().map(|(_, id)| id);
-        if matches!(call.name.as_str(), "exec" | "execute")
-            && let Some(command) = call.input.get("command").and_then(Value::as_str)
-        {
-            let cwd = match call.input.get("cwd").and_then(Value::as_str) {
-                Some(path) => cwd.join(path),
-                None => cwd.to_owned(),
-            };
-            if cwd.is_absolute() {
-                let mut subject = v2::CommandPermissionSubject::new(command, cwd);
-                if member.is_none() {
-                    subject = subject.tool_call_id(id.map(v2::ToolCallId::new));
+    fn command_cwd(&self, cwd: &Path) -> Option<PathBuf> {
+        let Some(value) = self.call.input.get("cwd") else {
+            return cwd.is_absolute().then(|| cwd.to_owned());
+        };
+        let path = value.as_str()?;
+        if path.starts_with('~') || (cfg!(windows) && path.starts_with('/')) {
+            return None;
+        }
+        let mut resolved = PathBuf::new();
+        for component in cwd.join(path).components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
                 }
-                return Some(subject.into());
+                other => resolved.push(other),
             }
+        }
+        resolved.is_absolute().then_some(resolved)
+    }
+
+    fn subject(&self, cwd: &Path, local: bool) -> Option<v2::RequestPermissionSubject> {
+        let id = self.source_tool().map(|(_, id)| id);
+        if local
+            && matches!(self.call.name.as_str(), "exec" | "execute")
+            && let Some(command) = self.call.input.get("command").and_then(Value::as_str)
+            && let Some(cwd) = self.command_cwd(cwd)
+        {
+            return Some(
+                v2::CommandPermissionSubject::new(command, cwd)
+                    .tool_call_id(id.map(v2::ToolCallId::new))
+                    .into(),
+            );
         }
         Some(
             v2::ToolCallUpdate::new(id?)
@@ -147,7 +159,10 @@ pub(crate) async fn approval(
         params
     };
     let member = approval.call.name == MEMBER_APPROVAL_ALLOW;
-    let environments_supported = rpc.supports("session.create.envs");
+    let local = dim_client::is_verified_local_approval(
+        approval.env.as_deref(),
+        rpc.supports("session.create.envs"),
+    );
     let detail_params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id});
     let mut detail = if member {
         Some(
@@ -217,10 +232,7 @@ pub(crate) async fn approval(
         let resource_request = can_allow && approval.call.name == REQUEST_RESOURCE_ACCESS;
         let file_session_grant = matches!(approval.call.name.as_str(), "read" | "write" | "edit")
             && argument(&call_input, "path").is_some()
-            && dim_client::is_verified_local_approval(
-                approval.env.as_deref(),
-                environments_supported,
-            );
+            && local;
         let session_grant = can_allow
             && retry.is_none()
             && approval.grant.is_some()
@@ -287,7 +299,7 @@ pub(crate) async fn approval(
                     options!(v2),
                 )
                 .description(description.join("\n"))
-                .subject(approval.subject(cwd, member_call)),
+                .subject(approval.subject(cwd, local)),
             )
         } else {
             let mut fields = acp::ToolCallUpdateFields::new()

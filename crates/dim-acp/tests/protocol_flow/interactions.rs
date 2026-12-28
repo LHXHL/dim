@@ -148,17 +148,29 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
     let mut resource = approval("resource", "request_resource_access", grant.clone());
     resource["grant"] = grant;
     let member = |id| approval(id, "member_approval_allow", json!({"approvalId":"route"}));
+    let command = |id: &str, env: &str, cwd: Option<&str>| {
+        let mut input = json!({"command":"echo ok"});
+        if let Some(cwd) = cwd {
+            input["cwd"] = json!(cwd);
+        }
+        let mut request = approval(id, "exec", input);
+        request["env"] = json!(env);
+        (request, "reject_once", None)
+    };
     let rows = [
         (
             approval("tool", "confirm", json!({"key":"value"})),
             "allow_once",
             None,
         ),
-        (
-            approval("command", "exec", json!({"command":"echo ok","cwd":"sub"})),
-            "reject_once",
-            None,
-        ),
+        command("default", "local", None),
+        command("relative", "local", Some("dir/../sub/.")),
+        command("absolute", "local", Some("/dir/../work")),
+        command("remote-default", "remote", None),
+        command("remote-relative", "remote", Some("sub")),
+        command("remote-absolute", "remote", Some("/work")),
+        command("home", "local", Some("~/x")),
+        command("home-windows", "local", Some(r"~\x")),
         (file, "allow_session", None),
         (resource, "allow_session", None),
         (
@@ -172,7 +184,7 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
             Some(json!({"name":"exec","input":{"command":"echo ok","cwd":"/work"}})),
         ),
     ];
-    let cwd = std::fs::canonicalize("/tmp").unwrap().join("sub");
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
     let mut baseline = Vec::new();
     for v2 in [false, true] {
         let (mut h, mut c) = client(v2, json!({})).await;
@@ -192,7 +204,15 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
                     serde_json::from_value(p.clone()).unwrap();
                 assert_eq!(p["sessionId"], "session");
                 let description = p["description"].as_str().unwrap();
-                assert!(description.contains("Target environment: local"));
+                let target = params["env"].as_str().unwrap();
+                assert!(description.contains(&format!("Target environment: {target}")));
+                let call = member.as_ref().unwrap_or(&params["call"]);
+                if call["name"] == "exec" {
+                    assert!(description.contains("command: echo ok"));
+                    if let Some(path) = call["input"]["cwd"].as_str() {
+                        assert!(description.contains(&format!("cwd: {path}")));
+                    }
+                }
                 assert!(description.contains("Needs review"));
                 if member.is_some() {
                     assert!(description.contains("Check access"));
@@ -200,20 +220,22 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
                 }
                 let subject = &p["subject"];
                 let tool_id = json!(["main", "model", id]).to_string();
-                match id {
-                    "command" => assert_eq!(
+                let directory = match id {
+                    "default" => Some(cwd.clone()),
+                    "relative" => Some(cwd.join("sub")),
+                    "absolute" => Some(std::path::PathBuf::from("/work")),
+                    _ => None,
+                };
+                if let Some(directory) = directory {
+                    assert_eq!(
                         subject,
-                        &json!({"type":"command","command":"echo ok","cwd":cwd,"toolCallId":tool_id})
-                    ),
-                    "member-command" => assert_eq!(
-                        subject,
-                        &json!({"type":"command","command":"echo ok","cwd":"/work"})
-                    ),
-                    _ => {
-                        assert_eq!(subject["type"], "tool_call");
-                        assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
-                        assert_eq!(subject["toolCall"]["rawInput"], params["call"]["input"]);
-                    }
+                        &json!({"type":"command","command":"echo ok","cwd":directory,"toolCallId":tool_id})
+                    );
+                } else {
+                    assert_eq!(subject["type"], "tool_call");
+                    assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
+                    assert_eq!(subject["toolCall"]["rawInput"], params["call"]["input"]);
+                    assert_eq!(subject["toolCall"]["name"], params["call"]["name"]);
                 }
             }
             h.respond(&frame, selected(choice)).await;
@@ -253,17 +275,16 @@ async fn only_a_tool_source_can_supply_a_tool_call_id() {
         json!({"command":"echo ok","cwd":"/work"}),
     );
     command["source"] = json!({"kind":"user","operation_id":"user"});
-    for params in [missing, host, command] {
+    let mut remote = command.clone();
+    remote["env"] = json!("remote");
+    remote["requestId"] = json!("remote");
+    for params in [missing, host, command, remote] {
         c.notice("approval.request", params.clone());
         let f = h.interaction(PERMISSION).await;
         let request = &f["params"];
         assert!(request["title"].is_string());
-        assert!(
-            request["description"]
-                .as_str()
-                .unwrap()
-                .contains("Needs review")
-        );
+        let description = request["description"].as_str().unwrap();
+        assert!(description.contains("Needs review"));
         if params["requestId"] == "command" {
             assert_eq!(
                 request["subject"],
@@ -271,12 +292,13 @@ async fn only_a_tool_source_can_supply_a_tool_call_id() {
             );
         } else {
             assert!(request.get("subject").is_none(), "{request}");
-            assert!(
-                request["description"]
-                    .as_str()
-                    .unwrap()
-                    .contains("key: value")
-            );
+            if params["requestId"] == "remote" {
+                assert!(description.contains("Target environment: remote"));
+                assert!(description.contains("command: echo ok"));
+                assert!(description.contains("cwd: /work"));
+            } else {
+                assert!(description.contains("key: value"));
+            }
         }
         h.respond(&f, selected("reject_once")).await;
         let answer = c.call("approval.respond").await;
