@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_capabilities::{defaults, prompt::Prompt, prompt_state::PromptSnapshot};
+use dim_agent_capabilities::{defaults, prompt::Prompt, prompt::state::PromptSnapshot};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{ConfigureOutcome, PromptSourceTarget};
 use serde_json::Value;
@@ -264,4 +264,142 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         costs[1] < costs[0] * 2,
         "restore query work must not grow with the obsolete prompt arrays: {costs:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_recovery_result_preserves_storage_error_when_branch_is_already_closing() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let agent = MinimalHost::start(&builder(&store)).await.unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let id = session.id().to_owned();
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap();
+    let scope = PromptScope::Branch {
+        timeline: "main".into(),
+    };
+    let entry = PromptEntry {
+        source: "source-0".into(),
+        version: "1".into(),
+        body: "initial".into(),
+        scope: scope.clone(),
+        delivery: PromptDelivery::System,
+        order: 0,
+    };
+    let target = PromptSourceTarget {
+        source: entry.source.clone(),
+        scope: scope.clone(),
+    };
+    assert_eq!(
+        prompt
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(ModelSelection {
+                    provider_id: "test".into(),
+                    model_id: "echo".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+                sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target: target.clone(),
+                    entry: Some(entry.clone()),
+                    version: None,
+                }],
+                reload: Vec::new(),
+            })
+            .await
+            .unwrap(),
+        ConfigureOutcome::Adopted
+    );
+
+    let before = i64::try_from(session.sequence("main").unwrap()).unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_prompt_result BEFORE INSERT ON timeline_events WHEN NEW.session_id='{id}' AND NEW.kind='prompt-state/recovered' BEGIN SELECT RAISE(ABORT,'injected prompt result failure'); END;"
+        ))
+        .unwrap();
+    drop(connection);
+
+    let mut held_wait =
+        dim_agent_capabilities::prompt::testing::hold_read_after_check(&id, "await-written:main");
+    let mut held_close = dim_agent_runtime::testing::hold_close(&id, "main");
+    let mut updated = entry;
+    updated.version = "2".into();
+    updated.body = "updated while closing".into();
+    let configure = tokio::spawn({
+        let prompt = prompt.clone();
+        async move {
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry: Some(updated),
+                        version: None,
+                    }],
+                    ..Default::default()
+                })
+                .await
+        }
+    });
+
+    settled(
+        "adoption reaches the checkpoint publication wait",
+        held_wait.arrived(),
+    )
+    .await;
+    settled(
+        "fault-driven branch close begins before the publication wait resolves",
+        held_close.arrived(),
+    )
+    .await;
+    held_wait.release();
+    held_close.release();
+
+    let result = settled(
+        "failed checkpoint returns its storage error even when the branch is closing",
+        configure,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            &result,
+            Err(dim_agent_capabilities::prompt::PromptConfigureError::Commit { message })
+                if message.contains("injected prompt result failure")
+        ),
+        "adoption must return the original storage error: {result:?}"
+    );
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM timeline_events WHERE session_id=?1 AND sequence>?2 AND kind='prompt/changed'",
+                params![id, before],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM timeline_events WHERE session_id=?1 AND sequence>?2 AND kind='prompt-state/recovered'",
+                params![id, before],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+    drop(connection);
+    drop(prompt);
+    let _ = agent.close().await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
 }

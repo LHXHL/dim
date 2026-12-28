@@ -34,34 +34,19 @@ export interface ManagedWorktreeView {
 }
 
 /** Process owner for the managed worktree root and its Git operations.
- * `create` builds the worktree and calls `start` with it before releasing the
- * path. `start` creates the Session and answers `{result, discard?}`; `discard`
- * is the callback's own cleanup, awaited before a dropped caller's rollback.
+ * `create(request, start, discard)` builds the worktree and calls `start` with
+ * it before releasing the path. `start` creates the Session and returns its
+ * result directly; `discard` is the separate required third argument invoked
+ * before a dropped caller's rollback.
  * A rejected `start` must delete its Session itself. The owner never deletes a
  * Session, so a disconnected callback leaves its Session and the worktree. */
-export interface ManagedWorktrees {
-  create(
-    request: { source: string; base?: string | null; branch?: string | null },
-    start: (worktree: WorktreeReply) => Promise<{
-      result: unknown;
-      discard?: () => Promise<void>;
-    }>,
-  ): Promise<{ worktree: WorktreeReply; result: unknown }>;
-  list(request: {}): Promise<{ worktrees: ManagedWorktreeView[] }>;
-  pruneSelection(request: { olderThanMs?: number | null; keep?: number | null; force: boolean }): Promise<{
-    candidates: ManagedWorktreeView[];
-    kept: { worktree: ManagedWorktreeView; reason: string }[];
-  }>;
-  remove(request: { taskId: string; force: boolean }): Promise<{ removed: boolean }>;
-}
+export type ManagedWorktrees = import('./branch-services.js').ManagedWorktreesService;
 export interface ModelId { providerId: string; modelId: string }
 export interface ProviderUsage {
   promptTokens: number; completionTokens: number; totalTokens: number;
   cacheReadTokens?: number; cacheWriteTokens?: number;
   /** The part of `completionTokens` spent thinking, already inside it and
-   * in `totalTokens`. It is the count the protocol adapter gives: absent
-   * when the adapter gives none, and zero when Gemini or a Responses adapter
-   * reads a missing field as zero, as it does for the cached count. */
+   * in `totalTokens`. */
   reasoningTokens?: number;
   cost?: number; currency?: string;
 }
@@ -173,7 +158,7 @@ export type {
   PermissionState, SessionPermissions, Sessions, SessionsErrorThrown,
   LaunchRequest, LaunchModelRequest, LaunchReply, HistoryRequest, HistoryPage,
   Approval, InputQueue, Wait, BackgroundExec, Questions, ShellSession,
-  WorktreeAssociations, FileStorage, CredentialVariablesHost, ToolHost, ExecShellSettingsHost, ToolchainSourceHost,
+  WorktreeAssociations, FileStorage, CredentialVariables, ToolHost, ExecShellSettingsService, Toolchains,
   HostPlatform, HostInfo, ShellStatus, SandboxBackend, ExecShellRuntime, Os, ShellEdition,
   ShellSource, OutputEncoding, OutputPage, OutputTail, OutputPathReply,
   SpawnRequest, SpawnReply, WaitRequest, WaitReply, TaskRequest, OutputRequest, HostPlatformError,
@@ -192,7 +177,9 @@ export type {
   PromptSettings, PromptText, PromptSettingsError, PromptSettingsErrorThrown,
   PromptSuggestionConfig, PromptSuggestionSettings,
   PromptSuggestionSettingsError, PromptSuggestionSettingsErrorThrown,
+  HookSources, ReadHookSourcesRequest, HookSourcesError, HookSourcesErrorThrown,
   PermissionRules, PermissionRulesReply, PermissionRulesError, PermissionRulesErrorThrown,
+  SessionGrants, SessionGrant, SessionGrantsSnapshot, SessionGrantsError, SessionGrantsErrorThrown,
   CommandRule, CommandMatch, CommandRuleDecision,
   Permission,
   SkillsCatalog, SkillRoot, PluginRoot, SkillsBranch, SkillSummary,
@@ -213,7 +200,8 @@ export type {
   ToolConcurrency, ToolMode, ToolError, ToolErrorThrown,
   PluginFiles, PluginFileError, PluginFileErrorThrown,
   SessionFiles, StoredSessionFile, SessionFileFailure, SessionFileFailureThrown,
-  SessionStore,
+  StoreService, StoreError, StoreErrorThrown,
+  ManagedWorktreesService, WorktreeServiceError, WorktreeServiceErrorThrown,
   DimAccount, AccountError, AccountErrorThrown,
   ProviderService, ModelPortError, ModelPortErrorThrown,
   EventHub, EventHubError, EventHubErrorThrown,
@@ -444,16 +432,8 @@ export type AgentProfile = import('./branch-services.js').MemberProfile & {
   skills?: string[];
 };
 export type StoredProviderSelection = { provider_id: string; model_id: string; version: number };
-export interface SqliteStorage {
-  storageReport(request: Record<string, never>): Promise<{ databaseBytes: number; walBytes: number; reclaimableBytes: number }>;
-}
 
-/** Process repository operations for trusted plugins, generated from SessionStore's
- * methods: Rust callers and other languages call the same operations. Ids are not
- * scoped to the caller. Create/fork admit only lowercase ASCII ids — one to
- * sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name;
- * delete applies only the single normal path component check. */
-export type Store = import('./branch-services.js').SessionStore;
+export type Store = import('./branch-services.js').StoreService;
 
 /** `store.catalog`'s request (`protocol::Catalog`). Declared by hand because the
  * generator cannot read its decoding: the optional fields may be omitted but not
@@ -484,7 +464,7 @@ export type StoreSessionInfo = {
   sequence: number | bigint;
   attachedClients: number | bigint;
   agentId?: string;
-  origin?: import('./branch-services.js').SessionOrigin;
+  origin?: 'client' | 'acp' | 'internal' | 'unknown' | 'automation';
   parentSessionId?: string;
   archivedAt?: number | bigint;
 } & Partial<{
@@ -549,4 +529,63 @@ export type HookSourceSnapshot = {
 
 export type EnvironmentManifest = import('./branch-services.js').EnvironmentManifest;
 export type EnvManifestService = import('./branch-services.js').EnvManifestService;
+export type EnvironmentWake = import('./branch-services.js').EnvironmentWake;
 export type ExternalTurnSink = import('./branch-services.js').ExternalTurnSink;
+export type {
+  AdviceRequest,
+  AdviceReply,
+  TimelineQuery,
+  TimelineQueryScope,
+  QuerySpec,
+  QueryFilter,
+  QueryOperand,
+  QuerySelect,
+  QueryPage,
+  QueryResult,
+  QueryOutput,
+  ProcessServices,
+  SessionServices,
+  BranchServices,
+} from './branch-services.js';
+
+/** Function returning a Promise that stays pending until the call is cancelled (pass `() => cancelled` inside ToolExecute, or `() => new Promise<void>(() => {})` when uncancellable; never pass `() => {}`). */
+export type CancelSignal = () => Promise<void>;
+
+export type VisibleProcessServices = import('./branch-services.js').ProcessServices;
+export type VisibleSessionServices =
+  & import('./branch-services.js').ProcessServices
+  & import('./branch-services.js').SessionServices;
+export type VisibleBranchServices =
+  & import('./branch-services.js').ProcessServices
+  & import('./branch-services.js').SessionServices
+  & import('./branch-services.js').BranchServices;
+
+export interface ScopedContext<S, Extra extends Record<string, unknown> = Record<never, never>> {
+  use<K extends keyof (S & Extra)>(name: K): (S & Extra)[K];
+  get<K extends keyof (S & Extra)>(name: K): (S & Extra)[K] | undefined;
+  provide(name: string, value: unknown): () => unknown;
+  on(event: `session/${string}`, listener: (event: SessionBroadcast) => void | Promise<void>): () => void;
+  on(event: string, listener: (...args: any[]) => unknown): () => void;
+  emit(event: string, ...args: unknown[]): void;
+  effect(cleanup: () => unknown): void;
+}
+export type ProcessContext<Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedContext<VisibleProcessServices, Extra>;
+export type SessionContext<Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedContext<VisibleSessionServices, Extra>;
+export type BranchContext<Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedContext<VisibleBranchServices, Extra>;
+
+export interface ScopedPluginSpec<S, C = unknown, Extra extends Record<string, unknown> = Record<never, never>> {
+  name?: string;
+  inject: readonly (keyof (S & Extra) & string)[];
+  optional?: readonly (keyof (S & Extra) & string)[];
+  provides?: Record<string, Record<string, 'sync' | 'async'>>;
+  apply(ctx: ScopedContext<S, Extra>, config: C): void | (() => unknown) | Promise<void | (() => unknown)>;
+}
+export type ProcessPluginSpec<C = unknown, Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedPluginSpec<VisibleProcessServices, C, Extra>;
+export type SessionPluginSpec<C = unknown, Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedPluginSpec<VisibleSessionServices, C, Extra>;
+export type BranchPluginSpec<C = unknown, Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedPluginSpec<VisibleBranchServices, C, Extra>;

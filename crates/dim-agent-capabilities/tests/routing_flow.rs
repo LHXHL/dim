@@ -464,7 +464,7 @@ async fn an_idle_unloaded_session_answers_session_closing_until_it_loads_again()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_failure_keeps_its_code_through_the_route() {
-    use dim_agent_capabilities::input_queue::InputQueue;
+    use dim_agent_capabilities::agent_loop::input_queue::InputQueue;
     use dim_agent_types::{InputMessageData, InputWithdrawData};
 
     let rig = Rig::start().await;
@@ -1186,5 +1186,65 @@ async fn a_wait_for_a_committed_input_succeeds_across_the_close() {
             "round {round}: the drain dispatched the input, so the wait succeeds: {answer:?}"
         );
     }
+    rig.host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_answers_closed_before_and_after_branch_teardown() {
+    let rig = Rig::start().await;
+    let session = rig.open().await;
+    let id = session.id().to_owned();
+    let source = || BranchSource::Host {
+        operation_id: "idle-close-race".into(),
+    };
+    let line_id = session
+        .branch(
+            "main".into(),
+            0,
+            BranchOptions {
+                prompt: "a line that closes".into(),
+                source: source(),
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    let line = rig
+        .host
+        .routed_session(&id)
+        .expect("the owning instance serves its scope")
+        .line(&line_id)
+        .unwrap();
+    line.context().idle().await.unwrap();
+
+    let mut held = hold_close(&id, &line_id);
+    let ending = {
+        let session = session.clone();
+        let line_id = line_id.clone();
+        tokio::spawn(async move { session.end_branch(&line_id, source()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held.arrived())
+        .await
+        .expect("the close paused before teardown");
+
+    let during_close = tokio::time::timeout(Duration::from_secs(10), line.context().idle())
+        .await
+        .expect("idle settles while close is paused");
+    assert!(
+        matches!(during_close, Err(AgentError::Closed(ref branch)) if branch == &line_id),
+        "idle must answer Closed even while the loop is still alive and idle during close: {during_close:?}"
+    );
+
+    held.release();
+    ending.await.unwrap().unwrap();
+
+    let after_close = tokio::time::timeout(Duration::from_secs(10), line.context().idle())
+        .await
+        .expect("idle settles after teardown");
+    assert!(
+        matches!(after_close, Err(AgentError::Closed(ref branch)) if branch == &line_id),
+        "idle must answer Closed after branch teardown: {after_close:?}"
+    );
+
     rig.host.close().await.unwrap();
 }

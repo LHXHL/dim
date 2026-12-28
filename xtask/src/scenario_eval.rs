@@ -4,14 +4,14 @@ use crate::summary_eval::{
     Completion, Configuration, Judgement, Verdict, complete_detailed, parse_judgements,
 };
 use dim_agent_capabilities::{
-    context_model::{output_allowance, window_facts},
+    context::model::{output_allowance, window_facts},
     host::{
         HostFuture, ModelHost, ModelStopReason, ProviderConnectionResolver, ResolveContextModel,
         ToolExecutionContext,
     },
-    provider_service::{ProviderService, ResolveRequest},
+    host_platform::FileToolBoundary,
+    model_provider::service::{ProviderService, ResolveRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
-    workspace_tools::FileToolBoundary,
 };
 use dim_agent_runtime::{AgentBuilder, BranchLifecycle, Names, PartRegistry, PartScope, Timeline};
 use dim_agent_types::{
@@ -60,11 +60,11 @@ fn settle_bound(stall_cleanup: bool) -> Duration {
     }
 }
 
-fn cleanup_budget(stall_cleanup: bool, given_ms: Option<u64>) -> Duration {
+fn cleanup_budget(stall_cleanup: bool) -> Duration {
     if stall_cleanup {
         STALLED_CLEANUP_GRACE
     } else {
-        given_ms.map_or(CLEANUP_BUDGET, Duration::from_millis)
+        CLEANUP_BUDGET
     }
 }
 
@@ -4913,7 +4913,7 @@ fn child_hard_bound(options: &Options, params: &ChildParams, wall_clock: Duratio
         _ => {
             wall_clock
                 + STARTUP_BOUND
-                + cleanup_budget(params.stall_cleanup, params.cleanup_budget_ms)
+                + cleanup_budget(params.stall_cleanup)
                     .max(judge_phase_budget(params.judge_budget_ms))
                 + settle_bound(params.stall_cleanup)
         }
@@ -5527,6 +5527,9 @@ async fn drive_once(
         let database = settings.database(run_home);
         let stalled = driven.cleanup_deadline.is_some()
             && settings.stall_export.as_deref() == Some(scenario.id.as_str());
+        if stalled {
+            driven.limit_stalled_step(settings.cleanup_budget_ms);
+        }
         async move {
             if stalled {
                 std::future::pending::<()>().await;
@@ -5614,6 +5617,7 @@ async fn drive_once(
     };
     let view = production_judge_view(&export)?;
     let mut fit = None;
+    driven.limit_stalled_step(settings.cleanup_budget_ms);
     let judging = if let Some(deadline) = driven.cleanup_deadline {
         match tokio::time::timeout_at(
             deadline,
@@ -6134,6 +6138,16 @@ struct Driven {
     error: Option<String>,
 }
 
+impl Driven {
+    fn limit_stalled_step(&mut self, budget_ms: Option<u64>) {
+        if let Some(deadline) = &mut self.cleanup_deadline
+            && let Some(ms) = budget_ms
+        {
+            *deadline = (*deadline).min(tokio::time::Instant::now() + Duration::from_millis(ms));
+        }
+    }
+}
+
 fn window_mismatch(window: Option<f64>, declared: u64) -> Option<String> {
     (window != Some(declared as f64)).then(|| {
         format!(
@@ -6437,10 +6451,8 @@ async fn drive(
             Err(_) => {
                 driven.stop = "seconds";
                 driven.timed_out = true;
-                driven.cleanup_deadline = Some(
-                    tokio::time::Instant::now()
-                        + cleanup_budget(settings.stall_cleanup, settings.cleanup_budget_ms),
-                );
+                driven.cleanup_deadline =
+                    Some(tokio::time::Instant::now() + cleanup_budget(settings.stall_cleanup));
                 driven.error = Some(match line {
                     Some(line) => format!(
                         "the switch to line {line} did not answer before the run's {}s budget ran out",
@@ -6492,10 +6504,8 @@ async fn drive(
         if started.elapsed().as_secs_f64() >= scenario.budget.seconds {
             driven.stop = "seconds";
             driven.timed_out = true;
-            driven.cleanup_deadline = Some(
-                tokio::time::Instant::now()
-                    + cleanup_budget(settings.stall_cleanup, settings.cleanup_budget_ms),
-            );
+            driven.cleanup_deadline =
+                Some(tokio::time::Instant::now() + cleanup_budget(settings.stall_cleanup));
             if let Some(pending) = switches.front() {
                 driven.error = Some(match &pending.line {
                     Some(line) => format!(
@@ -6546,10 +6556,7 @@ async fn drive(
                             driven.timed_out = true;
                             driven.cleanup_deadline = Some(
                                 tokio::time::Instant::now()
-                                    + cleanup_budget(
-                                        settings.stall_cleanup,
-                                        settings.cleanup_budget_ms,
-                                    ),
+                                    + cleanup_budget(settings.stall_cleanup),
                             );
                             driven.error = Some(format!(
                                 "the step after the first idle did not answer before the run's {}s budget ran out",
@@ -25256,7 +25263,7 @@ mod tests {
         let out = fixture.directory.join("out");
         let mut options = fixture.options(out.clone());
         options.jobs = 1;
-        options.cleanup_budget_ms = Some(1_000);
+        options.cleanup_budget_ms = Some(3_000);
         let report = tokio::time::timeout(SUBPROCESS_EVAL_GUARD, fixture.evaluate(&options))
             .await
             .expect("the evaluation returns though the first scenario's judge never answers")
@@ -25334,7 +25341,7 @@ mod tests {
         let mut options = fixture.options(out.clone());
         options.jobs = 1;
         options.stall_export = Some("case".into());
-        options.cleanup_budget_ms = Some(1_000);
+        options.cleanup_budget_ms = Some(3_000);
         let report = tokio::time::timeout(SUBPROCESS_EVAL_GUARD, fixture.evaluate(&options))
             .await
             .expect("the evaluation returns though the first scenario's export never finishes")

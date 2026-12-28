@@ -37,7 +37,7 @@ concurrency:
 jobs:
   verify:
     if: github.repository == 'arcships/dim' && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       sha: ${{ steps.release.outputs.sha }}
@@ -45,25 +45,10 @@ jobs:
       repair: ${{ steps.release.outputs.repair }}
       channel: ${{ steps.release.outputs.channel }}
     steps:
-      - &clear-git-lock
-        name: Clear stale git config lock
-        shell: bash
-        run: |
-          git_dir="$GITHUB_WORKSPACE/.git"
-          lock="$git_dir/config.lock"
-          if [ ! -e "$lock" ]; then exit 0; fi
-          if [ -L "$git_dir" ]; then
-            echo "::error::Refusing to remove a lock from a linked checkout: $git_dir" >&2
-            exit 1
-          fi
-          rm -f "$lock"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Provision GitHub CLI
-        shell: bash
-        run: bash scripts/ci-linux-gh.sh
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .node-version
@@ -170,7 +155,7 @@ jobs:
        (needs.verify.outputs.channel == 'beta' && vars.NPM_BETA_PUBLISH_ENABLED == 'true') ||
        (needs.verify.outputs.channel == 'stable' && vars.NPM_STABLE_PUBLISH_ENABLED == 'true'))
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     environment: npm-release
     permissions:
       contents: read
@@ -232,6 +217,8 @@ jobs:
         if: needs.verify.outputs.repair == 'true'
         run: cp nightly-source.json npm-publication.json
       - name: Verify provenance and promote channel dist-tags
+        env:
+          DIM_REGISTRY_PROMOTE_SETTLE_MS: '1800000'
         run: node scripts/check-alpha-registry.mjs npm-publication.json promote --apply
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && hashFiles('npm-publication.json') != ''
@@ -246,7 +233,17 @@ jobs:
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 50
     steps:
-      - *clear-git-lock
+      - name: Clear stale git config lock
+        shell: bash
+        run: |
+          git_dir="$GITHUB_WORKSPACE/.git"
+          lock="$git_dir/config.lock"
+          if [ ! -e "$lock" ]; then exit 0; fi
+          if [ -L "$git_dir" ]; then
+            echo "::error::Refusing to remove a lock from a linked checkout: $git_dir" >&2
+            exit 1
+          fi
+          rm -f "$lock"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false

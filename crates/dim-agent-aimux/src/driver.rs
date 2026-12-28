@@ -665,6 +665,7 @@ fn headers_arrived_reason(protocol: ModelProtocol) -> String {
 pub(crate) struct AimuxDriver {
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     identity: ModelIdentity,
+    recording: Option<crate::recording::ModelRequestRecording>,
     transport: ReqwestFetch,
     fetch: FetchFunction,
     generation: CancellationToken,
@@ -673,15 +674,17 @@ pub(crate) struct AimuxDriver {
     requests: RequestBudget,
 }
 impl AimuxDriver {
-    pub fn with_files(
+    pub fn with_recording(
         generation: CancellationToken,
         files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
         identity: ModelIdentity,
+        recording: Option<crate::recording::ModelRequestRecording>,
     ) -> Result<Arc<Self>, HostError> {
         let transport = ReqwestFetch::default();
         Ok(Arc::new(Self {
             files,
             identity,
+            recording,
             fetch: fetch(&transport, &ModelNetwork::default(), Vec::new()),
             transport,
             generation,
@@ -809,7 +812,7 @@ impl ModelDriver for AimuxDriver {
                     HostErrorKind::OwnerClosed, "Aimux owner is closed",
                 )),
                 _ = cancel.cancelled() => return Err(HostError::Cancelled("Model invocation cancelled".into())),
-                result = dim_agent_capabilities::session_files::materialize(
+                result = dim_agent_capabilities::file_storage::session_files::materialize(
                     &request, self.files.as_deref(), &cancel,
                 ) => result?,
             };
@@ -825,6 +828,26 @@ impl ModelDriver for AimuxDriver {
                     official_deepseek: official_deepseek.is_some(),
                 },
             )?;
+            let recording = match &self.recording {
+                Some(instance) if instance.is_enabled() => {
+                    let call_id = request
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| {
+                            metadata.extensions.get(crate::plugin::REQUEST_ID_EXTENSION)
+                        })
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    let startup = request
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.startup.as_ref())
+                        .is_some_and(|startup| startup.connection.is_some());
+                    instance.capture(call_id, startup).or(recording)
+                }
+                _ => recording,
+            };
             let model_id = request.model_id.clone();
             drop(request);
             if preset == Some(OPENAI_CODEX_PRESET) {

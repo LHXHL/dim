@@ -1,9 +1,9 @@
 use dim_agent_capabilities::{
-    approval::DecideRequest,
+    agent_loop::input_queue::{Withdrawal, WithdrawalOutcome},
     defaults,
     history::HistoryRenderer,
     hooks::{
-        HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost, HookSourcesSnapshot,
+        HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesSnapshot,
         HooksBranchPlugin, HooksDocument, HooksSessionPlugin, ReadHookSources,
         testing::watch_settled,
     },
@@ -12,12 +12,11 @@ use dim_agent_capabilities::{
         ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
         ShellStatus, testing,
     },
-    input_queue::{Withdrawal, WithdrawalOutcome},
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
+    permission::approval::DecideRequest,
     permission::{PermissionRules, ReadCommandRules},
-    skill_settings::SkillSettingsHost,
-    skills::{MemorySkillSettings, SkillsCatalogPlugin},
+    skills::SkillsCatalogPlugin,
     tool_registry::{ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet},
     workspace_tools::WorkspaceToolsConfig,
 };
@@ -30,7 +29,10 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -108,6 +110,8 @@ struct Sources {
     project: Mutex<Option<(bool, HooksDocument)>>,
     plugins: Mutex<Vec<(String, PathBuf, HooksDocument)>>,
     home: Mutex<Option<PathBuf>>,
+    reads: AtomicUsize,
+    read: tokio::sync::Notify,
 }
 impl Sources {
     fn set(&self, document: HooksDocument) {
@@ -121,6 +125,26 @@ impl Sources {
             .lock()
             .unwrap()
             .push((id.to_owned(), dir.to_owned(), document));
+    }
+    fn remove_plugin(&self, id: &str) {
+        self.plugins
+            .lock()
+            .unwrap()
+            .retain(|(plugin, _, _)| plugin != id);
+    }
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+    async fn wait_reads(&self, min: usize) {
+        let mut notified = std::pin::pin!(self.read.notified());
+        loop {
+            notified.as_mut().enable();
+            if self.reads.load(Ordering::SeqCst) >= min {
+                return;
+            }
+            notified.as_mut().await;
+            notified.set(self.read.notified());
+        }
     }
 }
 impl ReadHookSources for Sources {
@@ -158,6 +182,8 @@ impl ReadHookSources for Sources {
                     document: Some(document),
                 });
             }
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.read.notify_waiters();
             Ok(HookSourcesSnapshot { sources })
         })
     }
@@ -198,7 +224,7 @@ impl ModelDriver for Model {
                         _ = receiver => {}
                         _ = cancel.cancelled() => {}
                     }
-                    dim_agent_capabilities::adapters::EchoModel
+                    dim_agent_capabilities::defaults::adapters::EchoModel
                         .invoke(request, connection, cancel)
                         .await
                 });
@@ -241,7 +267,7 @@ impl ModelDriver for Model {
                 Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
             });
         }
-        dim_agent_capabilities::adapters::EchoModel.invoke(request, connection, cancel)
+        dim_agent_capabilities::defaults::adapters::EchoModel.invoke(request, connection, cancel)
     }
 }
 
@@ -286,10 +312,19 @@ fn tool_batch(text: String) -> Option<Vec<ToolCall>> {
 }
 
 #[derive(Default)]
-struct TestRules(Mutex<Vec<CommandRule>>);
+struct TestRules {
+    rules: Mutex<Vec<CommandRule>>,
+    reads: AtomicUsize,
+}
+impl TestRules {
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
 impl ReadCommandRules for TestRules {
     fn rules(&self, _: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
-        let rules = self.0.lock().unwrap().clone();
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let rules = self.rules.lock().unwrap().clone();
         Box::pin(async move { Ok(rules) })
     }
 }
@@ -512,7 +547,7 @@ impl DynPlugin for NarrowTools {
 }
 
 fn squatter_name() -> String {
-    dim_agent_capabilities::mcp_names::legacy("server", "lookup_item")
+    dim_agent_capabilities::tool_registry::mcp_names::legacy("server", "lookup_item")
 }
 
 struct Squatter;
@@ -576,7 +611,7 @@ enum CodeModeProgram {
 }
 
 struct CodeModeChild {
-    executor: Arc<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    executor: Arc<dim_agent_capabilities::workspace_tools::tool_executor::ToolExecutor>,
     control: Arc<CodeModeControl>,
     note: PathBuf,
     mark: PathBuf,
@@ -592,7 +627,7 @@ impl ToolHandler for CodeModeChild {
         Box::pin(async move {
             self.control.started.notify_one();
             self.control.release.notified().await;
-            let gate = dim_agent_capabilities::tool_executor::ToolExecutor::open(
+            let gate = dim_agent_capabilities::workspace_tools::tool_executor::ToolExecutor::open(
                 &self.executor,
                 call.id.clone(),
                 context,
@@ -655,7 +690,7 @@ impl ToolHandler for CodeModeChild {
 }
 
 struct CodeModeChildTool {
-    executor: Key<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    executor: Key<dim_agent_capabilities::workspace_tools::tool_executor::ToolExecutor>,
     registry: Key<ToolRegistry>,
     control: Arc<CodeModeControl>,
     note: PathBuf,
@@ -735,6 +770,7 @@ struct Env {
     mounted: Vec<String>,
     probe: Arc<ToolsProbe>,
     codemode: Arc<CodeModeControl>,
+    rules: Arc<TestRules>,
 }
 impl Env {
     async fn new() -> Self {
@@ -802,9 +838,10 @@ impl Env {
         }))
         .unwrap();
         facts.home = dir.join("home");
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            dim_agent_capabilities::execution_settings::Switches::unsandboxed(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                dim_agent_capabilities::host_platform::execution_settings::Switches::unsandboxed(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
@@ -821,12 +858,14 @@ impl Env {
             .session_value(Arc::new(ContextModelHost(context_model)))
             .session_value(Arc::new(PermissionRules::new(rules.clone())))
             .session_value(Arc::new(CompactionStrategyHost(compaction)))
-            .session_value(Arc::new(HookSourcesHost(sources.clone())))
+            .session_value(Arc::new(HookSources::new(sources.clone())))
             .require_feature(Feature::new("PrepareModelHost").session(
                 "PrepareModelHost",
                 |names| {
                     Ok(Box::new(
-                        dim_agent_capabilities::adapters::DefaultPrepareModelPlugin::new(names)?,
+                        dim_agent_capabilities::defaults::adapters::DefaultPrepareModelPlugin::new(
+                            names,
+                        )?,
                     ))
                 },
             ));
@@ -975,9 +1014,6 @@ impl Env {
         }
         let agent = MinimalHost::start_with(&builder, |root, _| {
             root.provide_as::<HostPlatform>(Arc::new(platform))?;
-            root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
-                MemorySkillSettings::default(),
-            ))))?;
             Ok(())
         })
         .await
@@ -993,6 +1029,7 @@ impl Env {
             mounted: vec!["read".into(), "exec".into()],
             probe,
             codemode,
+            rules,
         }
     }
 
@@ -1245,8 +1282,20 @@ async fn hook_blocks(session: &Session, kind: &str) -> Vec<String> {
 }
 
 async fn wait_file(path: &Path, message: &str) {
+    wait_until(|| path.exists(), message).await;
+}
+
+fn has_complete_lines(path: &Path, minimum: usize) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| text.matches('\n').count() >= minimum)
+}
+
+async fn wait_lines(path: &Path, minimum: usize, message: &str) {
+    wait_until(|| has_complete_lines(path, minimum), message).await;
+}
+
+async fn wait_until(ready: impl Fn() -> bool, message: &str) {
     for _ in 0..500 {
-        if path.exists() {
+        if ready() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1865,23 +1914,8 @@ async fn a_context_only_stop_writes_no_follow_up_and_starts_no_turn() {
     let session = env.session().await;
     turn(&session, "first").await;
     turn(&session, "barrier").await;
-    for _ in 0..500 {
-        let count = std::fs::read_to_string(&runs)
-            .map(|text| text.lines().count())
-            .unwrap_or(0);
-        if count >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        std::fs::read_to_string(&runs)
-            .unwrap_or_default()
-            .lines()
-            .count(),
-        2,
-        "the second Stop point did not run"
-    );
+    wait_lines(&runs, 2, "the second Stop point did not run").await;
+    assert_eq!(line_count(&runs), 2);
     assert!(
         hook_blocks(&session, "follow-up").await.is_empty(),
         "a context-only Stop wrote a follow-up"
@@ -1908,23 +1942,8 @@ async fn a_stop_block_without_a_reason_writes_no_follow_up() {
     let session = env.session().await;
     turn(&session, "first").await;
     turn(&session, "barrier").await;
-    for _ in 0..500 {
-        let count = std::fs::read_to_string(&runs)
-            .map(|text| text.lines().count())
-            .unwrap_or(0);
-        if count >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        std::fs::read_to_string(&runs)
-            .unwrap_or_default()
-            .lines()
-            .count(),
-        2,
-        "the second Stop point did not run"
-    );
+    wait_lines(&runs, 2, "the second Stop point did not run").await;
+    assert_eq!(line_count(&runs), 2);
     assert!(
         hook_blocks(&session, "follow-up").await.is_empty(),
         "an empty-reason Stop block wrote a follow-up"
@@ -2147,7 +2166,7 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
         "PermissionRequest": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf '%s' $$ > {}; {}; printf 'late' > {}",
+                "printf '%s\\n' $$ > {}; {}; printf 'late' > {}",
                 pid.display(),
                 sleep(3000),
                 late.display()
@@ -2172,10 +2191,10 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
         _ => None,
     })
     .await;
-    wait_file(&pid, "the PermissionRequest hook did not start").await;
+    wait_lines(&pid, 1, "the PermissionRequest hook did not start").await;
     session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap()
         .decide(DecideRequest::new(
             approval_id.to_owned(),
@@ -2265,12 +2284,7 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         _ => None,
     })
     .await;
-    for _ in 0..500 {
-        if std::fs::read_to_string(&order).is_ok_and(|text| text.contains("permission")) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_lines(&order, 1, "missing PermissionRequest marker").await;
     let seen = std::fs::read_to_string(&order).unwrap_or_default();
     assert!(
         seen.contains("permission"),
@@ -2282,7 +2296,7 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
     );
     session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap()
         .decide(DecideRequest::new(
             approval_id.to_owned(),
@@ -2291,12 +2305,7 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         .await
         .unwrap();
     std::fs::write(&release, "").unwrap();
-    for _ in 0..500 {
-        if std::fs::read_to_string(&order).is_ok_and(|text| text.contains("post-tool")) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_lines(&order, 2, "missing PostToolUse marker").await;
     assert_eq!(
         std::fs::read_to_string(&order).unwrap_or_default(),
         "permission\npost-tool\n"
@@ -2332,7 +2341,7 @@ async fn notification_runs_on_an_approval_and_writes_nothing() {
     wait_file(&seen, "Notification did not run").await;
     session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap()
         .decide(DecideRequest::new(
             approval_id.to_owned(),
@@ -2798,7 +2807,7 @@ async fn a_project_source_runs_nothing_until_the_user_enables_it() {
     env.sources.set_project(project.clone(), false);
     let session = env.session().await;
     turn(&session, "hello").await;
-    wait_file(&stopped, "the turn's Stop point did not run").await;
+    wait_lines(&stopped, 1, "the turn's Stop point did not run").await;
     assert!(!runs.exists(), "a disabled project source runs nothing");
     assert!(hook_blocks(&session, "session-start").await.is_empty());
 
@@ -2953,7 +2962,7 @@ async fn identical_commands_from_two_plugins_run_with_their_own_roots() {
         let context = format!("{id} context {}", dir.display());
         assert!(blocks[index].contains(&context), "{blocks:?}");
     }
-    wait_file(&runs, "the marker file").await;
+    wait_lines(&runs, plugins.len(), "missing plugin markers").await;
     let mut lines: Vec<String> = std::fs::read_to_string(&runs)
         .unwrap()
         .lines()
@@ -2994,7 +3003,7 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
     session
         .input(
             InputMessageData {
-                blocks: vec![dim_agent_capabilities::context_block::raw(
+                blocks: vec![dim_agent_capabilities::context::block::raw(
                     "<other/>".into(),
                     None,
                 )],
@@ -3006,21 +3015,13 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    let payloads = || -> Vec<serde_json::Value> {
-        std::fs::read_to_string(&seen)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    };
-    for _ in 0..500 {
-        if payloads().len() >= 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_lines(&seen, 3, "missing Stop payloads").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let payloads = payloads();
+    let payloads: Vec<serde_json::Value> = std::fs::read_to_string(&seen)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     let active: Vec<bool> = payloads
         .iter()
         .map(|payload| payload["stop_hook_active"].as_bool().unwrap())
@@ -3247,8 +3248,10 @@ async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_entry_serves_the_current_check_table() {
     use dim_agent_capabilities::{
+        agent_loop::input_queue::{
+            SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
+        },
         host::cancelled_on,
-        input_queue::{SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry},
     };
     let env = Env::new().await;
     let session = env.session().await;
@@ -3723,7 +3726,7 @@ async fn a_source_input_runs_no_prompt_hook() {
                         text: "continue the goal".into(),
                     }],
                 }),
-                blocks: vec![dim_agent_capabilities::context_block::raw(
+                blocks: vec![dim_agent_capabilities::context::block::raw(
                     "<dim-goal kind=\"continuation\"/>".into(),
                     None,
                 )],
@@ -4323,7 +4326,7 @@ async fn approval_request_count(session: &Session) -> usize {
 async fn answer(session: &Session, approval_id: &str, decision: ApprovalDecision) {
     session
         .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::approval::Approval>())
         .unwrap()
         .decide(DecideRequest::new(approval_id.to_owned(), decision))
         .await
@@ -4663,11 +4666,11 @@ async fn a_pasted_matcher_does_not_select_the_other_tool() {
         &format!("tool:read {{\"path\":{:?}}}", note.to_str().unwrap()),
     )
     .await;
-    wait_file(&read, "the Read matcher did not select read").await;
+    wait_lines(&read, 1, "the Read matcher did not select read").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!bash.exists(), "the Bash matcher selected read");
     turn(&session, "tool:exec {\"command\":\"true\"}").await;
-    wait_file(&bash, "the Bash matcher did not select exec").await;
+    wait_lines(&bash, 1, "the Bash matcher did not select exec").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         std::fs::read_to_string(&read).unwrap(),
@@ -4864,7 +4867,7 @@ async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
 async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
     let claude = "mcp__server__lookup_item";
-    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let former = dim_agent_capabilities::tool_registry::mcp_names::legacy("server", "lookup_item");
     let (pre, permission, post) = (
         [env.path("pre-claude"), env.path("pre-former")],
         [env.path("permission-claude"), env.path("permission-former")],
@@ -4944,7 +4947,7 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
 async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
     let claude = "mcp__server__lookup_item";
-    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let former = dim_agent_capabilities::tool_registry::mcp_names::legacy("server", "lookup_item");
     let (permission, failure) = (
         [env.path("permission-claude"), env.path("permission-former")],
         [env.path("failure-claude"), env.path("failure-former")],
@@ -5036,12 +5039,16 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
         asked.push(request.clone());
         let answered = session
             .line("main")
-            .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
+            .and_then(|line| {
+                line.service::<dim_agent_capabilities::permission::approval::Approval>()
+            })
             .unwrap()
-            .decide(dim_agent_capabilities::approval::DecideRequest::new(
-                &request,
-                ApprovalDecision::Allow,
-            ))
+            .decide(
+                dim_agent_capabilities::permission::approval::DecideRequest::new(
+                    &request,
+                    ApprovalDecision::Allow,
+                ),
+            )
             .await;
         assert!(
             answered.is_ok(),
@@ -5144,7 +5151,7 @@ async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bo
 async fn a_host_approval_reads_the_configuration_at_its_trigger() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
     let claude = "mcp__server__lookup_item";
-    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let former = dim_agent_capabilities::tool_registry::mcp_names::legacy("server", "lookup_item");
     let (claude_ran, former_ran) = (env.path("claude-ran"), env.path("former-ran"));
     let marked = |matcher: &str, command: String| {
         serde_json::json!({
@@ -5360,6 +5367,21 @@ async fn a_prompt_submit_hook_precedes_a_referenced_skill() {
         "---\nname: second\ndescription: Answers follow-ups\n---\n\nSECOND-BODY\n",
     )
     .unwrap();
+    let work = env.path("work").canonicalize().unwrap();
+    let management = env
+        .agent
+        .root()
+        .get_at(&dim_agent_capabilities::skills::management_key())
+        .unwrap();
+    let catalog = management.query(Some(&work)).await.unwrap();
+    for entry in catalog.entries {
+        if entry.source == dim_agent_capabilities::skills::SkillSource::Project {
+            management
+                .set_enabled(&entry.definition.id, true, Some(&work))
+                .await
+                .unwrap();
+        }
+    }
     let stdin_path = env.path("prompt-stdin.json");
     let script = env.path("prompt-stdin.sh");
     std::fs::write(
@@ -5512,7 +5534,7 @@ async fn stored_session(env: &Env, id: &str, drafts: Vec<EventDraft>) {
 
 fn queued_follow_up(round: Option<u32>) -> EventDraft {
     let mut draft = EventDraft::new(EventKind::InputMessage(InputMessageData {
-        blocks: vec![dim_agent_capabilities::context_block::raw(
+        blocks: vec![dim_agent_capabilities::context::block::raw(
             "<dim-hooks kind=\"follow-up\">continue</dim-hooks>".into(),
             None,
         )],
@@ -5671,12 +5693,7 @@ async fn recovery_settlements_start_no_hook_but_new_tool_failures_do() {
     );
     turn(&session, "tool:exec {\"command\":\"exit 1\"}").await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while std::fs::read_to_string(&seen)
-            .unwrap_or_default()
-            .lines()
-            .count()
-            <= before
-        {
+        while !has_complete_lines(&seen, before + 1) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -5922,9 +5939,10 @@ async fn business_fields_named_like_settlement_marks_do_not_select_the_hooks() {
         Some("unoffered"),
         "the business field is returned unchanged"
     );
-    wait_file(&success, "the admitted success started no PostToolUse").await;
-    wait_file(
+    wait_lines(&success, 1, "the admitted success started no PostToolUse").await;
+    wait_lines(
         &failure,
+        1,
         "the admitted failure started no PostToolUseFailure",
     )
     .await;
@@ -6182,4 +6200,596 @@ async fn a_new_consumed_operator_input_discards_a_running_hooks_output() {
         "the consumed operator input must invalidate old output"
     );
     env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tightened_preset_denies_a_call_whose_pre_tool_use_hook_stayed_silent() {
+    let env = Env::new().await;
+    let started = env.path("pre-tool-started");
+    let release = env.path("pre-tool-release");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf started > {}; while [ ! -f {} ]; do sleep 0.02; done; exit 0",
+                started.display(),
+                release.display(),
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    let ran = env.path("pre-tool-ran");
+    session
+        .submit(
+            format!(
+                "tool:exec {{\"command\":\"printf ran > {}\"}}",
+                ran.display()
+            ),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_file(&started, "the PreToolUse hook did not start").await;
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
+        .unwrap()
+        .update(
+            0,
+            PermissionPolicy {
+                preset: PermissionPreset::ReadOnly,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::write(&release, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+        .await
+        .expect("the turn settled")
+        .unwrap();
+    let result = last_result(&session).await;
+    assert!(
+        !ran.exists(),
+        "the tightened preset did not reach the call: {}",
+        result_text(&result)
+    );
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        result_text(&result),
+        "Tool `exec` is not allowed by the read-only preset (starting processes)"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_without_a_hook_that_runs_is_judged_once() {
+    let env = Env::new().await;
+    let session = env.session().await;
+
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        env.rules.reads() - baseline,
+        1,
+        "an allowed call without hooks was judged again"
+    );
+
+    let unmatched = env.path("unmatched-hook");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [{
+            "matcher": "Read",
+            "hooks": [{
+                "type": "command",
+                "command": format!("printf ran > {}", unmatched.display()),
+            }],
+        }],
+    })));
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        env.rules.reads() - baseline,
+        1,
+        "a hook that does not match the tool was treated as a wait"
+    );
+    assert!(
+        !unmatched.exists(),
+        "a hook that does not match the tool ran"
+    );
+
+    let silent = env.path("silent-hook");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!("printf ran > {}; exit 0", silent.display()),
+        }))],
+    })));
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert!(silent.exists(), "the matching hook did not run");
+    assert_eq!(
+        env.rules.reads() - baseline,
+        2,
+        "a hook that ran without an opinion did not judge the call again"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_async_only_pre_tool_use_hook_is_not_a_wait() {
+    let env = Env::new().await;
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "async": true,
+            "command": "exit 0",
+        }))],
+    })));
+    let session = env.session().await;
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        env.rules.reads() - baseline,
+        1,
+        "an async-only hook was treated as a wait"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_allow_after_its_hook_is_removed_is_ignored() {
+    struct Case {
+        label: &'static str,
+        hooks: usize,
+        kept: usize,
+        deny: bool,
+        approval: bool,
+    }
+    let cases = [
+        Case {
+            label: "removed-allow",
+            hooks: 1,
+            kept: 0,
+            deny: false,
+            approval: true,
+        },
+        Case {
+            label: "kept-allow",
+            hooks: 1,
+            kept: 1,
+            deny: false,
+            approval: false,
+        },
+        Case {
+            label: "one-of-two-kept",
+            hooks: 2,
+            kept: 1,
+            deny: false,
+            approval: false,
+        },
+        Case {
+            label: "removed-deny",
+            hooks: 1,
+            kept: 0,
+            deny: true,
+            approval: false,
+        },
+    ];
+    for case in cases {
+        let env = Env::new().await;
+        let ran = env.path(&format!("{}-ran", case.label));
+        let mut handlers = Vec::new();
+        let mut started = Vec::new();
+        let mut releases = Vec::new();
+        for index in 0..case.hooks {
+            let start = env.path(&format!("{}-started-{index}", case.label));
+            let release = env.path(&format!("{}-release-{index}", case.label));
+            let answer = if case.deny {
+                "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"still denied\"}}"
+            } else {
+                "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}"
+            };
+            handlers.push(serde_json::json!({
+                "type": "command",
+                "command": format!(
+                    "printf started > {}; while [ ! -f {} ]; do sleep 0.02; done; printf '%s' '{}'",
+                    start.display(),
+                    release.display(),
+                    answer,
+                ),
+            }));
+            started.push(start);
+            releases.push(release);
+        }
+        let all = handlers.iter().cloned().map(command).collect::<Vec<_>>();
+        let kept = handlers
+            .iter()
+            .take(case.kept)
+            .cloned()
+            .map(command)
+            .collect::<Vec<_>>();
+        env.sources
+            .set(document(serde_json::json!({ "PreToolUse": all })));
+        let session = env.session().await;
+        session
+            .submit(
+                format!(
+                    "tool:exec {{\"command\":\"printf ran >> {}\"}}",
+                    ran.display()
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        for start in &started {
+            wait_file(start, "the PreToolUse hook did not start").await;
+        }
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
+            .unwrap()
+            .update(
+                0,
+                PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        env.sources
+            .set(document(serde_json::json!({ "PreToolUse": kept })));
+        for release in &releases {
+            std::fs::write(release, "").unwrap();
+        }
+        let approval = tokio::select! {
+            _ = session.idle("main") => None,
+            approval = wait_event(&session, |kind| match kind {
+                EventKind::ApprovalRequest(data) => Some(data.approval_id.clone()),
+                _ => None,
+            }) => Some(approval),
+        };
+        match (case.approval, approval) {
+            (true, None) => panic!(
+                "{}: the call ran without approval; ran={}",
+                case.label,
+                ran.exists()
+            ),
+            (true, Some(approval)) => {
+                assert!(
+                    !ran.exists(),
+                    "{}: the call ran before approval",
+                    case.label
+                );
+                answer(&session, &approval, ApprovalDecision::Allow).await;
+                tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+                    .await
+                    .expect("the approved turn settled")
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&ran).unwrap(),
+                    "ran",
+                    "{}",
+                    case.label
+                );
+                assert_eq!(approval_request_count(&session).await, 1, "{}", case.label);
+            }
+            (false, Some(_)) => panic!("{}: the call asked for approval", case.label),
+            (false, None) => {
+                assert_eq!(approval_request_count(&session).await, 0, "{}", case.label);
+                if case.deny {
+                    assert!(!ran.exists(), "{}: the denied call ran", case.label);
+                    let result = last_result(&session).await;
+                    assert_eq!(result.is_error, Some(true), "{}", case.label);
+                    assert!(
+                        result_text(&result).contains("still denied"),
+                        "{}: {}",
+                        case.label,
+                        result_text(&result)
+                    );
+                } else {
+                    assert_eq!(
+                        std::fs::read_to_string(&ran).unwrap(),
+                        "ran",
+                        "{}",
+                        case.label
+                    );
+                }
+            }
+        }
+        env.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_request_allow_after_its_hook_is_removed_is_ignored() {
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Open { user_answer: ApprovalDecision },
+        HookApproved,
+        HookDenied,
+    }
+    #[derive(Clone, Copy)]
+    enum Source {
+        User,
+        Plugin,
+    }
+    struct Case {
+        label: &'static str,
+        source: Source,
+        answers: &'static [&'static str],
+        kept: &'static [usize],
+        outcome: Outcome,
+    }
+    const ALLOW: &str = "{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"allow\"}}}";
+    const DENY: &str = "{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"deny\"}}}";
+    let cases = [
+        Case {
+            label: "removed-allow",
+            source: Source::User,
+            answers: &[ALLOW],
+            kept: &[],
+            outcome: Outcome::Open {
+                user_answer: ApprovalDecision::Allow,
+            },
+        },
+        Case {
+            label: "plugin-removed-allow",
+            source: Source::Plugin,
+            answers: &[ALLOW],
+            kept: &[],
+            outcome: Outcome::Open {
+                user_answer: ApprovalDecision::Deny,
+            },
+        },
+        Case {
+            label: "allow-removed-noop-kept",
+            source: Source::User,
+            answers: &[ALLOW, ""],
+            kept: &[1],
+            outcome: Outcome::Open {
+                user_answer: ApprovalDecision::Allow,
+            },
+        },
+        Case {
+            label: "kept-allow",
+            source: Source::User,
+            answers: &[ALLOW],
+            kept: &[0],
+            outcome: Outcome::HookApproved,
+        },
+        Case {
+            label: "one-of-two-kept",
+            source: Source::User,
+            answers: &[ALLOW, ALLOW],
+            kept: &[0],
+            outcome: Outcome::HookApproved,
+        },
+        Case {
+            label: "removed-deny",
+            source: Source::User,
+            answers: &[DENY],
+            kept: &[],
+            outcome: Outcome::HookDenied,
+        },
+    ];
+    for case in cases {
+        let env = Env::new().await;
+        let ran = env.path(&format!("{}-ran", case.label));
+        let mut handlers = Vec::new();
+        let mut started = Vec::new();
+        let mut releases = Vec::new();
+        for (index, answer) in case.answers.iter().enumerate() {
+            let start = env.path(&format!("{}-started-{index}", case.label));
+            let release = env.path(&format!("{}-release-{index}", case.label));
+            handlers.push(serde_json::json!({
+                "type": "command",
+                "command": format!(
+                    "printf started > {}; while [ ! -f {} ]; do sleep 0.02; done; printf '%s' '{}'",
+                    start.display(),
+                    release.display(),
+                    answer,
+                ),
+            }));
+            started.push(start);
+            releases.push(release);
+        }
+        let all = handlers.iter().cloned().map(command).collect::<Vec<_>>();
+        let kept = case
+            .kept
+            .iter()
+            .map(|&index| command(handlers[index].clone()))
+            .collect::<Vec<_>>();
+        match case.source {
+            Source::User => env
+                .sources
+                .set(document(serde_json::json!({ "PermissionRequest": all }))),
+            Source::Plugin => {
+                let plugin_dir = env.path(&format!("{}-plugin", case.label));
+                std::fs::create_dir_all(&plugin_dir).unwrap();
+                env.sources.set_plugin(
+                    "allow-plugin",
+                    &plugin_dir,
+                    document(serde_json::json!({ "PermissionRequest": all })),
+                );
+            }
+        }
+        let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+        session
+            .submit(
+                format!(
+                    "tool:exec {{\"command\":\"printf ran >> {}\"}}",
+                    ran.display()
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        let approval_id = wait_event(&session, |kind| match kind {
+            EventKind::ApprovalRequest(data) => Some(data.approval_id.clone()),
+            _ => None,
+        })
+        .await;
+        for start in &started {
+            wait_file(start, "the PermissionRequest hook did not start").await;
+        }
+        let reads = env.sources.reads();
+        match case.source {
+            Source::User => env
+                .sources
+                .set(document(serde_json::json!({ "PermissionRequest": kept }))),
+            Source::Plugin => env.sources.remove_plugin("allow-plugin"),
+        }
+        for release in &releases {
+            std::fs::write(release, "").unwrap();
+        }
+        match case.outcome {
+            Outcome::Open { user_answer } => {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        decision = wait_event(&session, |kind| match kind {
+                            EventKind::ApprovalRespond(data) => Some(data.decision),
+                            _ => None,
+                        }) => panic!("{}: the removed hook answered {:?}", case.label, decision),
+                        _ = env.sources.wait_reads(reads + 1) => {}
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{}: the runner did not re-read hook sources after the hook settled",
+                        case.label
+                    )
+                });
+                let late = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    wait_event(&session, |kind| match kind {
+                        EventKind::ApprovalRespond(data) => Some(data.decision),
+                        _ => None,
+                    }),
+                )
+                .await;
+                assert!(
+                    late.is_err(),
+                    "{}: the removed hook answered {:?}",
+                    case.label,
+                    late.ok()
+                );
+                assert!(
+                    !ran.exists(),
+                    "{}: the call ran before the user answered",
+                    case.label
+                );
+                answer(&session, &approval_id, user_answer).await;
+                tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+                    .await
+                    .expect("the user-answered turn settled")
+                    .unwrap();
+                match user_answer {
+                    ApprovalDecision::Allow => {
+                        assert_eq!(
+                            std::fs::read_to_string(&ran).unwrap(),
+                            "ran",
+                            "{}",
+                            case.label
+                        );
+                        assert_eq!(last_result(&session).await.is_error, None, "{}", case.label);
+                    }
+                    ApprovalDecision::Deny => {
+                        assert!(!ran.exists(), "{}: the user-denied call ran", case.label);
+                        assert_eq!(
+                            last_result(&session).await.is_error,
+                            Some(true),
+                            "{}",
+                            case.label
+                        );
+                    }
+                }
+                assert_eq!(approval_request_count(&session).await, 1, "{}", case.label);
+            }
+            Outcome::HookApproved => {
+                tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+                    .await
+                    .expect("the hook-approved turn settled")
+                    .unwrap();
+                assert_eq!(
+                    wait_event(&session, |kind| match kind {
+                        EventKind::ApprovalRespond(data) => Some(data.decision),
+                        _ => None,
+                    })
+                    .await,
+                    ApprovalDecision::Allow,
+                    "{}",
+                    case.label
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&ran).unwrap(),
+                    "ran",
+                    "{}",
+                    case.label
+                );
+                assert_eq!(approval_request_count(&session).await, 1, "{}", case.label);
+            }
+            Outcome::HookDenied => {
+                tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+                    .await
+                    .expect("the hook-denied turn settled")
+                    .unwrap();
+                assert_eq!(
+                    wait_event(&session, |kind| match kind {
+                        EventKind::ApprovalRespond(data) => Some(data.decision),
+                        _ => None,
+                    })
+                    .await,
+                    ApprovalDecision::Deny,
+                    "{}",
+                    case.label
+                );
+                assert!(!ran.exists(), "{}: the denied call ran", case.label);
+                assert_eq!(
+                    last_result(&session).await.is_error,
+                    Some(true),
+                    "{}",
+                    case.label
+                );
+                assert_eq!(approval_request_count(&session).await, 1, "{}", case.label);
+            }
+        }
+        env.close().await;
+    }
 }

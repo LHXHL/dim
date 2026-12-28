@@ -7,11 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-dim-import-openwebui.workspace = true
 qrcode = { version = "0.14", default-features = false }
 tempfile = "3"
 dim-client.workspace = true
-dim-migration.workspace = true
 dim-acp.workspace = true
 dim-agent-types.workspace = true
 dim-agent-capabilities.workspace = true
@@ -59,6 +57,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Graphic
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

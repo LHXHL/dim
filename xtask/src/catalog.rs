@@ -32,10 +32,18 @@ impl Plugin for Probe {
 }
 
 pub(super) async fn collect() -> Result<Table> {
+    collect_with_checks(true).await
+}
+
+pub(super) async fn collect_table() -> Result<Table> {
+    collect_with_checks(false).await
+}
+
+async fn collect_with_checks(verify: bool) -> Result<Table> {
     let dir = app_server::scratch("catalog")?;
     let probe = Probe::default();
     let server = app_server::serve_product(&dir, |builder| {
-        dim_app_server::session_typescript::share_names(builder.catalog_mut());
+        dim_app_server::plugin_manager::session_typescript::share_names(builder.catalog_mut());
         dim_app_server::register_faces(builder);
         let probe = probe.clone();
         builder.require_feature(
@@ -70,8 +78,10 @@ pub(super) async fn collect() -> Result<Table> {
         let ctx = probe.0.lock().unwrap().take();
         let ctx = ctx.ok_or("the catalog probe did not load")?;
         let table = Table::new(agent.catalog(), agent.faces(), &layers, &ctx)?;
-        reach(&root_of(), agent.catalog(), agent.faces(), &table)?;
-        retired(&root_of(), agent.catalog())?;
+        if verify {
+            reach(&root_of(), agent.catalog(), agent.faces(), &table)?;
+            retired(&root_of(), agent.catalog())?;
+        }
         session.close().await?;
         Ok::<_, Box<dyn std::error::Error>>(table)
     }
@@ -203,6 +213,64 @@ fn reach(
         )
         .into());
     }
+    let mut scoped_problems = Vec::new();
+    let mut covered = std::collections::BTreeSet::new();
+    for (section, expected_group) in [
+        ("export type ProcessServices = {", "process"),
+        ("export type SessionServices = {", "session"),
+        ("export type BranchServices = {", "branch"),
+    ] {
+        let Some(start) = text.find(section) else {
+            return Err(format!("npm/branch-services.d.ts: no {section}").into());
+        };
+        for line in text[start + section.len()..].lines() {
+            let line = line.trim();
+            if line == "}" {
+                break;
+            }
+            let Some(name) = line.split(':').next().map(str::trim) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            covered.insert(name);
+            let Some(service) = table.services.get(name) else {
+                if expected_group == "process"
+                    && xtask_check::types::CONDITIONAL_PROCESS_SERVICES.contains(&name)
+                {
+                    continue;
+                }
+                scoped_problems.push(format!("{name}: missing from live assembly"));
+                continue;
+            };
+            if service.face != "data" {
+                scoped_problems.push(format!(
+                    "{name}: expected face=data, found {}",
+                    service.face
+                ));
+            }
+            if service.group != expected_group {
+                scoped_problems.push(format!(
+                    "{name}: listed under {expected_group}, live assembly has {}",
+                    service.group
+                ));
+            }
+        }
+    }
+    for name in &exported {
+        if !covered.contains(name) {
+            scoped_problems.push(format!("{name}: exported in Services but missing from ProcessServices/SessionServices/BranchServices"));
+        }
+    }
+    if !scoped_problems.is_empty() {
+        return Err(format!(
+            "npm/branch-services.d.ts scope maps disagree with live assembly: {}",
+            scoped_problems.join(", ")
+        )
+        .into());
+    }
+    xtask_check::types::check_with_scopes(root, &table.service_scopes())?;
     Ok(())
 }
 
@@ -242,6 +310,13 @@ pub(super) struct Table {
 }
 
 impl Table {
+    pub(super) fn service_scopes(&self) -> BTreeMap<String, &'static str> {
+        self.services
+            .iter()
+            .filter(|(_, service)| service.face == "data")
+            .map(|(name, service)| (name.clone(), service.group))
+            .collect()
+    }
     fn new(
         catalog: &ServiceCatalog,
         faces: &Faces,

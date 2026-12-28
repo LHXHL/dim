@@ -1,6 +1,6 @@
 use super::*;
 use dim_agent_runtime::{TimelineStore, testing::chain_events};
-use dim_app_server::session_typescript::SessionTypeScriptConfig;
+use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
 use std::path::PathBuf;
 
 fn parts() -> SessionTypeScriptConfig {
@@ -317,23 +317,38 @@ async fn node_store_calls_the_generated_service() {
         serde_json::to_value(native).unwrap()
     );
 
-    let refused = client
-        .rpc("storeprobe.refuse", json!({"directory": directory}))
-        .await;
-    assert_ok(&refused);
-    assert_eq!(refused["result"]["called"], false, "{refused}");
-    assert_eq!(refused["result"]["code"], "InUse", "{refused}");
+    let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let called_flag = called.clone();
+    let refused = store
+        .remove_worktree(directory.clone(), move |_| {
+            called_flag.store(true, std::sync::atomic::Ordering::Release);
+            Box::pin(async { Ok(()) })
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, dim_agent_runtime::AgentError::InUse(_)),
+        "{refused:?}"
+    );
+    assert!(!called.load(std::sync::atomic::Ordering::Acquire));
     assert!(workspace.is_dir());
 
     assert!(store.delete_session("store-user").await.unwrap());
-    let removed = client
-        .rpc("storeprobe.remove", json!({"directory": directory}))
-        .await;
-    assert_ok(&removed);
-    assert_eq!(
-        removed["result"],
-        json!({"removed": true, "received": workspace})
-    );
+    let received = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let received_slot = received.clone();
+    let removed = store
+        .remove_worktree(directory.clone(), move |path| {
+            *received_slot.lock().unwrap() = Some(path.clone());
+            Box::pin(async move {
+                tokio::fs::remove_dir_all(&path)
+                    .await
+                    .map_err(|error| dim_agent_runtime::AgentError::Storage(error.to_string()))
+            })
+        })
+        .await
+        .unwrap();
+    assert!(removed);
+    assert_eq!(received.lock().unwrap().as_ref(), Some(&workspace));
     assert!(!workspace.exists());
     assert!(store.worktree_directories().await.unwrap().is_empty());
     server.shutdown();
@@ -1117,11 +1132,11 @@ async fn node_process_typescript_held_apply_does_not_hold_native_startup() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_the_five_host_ports_through_the_product_owners() {
     use dim_agent_capabilities::{
-        execution_settings::ExecutionSettings,
+        agent_loop::prompt_suggestion::PromptSuggestionSettings,
         host::cancelled_on,
-        prompt_suggestion::PromptSuggestionSettings,
-        provider_service::{ProviderService, ResolveRequest, SelectableRequest},
-        toolchain::ToolchainSourceHost,
+        host_platform::execution_settings::ExecutionSettings,
+        host_platform::toolchain::Toolchains,
+        model_provider::service::{ProviderService, ResolveRequest, SelectableRequest},
     };
     let home = home();
     let mut parts = session_typescript::fixture();
@@ -1160,7 +1175,7 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
         reply,
         json!({
             "execution": server.service::<ExecutionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
-            "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
+            "toolchains": server.service::<Toolchains>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
             "suggestions": server.service::<PromptSuggestionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
             "models": models.selectable(SelectableRequest {}).await.unwrap().models,
             "modalities": models.selectable(SelectableRequest {}).await.unwrap().modality
@@ -1218,8 +1233,9 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     assert_eq!(imported.bytes, bytes.len() as u64);
     assert_eq!(std::fs::read(&imported.path).unwrap(), bytes);
     let files = server.service::<SessionFiles>().unwrap();
-    let chunk = files
-        .0
+    let files_service =
+        AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(&*files);
+    let chunk = files_service
         .read(
             owner.into(),
             imported.file_id.clone(),
@@ -1236,12 +1252,16 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     assert_eq!(reply["end"], json!({"data":"","eof":true}));
     assert_eq!(reply["size"], reply["imported"]["bytes"]);
     assert_eq!(reply["owned"], json!({"owned":true}));
-    assert!(files.0.owns(owner.into(), output.clone()).await.unwrap());
-    let native_paths = files.0.owned_paths(owner.into()).await.unwrap();
+    assert!(
+        files_service
+            .owns(owner.into(), output.clone())
+            .await
+            .unwrap()
+    );
+    let native_paths = files_service.owned_paths(owner.into()).await.unwrap();
     assert_eq!(reply["paths"], json!({"paths":native_paths}));
     assert_eq!(reply["foreignError"], "not_found");
-    let denied = files
-        .0
+    let denied = files_service
         .read(other.into(), imported.file_id, 0, CancellationToken::new())
         .await
         .unwrap_err();
@@ -1942,7 +1962,7 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
-    use dim_agent_capabilities::{host::cancelled_on, prompt_settings::PromptSettings};
+    use dim_agent_capabilities::{host::cancelled_on, prompt::settings::PromptSettings};
     let home = home();
     let mut parts = session_typescript::fixture();
     parts.rows = vec![json!({
@@ -2001,7 +2021,9 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_hooks_registration_uses_the_native_content_owner() {
-    use dim_app_server::hooks_settings::{HooksPluginRequest as HooksPlugin, HooksService};
+    use dim_app_server::plugin_manager::hooks_settings::{
+        HooksPluginRequest as HooksPlugin, HooksService,
+    };
 
     fn hooks_plugin(name: &str) -> HooksPlugin {
         HooksPlugin {
@@ -2062,11 +2084,13 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
     );
     assert!(hooks.refusal(hooks_plugin("foreign-kit")).is_some());
     hooks
-        .register(dim_app_server::hooks_settings::RegisterHooksPlugin {
-            plugin: "foreign-kit".into(),
-            dir: home.to_string_lossy().into_owned(),
-            document,
-        })
+        .register(
+            dim_app_server::plugin_manager::hooks_settings::RegisterHooksPlugin {
+                plugin: "foreign-kit".into(),
+                dir: home.to_string_lossy().into_owned(),
+                document,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -2078,9 +2102,11 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
         with_sources["sources"],
         serde_json::to_value(
             hooks
-                .sources(dim_app_server::hooks_settings::HookSourcesRequest {
-                    cwd: home.to_string_lossy().into_owned(),
-                })
+                .sources(
+                    dim_app_server::plugin_manager::hooks_settings::HookSourcesRequest {
+                        cwd: home.to_string_lossy().into_owned(),
+                    }
+                )
                 .await
                 .unwrap()
         )

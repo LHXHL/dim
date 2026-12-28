@@ -1,16 +1,21 @@
+pub mod guide;
 mod recovery;
+pub mod settings;
+pub mod sources;
+pub mod state;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 use crate::{
-    context_block,
-    context_preparation::{ConfigurationPublisher, ToolSetAdoption},
+    context::block as context_block,
+    context::preparation::{ConfigurationPublisher, PublishedInput, ToolSetAdoption},
     host_config::{HostAdoption, InstructionGate, InstructionSource, InstructionTokens, TurnPin},
-    prompt_guide::{GuideComposeRequest, GuideEntries},
-    prompt_sources::{
+    prompt::guide::{GuideComposeRequest, GuideEntries},
+    prompt::sources::{
         InstructionAdmission, InstructionLoad, InstructionStamp, PromptLoadError, PromptSources,
     },
-    prompt_state::PromptSnapshot,
+    prompt::state::PromptSnapshot,
+    skills::{INSTRUCTIONS_SOURCE, LIST},
 };
 use dim_agent_runtime::*;
 use dim_agent_types::*;
@@ -98,7 +103,7 @@ fn push_entry_change(
     }
 }
 
-fn push_revoke_all(
+pub(crate) fn push_revoke_all(
     entries: &BTreeMap<Key, PromptEntry>,
     changes: &mut Vec<PromptChange>,
     source_name: &str,
@@ -108,6 +113,33 @@ fn push_revoke_all(
             push_revoke(changes, source, scope);
         }
     }
+}
+
+fn change_source(change: &PromptChange) -> &str {
+    match change {
+        PromptChange::Set { entry } => &entry.source,
+        PromptChange::Revoke { source, .. } => source,
+    }
+}
+
+fn list_state_block(block: &InputBlock) -> bool {
+    matches!(
+        block,
+        InputBlock::Raw { text, .. }
+            if text.starts_with("<dim-state source=\"dim/skills/list\"")
+    )
+}
+
+fn forced_list_block(entry: Option<&PromptEntry>, scope: &PromptScope) -> InputBlock {
+    if let Some(entry) = entry {
+        return context_input(entry, false, Some(entry), false);
+    }
+    let source = crate::skills::LIST;
+    let scope = serde_json::to_string(scope).expect("prompt scope serializes");
+    context_block::retire(
+        format!("<dim-state source=\"{source}\" cleared=\"true\"></dim-state>"),
+        format!("state:{source}:{scope}"),
+    )
 }
 
 fn map_load_error(
@@ -156,8 +188,14 @@ fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()
     Ok(())
 }
 
-fn context_rules(before: &PromptSnapshot, changes: &[PromptChange]) -> Vec<InputBlock> {
+fn context_rules(before: &PromptSnapshot, changes: &[PromptChange]) -> Vec<PublishedInput> {
     context_changes(before, changes, false)
+        .into_iter()
+        .map(|block| PublishedInput {
+            block,
+            handover: true,
+        })
+        .collect()
 }
 
 pub async fn migrate_prompt_references(timeline: Arc<Timeline>) -> Result<bool> {
@@ -214,12 +252,16 @@ struct PromptState {
     pending: BTreeMap<String, Pending>,
     instructions: [SourceMeta; 2],
     turn_pin: Option<(String, TurnPin)>,
+    skills: Option<Arc<[String]>>,
+    skills_list_input: Option<String>,
     read_owed: [u64; 2],
     read_paid: [u64; 2],
 }
 
 pub struct Prompt {
     sources: Arc<PromptSources>,
+    skills: rutis::host::Key<crate::skills::SessionSkills>,
+    skills_config: rutis::host::Key<crate::skills::SkillsConfig>,
     publisher: Arc<ConfigurationPublisher>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
@@ -246,6 +288,30 @@ enum InstructionStampCheck {
 }
 
 impl Prompt {
+    fn canonical_skill_target(&self, target: &mut PromptSourceTarget) -> Result<()> {
+        if self.ctx.get_at(&self.skills_config).is_none()
+            || !matches!(target.source.as_str(), LIST | INSTRUCTIONS_SOURCE)
+        {
+            return Ok(());
+        }
+        let PromptScope::Branch { timeline } = &target.scope else {
+            return Err(AgentError::InvalidInput(
+                "skill prompt sources require branch scope".into(),
+            ));
+        };
+        let own = self.branch_phase.identity().branch_id;
+        let ancestry = self.timeline.ancestors();
+        if *timeline != own && !ancestry.iter().any(|(branch, _)| branch == timeline) {
+            return Err(AgentError::InvalidInput(
+                "prompt scope is outside branch ancestry".into(),
+            ));
+        }
+        target.scope = PromptScope::Branch {
+            timeline: ROOT_BRANCH_ID.into(),
+        };
+        Ok(())
+    }
+
     fn validate_update(update: &ConfigureUpdate) -> Result<()> {
         let mut seen = BTreeSet::new();
         for target in &update.sources {
@@ -311,7 +377,7 @@ impl Prompt {
         gate: &InstructionGate,
         turn_adoption: bool,
     ) -> bool {
-        let Some((_, pin)) = state.turn_pin else {
+        let Some((_, pin)) = state.turn_pin.as_ref() else {
             return true;
         };
         let index = source.index();
@@ -346,7 +412,7 @@ impl Prompt {
         skip_off: bool,
         turn_adoption: bool,
     ) -> Result<Option<InstructionAdmission>> {
-        let gate = crate::prompt_sources::instruction_gate(&self.sources, source)?;
+        let gate = crate::prompt::sources::instruction_gate(&self.sources, source)?;
         if skip_off && gate.mode == InstructionMode::Off {
             return Ok(None);
         }
@@ -457,6 +523,14 @@ impl Prompt {
             return Err(AgentError::Cancelled("instruction stamp expired".into()));
         }
         let events = self.write(drafts)?;
+        for event in &events {
+            if let EventKind::InputMessage(data) = &event.kind
+                && data.handover.is_none()
+                && data.blocks.iter().any(list_state_block)
+            {
+                state.skills_list_input = Some(event.id.clone());
+            }
+        }
         Self::record_instruction_stamps_locked(&mut state, accepted_stamps, true);
         drop(_order);
         after(&mut state, &events);
@@ -514,7 +588,7 @@ impl Prompt {
                             push_revoke_all(
                                 &current.entries,
                                 &mut changes,
-                                crate::prompt_sources::USER_INSTRUCTIONS,
+                                crate::prompt::sources::USER_INSTRUCTIONS,
                             );
                         }
                     }
@@ -656,8 +730,28 @@ impl Prompt {
                 loaded.push((target.clone(), value));
                 continue;
             }
+            if (target.source == crate::skills::LIST
+                || target.source == crate::skills::INSTRUCTIONS_SOURCE)
+                && let Some(session_skills) = self.session_skills()?
+            {
+                let selection = self.skill_selection();
+                let value = if target.source == crate::skills::LIST {
+                    let entry =
+                        session_skills.list_entry(selection.as_deref(), target.scope.clone());
+                    #[cfg(feature = "testing")]
+                    test_pause(self, "load-list").await;
+                    LoadedValue::Plain(entry)
+                } else {
+                    LoadedValue::Plain(
+                        session_skills
+                            .instructions_entry(selection.as_deref(), target.scope.clone()),
+                    )
+                };
+                loaded.push((target.clone(), value));
+                continue;
+            }
             #[cfg(feature = "testing")]
-            if target.source == crate::prompt_sources::USER_INSTRUCTIONS {
+            if target.source == crate::prompt::sources::USER_INSTRUCTIONS {
                 test_pause(self, "load-user").await;
             }
             let span = tracing::info_span!(
@@ -678,7 +772,7 @@ impl Prompt {
                 PromptConfigureError::from(self.report_panic(panic))
             };
             let result: std::result::Result<LoadedValue, PromptLoadError> =
-                if crate::prompt_sources::has_builtin_instructions(&self.sources)
+                if crate::prompt::sources::has_builtin_instructions(&self.sources)
                     && let Some(source) = InstructionSource::from_name(&target.source)
                 {
                     let Some(admission) = self
@@ -697,7 +791,7 @@ impl Prompt {
                         loaded.push((target.clone(), LoadedValue::Instruction(None)));
                         continue;
                     };
-                    AssertUnwindSafe(crate::prompt_sources::load_instruction(
+                    AssertUnwindSafe(crate::prompt::sources::load_instruction(
                         &self.sources,
                         target.clone(),
                         source,
@@ -903,6 +997,21 @@ impl Prompt {
         }
         let through = self.timeline.sequence();
         self.advance(through).await?;
+        let pending = self.state.lock().unwrap().skills_list_input.clone();
+        if let Some(id) = pending {
+            let consumed =
+                recovery::consumed(&self.timeline, std::slice::from_ref(&id), through).await?;
+            if consumed.contains(&id) {
+                self.state.lock().unwrap().skills_list_input = None;
+            }
+        }
+        let force_list = delivery.is_some()
+            && host.as_ref().is_some_and(|host| host.apply)
+            && self.state.lock().unwrap().skills_list_input.is_some();
+        let selection_changed = host.as_ref().is_some_and(|host| {
+            host.mount.effective_skills(&host.config).map(Arc::from)
+                != self.state.lock().unwrap().skills
+        });
         let tools_changed = tools.is_some();
         let split_root = match (&host, tools_changed) {
             (Some(host), true) if host.split_creation => {
@@ -912,7 +1021,7 @@ impl Prompt {
         };
         let targets: Vec<PromptSourceTarget> = host
             .as_ref()
-            .filter(|_| crate::prompt_sources::has_builtin_instructions(&self.sources))
+            .filter(|_| crate::prompt::sources::has_builtin_instructions(&self.sources))
             .map(|host| {
                 let state = self.state.lock().unwrap();
                 let pin = state.turn_pin.as_ref().map_or(&host.pin, |(_, pin)| pin);
@@ -960,8 +1069,12 @@ impl Prompt {
         }
         #[cfg(feature = "testing")]
         let mut retried = false;
+        let mut list_written = false;
         loop {
-            let (changes, model, accepted_stamps) = {
+            let root_scope = PromptScope::Branch {
+                timeline: ROOT_BRANCH_ID.into(),
+            };
+            let (changes, model, accepted_stamps, forced_list) = {
                 let current = self.projection.lock().unwrap();
                 let mut changes = match &host {
                     Some(host) if tools_changed => {
@@ -970,6 +1083,49 @@ impl Prompt {
                     }
                     _ => Vec::new(),
                 };
+                let mut forced_list = None;
+                if let Some(host) = &host
+                    && host.apply
+                {
+                    let list = match self.session_skills() {
+                        Ok(Some(skills)) => Some(skills.list_entry(
+                            host.mount.effective_skills(&host.config),
+                            root_scope.clone(),
+                        )),
+                        Ok(None) => None,
+                        Err(error @ AgentError::Reloading(_))
+                            if selection_changed || force_list =>
+                        {
+                            return Err(error);
+                        }
+                        Err(AgentError::Reloading(_)) => None,
+                        Err(error) => return Err(error),
+                    };
+                    if let Some(entry) = &list {
+                        if force_list {
+                            changes.retain(|change| change_source(change) != crate::skills::LIST);
+                            match entry {
+                                Some(entry) => changes.push(PromptChange::Set {
+                                    entry: entry.clone(),
+                                }),
+                                None => changes.push(PromptChange::Revoke {
+                                    source: crate::skills::LIST.into(),
+                                    scope: root_scope.clone(),
+                                }),
+                            }
+                        } else {
+                            push_entry_change(
+                                &current.snapshot.entries,
+                                &mut changes,
+                                crate::skills::LIST.to_owned(),
+                                root_scope.clone(),
+                                entry.clone(),
+                            );
+                        }
+                    }
+                    list_written = list.is_some();
+                    forced_list = force_list.then_some(list.clone()).flatten();
+                }
                 let model = host.as_ref().filter(|_| tools_changed).and_then(|host| {
                     current
                         .configuration
@@ -977,7 +1133,7 @@ impl Prompt {
                         .then(|| host.config.model.clone())
                 });
                 if let Some(host) = &host
-                    && crate::prompt_sources::has_builtin_instructions(&self.sources)
+                    && crate::prompt::sources::has_builtin_instructions(&self.sources)
                 {
                     for source in InstructionSource::ALL {
                         if host.pin.mode(source) == InstructionMode::Off {
@@ -994,7 +1150,7 @@ impl Prompt {
                     }
                     changes.push(change);
                 }
-                (changes, model, stamps)
+                (changes, model, stamps, forced_list)
             };
             #[cfg(feature = "testing")]
             if !retried {
@@ -1005,13 +1161,29 @@ impl Prompt {
                 .await;
             }
             let mut retry_stale = false;
+            let forced_scope = root_scope.clone();
             let published = self
                 .adopt(
                     changes,
                     model,
                     tools.clone(),
                     delivery.as_ref(),
-                    context_rules,
+                    move |before, changes| {
+                        let mut inputs = context_rules(before, changes);
+                        if let Some(pinned) = &forced_list {
+                            inputs.retain(|input| !list_state_block(&input.block));
+                            let block = forced_list_block(pinned.as_ref(), &forced_scope);
+                            inputs.push(PublishedInput {
+                                block: block.clone(),
+                                handover: true,
+                            });
+                            inputs.push(PublishedInput {
+                                block,
+                                handover: false,
+                            });
+                        }
+                        inputs
+                    },
                     |mut drafts| {
                         if let Some(host) = &host
                             && host.apply
@@ -1029,6 +1201,24 @@ impl Prompt {
                             &mut retry_stale,
                             |_| Ok(()),
                             |state, _| {
+                                if let Some(host) = &host
+                                    && host.apply
+                                {
+                                    for (source, written) in
+                                        [(LIST, list_written), (INSTRUCTIONS_SOURCE, true)]
+                                    {
+                                        if written
+                                            && let Some(owner) = state
+                                                .owners
+                                                .get(&(source.to_owned(), root_scope.clone()))
+                                                .cloned()
+                                        {
+                                            Self::supersede(state, &owner);
+                                        }
+                                    }
+                                    state.skills =
+                                        host.mount.effective_skills(&host.config).map(Arc::from);
+                                }
                                 if clear_reenable && let Some((_, pin)) = state.turn_pin.as_mut() {
                                     pin.reenable = [false; 2];
                                 }
@@ -1069,7 +1259,7 @@ impl Prompt {
             let moving = owner.clone();
             let delivery = move |system: SystemPrompt| -> BoxFuture<
                 'static,
-                std::result::Result<(), crate::prompt_guide::GuideObserveError>,
+                std::result::Result<(), crate::prompt::guide::GuideObserveError>,
             > {
                 let owner = moving.clone();
                 let seen = seen.clone();
@@ -1146,9 +1336,24 @@ impl Prompt {
             || (state.read_owed[index] > state.read_paid[index]
                 && pin.mode(source) == InstructionMode::Auto)
     }
-
+    fn session_skills(&self) -> Result<Option<Arc<crate::skills::SessionSkills>>> {
+        if self.ctx.get_at(&self.skills_config).is_none() {
+            return Ok(None);
+        }
+        self.ctx
+            .get_at(&self.skills)
+            .map(Some)
+            .ok_or_else(|| AgentError::Reloading("skills".into()))
+    }
+    fn skill_selection(&self) -> Option<Arc<[String]>> {
+        let state = self.state.lock().unwrap();
+        state
+            .turn_pin
+            .as_ref()
+            .map_or_else(|| state.skills.clone(), |(_, pin)| pin.skills.clone())
+    }
     async fn consume_result(&self, id: &str) -> Result<()> {
-        let (update, loaded, valid) = {
+        let (update, loaded, open, valid) = {
             let mut state = self.state.lock().unwrap();
             let Some(pending) = state.pending.get_mut(id) else {
                 return Ok(());
@@ -1164,8 +1369,8 @@ impl Prompt {
                 })?;
                 (update, cancelled, loaded)
             };
-            let valid = !state.closed
-                && !cancelled
+            let open = self.check_open_locked(&state);
+            let valid = !cancelled
                 && update.sources.iter().all(|target| {
                     state
                         .owners
@@ -1173,10 +1378,22 @@ impl Prompt {
                         .is_some_and(|owner| owner == id)
                 })
                 && (update.model.is_none() || state.configuration_owner.as_deref() == Some(id));
-            (update, loaded, valid)
+            (update, loaded, open, valid)
         };
+        if let Err(error) = open {
+            self.finish(id, Err(PromptConfigureError::from(error.clone())));
+            return Err(error);
+        }
         if !valid {
             self.finish(id, Ok(ConfigureOutcome::Superseded));
+            #[cfg(feature = "testing")]
+            if update
+                .sources
+                .iter()
+                .any(|target| target.source == crate::skills::LIST)
+            {
+                test_pause(self, "list-result-consumed").await;
+            }
             return Ok(());
         }
         let loaded = match loaded {
@@ -1199,8 +1416,10 @@ impl Prompt {
             .iter()
             .map(|target| target.scope.clone())
             .collect();
-        self.ensure_scopes(&scopes, self.timeline.sequence())
-            .await?;
+        if let Err(error) = self.ensure_scopes(&scopes, self.timeline.sequence()).await {
+            self.finish(id, Err(PromptConfigureError::from(error.clone())));
+            return Err(error);
+        }
         #[cfg(feature = "testing")]
         let mut retried = false;
         loop {
@@ -1237,16 +1456,16 @@ impl Prompt {
                             &accepted_stamps,
                             &mut retry_stale,
                             |state| {
-                                let pending_valid = !state.closed
-                                    && state.pending.get(id).is_some_and(|pending| {
-                                        !pending.cancel.is_cancelled()
-                                            && pending.versions.iter().all(|(key, version)| {
-                                                state
-                                                    .adopted_versions
-                                                    .get(key)
-                                                    .is_none_or(|&adopted| *version >= adopted)
-                                            })
-                                    });
+                                self.check_open_locked(state)?;
+                                let pending_valid = state.pending.get(id).is_some_and(|pending| {
+                                    !pending.cancel.is_cancelled()
+                                        && pending.versions.iter().all(|(key, version)| {
+                                            state
+                                                .adopted_versions
+                                                .get(key)
+                                                .is_none_or(|&adopted| *version >= adopted)
+                                        })
+                                });
                                 if pending_valid {
                                     Ok(())
                                 } else {
@@ -1275,6 +1494,14 @@ impl Prompt {
                         None => ConfigureOutcome::Unchanged,
                     };
                     self.finish(id, Ok(outcome));
+                    #[cfg(feature = "testing")]
+                    if update
+                        .sources
+                        .iter()
+                        .any(|target| target.source == crate::skills::LIST)
+                    {
+                        test_pause(self, "list-result-consumed").await;
+                    }
                     break;
                 }
                 Err(AgentError::Cancelled(_)) if retry_stale => {
@@ -1285,7 +1512,11 @@ impl Prompt {
                     continue;
                 }
                 Err(AgentError::Cancelled(_)) => {
-                    self.finish(id, Ok(ConfigureOutcome::Superseded));
+                    if let Err(error) = self.ensure_open() {
+                        self.finish(id, Err(error));
+                    } else {
+                        self.finish(id, Ok(ConfigureOutcome::Superseded));
+                    }
                     break;
                 }
                 Err(error) => {
@@ -1310,7 +1541,7 @@ impl Prompt {
         model: Option<ModelSelection>,
         tools: Option<ToolSetAdoption>,
         delivery: Option<&TurnDelivery>,
-        inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<InputBlock> + Send,
+        inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<PublishedInput> + Send,
         write: impl FnOnce(Vec<EventDraft>) -> Result<Vec<Arc<AgentEvent>>> + Send,
     ) -> Result<Option<u64>> {
         let sequence = {
@@ -1334,15 +1565,20 @@ impl Prompt {
 
     async fn configure_inner(
         self: Arc<Self>,
-        request: PromptConfigure,
+        mut request: PromptConfigure,
     ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
         self.ensure_open()?;
         let mut targets = Vec::with_capacity(request.sources.len() + request.reload.len());
         for source in &request.sources {
-            if let Some(entry) = &source.entry {
-                validate_entry(&source.target, entry).map_err(PromptConfigureError::from)?;
+            let PromptSourceAdoption { target, entry, .. } = source;
+            if let Some(entry) = entry.as_ref() {
+                validate_entry(target, entry).map_err(PromptConfigureError::from)?;
             }
-            targets.push(source.target.clone());
+            targets.push(target.clone());
+        }
+        for target in &mut request.reload {
+            self.canonical_skill_target(target)
+                .map_err(PromptConfigureError::from)?;
         }
         targets.extend(request.reload);
         let update = ConfigureUpdate {
@@ -1446,6 +1682,8 @@ pub struct PromptPlugin {
     guide: rutis::host::Key<GuideEntries>,
     state: rutis::host::Key<StateCell<PromptSnapshot>>,
     prompt: rutis::host::Key<Prompt>,
+    skills: rutis::host::Key<crate::skills::SessionSkills>,
+    skills_config: rutis::host::Key<crate::skills::SkillsConfig>,
 }
 impl PromptPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -1461,6 +1699,11 @@ impl PromptPlugin {
             guide: names.key()?,
             state: names.state_cell()?,
             prompt: names.key()?,
+            skills: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
+            skills_config: crate::skills::config_key(
+                names.instance(dim_agent_runtime::SESSION_GROUP)?,
+            ),
         })
     }
 }
@@ -1500,6 +1743,8 @@ impl DynPlugin for PromptPlugin {
             let service = Arc::new(Prompt {
                 this: std::sync::OnceLock::new(),
                 sources,
+                skills: self.skills.clone(),
+                skills_config: self.skills_config.clone(),
                 publisher,
                 timeline: timeline.clone(),
                 dispatcher: dispatcher.clone(),
@@ -1539,7 +1784,9 @@ impl DynPlugin for PromptPlugin {
                     .keys()
                     .cloned()
                     .collect::<Vec<_>>();
-                let error = if owner.branch_phase.phase() >= BranchPhase::Closing {
+                let error = if let Some(fault) = owner.scope.failure() {
+                    PromptConfigureError::from(AgentError::from(fault))
+                } else if owner.branch_phase.phase() >= BranchPhase::Closing {
                     PromptConfigureError::Closed {
                         message: "Prompt is closed".into(),
                     }
@@ -1812,6 +2059,7 @@ impl DynPlugin for PromptPlugin {
                             error,
                             AgentError::Cancelled(_)
                                 | AgentError::Closed(_)
+                                | AgentError::Reloading(_)
                                 | AgentError::InvalidInput(_)
                         )
                     {
@@ -1910,7 +2158,7 @@ impl Prompt {
 }
 
 impl Prompt {
-    fn snapshot_inner(&self) -> crate::prompt_state::PromptSnapshot {
+    fn snapshot_inner(&self) -> crate::prompt::state::PromptSnapshot {
         self.snapshot.get()
     }
 
@@ -2210,6 +2458,40 @@ pub(crate) fn pin_turn(prompt: &Prompt, turn_id: String, pin: TurnPin) {
     prompt.state.lock().unwrap().turn_pin = Some((turn_id, pin));
 }
 
+pub(crate) fn seed_skills(prompt: &Prompt, skills: Option<Vec<String>>) {
+    prompt.state.lock().unwrap().skills = skills.map(Arc::from);
+}
+
+pub(crate) fn pinned_skill_selection(prompt: &Prompt) -> Option<Option<Arc<[String]>>> {
+    prompt
+        .state
+        .lock()
+        .unwrap()
+        .turn_pin
+        .as_ref()
+        .map(|(_, pin)| pin.skills.clone())
+}
+
+pub(crate) fn skill_instructions_text(prompt: &Prompt) -> Result<Option<String>> {
+    Ok(prompt
+        .session_skills()?
+        .map(|skills| skills.instructions.to_string()))
+}
+
+pub(crate) fn skill_selection_for_turn(prompt: &Prompt, turn_id: &str) -> Option<Arc<[String]>> {
+    let state = prompt.state.lock().unwrap();
+    match &state.turn_pin {
+        Some((id, pin)) if id == turn_id => pin.skills.clone(),
+        _ => state.skills.clone(),
+    }
+}
+
+pub(crate) fn skill_selection_empty(prompt: &Prompt) -> bool {
+    prompt
+        .skill_selection()
+        .is_some_and(|skills| skills.is_empty())
+}
+
 pub(crate) fn clear_turn_pin(prompt: &Prompt, turn_id: &str) {
     let mut state = prompt.state.lock().unwrap();
     if state.turn_pin.as_ref().is_some_and(|(id, _)| id == turn_id) {
@@ -2343,7 +2625,7 @@ pub(crate) fn instruction_read_owed(prompt: &Prompt) -> [bool; 2] {
     std::array::from_fn(|index| state.read_owed[index] > state.read_paid[index])
 }
 
-pub fn snapshot(prompt: &Prompt) -> crate::prompt_state::PromptSnapshot {
+pub fn snapshot(prompt: &Prompt) -> crate::prompt::state::PromptSnapshot {
     prompt.snapshot_inner()
 }
 

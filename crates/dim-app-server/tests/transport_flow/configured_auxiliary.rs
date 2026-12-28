@@ -5,13 +5,13 @@ use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     host::{AuxiliaryErrorCode, AuxiliaryReply, AuxiliaryRequest, ModelPortError},
     model_provider::ModelProviderPlugin,
-    provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
+    model_provider::service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
     timeline_tree::BranchToolConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::SessionConfig;
 use dim_agent_types::{Message, ModelId, ModelRequest, ModelSelection, Role};
-use dim_app_server::session_typescript::SessionTypeScriptConfig;
+use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -114,11 +114,11 @@ async fn launch_configured_with(
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_agent_capabilities::defaults::install_compaction(
         &mut builder,
         models.clone(),
-        dim_agent_capabilities::summary_strategy::ProductSummaryStrategyConfig::default(),
+        dim_agent_capabilities::context::summary_strategy::ProductSummaryStrategyConfig::default(),
     );
     dim_agent_aimux::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);

@@ -1,7 +1,7 @@
 use super::*;
 use dim_agent_capabilities::{
+    prompt::sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
     prompt::testing::{HeldRead, hold_first_preparation, instruction_reads},
-    prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
 };
 
 const FEATURE: &str = "session.host_config.instructions";
@@ -1794,7 +1794,7 @@ pub(super) async fn product_with_poll(
     product_with_poll_and_clock(
         home,
         every,
-        Arc::new(dim_agent_capabilities::prompt_sources::local_today),
+        Arc::new(dim_agent_capabilities::prompt::sources::local_today),
     )
     .await
 }
@@ -1802,7 +1802,7 @@ pub(super) async fn product_with_poll(
 async fn product_with_poll_and_clock(
     home: &Path,
     every: Duration,
-    today: dim_agent_capabilities::prompt_sources::Today,
+    today: dim_agent_capabilities::prompt::sources::Today,
 ) -> (RunningServer, Client, Arc<Recorder>) {
     let native = home.join("native");
     std::fs::create_dir_all(home.join("user")).unwrap();
@@ -1818,8 +1818,8 @@ async fn product_with_poll_and_clock(
         },
         Default::default(),
     );
-    dim_agent_capabilities::prompt_sources::install_with_clock(&mut builder, today, every);
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_with_clock(&mut builder, today, every);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
@@ -1842,9 +1842,9 @@ async fn product_with_poll_and_clock(
 
 async fn product_with_compaction(home: &Path) -> (RunningServer, Client, Arc<Recorder>) {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
-        context_methods::ContextMethodsPlugin,
-        context_model::window_facts,
+        context::methods::ContextMethodsPlugin,
+        context::model::window_facts,
+        defaults::adapters::DefaultPrepareModelPlugin,
         host::{
             CompactionInput, CompactionStrategy, CompactionStrategyHost, ContextModel,
             ContextModelHost, IdentityContext, ModelHost, PrepareContextHost, ResolveContextModel,
@@ -1913,7 +1913,7 @@ async fn product_with_compaction(home: &Path) -> (RunningServer, Client, Arc<Rec
         },
         Default::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
@@ -4027,10 +4027,13 @@ async fn r6_project_off_between_refresh_checks_keeps_independent_user() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() {
     const SKILLS_FEATURE: &str = "session.host_config.skills";
+    const SKILLS_UPDATE_FEATURE: &str = "session.host_config.update.skills";
     let home = private_temp_dir("di-matrix-");
     let (server, mut setup, _) = product(home.path(), None).await;
     let mut none = Client::new_version(&server, false, 4).await;
     let mut only_skills = Client::new_version_offering(&server, false, 4, &[SKILLS_FEATURE]).await;
+    let mut only_skills_update =
+        Client::new_version_offering(&server, false, 4, &[SKILLS_UPDATE_FEATURE]).await;
     let mut only_instr_query = Client::new_version_offering(&server, false, 4, &[FEATURE]).await;
     let mut only_instr_update =
         Client::new_version_offering(&server, false, 4, &[UPDATE_FEATURE]).await;
@@ -4038,8 +4041,16 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
         Client::new_version_offering(&server, false, 4, &[FEATURE, SKILLS_FEATURE]).await;
     let mut update_and_skills =
         Client::new_version_offering(&server, false, 4, &[UPDATE_FEATURE, SKILLS_FEATURE]).await;
+    let mut skills_update_and_instr_update =
+        Client::new_version_offering(&server, false, 4, &[UPDATE_FEATURE, SKILLS_UPDATE_FEATURE])
+            .await;
 
-    for feature in [FEATURE, UPDATE_FEATURE, SKILLS_FEATURE] {
+    for feature in [
+        FEATURE,
+        UPDATE_FEATURE,
+        SKILLS_FEATURE,
+        SKILLS_UPDATE_FEATURE,
+    ] {
         assert!(
             update_and_skills
                 .features
@@ -4102,6 +4113,7 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
                        user: &str,
                        r_none: Value,
                        r_skills: Value,
+                       r_skills_update: Value,
                        r_query: Value,
                        r_update: Value,
                        r_query_skills: Value,
@@ -4114,6 +4126,7 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
             r_skills,
             json!({"version": v, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST", "skills": ["docs-style"]})
         );
+        assert_eq!(r_skills_update, r_skills);
         let instr = json!({
             "version": v, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST",
             "projectInstructions": project, "userInstructions": user
@@ -4134,6 +4147,7 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
         "auto",
         none.rpc(GET, get.clone()).await["result"].clone(),
         only_skills.rpc(GET, get.clone()).await["result"].clone(),
+        only_skills_update.rpc(GET, get.clone()).await["result"].clone(),
         only_instr_query.rpc(GET, get.clone()).await["result"].clone(),
         only_instr_update.rpc(GET, get.clone()).await["result"].clone(),
         query_and_skills.rpc(GET, get.clone()).await["result"].clone(),
@@ -4146,11 +4160,27 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
             json!({"sessionId": id, "expectedVersion": 0, "skills": []}),
         )
         .await;
-    assert_eq!(skills_update["error"]["code"], -32602, "{skills_update}");
-    assert_eq!(
-        skills_update["error"]["data"]["appError"], "invalid_params",
-        "{skills_update}"
+    assert_ok(&skills_update);
+    assert!(
+        skills_update["result"].get("skills").is_none(),
+        "a client without the update capability keeps the previous reply shape: {skills_update}"
     );
+    let cleared = update_and_skills.rpc(GET, json!({"sessionId": id})).await;
+    assert_ok(&cleared);
+    assert_eq!(cleared["result"]["skills"], json!([]), "{cleared}");
+    assert_eq!(
+        cleared["result"]["version"], skills_update["result"]["version"],
+        "{cleared}"
+    );
+
+    let skills_update = skills_update_and_instr_update
+        .rpc(
+            UPDATE,
+            json!({"sessionId": id, "expectedVersion": skills_update["result"]["version"], "skills": ["docs-style"]}),
+        )
+        .await;
+    assert_ok(&skills_update);
+    assert_eq!(skills_update["result"]["skills"], json!(["docs-style"]));
 
     let empty = update_and_skills
         .rpc(UPDATE, json!({"sessionId": id, "expectedVersion": 0}))
@@ -4162,15 +4192,15 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
         "appendSystemPrompt",
         "projectInstructions",
         "userInstructions",
+        "skills",
     ] {
         assert!(empty_msg.contains(field), "{empty_msg}");
     }
-    assert!(!empty_msg.contains("skills"), "{empty_msg}");
 
     let disable_project = only_skills
         .rpc(
             UPDATE,
-            json!({"sessionId": id, "expectedVersion": 0, "projectInstructions": "off"}),
+            json!({"sessionId": id, "expectedVersion": skills_update["result"]["version"], "projectInstructions": "off"}),
         )
         .await;
     assert_ok(&disable_project);
@@ -4187,6 +4217,7 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
         "auto",
         none.rpc(GET, get.clone()).await["result"].clone(),
         only_skills.rpc(GET, get.clone()).await["result"].clone(),
+        only_skills_update.rpc(GET, get.clone()).await["result"].clone(),
         only_instr_query.rpc(GET, get.clone()).await["result"].clone(),
         only_instr_update.rpc(GET, get.clone()).await["result"].clone(),
         query_and_skills.rpc(GET, get.clone()).await["result"].clone(),
@@ -4435,7 +4466,7 @@ async fn product_with_write_gate(
         },
         Default::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
@@ -4631,6 +4662,7 @@ async fn child_open_env_keep_case(attach: bool, move_cwd: bool, disable: bool) {
         "---\nname: docs-style\ndescription: OPEN_ENV_SKILL_DESCRIPTION\n---\n\nFollow docs-style.\n",
     )
     .unwrap();
+    super::skills::enable_project_skill_in_settings(&root, "docs-style");
     let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
     let first = turn_messages(&mut client, &model, &id, "main", "first").await;
@@ -5202,8 +5234,8 @@ async fn periodic_check_during_child_env_switch_user_read_applies_revoke_and_use
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn periodic_check_applies_user_revoke_and_date_when_single_source_project_read_fails() {
     use dim_agent_capabilities::{
+        prompt::sources::DATE,
         prompt::{Prompt, PromptConfigure, testing::hold_read_after_check},
-        prompt_sources::DATE,
     };
     use dim_agent_runtime::PromptSourceTarget;
     use dim_agent_types::PromptScope;

@@ -1,20 +1,19 @@
 use crate::{
-    approval::{Approval, DecideRequest},
-    branch_input::append_own,
-    context_block::{element, raw},
+    agent_loop::branch_input::append_own,
+    agent_loop::input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    context::block::{element, raw},
     hooks::{
-        HookEvent, HookHandler, HookSourceId, HookSourcesHost, HookSourcesSnapshot, OnFailure,
-        handlers,
+        HookEvent, HookHandler, HookSourceId, HookSources, HookSourcesSnapshot, OnFailure, handlers,
     },
     host::HostError,
     host_platform::{
         HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
-    input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
-    permission::{AdviceReply, AdviceRequest, Decision, Permission},
-    tool_binding::ToolBinding,
+    permission::approval::{Approval, DecideRequest},
+    permission::{AdviceReply, AdviceRequest, AdvisorOutcome, AdvisorRun, Decision, Permission},
     tool_registry::ToolRegistry,
+    workspace_tools::tool_binding::ToolBinding,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_runtime::{
@@ -75,7 +74,7 @@ pub struct HookRun {
 type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
 
 pub struct HooksRuntime {
-    sources: Arc<HookSourcesHost>,
+    sources: Arc<HookSources>,
     platform: Arc<HostPlatform>,
     host: HostInfo,
     config: Arc<SessionConfig>,
@@ -86,9 +85,7 @@ pub struct HooksRuntime {
 
 impl HooksRuntime {
     async fn snapshot(&self) -> Option<HookSourcesSnapshot> {
-        match self
-            .sources
-            .read(Path::new(&self.config.cwd), &self.cancel)
+        match super::read_hook_sources(&self.sources, Path::new(&self.config.cwd), &self.cancel)
             .await
         {
             Ok(snapshot) => Some(snapshot),
@@ -97,6 +94,19 @@ impl HooksRuntime {
                 None
             }
         }
+    }
+
+    async fn still_in_effect(
+        &self,
+        event: HookEvent,
+        tool: &str,
+        aliases: &[String],
+        answered: &[HookHandler],
+    ) -> bool {
+        self.snapshot().await.is_some_and(|snapshot| {
+            let current = handlers(&snapshot, event, Some(tool), aliases);
+            answered.iter().any(|handler| current.contains(handler))
+        })
     }
 
     fn payload(&self, event: HookEvent, branch: &str) -> JsonObject {
@@ -420,7 +430,7 @@ impl HooksRuntime {
             .into_iter()
             .map(|key| (key.to_owned(), None))
             .collect();
-        let home = match self.sources.0.home() {
+        let home = match super::hook_sources_home(&self.sources) {
             Some(home) => Some(
                 home.to_str()
                     .ok_or_else(|| "DIMCODE_HOME is not UTF-8".to_owned())?
@@ -503,7 +513,7 @@ fn exit_two(event: HookEvent, stderr: &[u8]) -> HookResult {
 }
 
 fn escaped(parts: &[String]) -> String {
-    crate::context_block::text(&parts.join("\n"))
+    crate::context::block::text(&parts.join("\n"))
 }
 
 fn capped(text: &str) -> Option<String> {
@@ -860,7 +870,7 @@ impl PromptSubmitCheck {
 }
 
 pub struct HooksSessionPlugin {
-    sources: Key<HookSourcesHost>,
+    sources: Key<HookSources>,
     platform: Key<HostPlatform>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionScope>,
@@ -974,7 +984,7 @@ fn alias(
     if let (Some(server), Some(original)) = (server, original) {
         return vec![
             format!("mcp__{server}__{original}"),
-            crate::mcp_names::legacy(server, original),
+            crate::tool_registry::mcp_names::legacy(server, original),
         ];
     }
     match (name, risk) {
@@ -1250,9 +1260,9 @@ impl Branch {
                 .chain(bound.iter().map(fields))
                 .chain(declared.as_deref().unwrap_or_default().iter().map(fields)),
             |name, server, original| match self.binding.legacy_alias(request_id, name) {
-                crate::mcp_names::LegacyAlias::Unique(_) => true,
-                crate::mcp_names::LegacyAlias::Ambiguous(_) => false,
-                crate::mcp_names::LegacyAlias::None => {
+                crate::tool_registry::mcp_names::LegacyAlias::Unique(_) => true,
+                crate::tool_registry::mcp_names::LegacyAlias::Ambiguous(_) => false,
+                crate::tool_registry::mcp_names::LegacyAlias::None => {
                     self.binding.origin_selects(server, original, name)
                 }
             },
@@ -1949,8 +1959,11 @@ impl Branch {
             .results
             .into_iter()
             .filter(|item| {
-                crate::tool_executor::SettlementDisposition::of(tags.as_deref(), &item.call_id)
-                    .is_none()
+                crate::workspace_tools::tool_executor::SettlementDisposition::of(
+                    tags.as_deref(),
+                    &item.call_id,
+                )
+                .is_none()
             })
             .collect();
         if results.is_empty() {
@@ -2168,20 +2181,35 @@ impl Branch {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let decision = runs.iter().filter_map(permission_decision).fold(
-            None,
-            |acc: Option<ApprovalDecision>, next| match (acc, next) {
-                (_, ApprovalDecision::Deny) | (Some(ApprovalDecision::Deny), _) => {
-                    Some(ApprovalDecision::Deny)
-                }
-                (Some(ApprovalDecision::Allow), _) | (_, ApprovalDecision::Allow) => {
-                    Some(ApprovalDecision::Allow)
-                }
-            },
-        );
-        if let Some(decision) = decision
-            && !(decision == ApprovalDecision::Allow
-                && crate::workspace_tools::is_human_required_tool(&data.call.name))
+        let mut denied = false;
+        let mut allowed = Vec::new();
+        for (handler, run) in runs {
+            match permission_decision(&run) {
+                Some(ApprovalDecision::Deny) => denied = true,
+                Some(ApprovalDecision::Allow) => allowed.push(handler),
+                None => {}
+            }
+        }
+        let decision = if denied {
+            Some(ApprovalDecision::Deny)
+        } else if !allowed.is_empty()
+            && !crate::workspace_tools::is_human_required_tool(&data.call.name)
+            && self
+                .runtime
+                .still_in_effect(
+                    HookEvent::PermissionRequest,
+                    &data.call.name,
+                    &alias,
+                    &allowed,
+                )
+                .await
+        {
+            Some(ApprovalDecision::Allow)
+        } else {
+            None
+        };
+        if !cancel.is_cancelled()
+            && let Some(decision) = decision
         {
             let _ = self
                 .approval
@@ -2191,13 +2219,22 @@ impl Branch {
         Ok(())
     }
 
-    async fn advise(self: &Arc<Self>, request: &AdviceRequest) -> Result<AdviceReply, HostError> {
+    async fn advise(
+        self: &Arc<Self>,
+        request: &AdviceRequest,
+    ) -> Result<AdvisorOutcome, HostError> {
         let trigger = self.view.lock().unwrap().last;
         let Some(snapshot) = self.runtime.snapshot().await else {
-            return Ok(AdviceReply::None);
+            return Ok(AdvisorOutcome {
+                reply: AdviceReply::None,
+                run: AdvisorRun::HooksIdle,
+            });
         };
         if handlers(&snapshot, HookEvent::PreToolUse, None, &[]).is_empty() {
-            return Ok(AdviceReply::None);
+            return Ok(AdvisorOutcome {
+                reply: AdviceReply::None,
+                run: AdvisorRun::HooksIdle,
+            });
         }
         let request_id = match &request.source {
             BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
@@ -2218,7 +2255,10 @@ impl Branch {
             &alias,
         );
         if matching.is_empty() {
-            return Ok(AdviceReply::None);
+            return Ok(AdvisorOutcome {
+                reply: AdviceReply::None,
+                run: AdvisorRun::HooksIdle,
+            });
         }
         let mut payload = self.runtime.payload(HookEvent::PreToolUse, &self.branch_id);
         payload.insert("tool_name".into(), Value::String(request.call.name.clone()));
@@ -2255,14 +2295,19 @@ impl Branch {
         };
         let token = self.cancel.child_token();
         let _drop = token.clone().drop_guard();
-        let mut run =
-            Box::pin(
-                self.runtime
-                    .run_ordered(&matching, &payload, &token, None, |_, run| {
-                        let advice = advice_of(run);
-                        (matches!(advice, AdviceReply::Deny { .. }), advice)
-                    }),
-            );
+        let mut run = Box::pin(self.runtime.run_ordered(
+            &matching,
+            &payload,
+            &token,
+            None,
+            |handler, run| {
+                let advice = advice_of(run);
+                (
+                    matches!(advice, AdviceReply::Deny { .. }),
+                    (advice, handler.clone()),
+                )
+            },
+        ));
         let replies = tokio::select! {
             biased;
             _ = unload => None,
@@ -2271,23 +2316,50 @@ impl Branch {
         let Some(replies) = replies else {
             token.cancel();
             let _ = run.await;
-            return Ok(AdviceReply::None);
+            return Ok(AdvisorOutcome {
+                reply: AdviceReply::None,
+                run: AdvisorRun::HooksRan,
+            });
         };
-        let (mut ask, mut allow) = (None, false);
-        for reply in replies {
+        let mut ask = None;
+        let mut allowed = Vec::new();
+        for (reply, handler) in replies {
             match reply {
-                AdviceReply::Deny { reason } => return Ok(AdviceReply::Deny { reason }),
+                AdviceReply::Deny { reason } => {
+                    return Ok(AdvisorOutcome {
+                        reply: AdviceReply::Deny { reason },
+                        run: AdvisorRun::HooksRan,
+                    });
+                }
                 AdviceReply::Ask { reason } => {
                     ask.get_or_insert(reason);
                 }
-                AdviceReply::Allow => allow = true,
+                AdviceReply::Allow => allowed.push(handler),
                 AdviceReply::None => {}
             }
         }
-        Ok(match ask {
+        let reply = match ask {
             Some(reason) => AdviceReply::Ask { reason },
-            None if allow => AdviceReply::Allow,
+            None if !allowed.is_empty() => {
+                if self
+                    .runtime
+                    .still_in_effect(HookEvent::PreToolUse, &request.call.name, &alias, &allowed)
+                    .await
+                {
+                    AdviceReply::Allow
+                } else {
+                    AdviceReply::None
+                }
+            }
             None => AdviceReply::None,
+        };
+        Ok(AdvisorOutcome {
+            reply,
+            run: if matching.iter().any(|handler| !handler.asynchronous) {
+                AdvisorRun::HooksRan
+            } else {
+                AdvisorRun::HooksIdle
+            },
         })
     }
 
@@ -2345,7 +2417,7 @@ async fn approval_point(
     data: &ApprovalRequestData,
     cancel: &CancellationToken,
     snapshot: &HookSourcesSnapshot,
-) -> Option<Vec<HookRun>> {
+) -> Option<Vec<(HookHandler, HookRun)>> {
     if cancel.is_cancelled() {
         return None;
     }
@@ -2396,7 +2468,15 @@ async fn approval_point(
     for (key, value) in fields {
         payload.insert(key, value);
     }
-    Some(runtime.run(&asking, &payload, cancel).await)
+    let runs = runtime.run(&asking, &payload, cancel).await;
+    let expected = runs.len();
+    let paired: Vec<(HookHandler, HookRun)> = asking
+        .into_iter()
+        .filter(|handler| !handler.asynchronous)
+        .zip(runs)
+        .collect();
+    debug_assert_eq!(paired.len(), expected);
+    Some(paired)
 }
 
 const FOLLOWED_EVENTS: [&str; 9] = [
@@ -2510,7 +2590,7 @@ impl DynPlugin for HooksBranchPlugin {
                 Ok(())
             })?;
             let advised = branch.clone();
-            permission.advise(ctx, "hooks".into(), move |request| {
+            crate::permission::advise_hooks(&permission, ctx, "hooks".into(), move |request| {
                 let branch = advised.clone();
                 Box::pin(async move {
                     branch
@@ -2887,7 +2967,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pretooluse_matcher_selects_by_current_name_or_either_alias() {
-        let legacy = crate::mcp_names::legacy("docs", "lookup/item");
+        let legacy = crate::tool_registry::mcp_names::legacy("docs", "lookup/item");
         let aliases = alias("unused", None, Some("docs"), Some("lookup/item"));
         let document = |matcher: &str| {
             serde_json::from_value::<HooksDocument>(serde_json::json!({
@@ -2909,7 +2989,7 @@ mod tests {
                 document: Some(document(matcher)),
             }],
         };
-        let name = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        let name = crate::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
         assert!(
             !handlers(
                 &snapshot(&name),
@@ -3068,7 +3148,7 @@ mod tests {
         );
         let host = platform.info().await.unwrap();
         Arc::new(HooksRuntime {
-            sources: Arc::new(HookSourcesHost(sources)),
+            sources: Arc::new(HookSources::new(sources)),
             platform: Arc::new(platform),
             host,
             config: Arc::new(SessionConfig {

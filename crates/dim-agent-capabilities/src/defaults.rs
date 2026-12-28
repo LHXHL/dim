@@ -1,35 +1,36 @@
+pub mod adapters;
 use crate::{
-    adapters::*,
     agent_loop::LoopPlugin,
-    approval::ApprovalPlugin,
-    context_methods::ContextMethodsPlugin,
-    context_preparation::ContextPreparationPlugin,
+    agent_loop::input_queue::InputQueuePlugin,
+    context::methods::ContextMethodsPlugin,
+    context::preparation::ContextPreparationPlugin,
+    context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
+    defaults::adapters::*,
     history::HistoryRenderer,
+    host::session_broadcast::{SessionBroadcastEndPlugin, SessionBroadcastPlugin},
     host::*,
-    input_queue::InputQueuePlugin,
     model_provider::ModelProviderPlugin,
+    permission::approval::ApprovalPlugin,
     permission::{PermissionPlugin, PermissionRules},
     prompt::PromptPlugin,
-    prompt_sources::PromptSourcesConfig,
-    session_broadcast::{SessionBroadcastEndPlugin, SessionBroadcastPlugin},
-    summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
+    prompt::sources::PromptSourcesConfig,
     timeline_tree::{BranchToolConfig, TimelineTreePlugin, TreeTimelinePlugin},
-    tool_binding::ToolBindingPlugin,
-    tool_executor::ToolExecutorPlugin,
     tool_registry::ToolRegistryPlugin,
+    workspace_tools::tool_binding::ToolBindingPlugin,
+    workspace_tools::tool_executor::ToolExecutorPlugin,
 };
 use dim_agent_runtime::{AgentBuilder, Feature, Names};
 use rutis::Error;
 use std::sync::Arc;
 
 pub fn install(builder: &mut AgentBuilder) {
-    install_with_prompt(builder, Arc::new(EmptyPromptHost), None);
+    install_with_prompt(builder, Arc::new(EmptyPrompt), None);
 }
 
 pub fn install_with_branch_config(builder: &mut AgentBuilder, branch_text: BranchToolConfig) {
     install_profile(
         builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         None,
         ModelProviderPlugin::new,
         branch_text,
@@ -53,7 +54,7 @@ pub fn install_with_prompt(
 pub fn install_with_process_model(builder: &mut AgentBuilder) {
     install_profile(
         builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         None,
         ModelProviderPlugin::process,
         BranchToolConfig::default(),
@@ -67,7 +68,7 @@ fn install_profile(
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
     branch_text: BranchToolConfig,
 ) {
-    crate::prompt_sources::install_fixed(builder, host, initial);
+    crate::prompt::sources::install_fixed(builder, host, initial);
     builder.session_value(Arc::new(PermissionRules::empty()));
     install_with_prompt_capability_and_branch(builder, model, true, branch_text);
 }
@@ -119,9 +120,9 @@ fn install_with_prompt_capability_and_branch(
         .require_feature(
             Feature::new("InputQueue")
                 .session("InputMethods", |names| {
-                    Ok(Box::new(crate::input_queue::InputMethodsPlugin::new(
-                        names,
-                    )?))
+                    Ok(Box::new(
+                        crate::agent_loop::input_queue::InputMethodsPlugin::new(names)?,
+                    ))
                 })
                 .branch("InputQueue", |names| {
                     Ok(Box::new(InputQueuePlugin::new(names)?))
@@ -135,7 +136,7 @@ fn install_with_prompt_capability_and_branch(
         .require_feature(
             Feature::new("ContextPreparation")
                 .branch("ContextUsage", |names| {
-                    Ok(Box::new(crate::context_usage::ContextUsagePlugin::new(
+                    Ok(Box::new(crate::context::usage::ContextUsagePlugin::new(
                         names,
                     )?))
                 })
@@ -146,7 +147,7 @@ fn install_with_prompt_capability_and_branch(
         .require_feature(
             Feature::new("Prompt")
                 .session("PromptGuide", |names| {
-                    Ok(Box::new(crate::prompt_guide::PromptGuidePlugin::new(
+                    Ok(Box::new(crate::prompt::guide::PromptGuidePlugin::new(
                         names,
                     )?))
                 })
@@ -174,11 +175,19 @@ fn install_with_prompt_capability_and_branch(
                     Ok(Box::new(ApprovalPlugin::new(names)?))
                 }),
         )
+        .require_feature(Feature::new("HostPlatformSession").session(
+            "HostPlatformSession",
+            |names| {
+                Ok(Box::new(crate::host_platform::SessionTempScopePlugin::new(
+                    names,
+                )?))
+            },
+        ))
         .require_feature(
             Feature::new("ToolExecution")
                 .session("ToolMethods", |names| {
                     Ok(Box::new(
-                        crate::tool_executor::read::ToolMethodsPlugin::new(names)?,
+                        crate::workspace_tools::tool_executor::read::ToolMethodsPlugin::new(names)?,
                     ))
                 })
                 .branch("ToolBinding", |names| {
@@ -225,14 +234,14 @@ pub fn install_minimal_execution(
                 ))
             })
             .branch("ShellSession", |names| {
-                Ok(Box::new(crate::shell_session::ShellSessionPlugin::session(
-                    names,
-                )?))
+                Ok(Box::new(
+                    crate::shell::session::ShellSessionPlugin::session(names)?,
+                ))
             }),
     );
     tool_host(builder, Arc::new(NoTools));
-    crate::shell_tools::install(builder);
-    crate::prompt_sources::install(builder);
+    crate::shell::tools::install(builder);
+    crate::prompt::sources::install(builder);
     crate::skills::install(builder);
 }
 
@@ -260,23 +269,23 @@ pub fn install_local_execution_with(
 ) {
     install_with_prompt_capability_and_branch(builder, model, true, branch_text);
     crate::workspace_tools::install(builder, workspace);
-    crate::wait::install(builder);
-    crate::recall::install(builder);
-    crate::shell_input::install(builder);
-    crate::prompt_sources::install_with_config(
+    crate::agent_loop::wait::install(builder);
+    crate::agent_loop::narrative::recall::install(builder);
+    crate::shell::input::install(builder);
+    crate::prompt::sources::install_with_config(
         builder,
-        Arc::new(crate::prompt_sources::local_today),
-        crate::prompt_sources::DATE_CHECK,
+        Arc::new(crate::prompt::sources::local_today),
+        crate::prompt::sources::DATE_CHECK,
         prompt_sources,
     );
     builder.require_feature(
         Feature::new("ShellSession").branch("ShellSession", |names| {
-            Ok(Box::new(crate::shell_session::ShellSessionPlugin::session(
-                names,
-            )?))
+            Ok(Box::new(
+                crate::shell::session::ShellSessionPlugin::session(names)?,
+            ))
         }),
     );
-    crate::shell_tools::install(builder);
+    crate::shell::tools::install(builder);
     crate::skills::install(builder);
 }
 

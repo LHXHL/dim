@@ -1,11 +1,11 @@
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, MockTools},
-    approval::{Approval, DecideRequest},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, MockTools},
     history::HistoryRenderer,
     host::*,
     host_platform::{HostPlatform, testing},
     methods::{RpcError, SessionMethods},
+    permission::approval::{Approval, DecideRequest},
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
         ToolSourceSet, definition, tool_provider_changes,
@@ -19,7 +19,8 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::*;
 use dim_codemode::{
-    CodeModeConfig, CodeModeError, CodeModeLine, CodeModeSlots, CodeModeSlotsError, RunProgram,
+    CodeModeConfig, CodeModeConfigError, CodeModeError, CodeModeLine, CodeModeSlots,
+    CodeModeSlotsError, MAX_CONCURRENCY_PERMITS, MAX_RUNTIME_MS, RunProgram,
 };
 use rutis::host::{CtxHost, Key};
 use rutis_bridge::session::{
@@ -2097,6 +2098,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
 async fn program_slots_bound_concurrency_and_cancel_waiting_callers() {
     let fixture = Fixture::with_config(CodeModeConfig {
         max_programs: 1,
+        max_programs_per_session: 1,
         ..Default::default()
     })
     .await;
@@ -2289,6 +2291,7 @@ fn cancelled_wire(token: CancellationToken) -> BridgeValue {
 async fn code_mode_slots_owner_face_enforces_admission_cancellation_close_and_release() {
     let fixture = Fixture::with_config(CodeModeConfig {
         max_programs: 1,
+        max_programs_per_session: 1,
         ..Default::default()
     })
     .await;
@@ -4701,7 +4704,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
             let input = timeline
                 .append(
                     EventKind::InputMessage(InputMessageData {
-                        blocks: vec![dim_agent_capabilities::context_block::raw(
+                        blocks: vec![dim_agent_capabilities::context::block::raw(
                             prior_block,
                             Some("state:dim/codemode/core-tools".into()),
                         )],
@@ -5366,4 +5369,165 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     assert_eq!(value["echoContent"], "ok");
 
     fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_config_validation_rejects_zero_and_inconsistent_limits() {
+    assert_eq!(CodeModeConfig::default().validate(), Ok(()));
+
+    let single_result_above_output = CodeModeConfig {
+        max_output_bytes: 64,
+        max_single_result_bytes: 1024,
+        ..Default::default()
+    };
+    assert_eq!(single_result_above_output.validate(), Ok(()));
+
+    type Mutator = fn(&mut CodeModeConfig);
+    let zero_cases: [(&str, Mutator); 12] = [
+        ("max_code_bytes", |c| c.max_code_bytes = 0),
+        ("max_runtime_ms", |c| c.max_runtime_ms = 0),
+        ("max_calls", |c| c.max_calls = 0),
+        ("max_parallel_calls", |c| c.max_parallel_calls = 0),
+        ("max_memory_bytes", |c| c.max_memory_bytes = 0),
+        ("max_total_memory_bytes", |c| c.max_total_memory_bytes = 0),
+        ("max_programs", |c| c.max_programs = 0),
+        ("max_programs_per_session", |c| {
+            c.max_programs_per_session = 0
+        }),
+        ("max_output_bytes", |c| c.max_output_bytes = 0),
+        ("max_single_result_bytes", |c| c.max_single_result_bytes = 0),
+        ("max_discovery_page_tools", |c| {
+            c.max_discovery_page_tools = 0
+        }),
+        ("max_discovery_page_bytes", |c| {
+            c.max_discovery_page_bytes = 0
+        }),
+    ];
+    for (field, mutate) in zero_cases {
+        let mut config = CodeModeConfig::default();
+        mutate(&mut config);
+        assert_eq!(
+            config.validate(),
+            Err(CodeModeConfigError::ZeroLimit { field }),
+            "zero {field} must fail validation"
+        );
+    }
+
+    let per_session_exceeds = CodeModeConfig {
+        max_programs: 2,
+        max_programs_per_session: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        per_session_exceeds.validate(),
+        Err(CodeModeConfigError::ProgramsPerSessionExceedsMax {
+            max_programs_per_session: 3,
+            max_programs: 2,
+        })
+    );
+
+    let per_program_memory_exceeds = CodeModeConfig {
+        max_memory_bytes: 2 * 1024 * 1024,
+        max_total_memory_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    assert_eq!(
+        per_program_memory_exceeds.validate(),
+        Err(CodeModeConfigError::MemoryPerProgramExceedsTotal {
+            max_memory_bytes: 2 * 1024 * 1024,
+            max_total_memory_bytes: 1024 * 1024,
+        })
+    );
+
+    let runtime_exceeds = CodeModeConfig {
+        max_runtime_ms: MAX_RUNTIME_MS + 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        runtime_exceeds.validate(),
+        Err(CodeModeConfigError::LimitExceedsMax {
+            field: "max_runtime_ms",
+            value: MAX_RUNTIME_MS + 1,
+            max: MAX_RUNTIME_MS,
+        })
+    );
+
+    let parallel_exceeds = CodeModeConfig {
+        max_parallel_calls: MAX_CONCURRENCY_PERMITS + 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        parallel_exceeds.validate(),
+        Err(CodeModeConfigError::LimitExceedsMax {
+            field: "max_parallel_calls",
+            value: (MAX_CONCURRENCY_PERMITS + 1) as u64,
+            max: MAX_CONCURRENCY_PERMITS as u64,
+        })
+    );
+
+    let programs_exceeds = CodeModeConfig {
+        max_programs: MAX_CONCURRENCY_PERMITS + 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        programs_exceeds.validate(),
+        Err(CodeModeConfigError::LimitExceedsMax {
+            field: "max_programs",
+            value: (MAX_CONCURRENCY_PERMITS + 1) as u64,
+            max: MAX_CONCURRENCY_PERMITS as u64,
+        })
+    );
+
+    let per_session_permits_exceeds = CodeModeConfig {
+        max_programs: MAX_CONCURRENCY_PERMITS,
+        max_programs_per_session: MAX_CONCURRENCY_PERMITS + 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        per_session_permits_exceeds.validate(),
+        Err(CodeModeConfigError::LimitExceedsMax {
+            field: "max_programs_per_session",
+            value: (MAX_CONCURRENCY_PERMITS + 1) as u64,
+            max: MAX_CONCURRENCY_PERMITS as u64,
+        })
+    );
+
+    let max_boundary_valid = CodeModeConfig {
+        max_runtime_ms: MAX_RUNTIME_MS,
+        max_parallel_calls: MAX_CONCURRENCY_PERMITS,
+        max_programs: MAX_CONCURRENCY_PERMITS,
+        max_programs_per_session: MAX_CONCURRENCY_PERMITS,
+        ..Default::default()
+    };
+    assert_eq!(max_boundary_valid.validate(), Ok(()));
+
+    for invalid in [
+        CodeModeConfig {
+            max_memory_bytes: 0,
+            ..Default::default()
+        },
+        per_session_exceeds,
+        per_program_memory_exceeds,
+        runtime_exceeds,
+        parallel_exceeds,
+        programs_exceeds,
+        per_session_permits_exceeds,
+    ] {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+            MemoryTimelineStore::default(),
+        )));
+        defaults::install(&mut builder);
+        dim_codemode::install_required_with_config(&mut builder, invalid.clone());
+        let error = MinimalHost::start(&builder)
+            .await
+            .err()
+            .expect("invalid CodeModeConfig must fail assembly");
+        assert!(
+            error
+                .to_string()
+                .contains(&invalid.validate().unwrap_err().to_string()),
+            "assembly error must surface CodeModeConfigError: {error}"
+        );
+    }
 }

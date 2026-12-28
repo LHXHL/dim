@@ -1,5 +1,6 @@
 mod approvals;
 mod members;
+pub(crate) mod model_policy;
 mod pending;
 pub mod remote;
 
@@ -14,17 +15,17 @@ use crate::agents::{
     AgentHost, AgentIndex, AgentProfile, CallRequest, SessionRestored, Sessions, SessionsError,
     UnloadedSessionDeleted,
 };
-use crate::collaboration_model_policy::ModelPolicy;
+use crate::collaboration::model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
 use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
-    context_block,
+    agent_loop::narrative::{self, Person, Query},
+    context::block as context_block,
     host::{HostError, HostFuture, ModelPortError, ToolExecutionContext},
     methods::RpcError,
-    narrative::{self, Person, Query},
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    prompt_state::PromptSnapshot,
-    provider_service::{ProviderService, ResolveRequest, SelectableRequest},
+    model_provider::service::{ProviderService, ResolveRequest, SelectableRequest},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::state::PromptSnapshot,
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
@@ -367,7 +368,9 @@ impl Collaboration {
         }
         match session
             .line(line)
-            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
+            .and_then(|owner| {
+                owner.service::<dim_agent_capabilities::agent_loop::input_queue::InputQueue>()
+            })?
             .withdraw(InputWithdrawData {
                 input_id: record.input.clone(),
                 reason: Some(record.reason.clone()),
@@ -376,10 +379,10 @@ impl Collaboration {
             .await?
             .withdrawal
         {
-            dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. } => {
+            dim_agent_capabilities::agent_loop::input_queue::Withdrawal::Deleted { .. } => {
                 return Ok(StopEnd::Done);
             }
-            dim_agent_capabilities::input_queue::Withdrawal::NotHeld => {}
+            dim_agent_capabilities::agent_loop::input_queue::Withdrawal::NotHeld => {}
         }
         loop {
             let head = line_head(self.sessions.as_ref(), session, line).await?;
@@ -478,7 +481,7 @@ impl Collaboration {
         &self,
         session_id: &str,
         branch_id: &str,
-        mut request: dim_agent_capabilities::approval::DecideRequest,
+        mut request: dim_agent_capabilities::permission::approval::DecideRequest,
     ) -> std::result::Result<(), RouteError> {
         request.delegated = true;
         self.index
@@ -511,14 +514,16 @@ impl Collaboration {
         let policy = match &self.settings {
             _ if startup => ModelPolicy::Inherit {},
             Some(settings) => {
-                crate::settings::read_typed::<ModelPolicy>(
+                let snapshot = crate::settings::read_private(
                     settings,
+                    "collaboration",
                     SettingsScope::User,
                     &self.stop,
                 )
                 .await
-                .map_err(|error| member_create_failed(error.to_string()))?
-                .document
+                .map_err(|error| member_create_failed(error.to_string()))?;
+                serde_json::from_value::<ModelPolicy>(snapshot.document)
+                    .map_err(|error| member_create_failed(error.to_string()))?
             }
             None => ModelPolicy::Agent {},
         };
@@ -529,7 +534,7 @@ impl Collaboration {
             _ => None,
         };
         let member_environments =
-            crate::session_environments::resolve_member_environments(&self.index, leader_id)
+            crate::environment::session::resolve_member_environments(&self.index, leader_id)
                 .await
                 .map_err(member_create_failed)?;
         let (host, owned) = match target {
@@ -660,11 +665,11 @@ impl Collaboration {
         {
             let retained = match host
                 .ctx
-                .get::<dim_agent_capabilities::provider_service::ProviderService>()
-            {
+                .get::<dim_agent_capabilities::model_provider::service::ProviderService>(
+            ) {
                 Some(provider) => provider
                     .retain_startup(
-                        dim_agent_capabilities::provider_service::RetainStartupRequest {
+                        dim_agent_capabilities::model_provider::service::RetainStartupRequest {
                             session_id: session.id().to_owned(),
                             generation: session.instance().ok().map(|id| id.to_string()),
                             model: session.config().model.clone(),
@@ -905,7 +910,7 @@ impl Collaboration {
         for (role, session_id, agent_id) in members {
             let (name, status) = match self.index.session(&session_id) {
                 Some((host, session)) if !session.is_closing() => {
-                    let working = match crate::session_tree::default_line(&session) {
+                    let working = match crate::agents::session_tree::default_line(&session) {
                         Ok(line) => line_status(self.sessions.as_ref(), &session, &line)
                             .await
                             .is_some_and(|state| state.running),
@@ -1969,7 +1974,7 @@ impl CollaborationSession {
         let session = &peer.session;
         let (tree, line) = match (
             session.session_service::<TimelineTree>(),
-            crate::session_tree::default_line(session),
+            crate::agents::session_tree::default_line(session),
         ) {
             (Ok(tree), Ok(line)) => (tree, line),
             (Err(error), _) | (_, Err(error)) => return Ok(ToolResult::error(error.to_string())),
@@ -2418,7 +2423,7 @@ impl CollaborationSession {
                     CollaborationMessageMode::Append => InputMode::Append,
                     CollaborationMessageMode::Steer => InputMode::Steer,
                 };
-                let line = crate::session_tree::default_line(&peer.session)
+                let line = crate::agents::session_tree::default_line(&peer.session)
                     .map_err(|_| Refusal::MemberClosed)?;
                 let input = line_input(
                     self.collaboration.sessions.as_ref(),
@@ -2471,7 +2476,7 @@ impl CollaborationSession {
                     .await?;
                 if let Some(line) = self
                     .delivered_branch(&data.session_id)
-                    .or_else(|| crate::session_tree::default_line(&peer.session).ok())
+                    .or_else(|| crate::agents::session_tree::default_line(&peer.session).ok())
                     && let Err(AgentError::Reloading(_)) = line_call(
                         self.collaboration.sessions.as_ref(),
                         &peer.session,
@@ -2549,7 +2554,7 @@ impl CollaborationSession {
                 let working = self.in_flight(&data.session_id);
                 if let Some(line) = self
                     .delivered_branch(&data.session_id)
-                    .or_else(|| crate::session_tree::default_line(&peer.session).ok())
+                    .or_else(|| crate::agents::session_tree::default_line(&peer.session).ok())
                     && let Err(AgentError::Reloading(_)) = line_call(
                         self.collaboration.sessions.as_ref(),
                         &peer.session,
@@ -2703,8 +2708,8 @@ impl CollaborationSession {
             ),
         };
         let member = peer.session.id().to_owned();
-        let line =
-            crate::session_tree::default_line(&peer.session).map_err(|_| Refusal::MemberClosed)?;
+        let line = crate::agents::session_tree::default_line(&peer.session)
+            .map_err(|_| Refusal::MemberClosed)?;
         let covered = {
             let state = self.state.lock().unwrap();
             state.branches.get(branch_id).and_then(|branch| {
@@ -3512,7 +3517,9 @@ impl CollaborationSession {
         }
         match session
             .line(&line)
-            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
+            .and_then(|owner| {
+                owner.service::<dim_agent_capabilities::agent_loop::input_queue::InputQueue>()
+            })?
             .withdraw(InputWithdrawData {
                 input_id: input.to_owned(),
                 reason: Some(reason.into()),
@@ -3521,8 +3528,10 @@ impl CollaborationSession {
             .await?
             .withdrawal
         {
-            dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. } => return Ok(()),
-            dim_agent_capabilities::input_queue::Withdrawal::NotHeld => {}
+            dim_agent_capabilities::agent_loop::input_queue::Withdrawal::Deleted { .. } => {
+                return Ok(());
+            }
+            dim_agent_capabilities::agent_loop::input_queue::Withdrawal::NotHeld => {}
         }
         let member = session.id().to_owned();
         self.collaboration
@@ -4885,7 +4894,7 @@ async fn delivered_input_line(
     input: Option<&str>,
 ) -> Option<String> {
     let input = input?;
-    for branch in crate::session_tree::lines(member).unwrap_or_default() {
+    for branch in crate::agents::session_tree::lines(member).unwrap_or_default() {
         let query = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: None,

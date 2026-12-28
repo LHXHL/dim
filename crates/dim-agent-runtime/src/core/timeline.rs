@@ -847,51 +847,29 @@ impl Timeline {
                 "continued queries require the original through".into(),
             ));
         }
-        let mut scope = {
-            let data = self.0.data.lock().unwrap();
-            if let Some(error) = self.failure_in(&data)
-                && (query.include_publishing
-                    || query
-                        .through
-                        .is_some_and(|through| through > data.published))
-            {
-                return Err(error);
-            }
-            let visible = if query.include_publishing {
-                data.allocated
-            } else {
-                data.published
-            };
-            let through = query.through.unwrap_or(visible);
-            if through > visible {
-                return Err(AgentError::InvalidInput(format!(
-                    "future timeline sequence {through}"
-                )));
-            }
-            let mut segments = Vec::new();
-            if query.scope == TimelineQueryScope::Chain {
-                segments.extend(self.0.ancestors.iter().filter(|(_, cut)| *cut > 0).map(
-                    |(branch, cut)| crate::TimelineReadSegment {
-                        branch_id: branch.clone(),
-                        from: 1,
-                        through: *cut,
-                        stored_through: *cut,
-                        tail: Vec::new(),
-                    },
-                ));
-            }
-            segments.push(crate::TimelineReadSegment {
-                branch_id: self.0.key.branch_id.clone(),
-                from: 1,
-                through,
-                stored_through: data.published.min(through),
-                tail: data.hot_tail(data.published, through),
-            });
-            crate::TimelineReadScope {
-                key: self.0.key.clone(),
-                through,
-                segments,
-            }
+        let segment = crate::TimelineReadSegment::from_timeline(
+            self,
+            query.through,
+            query.include_publishing,
+        )?;
+        let through = segment.through;
+        let mut segments = Vec::new();
+        if query.scope == TimelineQueryScope::Chain {
+            segments.extend(self.0.ancestors.iter().filter(|(_, cut)| *cut > 0).map(
+                |(branch, cut)| crate::TimelineReadSegment {
+                    branch_id: branch.clone(),
+                    from: 1,
+                    through: *cut,
+                    stored_through: *cut,
+                    tail: Vec::new(),
+                },
+            ));
+        }
+        segments.push(segment);
+        let mut scope = crate::TimelineReadScope {
+            key: self.0.key.clone(),
+            through,
+            segments,
         };
         if let Some(from) = query.from {
             let index = scope
@@ -1190,6 +1168,39 @@ impl Publication {
     }
     pub fn has_pending(&self) -> bool {
         self.0.has_pending()
+    }
+}
+
+impl crate::TimelineReadSegment {
+    pub fn from_timeline(
+        timeline: &Timeline,
+        through: Option<u64>,
+        include_publishing: bool,
+    ) -> Result<Self> {
+        let data = timeline.0.data.lock().unwrap();
+        if let Some(error) = timeline.failure_in(&data)
+            && (include_publishing || through.is_some_and(|through| through > data.published))
+        {
+            return Err(error);
+        }
+        let visible = if include_publishing {
+            data.allocated
+        } else {
+            data.published
+        };
+        let through = through.unwrap_or(visible);
+        if through > visible {
+            return Err(AgentError::InvalidInput(format!(
+                "future timeline sequence {through}"
+            )));
+        }
+        Ok(Self {
+            branch_id: timeline.0.key.branch_id.clone(),
+            from: 1,
+            through,
+            stored_through: data.published.min(through),
+            tail: data.hot_tail(data.published, through),
+        })
     }
 }
 

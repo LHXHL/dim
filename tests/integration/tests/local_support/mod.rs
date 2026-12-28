@@ -5,20 +5,20 @@
 
 pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
 use dim_agent_capabilities::{
+    agent_loop::environment_clients::{Connection, SessionPresences},
     defaults,
-    environment_clients::{Connection, SessionPresences},
-    execution_settings::ExecutionSettings,
     history::HistoryRenderer,
     host::*,
+    host_platform::execution_settings::ExecutionSettings,
     host_platform::{
         ExecShellRuntime, HostFacts, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource,
         ShellStatus,
     },
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
-    prompt_settings::PromptSettings,
-    prompt_sources,
-    skill_settings::{SkillSettings, SkillSettingsHost},
+    prompt::settings::PromptSettings,
+    prompt::sources as prompt_sources,
+    skills::settings::SkillSettings,
     skills::{self, MemorySkillSettings, SkillsCatalogPlugin, SkillsManagement},
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -153,8 +153,8 @@ pub fn platform(home: &Path) -> HostFacts {
     facts.timezone = Some("Asia/Shanghai".into());
     facts.env.clear();
     facts.execution = Some(Arc::new(
-        dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            dim_agent_capabilities::execution_settings::Switches::default(),
+        dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+            dim_agent_capabilities::host_platform::execution_settings::Switches::default(),
         ),
     ));
     facts
@@ -743,10 +743,12 @@ impl DynPlugin for EnvironmentPartsPlugin {
         Box::pin(async move {
             let parts = ctx.require_at(&self.parts)?;
             if self.clients {
-                dim_agent_capabilities::environment_clients::register_parts(ctx, &parts)?;
+                dim_agent_capabilities::agent_loop::environment_clients::register_parts(
+                    ctx, &parts,
+                )?;
             }
             if self.execution {
-                dim_agent_capabilities::execution_settings::prompt::register_parts(ctx, &parts)?;
+                dim_agent_capabilities::agent_loop::execution_prompt::register_parts(ctx, &parts)?;
             }
             Ok(Effect::Done)
         })
@@ -792,7 +794,9 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
                 Ok(Box::new(
-                    dim_agent_capabilities::adapters::DefaultPrepareModelPlugin::new(names)?,
+                    dim_agent_capabilities::defaults::adapters::DefaultPrepareModelPlugin::new(
+                        names,
+                    )?,
                 ))
             }),
         );
@@ -820,10 +824,11 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             )?))
         });
         if clients {
-            builder.require_part(dim_agent_capabilities::environment_clients::BRANCH_PART);
+            builder
+                .require_part(dim_agent_capabilities::agent_loop::environment_clients::BRANCH_PART);
         }
         if execution {
-            builder.require_part(dim_agent_capabilities::execution_settings::prompt::BRANCH_PART);
+            builder.require_part(dim_agent_capabilities::agent_loop::execution_prompt::BRANCH_PART);
         }
     }
     if options.require_without_install {
@@ -874,13 +879,18 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             }),
         );
     }
-    builder.plugin(|names| Ok(Box::new(SkillsCatalogPlugin::new(names)?)));
+    let skill_settings = settings.clone();
+    builder.plugin(move |names| {
+        Ok(Box::new(SkillsCatalogPlugin::with_settings(
+            names,
+            skill_settings.clone(),
+        )?))
+    });
     let clients = options.clients.clone();
     let execution = options.execution.clone();
     let prompt_settings = options.prompt_settings.clone();
     let agent = MinimalHost::start_with(&builder, move |root, _| {
         root.provide_as::<HostPlatform>(Arc::new(host))?;
-        root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(settings)))?;
         if let Some(prompt_settings) = prompt_settings {
             root.provide_as::<PromptSettings>(prompt_settings)?;
         }

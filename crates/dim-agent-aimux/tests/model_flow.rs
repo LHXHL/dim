@@ -7,9 +7,11 @@ use axum::{
     routing::{any, post},
 };
 use dim_agent_aimux::{AimuxModels, AimuxPlugin, ConfiguredModelsPlugin, config::ModelConfigFile};
-use dim_agent_capabilities::provider_service::{ProviderService, SelectableRequest};
+use dim_agent_capabilities::model_provider::service::{ProviderService, SelectableRequest};
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-use dim_agent_capabilities::{adapters::MockTools, defaults, history::HistoryRenderer, host::*};
+use dim_agent_capabilities::{
+    defaults, defaults::adapters::MockTools, history::HistoryRenderer, host::*,
+};
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{testing::MinimalHost, *};
 use dim_agent_types::*;
@@ -122,6 +124,7 @@ async fn respond_responses(
         json!({"input_tokens":3,"output_tokens":6,"total_tokens":9})
     } else {
         json!({"input_tokens":3,"output_tokens":6,"total_tokens":9,
+            "input_tokens_details":{"cached_tokens":0},
             "output_tokens_details":{"reasoning_tokens":0}})
     };
     let body = sse_value(&[
@@ -756,19 +759,22 @@ async fn gemini_without_a_thoughts_count_records_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_without_output_details_records_zero() {
+async fn responses_records_only_reported_cache_and_reasoning_counts() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
-        let (agent, session) = protocol_session(&server, "openai-responses").await;
-        session
-            .submit("omitted".into(), InputMode::Queue, "main")
-            .await
-            .unwrap();
-        session.idle("main").await.unwrap();
-        let usage = recorded_usage(&session).await;
-        assert_eq!(usage["completionTokens"].as_f64(), Some(6.0));
-        assert_eq!(usage["reasoningTokens"].as_f64(), Some(0.0), "{usage}");
-        agent.close().await.unwrap();
+        for (prompt, expected) in [("omitted", None), ("zero", Some(json!(0.0)))] {
+            let (agent, session) = protocol_session(&server, "openai-responses").await;
+            session
+                .submit(prompt.into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+            let usage = recorded_usage(&session).await;
+            assert_eq!(usage["completionTokens"].as_f64(), Some(6.0));
+            assert_eq!(usage.get("cacheReadTokens"), expected.as_ref(), "{usage}");
+            assert_eq!(usage.get("reasoningTokens"), expected.as_ref(), "{usage}");
+            agent.close().await.unwrap();
+        }
         server.close().await;
     })
     .await
@@ -2217,4 +2223,148 @@ async fn an_unknown_session_model_is_refused() {
     );
     host.close().await.unwrap();
     server.close().await;
+}
+
+#[derive(Default)]
+struct RequestIds {
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl PrepareContext for RequestIds {
+    fn prepare(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ContextSource,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<ModelRequest>> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut request = (*request).clone();
+        request
+            .metadata
+            .get_or_insert_default()
+            .extensions
+            .insert("requestId".into(), format!("host-call-{call}").into());
+        Box::pin(async move { Ok(Arc::new(request)) })
+    }
+}
+
+fn context_builder(models: Arc<AimuxModels>) -> AgentBuilder {
+    use dim_agent_capabilities::context::model::ProductContextModel;
+    use dim_agent_capabilities::context::summary_strategy::{
+        ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin,
+    };
+    let mut builder = AgentBuilder::new(AgentConfig {
+        model: models.default_model().clone(),
+        ..Default::default()
+    });
+    defaults::install_with_process_model(&mut builder);
+    builder
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(
+            Arc::new(RequestIds::default()),
+        )))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(
+            ProductContextModel,
+        )))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))));
+    builder.require_feature(Feature::new("ProductSummaryStrategy").session(
+        "ProductSummaryStrategy",
+        |names| {
+            Ok(Box::new(ProductSummaryStrategyPlugin::new(
+                names,
+                ProductSummaryStrategyConfig::default(),
+            )?))
+        },
+    ));
+    dim_agent_aimux::install(&mut builder);
+    builder
+}
+
+fn context_selection() -> ModelSelection {
+    let snapshot = serde_json::json!({
+        "target": {"providerId": "local", "modelId": "test-model"},
+        "capabilities": {"modalities": ["text"], "toolCalling": true, "streaming": true,
+            "structuredOutput": false, "vision": false, "audio": false, "reasoning": false,
+            "contextWindow": 128000, "maxOutputTokens": 4096}
+    });
+    ModelSelection {
+        provider_id: "local".into(),
+        model_id: "test-model".into(),
+        capability_snapshot: Some(serde_json::from_value(snapshot).unwrap()),
+        config: None,
+        metadata: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_call_ids_survive_provider_usage_calibration() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+        let recording = Recording::start().await;
+        let server = TestServer::start().await;
+        let agent = model_agent(server.models(), Some(context_builder(server.models()))).await;
+        let session = agent
+            .create_session(session_config(), Default::default())
+            .await
+            .unwrap();
+        session
+            .line("main")
+            .unwrap()
+            .service::<Prompt>()
+            .unwrap()
+            .configure(PromptConfigure {
+                model: Some(context_selection()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for text in ["first", "second"] {
+            session
+                .submit(text.into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+        }
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        for event in &events {
+            if let EventKind::ModelOutputEnd(data) = &event.kind {
+                assert!(
+                    matches!(data.outcome, ModelOutputOutcome::Completed { .. }),
+                    "{:?}",
+                    data.outcome
+                );
+            }
+        }
+        let url = format!("{}/chat/completions", server.url);
+        let lines = recording
+            .wait(2, |line| {
+                line["exchanges"][0]["request"]["url"].as_str() == Some(url.as_str())
+            })
+            .await;
+        let ids: std::collections::BTreeSet<_> = lines
+            .iter()
+            .map(|line| line["callId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            ids,
+            ["host-call-0".to_owned(), "host-call-1".to_owned()].into()
+        );
+        let budgets: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ContextBudget(data) => Some(data.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(budgets.len(), 2);
+        assert_eq!(budgets[0].baseline_source, BaselineSource::FullEstimate);
+        assert_eq!(
+            budgets[1].baseline_source,
+            BaselineSource::ProviderBaseline,
+            "a recording id that changes per request does not discard the reported usage"
+        );
+        agent.close().await.unwrap();
+        server.close().await;
+    })
+    .await
+    .unwrap();
 }

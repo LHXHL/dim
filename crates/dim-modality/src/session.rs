@@ -6,11 +6,13 @@ use crate::engine::{
 use crate::engine::{open_verified, same_file};
 use crate::task::TaskState;
 use crate::{ModalityTasks, TaskSubmit};
-use dim_agent_capabilities::file_access::{FileAccessFacts, FileFacts};
-use dim_agent_capabilities::host::{CancelledFn, HostFuture, ToolExecutionContext};
+use dim_agent_capabilities::host::{
+    CancelledFn, HostFuture, ToolConcurrency, ToolExecutionContext,
+};
+use dim_agent_capabilities::permission::file_access::{FileAccessFacts, FileFacts};
 use dim_agent_capabilities::permission::{AdviceReply, AdviceRequest, Decision, Permission};
 use dim_agent_capabilities::tool_registry::{
-    ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition,
+    ToolContribution, ToolHandler, ToolRegistry, definition,
 };
 use dim_agent_runtime::{Feature, Names, SessionScope};
 use dim_agent_types::grant::GrantMode;

@@ -1,16 +1,16 @@
 use crate::AimuxModels;
 use crate::plugin::ConfiguredConnection;
-use dim_agent_capabilities::auxiliary_model::{self, Collected};
 use dim_agent_capabilities::host::{
     HostError, HostErrorKind, HostFuture, ModelDecisionReply, ModelDecisionRequest,
     ModelFailurePolicy, ModelHost, ModelPortError, ResolveModelConnection,
 };
-use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
-use dim_agent_capabilities::provider_service::{
+use dim_agent_capabilities::model_provider::auxiliary::{self as auxiliary_model, Collected};
+use dim_agent_capabilities::model_provider::service::{
     AdoptStartupFn, AdoptStartupReply, AdoptStartupRequest, CredentialReply, CredentialRequest,
     InvokeMode, InvokeReply, InvokeRequest, MediaRouteReply, MediaRouteRequest, PreferencesRequest,
     ProviderOperations, ResolveRequest, SelectableReply, SelectableRequest,
 };
+use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_types::{ModelId, ModelSelection};
 use std::sync::Arc;
 use std::time::Instant;
@@ -79,6 +79,21 @@ impl ProviderOperations for ConfiguredFace {
         request: InvokeRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'_, InvokeReply> {
+        self.invoke_observed(
+            request,
+            Instant::now(),
+            auxiliary_model::FirstChunkTiming::default(),
+            cancel,
+        )
+    }
+
+    fn invoke_observed(
+        &self,
+        request: InvokeRequest,
+        started: Instant,
+        first_chunk: auxiliary_model::FirstChunkTiming,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, InvokeReply> {
         let models = self.models.clone();
         let connection = self.connection.clone();
         let host = self.host.clone();
@@ -143,15 +158,24 @@ impl ProviderOperations for ConfiguredFace {
             if mode == InvokeMode::Once {
                 resolved.failure_policy = Some(Arc::new(OncePolicy));
             }
-            let started = Instant::now();
+            let mut observer = auxiliary_model::FirstChunkObserver {
+                started,
+                first_chunk,
+            };
             let result = invoke_with_recovery(
                 &host,
                 &request,
                 RecoveryContext::Standalone,
                 resolved,
                 &cancel,
-                &mut (),
-                |stream, _, _, _| Box::pin(auxiliary_model::collect(stream)),
+                &mut observer,
+                |stream, observer, _, _| {
+                    Box::pin(auxiliary_model::collect_observed(
+                        stream,
+                        observer.started,
+                        &observer.first_chunk,
+                    ))
+                },
             )
             .await;
             auxiliary_model::record(&model, started, result.as_ref());

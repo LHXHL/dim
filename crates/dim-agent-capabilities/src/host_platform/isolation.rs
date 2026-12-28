@@ -6,7 +6,7 @@ use super::sandbox_policy::{
 };
 use super::{
     HostPlatform, LaunchBoundary, PreparedProcess, ProcessSpec, ProcessSpecError, SandboxGrant,
-    SystemServices, TemporaryDirectory,
+    SandboxTemporary, SystemServices, TemporaryDirectory,
 };
 use std::path::Path;
 #[cfg(not(target_os = "macos"))]
@@ -679,6 +679,7 @@ impl HostPlatform {
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
         grants: &[SandboxGrant],
+        temp_scope: Option<&str>,
     ) -> Result<PreparedProcess, ProcessSpecError> {
         let invalid = |reason| ProcessSpecError {
             code: "isolation_config_invalid",
@@ -695,7 +696,9 @@ impl HostPlatform {
             LaunchBoundary::Workspace | LaunchBoundary::WriteOnlyWorkspace => {}
             LaunchBoundary::StrictWorkspace => {
                 return self
-                    .prepare_strict_isolated_process(spec, workspaces, output_dir, &settings)
+                    .prepare_strict_isolated_process(
+                        spec, workspaces, output_dir, &settings, temp_scope,
+                    )
                     .await;
             }
             LaunchBoundary::Refused { reason, .. } => {
@@ -757,19 +760,62 @@ impl HostPlatform {
         let resolved_grants = resolve_sandbox_grants(self, grants, cfg!(target_os = "macos")).await;
         let (toolchain_dirs, _) = existing_roots(&toolchain_roots(self)).await;
 
-        let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
-        let temporary = temporary_directory(&name, cfg!(not(target_os = "macos")))
-            .await
-            .map_err(|error| ProcessSpecError {
-                code: "isolation_unavailable",
-                reason: format!(
-                    "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
-                ),
-            })?;
-        #[cfg(target_os = "macos")]
-        let destination = temporary.path.clone();
-        #[cfg(not(target_os = "macos"))]
-        let destination = Path::new("/tmp").join(name);
+        let (destination, source, temporary, stubs) = match temp_scope {
+            Some(scope) => {
+                let session = self.session_temps.acquire(scope).await.map_err(|error| {
+                    ProcessSpecError {
+                        code: "isolation_unavailable",
+                        reason: format!(
+                            "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
+                        ),
+                    }
+                })?;
+                #[cfg(target_os = "macos")]
+                let source = session.path().to_path_buf();
+                #[cfg(not(target_os = "macos"))]
+                let source =
+                    normalize_wsl_path(session.path(), &system_wsl_paths()).map_err(invalid)?;
+                #[cfg(target_os = "macos")]
+                let destination = source.clone();
+                #[cfg(not(target_os = "macos"))]
+                let destination = Path::new("/tmp").join(session.sandbox_name());
+                #[cfg(target_os = "macos")]
+                let stubs: Option<PathBuf> = None;
+                #[cfg(not(target_os = "macos"))]
+                let stubs = Some(
+                    normalize_wsl_path(session.stubs(), &system_wsl_paths()).map_err(invalid)?,
+                );
+                (
+                    destination,
+                    source,
+                    SandboxTemporary::Session(session),
+                    stubs,
+                )
+            }
+            None => {
+                let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
+                let temporary = temporary_directory(&name, cfg!(not(target_os = "macos")))
+                    .await
+                    .map_err(|error| ProcessSpecError {
+                        code: "isolation_unavailable",
+                        reason: format!(
+                            "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
+                        ),
+                    })?;
+                let source = temporary.path.clone();
+                #[cfg(target_os = "macos")]
+                let destination = source.clone();
+                #[cfg(not(target_os = "macos"))]
+                let destination = Path::new("/tmp").join(name);
+                let stubs = temporary.stubs.clone();
+                (
+                    destination,
+                    source,
+                    SandboxTemporary::PerCommand(temporary),
+                    stubs,
+                )
+            }
+        };
 
         let mounts = partition_model_a_mounts(
             self,
@@ -778,7 +824,7 @@ impl HostPlatform {
             ModelAPartitionInputs {
                 workspace_dirs,
                 output_dirs,
-                temp_entry: (destination.clone(), temporary.path.clone()),
+                temp_entry: (destination.clone(), source),
                 toolchain_dirs,
                 resolved_grants,
             },
@@ -795,7 +841,7 @@ impl HostPlatform {
             &sensitive,
             &mounts,
             settings.network,
-            temporary.stubs.as_deref(),
+            stubs.as_deref(),
         )?;
         Ok(PreparedProcess::with_temporary(spec, Some(temporary)))
     }
@@ -805,7 +851,8 @@ impl HostPlatform {
         mut spec: ProcessSpec,
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
-        settings: &crate::execution_settings::Switches,
+        settings: &crate::host_platform::execution_settings::Switches,
+        temp_scope: Option<&str>,
     ) -> Result<PreparedProcess, ProcessSpecError> {
         let invalid = |reason| ProcessSpecError {
             code: "isolation_config_invalid",
@@ -832,20 +879,42 @@ impl HostPlatform {
         let (mut writable, _) = roots(writable_paths, false).await.map_err(invalid)?;
         validate_overlap(&read_only, &read_only_files, &writable).map_err(invalid)?;
         read_only_files.extend(default_files);
-        let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
-        let temporary = temporary_directory(&name, false).await.map_err(|error| {
-            ProcessSpecError {
-                code: "isolation_unavailable",
-                reason: format!(
-                    "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
-                ),
+        let (destination, source, temporary) = match temp_scope {
+            Some(scope) => {
+                let session = self.session_temps.acquire(scope).await.map_err(|error| {
+                    ProcessSpecError {
+                        code: "isolation_unavailable",
+                        reason: format!(
+                            "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
+                        ),
+                    }
+                })?;
+                let source = session.path().to_path_buf();
+                #[cfg(target_os = "macos")]
+                let destination = source.clone();
+                #[cfg(not(target_os = "macos"))]
+                let destination = Path::new("/").join(session.sandbox_name());
+                (destination, source, SandboxTemporary::Session(session))
             }
-        })?;
-        #[cfg(target_os = "macos")]
-        let destination = temporary.path.clone();
-        #[cfg(not(target_os = "macos"))]
-        let destination = Path::new("/").join(name);
-        writable.push((destination.clone(), temporary.path.clone()));
+            None => {
+                let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
+                let temporary = temporary_directory(&name, false).await.map_err(|error| {
+                    ProcessSpecError {
+                        code: "isolation_unavailable",
+                        reason: format!(
+                            "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
+                        ),
+                    }
+                })?;
+                let source = temporary.path.clone();
+                #[cfg(target_os = "macos")]
+                let destination = source.clone();
+                #[cfg(not(target_os = "macos"))]
+                let destination = Path::new("/").join(name);
+                (destination, source, SandboxTemporary::PerCommand(temporary))
+            }
+        };
+        writable.push((destination.clone(), source));
         spec.env.retain(|(name, value)| {
             name != "TMPDIR" && super::is_agent_allowed_env(name, value, &settings.env)
         });

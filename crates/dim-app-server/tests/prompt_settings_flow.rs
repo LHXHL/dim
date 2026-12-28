@@ -1,6 +1,6 @@
 use dim_agent_capabilities::{
     host::cancelled_on,
-    prompt_settings::{PromptSettings, PromptSettingsError},
+    prompt::settings::{PromptSettings, PromptSettingsError},
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{

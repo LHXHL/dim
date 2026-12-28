@@ -1,3 +1,5 @@
+pub mod images;
+pub mod session_files;
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Plugin};
 use std::{
@@ -12,9 +14,11 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub mod plugin_files;
 mod service;
 pub(crate) mod workspace;
-use crate::workspace_tools::files::{FileToolBoundary, WorkspaceFs};
+use crate::host_platform::FileToolBoundary;
+use crate::workspace_tools::files::WorkspaceFs;
 use crate::workspace_tools::mentions::MentionIndex;
 pub use service::{
     AddRoot, AddedRoot, Bytes, CHUNK_LIMIT, Entry, FileError, FileStorageRoots, ImportRequest,
@@ -126,7 +130,7 @@ pub(crate) struct FilePath {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct DirectoryEntry {
-    #[serde(serialize_with = "crate::os_string::serialize")]
+    #[serde(serialize_with = "crate::host_platform::os_string::serialize")]
     pub name: OsString,
     pub kind: EntryKind,
 }
@@ -324,7 +328,7 @@ pub struct FileStorage {
     workspace_boundary: Mutex<Option<PinnedBoundary>>,
     workspace: Mutex<Option<Arc<WorkspaceFs>>>,
     write_locks: Arc<crate::workspace_tools::files::FileWriteCoordinator>,
-    image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+    image_decode_budget: Arc<crate::file_storage::images::ImageDecodeBudget>,
     resolution_home: PathBuf,
     resolution_home_explicit: bool,
     mentions: Arc<MentionIndex>,
@@ -1450,8 +1454,7 @@ pub fn check_workspace_boundary(
         return Ok(());
     };
     let canonical = std::fs::canonicalize(path).or_else(|_| {
-        crate::workspace_tools::files::canonical_prefix(path.to_path_buf())
-            .map_err(std::io::Error::other)
+        crate::host_platform::canonical_prefix(path.to_path_buf()).map_err(std::io::Error::other)
     })?;
     if boundary
         .write_space()
@@ -1542,7 +1545,7 @@ impl Plugin for FileStoragePlugin {
             Some(target) => crate::environment::provide_targeted_marked_service(
                 ctx,
                 target,
-                crate::environment::SERVICE_FS_HOST,
+                crate::environment::SERVICE_FILE_STORAGE,
                 storage,
             )?,
             None => {

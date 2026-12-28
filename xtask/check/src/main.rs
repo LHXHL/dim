@@ -19,7 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("generated {}", out.display());
         }
-        Some("types") => xtask_check::types::write(&root)?,
+        Some("types") => {
+            return Err("generating npm/branch-services.d.ts requires live assembly scope metadata; run `cargo run -p xtask -- types`".into());
+        }
         _ => {
             return Err("usage: cargo run -p xtask-check -- [check|module-graph DIR|types]".into());
         }

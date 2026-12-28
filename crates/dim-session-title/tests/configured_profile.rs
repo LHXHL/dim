@@ -131,11 +131,11 @@ fn configured_builder(directory: &Path, models: Arc<AimuxModels>) -> AgentBuilde
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     dim_agent_capabilities::defaults::install_compaction(
         &mut builder,
         models,
-        dim_agent_capabilities::summary_strategy::ProductSummaryStrategyConfig::default(),
+        dim_agent_capabilities::context::summary_strategy::ProductSummaryStrategyConfig::default(),
     );
     dim_agent_aimux::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);

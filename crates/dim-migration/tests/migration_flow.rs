@@ -552,7 +552,7 @@ async fn migration_validates_dim_account_tokens_before_writing_the_account_file(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
     use dim_agent_capabilities::file_storage::FileStoragePlugin;
-    use dim_app_server::managed_provider::ManagedProvider;
+    use dim_app_server::provider::managed_provider::ManagedProvider;
     use sha2::{Digest, Sha256};
 
     let directory = tempfile::tempdir().unwrap();
@@ -732,10 +732,10 @@ async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
         let build = Default::default();
         let names = dim_agent_runtime::Names::copy(&catalog, &build);
         let provider = owner.plugin(
-            dim_oauth::DimOAuthPlugin::new(
+            dim_app_server::provider::managed_provider::dim_oauth::DimOAuthPlugin::new(
                 &names,
                 0,
-                dim_oauth::ClientIds {
+                dim_app_server::provider::managed_provider::dim_oauth::ClientIds {
                     global: "test-global".into(),
                     cn: "test-cn".into(),
                 },
@@ -770,10 +770,12 @@ async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
                 database_path: Some(target.join("rust/dimcode.sqlite")),
                 product_home: Some(target),
                 unix_path: Some(directory.path().join("native.sock")),
-                managed_provider: Some(dim_oauth::row(dim_oauth::ClientIds {
-                    global: "test-global".into(),
-                    cn: "test-cn".into(),
-                })),
+                managed_provider: Some(dim_app_server::provider::managed_provider::dim_oauth::row(
+                    dim_app_server::provider::managed_provider::dim_oauth::ClientIds {
+                        global: "test-global".into(),
+                        cn: "test-cn".into(),
+                    },
+                )),
                 ..Default::default()
             },
         )
@@ -792,7 +794,7 @@ async fn migrated_dim_account_states_are_readable_by_the_account_owner() {
         })
         .await
         .unwrap();
-        let account: dim_app_server::managed_provider::AccountSnapshot = client
+        let account: dim_app_server::provider::managed_provider::AccountSnapshot = client
             .typed("account.status", json!({"providerId":"dimcode-api-oauth"}))
             .await
             .unwrap_or_else(|error| {
@@ -2297,12 +2299,9 @@ async fn migration_converts_providers_and_selections_through_the_provider_mappin
         openai.reason.as_deref(),
         Some("Builtin identity cannot be imported as custom")
     );
-    assert_eq!(
-        object("provider", "legacy-unknown-descriptor")
-            .reason
-            .as_deref(),
-        Some("Unsupported fields in models")
-    );
+    let unknown_descriptor = object("provider", "legacy-unknown-descriptor");
+    assert_eq!(unknown_descriptor.outcome, Outcome::Imported);
+    assert_eq!(unknown_descriptor.omitted, vec!["models.futureField"]);
     assert_eq!(
         object("provider", "legacy-conflict").reason.as_deref(),
         Some("Conflicting enabled and disabled model IDs")
@@ -3178,4 +3177,416 @@ async fn the_imported_legacy_session_keeps_its_facts_times_batches_and_tags() {
         diagnostics["strategy"]["source"],
         "legacy-effective-context"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn migration_preserves_integer_model_scores_pricing_and_omits_unknown_model_fields() {
+    let create_provider_tables = |db: &Connection| {
+        db.execute_batch(
+            "CREATE TABLE providers (
+                providerId TEXT PRIMARY KEY, source TEXT, displayName TEXT, driverKind TEXT,
+                defaultBaseUrl TEXT, baseUrl TEXT, auth TEXT, credential TEXT,
+                accountUsageSettings TEXT, headers TEXT, proxy TEXT, timeoutMs INTEGER,
+                retryConfig TEXT, models TEXT, modelConfigOverrides TEXT, capabilityDefaults TEXT,
+                activeModelId TEXT, modelsSource TEXT, catalogVersion TEXT, modelsUpdatedAt TEXT,
+                metadata TEXT, enabled INTEGER, createdAt TEXT, updatedAt TEXT, version INTEGER);
+            CREATE TABLE provider_selections (
+                selectionId TEXT PRIMARY KEY, scope TEXT, cwd TEXT, providerId TEXT, modelId TEXT,
+                createdAt TEXT, updatedAt TEXT, version INTEGER);",
+        )
+        .unwrap();
+    };
+    let sample_model_json = |score_fragment: &str| {
+        format!(
+            r#"[{{
+                "modelId":"sample-model",
+                "displayName":"Sample model",
+                "status":"active",
+                "capabilities":{{
+                    "modalities":["text"],
+                    "toolCalling":true,
+                    "streaming":true,
+                    "structuredOutput":true,
+                    "vision":false,
+                    "audio":false,
+                    "reasoning":false,
+                    "contextWindow":64000,
+                    "maxOutputTokens":8192
+                }},
+                "metadata":{{
+                    "raw":{{"id":"sample-model","providerId":"test-custom","name":"Sample model"}},
+                    "metadataSource":"test-custom",
+                    "matchStrategy":"custom-config-exact",
+                    "metadataMatchReason":"no_unique_match",
+                    "matchedProviderId":"test-custom",
+                    "matchedModelId":"sample-model"{score_fragment}
+                }}
+            }}]"#
+        )
+    };
+    let auth = json!({"type":"api_key","headerName":"Authorization","prefix":"Bearer "});
+    let credential = json!({"type":"apiKey","apiKey":"migration-api-secret-3411"});
+
+    for (variant, score_fragment, expected_score) in [
+        ("int-one", r#","matchScore":1"#, Some(json!(1.0))),
+        ("float-one", r#","matchScore":1.0"#, Some(json!(1.0))),
+        ("absent", "", None),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            directory.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let source = directory.path().join("source");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canonical_scope = format!("workspace:{}", workspace.canonicalize().unwrap().display());
+        {
+            let db = fixture(&source);
+            create_provider_tables(&db);
+            db.execute(
+                "INSERT INTO providers (providerId,source,displayName,driverKind,baseUrl,auth,credential,models,modelsSource,metadata,enabled,version) VALUES ('test-custom','custom','Test Custom','openai-compatible','https://model.example/v1',?1,?2,?3,'user','{}',1,1)",
+                params![
+                    auth.to_string(),
+                    credential.to_string(),
+                    sample_model_json(score_fragment),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO provider_selections(selectionId,scope,cwd,providerId,modelId,version) VALUES ('sel-global','global',NULL,'test-custom','sample-model',1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO provider_selections(selectionId,scope,cwd,providerId,modelId,version) VALUES ('sel-workspace','workspace',?1,'test-custom','sample-model',1)",
+                [workspace.display().to_string()],
+            )
+            .unwrap();
+        }
+        let before = snapshot(&source);
+        let target = directory.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let root = rutis::Ctx::root().unwrap();
+        let plugin = root.plugin(MigrationPlugin::new(
+            target.clone(),
+            "rust".into(),
+            vec!["system".into()],
+        ));
+        (&plugin).await.unwrap();
+        let migration = root.get::<Migration>().unwrap();
+        let report = migration.run(source.clone(), true, None).await.unwrap();
+        let report_json = serde_json::to_string(&report).unwrap();
+        assert!(
+            !report_json.contains("migration-api-secret-3411"),
+            "{variant}"
+        );
+        let object = |kind: &str, id: &str| {
+            report
+                .objects
+                .iter()
+                .find(|object| object.kind == kind && object.id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            object("provider", "test-custom").outcome,
+            Outcome::Imported,
+            "{variant}: {report:?}"
+        );
+        assert!(object("provider", "test-custom").omitted.is_empty());
+        assert_eq!(
+            object("selection", "sel-global").outcome,
+            Outcome::Imported,
+            "{variant}"
+        );
+        assert_eq!(
+            object("selection", "sel-workspace").outcome,
+            Outcome::Imported,
+            "{variant}"
+        );
+
+        let native_path = target.join("rust/dimcode.sqlite");
+        let native = Connection::open(&native_path).unwrap();
+        let stored: Value = serde_json::from_str(&provider_record(&native, "test-custom")).unwrap();
+        assert_eq!(stored["credential"], json!("migration-api-secret-3411"));
+        assert_eq!(
+            stored["userModels"][0]["metadata"]
+                .get("matchScore")
+                .cloned(),
+            expected_score,
+            "{variant}"
+        );
+        let scopes: Vec<(String, String, String)> = native
+            .prepare("SELECT scope, provider_id, model_id FROM provider_selections ORDER BY scope")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            scopes,
+            vec![
+                ("global".into(), "test-custom".into(), "sample-model".into()),
+                (canonical_scope, "test-custom".into(), "sample-model".into()),
+            ]
+        );
+        let mut edited = stored.clone();
+        edited["displayName"] = json!("Edited After Migration");
+        native
+            .execute(
+                "UPDATE providers SET record=?1 WHERE provider_id='test-custom'",
+                [edited.to_string()],
+            )
+            .unwrap();
+        drop(native);
+
+        let retry = migration
+            .run(source.clone(), true, Some(report.task.id))
+            .await
+            .unwrap();
+        for (kind, id) in [
+            ("provider", "test-custom"),
+            ("selection", "sel-global"),
+            ("selection", "sel-workspace"),
+        ] {
+            assert_eq!(
+                retry
+                    .objects
+                    .iter()
+                    .find(|object| object.kind == kind && object.id == id)
+                    .unwrap()
+                    .outcome,
+                Outcome::AlreadyImported,
+                "{variant}/{id}"
+            );
+        }
+        let native = Connection::open(&native_path).unwrap();
+        let after_retry: Value =
+            serde_json::from_str(&provider_record(&native, "test-custom")).unwrap();
+        assert_eq!(after_retry["displayName"], json!("Edited After Migration"));
+        assert_eq!(snapshot(&source), before, "{variant}");
+        drop(native);
+        plugin.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        directory.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let source = directory.path().join("source");
+    {
+        let db = fixture(&source);
+        create_provider_tables(&db);
+        let models_json = r#"[{
+            "modelId":"sample-model",
+            "displayName":"Sample model",
+            "status":"active",
+            "futureModelKey":"unknown-model-secret",
+            "capabilities":{
+                "modalities":["text"],
+                "toolCalling":true,
+                "streaming":true,
+                "structuredOutput":true,
+                "vision":false,
+                "audio":false,
+                "reasoning":false,
+                "contextWindow":64000,
+                "maxOutputTokens":8192,
+                "inputLimits":{"maxImages":2,"futureLimitKey":7}
+            },
+            "metadata":{
+                "matchScore":1,
+                "pricing":{"inputTokenPrice":3,"outputTokenPrice":15,"currency":"USD","extraPrice":1},
+                "futureMetaKey":"unknown-meta-secret",
+                "raw":{"inputTokenLimit":64000,"outputTokenLimit":8192}
+            }
+        }]"#;
+        let overrides_json = r#"[{
+            "modelId":"sample-model",
+            "displayName":"Sample override",
+            "status":"active",
+            "futureOverrideKey":"unknown-override-secret",
+            "capabilities":{
+                "modalities":["text"],
+                "toolCalling":true,
+                "streaming":true,
+                "structuredOutput":true,
+                "vision":false,
+                "audio":false,
+                "reasoning":false,
+                "contextWindow":96000,
+                "maxOutputTokens":12000
+            },
+            "metadata":{
+                "matchScore":1,
+                "pricing":{"inputTokenPrice":0,"outputTokenPrice":0,"currency":"USD"},
+                "raw":{"inputTokenLimit":96000,"outputTokenLimit":12000}
+            }
+        }]"#;
+        db.execute(
+            "INSERT INTO providers (providerId,source,displayName,driverKind,baseUrl,auth,credential,models,modelConfigOverrides,modelsSource,metadata,enabled,version) VALUES ('override-and-unknown','custom','Override And Unknown','openai-compatible','https://model.example/v1',?1,?2,?3,?4,'remote','{}',1,1)",
+            params![
+                auth.to_string(),
+                credential.to_string(),
+                models_json,
+                overrides_json,
+            ],
+        )
+        .unwrap();
+        let lossy_models = format!(
+            r#"[{{"modelId":"lossy","displayName":"Lossy","status":"active","capabilities":{{"modalities":["text"],"toolCalling":true,"streaming":true,"structuredOutput":true,"vision":false,"audio":false,"reasoning":false,"contextWindow":64000,"maxOutputTokens":8192}},"metadata":{{"matchScore":{}}}}}]"#,
+            dim_agent_types::JS_MAX_SAFE_INTEGER + 2
+        );
+        db.execute(
+            "INSERT INTO providers (providerId,source,displayName,driverKind,baseUrl,auth,credential,models,modelsSource,metadata,enabled,version) VALUES ('lossy-models','custom','Lossy Models','openai-compatible','https://model.example/v1',?1,?2,?3,'user','{}',1,1)",
+            params![auth.to_string(), credential.to_string(), lossy_models],
+        )
+        .unwrap();
+        let lossy_overrides = format!(
+            r#"[{{"modelId":"sample-model","displayName":"Lossy Override","status":"active","capabilities":{{"modalities":["text"],"toolCalling":true,"streaming":true,"structuredOutput":true,"vision":false,"audio":false,"reasoning":false,"contextWindow":64000,"maxOutputTokens":8192}},"metadata":{{"pricing":{{"inputTokenPrice":{},"outputTokenPrice":1}}}}}}]"#,
+            dim_agent_types::JS_MAX_SAFE_INTEGER + 1
+        );
+        db.execute(
+            "INSERT INTO providers (providerId,source,displayName,driverKind,baseUrl,auth,credential,models,modelConfigOverrides,modelsSource,metadata,enabled,version) VALUES ('lossy-overrides','custom','Lossy Overrides','openai-compatible','https://model.example/v1',?1,?2,?3,?4,'remote','{}',1,1)",
+            params![
+                auth.to_string(),
+                credential.to_string(),
+                sample_model_json(r#","matchScore":1"#),
+                lossy_overrides,
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO providers (providerId,source,displayName,driverKind,baseUrl,auth,credential,models,modelsSource,metadata,enabled,version) VALUES ('existing-target','custom','Legacy Attempt','openai-compatible','https://model.example/v1',?1,?2,?3,'user','{}',1,1)",
+            params![
+                auth.to_string(),
+                credential.to_string(),
+                sample_model_json(r#","matchScore":1"#),
+            ],
+        )
+        .unwrap();
+    }
+    let before = snapshot(&source);
+    let target = directory.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let native_path = target.join("rust/dimcode.sqlite");
+    let storage = SqliteStorage::open(native_path.clone()).unwrap();
+    storage.close().await.unwrap();
+    let kept = json!({
+        "kind":"custom","displayName":"Existing Target Edit","driverKind":"openai-compatible",
+        "auth":{"type":"bearer"},
+        "credentialAuthority":"static",
+        "baseUrl":"https://kept.example/v1",
+        "network":{},"headers":{},"credential":"kept-target-secret",
+        "models":[],"remoteModels":false,"modelConfigOverrides":[],"userModels":[],
+        "modelPreferences":{},"endpointOverrides":{},"disabledModelIds":[],
+        "enabled":true,"definitionFingerprint":null,"version":1
+    });
+    Connection::open(&native_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO providers(provider_id,version,record) VALUES ('existing-target',1,?1)",
+            [kept.to_string()],
+        )
+        .unwrap();
+
+    let root = rutis::Ctx::root().unwrap();
+    let plugin = root.plugin(MigrationPlugin::new(
+        target.clone(),
+        "rust".into(),
+        vec!["system".into()],
+    ));
+    (&plugin).await.unwrap();
+    let migration = root.get::<Migration>().unwrap();
+    let report = migration.run(source.clone(), true, None).await.unwrap();
+    let report_json = serde_json::to_string(&report).unwrap();
+    assert!(!report_json.contains("migration-api-secret-3411"));
+    assert!(!report_json.contains("unknown-model-secret"));
+    assert!(!report_json.contains("unknown-meta-secret"));
+    assert!(!report_json.contains("unknown-override-secret"));
+
+    let object = |id: &str| {
+        report
+            .objects
+            .iter()
+            .find(|object| object.kind == "provider" && object.id == id)
+            .unwrap()
+    };
+    let imported = object("override-and-unknown");
+    assert_eq!(imported.outcome, Outcome::Imported);
+    assert_eq!(
+        imported.omitted,
+        vec![
+            "modelConfigOverrides.futureOverrideKey",
+            "models.capabilities.inputLimits.futureLimitKey",
+            "models.futureModelKey",
+            "models.metadata.futureMetaKey",
+            "models.metadata.pricing.extraPrice",
+        ]
+    );
+    let lossy_models = object("lossy-models");
+    assert_eq!(lossy_models.outcome, Outcome::Unsupported);
+    assert_eq!(
+        lossy_models.reason.as_deref(),
+        Some("Unsupported fields in models")
+    );
+    let lossy_overrides = object("lossy-overrides");
+    assert_eq!(lossy_overrides.outcome, Outcome::Unsupported);
+    assert_eq!(
+        lossy_overrides.reason.as_deref(),
+        Some("Unsupported fields in modelConfigOverrides")
+    );
+    assert_eq!(object("existing-target").outcome, Outcome::Conflict);
+
+    let native = Connection::open(&native_path).unwrap();
+    let stored: Value =
+        serde_json::from_str(&provider_record(&native, "override-and-unknown")).unwrap();
+    assert_eq!(stored["models"][0]["metadata"]["matchScore"], json!(1.0));
+    assert_eq!(
+        stored["models"][0]["metadata"]["pricing"]["inputTokenPrice"],
+        json!(3.0)
+    );
+    assert_eq!(
+        stored["models"][0]["metadata"]["pricing"]["outputTokenPrice"],
+        json!(15.0)
+    );
+    assert_eq!(
+        stored["models"][0]["capabilities"]["inputLimits"]["maxImages"],
+        json!(2)
+    );
+    assert_eq!(
+        stored["modelConfigOverrides"][0]["metadata"]["matchScore"],
+        json!(1.0)
+    );
+    assert_eq!(
+        stored["modelConfigOverrides"][0]["metadata"]["pricing"]["inputTokenPrice"],
+        json!(0.0)
+    );
+    assert_eq!(
+        stored["modelConfigOverrides"][0]["metadata"]["pricing"]["outputTokenPrice"],
+        json!(0.0)
+    );
+    let existing: Value =
+        serde_json::from_str(&provider_record(&native, "existing-target")).unwrap();
+    assert_eq!(existing["displayName"], json!("Existing Target Edit"));
+    drop(native);
+
+    let retry = migration
+        .run(source.clone(), true, Some(report.task.id))
+        .await
+        .unwrap();
+    let retry_imported = retry
+        .objects
+        .iter()
+        .find(|object| object.kind == "provider" && object.id == "override-and-unknown")
+        .unwrap();
+    assert_eq!(retry_imported.outcome, Outcome::AlreadyImported);
+    assert_eq!(retry_imported.omitted, imported.omitted);
+    assert_eq!(snapshot(&source), before);
+    plugin.dispose().await.unwrap();
+    root.shutdown().await.unwrap();
 }

@@ -15,10 +15,16 @@ const platform={darwin:'darwin',linux:'linux'}[process.platform];
 const architecture={arm64:'aarch64',x64:'x86_64'}[process.arch];
 assert(platform&&architecture,'Registry acceptance requires macOS or Linux on arm64 or x64');
 mkdirSync(output,{recursive:true});
-const temporary=mkdtempSync(path.join(os.tmpdir(),'dim-registry-'));
-const home=path.join(temporary,'home');
+const stageRoot=process.env.RUNNER_TEMP?path.resolve(process.env.RUNNER_TEMP):os.tmpdir();
+mkdirSync(stageRoot,{recursive:true});
+const temporary=mkdtempSync(path.join(stageRoot,'dim-registry-'));
+const childTemp=path.join(temporary,'tmp');
+mkdirSync(childTemp,{recursive:true});
+const homeRoot=mkdtempSync(path.join(os.tmpdir(),'dim-reg-'));
+const home=path.join(homeRoot,'h');
 const checkout=path.join(temporary,'registry');
-const run=(program,args)=>execFileSync(program,args,{encoding:'utf8',timeout:120_000,maxBuffer:10*1024*1024});
+const childEnv={...process.env,TMPDIR:childTemp,TEMP:childTemp,TMP:childTemp};
+const run=(program,args,env=process.env)=>execFileSync(program,args,{encoding:'utf8',env,timeout:120_000,maxBuffer:10*1024*1024});
 try {
   const version=run(binary,['--version']).trim().match(/^dimcode (\S+)$/)?.[1];
   assert(version,'The executable must report its native Dim version');
@@ -39,7 +45,7 @@ try {
   const scripts=path.join(checkout,'.github/workflows');
   const auth=spawnSync('uv',['run','--no-project','--python','3.14.2',path.join(scripts,'verify_agents.py'),
     '--auth-check','--agent','dimcode','--auth-timeout','30'],
-  {encoding:'utf8',timeout:120_000,maxBuffer:10*1024*1024});
+  {encoding:'utf8',env:childEnv,timeout:120_000,maxBuffer:10*1024*1024});
   const authLog=(auth.stdout??'')+(auth.stderr??'');
   process.stdout.write(authLog);
   writeFileSync(path.join(output,'auth.log'),authLog);
@@ -47,8 +53,9 @@ try {
   assert.match(authLog,/Passed:\s+1\b/,'The upstream authentication check must pass once');
   assert.match(authLog,/Failed:\s+0\b/,'The upstream authentication check must not fail');
   assert.match(authLog,/Skipped:\s+0\b/,'The upstream authentication check must not skip Dim');
+  rmSync(path.join(checkout,'.sandbox'),{recursive:true,force:true});
   process.stdout.write(run('uv',['run','--no-project','--python','3.14.2',path.join(scripts,'protocol_matrix.py'),
-    '--agent','dimcode','--output-dir',output,'--table-mode','capabilities','--init-timeout','30','--rpc-timeout','5']));
+    '--agent','dimcode','--output-dir',output,'--table-mode','capabilities','--init-timeout','30','--rpc-timeout','5'],childEnv));
   const matrix=JSON.parse(readFileSync(path.join(output,'latest.json'),'utf8'));
   assert.equal(matrix.agents.length,1,'The protocol matrix must probe exactly one agent');
   const agent=matrix.agents[0];
@@ -74,4 +81,5 @@ try {
     process.exitCode=1;
   }
   rmSync(temporary,{recursive:true,force:true});
+  rmSync(homeRoot,{recursive:true,force:true});
 }

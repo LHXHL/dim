@@ -1,32 +1,31 @@
 use super::{
-    CatalogChanged, CatalogView, SkillDefinition, SkillSummary, SkillView, SkillsError,
-    SkillsFaceError,
+    CatalogChanged, SkillDefinition, SkillSummary, SkillView, SkillsError, SkillsFaceError,
     content::{Missing, MissingReason},
     management_key,
 };
 use crate::{
-    host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
-    input_queue::{
+    agent_loop::input_queue::{
         CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
-    prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
-    prompt_sources::{
+    host::{HostError, HostFuture, LoadPrompt, ToolConcurrency, ToolExecutionContext},
+    prompt::sources::{
         PromptRegistryReady, PromptSetting, PromptSources, registry_ready_key, sha256_version,
         source_callback, targets,
     },
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
+    prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
+    tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
     AgentError, BRANCH_GROUP, BranchLifecycle, BranchOpening, BranchPhase, ConfigureOutcome, Names,
-    PromptSourceTarget, SESSION_GROUP, SessionLifecycle, SessionLoader, SessionScope,
+    PromptSourceTarget, SESSION_GROUP, SessionLifecycle, SessionLoader, SessionScope, line_owner,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -34,6 +33,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub const LIST: &str = "dim/skills/list";
 pub const INSTRUCTIONS_SOURCE: &str = "dim/skills/instructions";
+pub(crate) const SUBMIT_CHECK: &str = "skills";
 
 type View = Result<Arc<SkillView>, SkillsError>;
 
@@ -68,63 +68,62 @@ fn view_version(view: &View) -> String {
     }
 }
 
-fn offered(
-    view: Result<CatalogView, SkillsError>,
-    selection: &Option<Vec<String>>,
-) -> Result<CatalogView, SkillsError> {
-    let mut view = view?;
-    if let Some(selection) = selection {
-        view.entries
-            .retain(|entry| selection.contains(&entry.definition.name));
-    }
-    Ok(view)
+fn is_empty_selection(selection: Option<&[String]>) -> bool {
+    selection.is_some_and(<[String]>::is_empty)
 }
 
-fn is_empty_selection(selection: &Option<Vec<String>>) -> bool {
-    selection.as_ref().is_some_and(Vec::is_empty)
+fn offers(selection: Option<&[String]>, name: &str) -> bool {
+    selection.is_none_or(|selection| selection.iter().any(|selected| selected == name))
 }
 
-fn visible(view: View, selection: &Option<Vec<String>>) -> View {
-    if is_empty_selection(selection) {
-        return Ok(Arc::new(SkillView::from_contributions(
-            BTreeMap::new(),
-            BTreeSet::new(),
-        )));
-    }
-    view
+pub(crate) enum SkillLookup {
+    Found(Arc<SkillDefinition>),
+    NotOffered,
+    Disabled,
+    Unknown,
+}
+
+fn project(view: View, selection: Option<&[String]>) -> View {
+    let Some(selection) = selection else {
+        return view;
+    };
+    let view = view?;
+    let skills = view
+        .skills
+        .iter()
+        .filter(|(name, _)| selection.iter().any(|selected| selected == *name))
+        .map(|(name, skill)| (name.clone(), skill.clone()))
+        .collect();
+    Ok(Arc::new(SkillView::from_contributions(
+        skills,
+        view.disabled.clone(),
+    )))
 }
 
 pub(crate) struct SessionSkills {
     current: Mutex<View>,
-    selection: Option<Vec<String>>,
-    instructions: Arc<str>,
+    pub(crate) instructions: Arc<str>,
     factory_instructions: Option<Arc<str>>,
+    registry: Weak<ToolRegistry>,
     changed: watch::Sender<()>,
 }
 impl SessionSkills {
     fn new(
         view: View,
-        selection: Option<Vec<String>>,
         instructions: Arc<str>,
         factory_instructions: Option<Arc<str>>,
+        registry: Weak<ToolRegistry>,
     ) -> Self {
-        let view = visible(view, &selection);
         Self {
             current: Mutex::new(view),
-            selection,
             instructions,
             factory_instructions,
+            registry,
             changed: watch::Sender::new(()),
         }
     }
-    fn is_empty_selection(&self) -> bool {
-        is_empty_selection(&self.selection)
-    }
 
     pub(crate) fn resolve_instructions_from(&self, text: Option<&String>) -> Option<String> {
-        if self.is_empty_selection() {
-            return None;
-        }
         if let Some(factory) = &self.factory_instructions {
             return Some(factory.to_string());
         }
@@ -133,19 +132,33 @@ impl SessionSkills {
                 .unwrap_or_else(|| super::INSTRUCTIONS.to_owned()),
         )
     }
-    fn offers(&self, name: &str) -> bool {
-        self.selection
-            .as_ref()
-            .is_none_or(|selection| selection.iter().any(|selected| selected == name))
-    }
     fn current(&self) -> View {
         self.current.lock().unwrap().clone()
     }
-    fn list(&self) -> Result<Vec<SkillSummary>, SkillsError> {
+    pub(crate) fn find(
+        &self,
+        selection: Option<&[String]>,
+        name: &str,
+    ) -> std::result::Result<SkillLookup, SkillsError> {
+        if is_empty_selection(selection) || !offers(selection, name) {
+            return Ok(SkillLookup::NotOffered);
+        }
+        let view = self.current()?;
+        Ok(match view.skills.get(name) {
+            Some(skill) => SkillLookup::Found(skill.clone()),
+            None if view.disabled.contains(name) => SkillLookup::Disabled,
+            None => SkillLookup::Unknown,
+        })
+    }
+    fn list(&self, selection: Option<&[String]>) -> Result<Vec<SkillSummary>, SkillsError> {
+        if is_empty_selection(selection) {
+            return Ok(Vec::new());
+        }
         Ok(self
             .current()?
             .skills
             .values()
+            .filter(|skill| offers(selection, &skill.name))
             .map(|skill| SkillSummary {
                 id: skill.id.clone(),
                 name: skill.name.clone(),
@@ -154,8 +167,47 @@ impl SessionSkills {
             })
             .collect())
     }
+    pub(crate) fn list_entry(
+        &self,
+        selection: Option<&[String]>,
+        scope: PromptScope,
+    ) -> Option<PromptEntry> {
+        if is_empty_selection(selection) {
+            return None;
+        }
+        let list = match project(self.current(), selection) {
+            Ok(view) => view.list.clone(),
+            Err(error) => Some(crate::context::block::text(&format!(
+                "Skills unavailable: {error}"
+            ))),
+        };
+        list.map(|body| PromptEntry {
+            source: LIST.into(),
+            version: sha256_version(&body),
+            body,
+            scope,
+            delivery: PromptDelivery::State,
+            order: 300,
+        })
+    }
+    pub(crate) fn instructions_entry(
+        &self,
+        selection: Option<&[String]>,
+        scope: PromptScope,
+    ) -> Option<PromptEntry> {
+        if is_empty_selection(selection) {
+            return None;
+        }
+        Some(PromptEntry {
+            source: INSTRUCTIONS_SOURCE.into(),
+            version: sha256_version(&self.instructions),
+            body: self.instructions.to_string(),
+            scope,
+            delivery: PromptDelivery::System,
+            order: 30,
+        })
+    }
     fn replace(&self, view: View) {
-        let view = visible(view, &self.selection);
         let mut current = self.current.lock().unwrap();
         if view_version(&current) != view_version(&view) {
             *current = view;
@@ -177,33 +229,17 @@ impl LoadPrompt for SessionSkills {
             if cancel.is_cancelled() {
                 return Err(HostError::Cancelled("prompt source load cancelled".into()));
             }
-            if target.source == INSTRUCTIONS_SOURCE {
-                if self.is_empty_selection() {
-                    return Ok(None);
-                }
-                return Ok(Some(PromptEntry {
-                    source: target.source,
-                    version: sha256_version(&self.instructions),
-                    body: self.instructions.to_string(),
-                    scope: target.scope,
-                    delivery: PromptDelivery::System,
-                    order: 30,
-                }));
-            }
-            let list = match self.current() {
-                Ok(view) => view.list.clone(),
-                Err(error) => Some(crate::context_block::text(&format!(
-                    "Skills unavailable: {error}"
-                ))),
-            };
-            Ok(list.map(|body| PromptEntry {
-                source: target.source,
-                version: sha256_version(&body),
-                body,
-                scope: target.scope,
-                delivery: PromptDelivery::State,
-                order: 300,
-            }))
+            let registry = self
+                .registry
+                .upgrade()
+                .ok_or_else(|| HostError::failed("skills unloading"))?;
+            let selection = crate::host_config::committed_skills(&registry)
+                .map_err(|error| HostError::failed(error.to_string()))?;
+            Ok(if target.source == INSTRUCTIONS_SOURCE {
+                self.instructions_entry(selection.as_deref(), target.scope)
+            } else {
+                self.list_entry(selection.as_deref(), target.scope)
+            })
         })
     }
 }
@@ -219,7 +255,7 @@ pub struct SkillsPlugin {
     tools: Key<ToolRegistry>,
     checks: Key<SubmitChecks>,
     skills: Key<SessionSkills>,
-    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
+    settings: Option<Key<crate::prompt::settings::PromptSettings>>,
 }
 impl SkillsPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -236,8 +272,8 @@ impl SkillsPlugin {
             checks: names.key()?,
             skills: Key::of().instance(session),
             settings: names
-                .registered::<crate::prompt_settings::PromptSettings>()
-                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
+                .registered::<crate::prompt::settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt::settings::PromptSettings>())
                 .transpose()?,
         })
     }
@@ -261,8 +297,9 @@ impl DynPlugin for SkillsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let catalog = ctx.require_at(&self.catalog)?;
+            let scope = ctx.require_at(&self.config)?;
             let config = Arc::new(
-                ctx.require_at(&self.config)?
+                scope
                     .describe()
                     .map_err(|error| {
                         rutis::Error::msg(format!("Session description unavailable: {error}"))
@@ -303,12 +340,10 @@ impl DynPlugin for SkillsPlugin {
                         cwd.clone(),
                         lifecycle.clone(),
                     );
-                    let selection = config.skills.clone();
                     async move {
                         #[cfg(feature = "testing")]
                         super::testing::update_started(&cwd);
                         let view = catalog.first_view(Some(&cwd)).await;
-                        let view = offered(view, &selection);
                         contents.lock().await.update(view, &stopped).await
                     }
                 })
@@ -344,9 +379,9 @@ impl DynPlugin for SkillsPlugin {
             };
             let skills = Arc::new(SessionSkills::new(
                 initial_view,
-                config.skills.clone(),
                 instructions,
                 factory,
+                Arc::downgrade(&tools),
             ));
             for source in [INSTRUCTIONS_SOURCE, LIST] {
                 prompts.register(
@@ -357,7 +392,6 @@ impl DynPlugin for SkillsPlugin {
             }
             let owner = skills.clone();
             let stopped = lifecycle.clone();
-            let selection = config.skills.clone();
             tasks.spawn(async move {
                 tokio::select! {
                     _ = stopped.cancelled() => return,
@@ -385,8 +419,7 @@ impl DynPlugin for SkillsPlugin {
                     let query = async {
                         #[cfg(feature = "testing")]
                         super::testing::update_started(&cwd);
-                        let view = catalog.query(Some(&cwd)).await;
-                        offered(view, &selection)
+                        catalog.query(Some(&cwd)).await
                     };
                     tokio::pin!(query);
                     let view = tokio::select! {
@@ -435,6 +468,8 @@ impl DynPlugin for SkillsPlugin {
                     handler: Arc::new(SkillTool {
                         skills: skills.clone(),
                         stopped: lifecycle.clone(),
+                        scope: scope.clone(),
+                        registry: Arc::downgrade(&tools),
                     }),
                 },
             )?;
@@ -442,8 +477,10 @@ impl DynPlugin for SkillsPlugin {
             let check = Arc::new(SkillSubmitCheck {
                 skills: skills.clone(),
                 stopped: lifecycle,
+                scope,
+                registry: Arc::downgrade(&tools),
             });
-            checks.register(ctx, "skills".to_owned(), move |request, cancelled| {
+            checks.register(ctx, SUBMIT_CHECK.to_owned(), move |request, cancelled| {
                 let check = check.clone();
                 Box::pin(async move { check.check(request, cancelled).await })
             })?;
@@ -494,8 +531,27 @@ fn skill_text(skill: &SkillDefinition) -> String {
 struct SkillSubmitCheck {
     skills: Arc<SessionSkills>,
     stopped: CancellationToken,
+    scope: Arc<SessionScope>,
+    registry: Weak<ToolRegistry>,
 }
 impl SkillSubmitCheck {
+    fn selection(
+        &self,
+        request: &SubmitCheckRequest,
+    ) -> std::result::Result<Option<Arc<[String]>>, HostError> {
+        if request.mode != InputMode::Queue
+            && let Ok(prompt) = line_owner::<Prompt>(&self.scope, &request.branch_id)
+            && let Some(selection) = crate::prompt::pinned_skill_selection(&prompt)
+        {
+            return Ok(selection);
+        }
+        let registry = self
+            .registry
+            .upgrade()
+            .ok_or_else(|| HostError::Cancelled("skills unloading".into()))?;
+        crate::host_config::committed_skills(&registry).map_err(HostError::from_agent)
+    }
+
     async fn check(
         &self,
         request: SubmitCheckRequest,
@@ -523,14 +579,15 @@ impl SkillSubmitCheck {
         if self.stopped.is_cancelled() {
             return Ok(nothing);
         }
+        let selection = self.selection(&request)?;
         let Ok(view) = self.skills.current() else {
             return Ok(nothing);
         };
         let already: std::collections::BTreeSet<String> = user
             .content
             .iter()
-            .enumerate()
-            .filter_map(|(index, block)| existing_skill(index, block))
+            .skip(1)
+            .filter_map(|block| promoted_skill_name(block).map(str::to_owned))
             .collect();
         let mut seen = std::collections::BTreeSet::new();
         let mut blocks = Vec::new();
@@ -538,7 +595,10 @@ impl SkillSubmitCheck {
             if cancel.is_cancelled() {
                 return Err(interrupted());
             }
-            if !seen.insert(name.clone()) || already.contains(&crate::context_block::attr(&name)) {
+            if !seen.insert(name.clone())
+                || already.contains(&crate::context::block::attr(&name))
+                || !offers(selection.as_deref(), &name)
+            {
                 continue;
             }
             let Some(skill) = view.skills.get(&name) else {
@@ -547,7 +607,7 @@ impl SkillSubmitCheck {
             if !skill.user_invocable {
                 continue;
             }
-            blocks.push(crate::context_block::element(
+            blocks.push(crate::context::block::element(
                 "dim-skill",
                 &[("name", skill.name.as_str())],
                 &skill_text(skill),
@@ -570,16 +630,62 @@ fn runtime_block(index: usize, block: &ContentBlock) -> bool {
     text.starts_with("<dim-")
 }
 
-fn existing_skill(index: usize, block: &ContentBlock) -> Option<String> {
-    if index == 0 {
-        return None;
-    }
+fn promoted_skill_name(block: &ContentBlock) -> Option<&str> {
     let ContentBlock::Text { text } = block else {
         return None;
     };
     let rest = text.strip_prefix("<dim-skill name=\"")?;
     let name = rest.split('"').next()?;
-    (!name.is_empty()).then(|| name.to_owned())
+    (!name.is_empty()).then_some(name)
+}
+
+pub(crate) fn carries_promoted_skill(user: Option<&UserInput>) -> bool {
+    let content = user.map(|user| user.content.as_slice()).unwrap_or_default();
+    content
+        .iter()
+        .skip(1)
+        .any(|block| promoted_skill_name(block).is_some())
+}
+
+pub(crate) fn reject_promoted_skills(
+    ctx: &Ctx,
+    key: &Key<SkillsBranch>,
+    user: &UserInput,
+) -> dim_agent_runtime::Result<()> {
+    let blocks: Vec<&str> = user
+        .content
+        .iter()
+        .skip(1)
+        .filter_map(promoted_skill_name)
+        .collect();
+    let selection = ctx.get_at(key).and_then(|branch| branch.selection().ok());
+    if selection.is_none() && !blocks.is_empty() {
+        return Err(AgentError::Reloading("skills".into()));
+    }
+    if let Some(selection) = selection.as_ref().and_then(Option::as_deref)
+        && blocks.iter().any(|name| {
+            !selection
+                .iter()
+                .any(|selected| crate::context::block::attr(selected) == *name)
+        })
+    {
+        return Err(AgentError::InputBlocked(
+            "Queued message includes a Skill outside the active selection; leave it queued or edit it"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn expands_promoted_skills(
+    prompt: Option<&Prompt>,
+    registry: Option<&ToolRegistry>,
+) -> bool {
+    let (Some(prompt), Some(registry)) = (prompt, registry) else {
+        return false;
+    };
+    !crate::prompt::pinned_skill_selection(prompt).is_some_and(|selection| selection.is_some())
+        && crate::host_config::committed_skills(registry).is_ok_and(|selection| selection.is_none())
 }
 
 fn referenced(content: &[ContentBlock]) -> Vec<String> {
@@ -618,6 +724,8 @@ fn references(text: &str, names: &mut Vec<String>) {
 struct SkillTool {
     skills: Arc<SessionSkills>,
     stopped: CancellationToken,
+    scope: Arc<SessionScope>,
+    registry: Weak<ToolRegistry>,
 }
 impl ToolHandler for SkillTool {
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
@@ -626,7 +734,7 @@ impl ToolHandler for SkillTool {
     fn execute(
         &self,
         call: ToolCall,
-        _: ToolExecutionContext,
+        context: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
@@ -641,21 +749,29 @@ impl ToolHandler for SkillTool {
             if self.stopped.is_cancelled() {
                 return Err(HostError::Cancelled("skills reloading".into()));
             }
-            let view = match self.skills.current() {
-                Ok(view) => view,
-                Err(error) => return Ok(failure(format!("Skills unavailable: {error}"))),
+            let selection = match line_owner::<Prompt>(&self.scope, &context.branch_id) {
+                Ok(prompt) => crate::prompt::skill_selection_for_turn(&prompt, &context.turn_id),
+                Err(_) => {
+                    let registry = self
+                        .registry
+                        .upgrade()
+                        .ok_or_else(|| HostError::Cancelled("skills unloading".into()))?;
+                    crate::host_config::committed_skills(&registry)
+                        .map_err(HostError::from_agent)?
+                }
             };
-            let skill = match view.skills.get(name) {
-                Some(skill) => skill.clone(),
-                None if !self.skills.offers(name) => {
+            let skill = match self.skills.find(selection.as_deref(), name) {
+                Ok(SkillLookup::Found(skill)) => skill,
+                Ok(SkillLookup::NotOffered) => {
                     return Ok(failure(format!(
                         "Skill {name} is not offered by this Session"
                     )));
                 }
-                None if view.disabled.contains(name) => {
+                Ok(SkillLookup::Disabled) => {
                     return Ok(failure(format!("Skill is disabled: {name}")));
                 }
-                None => return Ok(failure(unknown_skill(name))),
+                Ok(SkillLookup::Unknown) => return Ok(failure(unknown_skill(name))),
+                Err(error) => return Ok(failure(format!("Skills unavailable: {error}"))),
             };
             if !skill.model_invocable {
                 return Ok(failure(format!(
@@ -692,11 +808,29 @@ fn unknown_skill(name: &str) -> String {
 
 pub struct SkillsBranch {
     skills: Arc<SessionSkills>,
+    prompt: Weak<Prompt>,
+    registry: Weak<ToolRegistry>,
+}
+impl SkillsBranch {
+    fn selection(&self) -> Result<Option<Arc<[String]>>, SkillsFaceError> {
+        let prompt = self.prompt.upgrade().ok_or(SkillsFaceError::Closed)?;
+        if let Some(selection) = crate::prompt::pinned_skill_selection(&prompt) {
+            return Ok(selection);
+        }
+        let registry = self.registry.upgrade().ok_or(SkillsFaceError::Closed)?;
+        crate::host_config::committed_skills(&registry).map_err(|error| match error {
+            AgentError::Closed(_) | AgentError::Reloading(_) => SkillsFaceError::Closed,
+            error => SkillsFaceError::SkillsUnavailable {
+                message: error.to_string(),
+            },
+        })
+    }
 }
 #[rutis::service]
 impl SkillsBranch {
     pub fn list(&self) -> Result<Vec<SkillSummary>, SkillsFaceError> {
-        Ok(self.skills.list()?)
+        let selection = self.selection()?;
+        Ok(self.skills.list(selection.as_deref())?)
     }
 }
 
@@ -706,6 +840,9 @@ async fn clear_stale_instructions(
 ) -> dim_agent_runtime::Result<()> {
     if cancel.is_cancelled() {
         return Err(AgentError::Cancelled("skill instructions opening".into()));
+    }
+    if !crate::prompt::skill_selection_empty(prompt) {
+        return Ok(());
     }
     crate::prompt::initial_completion(prompt).await?;
     let sources: Vec<PromptSourceAdoption> = crate::prompt::snapshot(prompt)
@@ -756,6 +893,7 @@ pub struct SkillsBranchPlugin {
     opening: Key<BranchOpening>,
     configure: Key<Prompt>,
     branch: Key<SkillsBranch>,
+    registry: Key<ToolRegistry>,
 }
 impl SkillsBranchPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -765,6 +903,7 @@ impl SkillsBranchPlugin {
             opening: Key::of().instance(names.instance(BRANCH_GROUP)?),
             configure: names.key()?,
             branch: names.key()?,
+            registry: names.key()?,
         })
     }
 }
@@ -778,6 +917,7 @@ impl DynPlugin for SkillsBranchPlugin {
             self.phase.erase(),
             self.opening.erase(),
             self.configure.erase(),
+            self.registry.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -786,8 +926,9 @@ impl DynPlugin for SkillsBranchPlugin {
             let phase = ctx.require_at(&self.phase)?;
             let opening = ctx.require_at(&self.opening)?;
             let configure = ctx.require_at(&self.configure)?;
+            let registry = ctx.require_at(&self.registry)?;
             let lifecycle = ctx.cancellation_token();
-            if skills.is_empty_selection() && phase.phase() == BranchPhase::Loading {
+            if phase.phase() == BranchPhase::Loading {
                 let prompt = configure.clone();
                 let cancel = lifecycle.clone();
                 opening.admit_with(Box::new(move |_| {
@@ -797,6 +938,7 @@ impl DynPlugin for SkillsBranchPlugin {
             let mut changed = skills.changed.subscribe();
             changed.mark_unchanged();
             let tasks = TaskTracker::new();
+            let configuring = configure.clone();
             tasks.spawn(async move {
                 tokio::select! {
                     _ = lifecycle.cancelled() => return,
@@ -815,7 +957,7 @@ impl DynPlugin for SkillsBranchPlugin {
                     };
                     tokio::select! {
                         _ = lifecycle.cancelled() => return,
-                        result = configure.configure(request) => if let Err(error) = result {
+                        result = configuring.configure(request) => if let Err(error) = result {
                             tracing::warn!(%error, "Skill list was not adopted");
                         },
                     }
@@ -826,7 +968,14 @@ impl DynPlugin for SkillsBranchPlugin {
                 tasks.wait().await;
                 Ok(())
             })?;
-            ctx.provide_at(self.branch.clone(), Arc::new(SkillsBranch { skills }))?;
+            ctx.provide_at(
+                self.branch.clone(),
+                Arc::new(SkillsBranch {
+                    skills,
+                    prompt: Arc::downgrade(&configure),
+                    registry: Arc::downgrade(&registry),
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }

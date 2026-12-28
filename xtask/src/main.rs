@@ -61,7 +61,10 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             xtask_check::check_all(&root())?;
             catalog::collect().await?;
         }
-        Some("types") => xtask_check::types::write(&root())?,
+        Some("types") => {
+            let table = catalog::collect_table().await?;
+            xtask_check::types::write_with_scopes(&root(), &table.service_scopes())?;
+        }
         _ => {
             return Err(
                 "usage: cargo run -p xtask -- graph|module-graph DIR|measure [--model-config PATH]|context-replay|restore-replay DB SESSION|context-breakdown DB SESSION|migrate-prompt-references DB SESSION BRANCH|summary-eval [OPTIONS]|scenario-eval [OPTIONS]|check|types"
@@ -146,6 +149,7 @@ fn diagnostics(mut d: RuntimeDiagnostics, scopes: &[(rutis::host::InstanceId, &s
             .sort_by_key(|i| (describe(&i.key), i.scope.clone()));
         p.resolved_dependencies
             .sort_by_key(|i| (describe(&i.key), i.scope.clone(), i.provider));
+        p.accesses.retain(|access| access.provider != Some(p.id));
         p.accesses
             .sort_by_key(|i| (describe(&i.key), i.scope.clone(), i.provider));
     }
@@ -172,7 +176,9 @@ async fn configured_agent()
         use dim_agent_aimux::{
             AimuxModels, AimuxPlugin, ConfiguredModelsPlugin, config::ModelConfigFile,
         };
-        use dim_agent_capabilities::{adapters::MockTools, history::HistoryRenderer, host::*};
+        use dim_agent_capabilities::{
+            defaults::adapters::MockTools, history::HistoryRenderer, host::*,
+        };
         use std::sync::Arc;
         let models = Arc::new(AimuxModels::from_config(ModelConfigFile::load(
             std::path::Path::new(path),
@@ -183,10 +189,11 @@ async fn configured_agent()
             ..Default::default()
         });
         dim_agent_capabilities::defaults::install_with_process_model(&mut builder);
+        use dim_agent_capabilities::context::summary_strategy::ProductSummaryStrategyConfig;
         dim_agent_capabilities::defaults::install_compaction(
             &mut builder,
             models.clone(),
-            dim_agent_capabilities::summary_strategy::ProductSummaryStrategyConfig::default(),
+            ProductSummaryStrategyConfig::default(),
         );
         builder
             .session_value(Arc::new(HistoryRenderer::default()))

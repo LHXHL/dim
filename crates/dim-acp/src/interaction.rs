@@ -1,8 +1,8 @@
-use crate::projection::{approval_presentation, presentation, tool_id};
-use agent_client_protocol::{Client, ConnectionTo, schema::v1 as acp};
+use crate::projection::{approval_presentation, argument, presentation, tool_id};
+use agent_client_protocol::{Client, ConnectionTo, v1::schema as acp};
 use dim_agent_types::{
     ApprovalCallView, ApprovalToolMeta, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
-    MemberApprovalDetail,
+    MemberApprovalDetail, grant::SessionGrant,
 };
 use dim_client::question::{self, Answer, Call};
 use serde::Deserialize;
@@ -10,7 +10,10 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Deserialize)]
+const REQUEST_RESOURCE_ACCESS: &str = "request_resource_access";
+const ALLOW_SESSION: &str = "allow_session";
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Approval {
     pub session_id: String,
@@ -21,7 +24,11 @@ pub(crate) struct Approval {
     #[serde(default)]
     pub env: Option<String>,
     #[serde(default)]
+    pub grant: Option<SessionGrant>,
+    #[serde(default)]
     pub tool: Option<ApprovalToolMeta>,
+    #[serde(skip)]
+    pub retry: Option<String>,
 }
 
 fn permission_meta(name: &str, tool: Option<&ApprovalToolMeta>) -> Map<String, Value> {
@@ -30,7 +37,7 @@ fn permission_meta(name: &str, tool: Option<&ApprovalToolMeta>) -> Map<String, V
         risk: None,
         mcp: None,
     });
-    Map::from_iter([("dim".to_owned(), json!({"tool": tool}))])
+    crate::protocol::dim(json!({"tool": tool}))
 }
 
 pub(crate) fn key(kind: &str, session: &str, branch: &str, request: &str, call: &str) -> String {
@@ -41,16 +48,62 @@ pub(crate) fn tool_call_id(call: &Call) -> acp::ToolCallId {
     acp::ToolCallId::new(tool_id(&call.branch_id, &call.request_id, &call.call_id))
 }
 
+pub(crate) fn approval_key(approval: &Approval) -> String {
+    key(
+        "approval",
+        &approval.session_id,
+        &approval.branch_id,
+        &approval.request_id,
+        "",
+    )
+}
+
+pub(crate) fn retryable(error: &agent_client_protocol::Error) -> bool {
+    let Some(data) = error
+        .data
+        .as_ref()
+        .filter(|data| data["code"] == "native_error")
+    else {
+        return false;
+    };
+    let app = data["nativeAppError"].as_str();
+    if matches!(
+        app,
+        Some("session_closed" | "service_reloading" | "operation_interrupted" | "branch_ended")
+    ) || (app == Some("session_grants_failed")
+        && error.message != "Session grants storage is unavailable")
+    {
+        return false;
+    }
+    !matches!(
+        error.message.as_str(),
+        "Approval is absent or already resolved"
+            | "Approval was cancelled"
+            | "Approval branch does not exist"
+            | "Approval branch has ended"
+            | "Server is shutting down"
+    )
+}
+
 pub(crate) async fn approval(
     cx: ConnectionTo<Client>,
     outbox: crate::outbox::Outbox,
     stop: CancellationToken,
     approval: Approval,
     cwd: String,
+    grantable: bool,
     rpc: crate::rpc::Rpc,
 ) -> Option<Value> {
-    let args = |decision: &str| json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":decision});
+    let retry = approval.retry.clone();
+    let args = |decision: &str, grant_scope: Option<&str>| {
+        let mut params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":decision});
+        if let Some(grant_scope) = grant_scope {
+            params["grantScope"] = json!(grant_scope);
+        }
+        params
+    };
     let member = approval.call.name == MEMBER_APPROVAL_ALLOW;
+    let environments_supported = rpc.supports("session.create.envs");
     let detail_params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id});
     let mut detail = if member {
         Some(
@@ -91,7 +144,7 @@ pub(crate) async fn approval(
                     true,
                 )
             }
-            Some(Ok(MemberApprovalDetail::Ended)) => return Some(args("deny")),
+            Some(Ok(MemberApprovalDetail::Ended)) => return Some(args("deny", None)),
             Some(Err(error)) => (
                 format!("Cannot review the original member action: {error}. Reject this request."),
                 json!({"error":error.to_string()}),
@@ -106,6 +159,7 @@ pub(crate) async fn approval(
                     &call_input,
                     &approval.reason,
                     approval.call.mcp.as_ref(),
+                    approval.grant.as_ref(),
                 );
                 (
                     action.title,
@@ -116,60 +170,112 @@ pub(crate) async fn approval(
                 )
             }
         };
-        let mut fields = acp::ToolCallUpdateFields::new()
-            .kind(kind)
-            .status(acp::ToolCallStatus::Pending)
-            .title(title);
-        if !locations.is_empty() {
-            fields = fields.locations(locations);
-        }
-        if member {
-            let detail = serde_json::to_string_pretty(&input).ok()?;
-            let text = match approval.env.as_deref() {
-                Some(env) => format!("Target environment: {env}\n{detail}"),
-                None => detail,
-            };
-            fields = fields.content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(
-                acp::TextContent::new(text),
-            ))]);
-        }
-        let tool_call = acp::ToolCallUpdate::new(
-            key(
-                "approval",
-                &approval.session_id,
-                &approval.branch_id,
-                &approval.request_id,
-                "",
-            ),
-            fields.raw_input(input),
-        )
-        .meta(permission_meta(&approval.call.name, approval.tool.as_ref()));
-        let mut options = vec![acp::PermissionOption::new(
-            "reject_once",
-            "Reject once",
-            acp::PermissionOptionKind::RejectOnce,
-        )];
-        if can_allow {
-            options.insert(
-                0,
-                acp::PermissionOption::new(
-                    "allow_once",
-                    "Allow once",
-                    acp::PermissionOptionKind::AllowOnce,
-                ),
+        let resource_request = can_allow && approval.call.name == REQUEST_RESOURCE_ACCESS;
+        let file_session_grant = matches!(approval.call.name.as_str(), "read" | "write" | "edit")
+            && argument(&call_input, "path").is_some()
+            && dim_client::is_verified_local_approval(
+                approval.env.as_deref(),
+                environments_supported,
             );
+        let session_grant = can_allow
+            && retry.is_none()
+            && approval.grant.is_some()
+            && (resource_request || (file_session_grant && grantable));
+        let allow_once = can_allow && !resource_request;
+        macro_rules! options {
+            ($wire:ident) => {{
+                let mut options = Vec::new();
+                if allow_once {
+                    options.push($wire::PermissionOption::new(
+                        "allow_once",
+                        "Allow once",
+                        $wire::PermissionOptionKind::AllowOnce,
+                    ));
+                }
+                if session_grant {
+                    options.push($wire::PermissionOption::new(
+                        ALLOW_SESSION,
+                        "Allow for this session",
+                        $wire::PermissionOptionKind::AllowAlways,
+                    ));
+                }
+                options.push($wire::PermissionOption::new(
+                    "reject_once",
+                    "Reject once",
+                    $wire::PermissionOptionKind::RejectOnce,
+                ));
+
+                options
+            }};
         }
-        let params = serde_json::to_value(acp::RequestPermissionRequest::new(
-            acp::SessionId::new(approval.session_id.as_str()),
-            tool_call,
-            options,
-        ))
+        let params = if cx.protocol_version()
+            == Some(agent_client_protocol::schema::ProtocolVersion::V2)
+        {
+            use agent_client_protocol::v2::schema as v2;
+            serde_json::to_value(
+                v2::RequestPermissionRequest::new(
+                    approval.session_id.as_str(),
+                    title,
+                    options!(v2),
+                )
+                .description(serde_json::to_string_pretty(&input).ok()?),
+            )
+        } else {
+            let mut fields = acp::ToolCallUpdateFields::new()
+                .kind(kind)
+                .status(acp::ToolCallStatus::Pending)
+                .title(title);
+            if !locations.is_empty() {
+                fields = fields.locations(locations);
+            }
+            let content = if member {
+                let detail = serde_json::to_string_pretty(&input).ok()?;
+                Some(match approval.env.as_deref() {
+                    Some(env) => format!("Target environment: {env}\n{detail}"),
+                    None => detail,
+                })
+            } else if let Some(error) = &retry {
+                Some(error.clone())
+            } else if session_grant && file_session_grant && !approval.reason.trim().is_empty() {
+                Some(approval.reason.clone())
+            } else {
+                None
+            };
+            if let Some(text) = content {
+                fields = fields.content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(
+                    acp::TextContent::new(text),
+                ))]);
+            }
+            let call = if retry.is_some() {
+                format!("retry:{}", uuid::Uuid::new_v4())
+            } else if session_grant {
+                format!("session:{}", uuid::Uuid::new_v4())
+            } else {
+                String::new()
+            };
+            let tool_call = acp::ToolCallUpdate::new(
+                key(
+                    "approval",
+                    &approval.session_id,
+                    &approval.branch_id,
+                    &approval.request_id,
+                    &call,
+                ),
+                fields.raw_input(input),
+            )
+            .meta(permission_meta(&approval.call.name, approval.tool.as_ref()));
+            serde_json::to_value(acp::RequestPermissionRequest::new(
+                acp::SessionId::new(approval.session_id.as_str()),
+                tool_call,
+                options!(acp),
+            ))
+        }
         .ok()?;
         let result = tokio::select! {
             () = stop.cancelled() => return None,
             result = outbox.request(&cx,"session/request_permission",params) => match result {
                 Ok(result) => result,
-                Err(_) => return member.then(|| args("deny")),
+                Err(_) => return member.then(|| args("deny", None)),
             },
         };
         let decision = match result
@@ -177,19 +283,20 @@ pub(crate) async fn approval(
             .filter(|outcome| outcome["outcome"] == "selected")
             .and_then(|outcome| outcome["optionId"].as_str())
         {
-            Some("allow_once") if can_allow => "allow",
-            Some("reject_once") => "deny",
-            _ => return member.then(|| args("deny")),
+            Some("allow_once") if allow_once => ("allow", None),
+            Some(ALLOW_SESSION) if session_grant => ("allow", Some("session")),
+            Some("reject_once") => ("deny", None),
+            _ => return member.then(|| args("deny", None)),
         };
-        if !member || decision == "deny" {
-            return Some(args(decision));
+        if !member || decision.0 == "deny" {
+            return Some(args(decision.0, decision.1));
         }
         detail = Some(
             rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone())
                 .await,
         );
         if matches!(detail, Some(Ok(MemberApprovalDetail::Pending { .. }))) {
-            return Some(args("allow"));
+            return Some(args("allow", None));
         }
     }
 }
@@ -200,6 +307,7 @@ pub(crate) async fn question(
     stop: CancellationToken,
     session: &str,
     call: &Call,
+    lody: bool,
 ) -> Option<Value> {
     let mut schema = acp::ElicitationSchema::new();
     for (index, question) in call.questions.iter().enumerate() {
@@ -230,24 +338,27 @@ pub(crate) async fn question(
         };
         schema = schema.property(format!("q{index}"), property, !question.allow_custom);
         if question.allow_custom {
-            schema = schema.property(
-                format!("custom{index}"),
-                acp::StringPropertySchema::new()
-                    .title(format!("Custom answer: {}", question.question)),
-                false,
-            );
+            let mut custom = acp::StringPropertySchema::new()
+                .title(format!("Custom answer: {}", question.question));
+            if lody {
+                custom = custom.meta(crate::lody::elicitation_meta(Some(&format!("q{index}"))));
+            }
+            schema = schema.property(format!("custom{index}"), custom, false);
         }
     }
     schema.required.get_or_insert_default();
-    let mut params = serde_json::to_value(acp::CreateElicitationRequest::new(
+    let mut request = acp::CreateElicitationRequest::new(
         acp::ElicitationFormMode::new(
             acp::ElicitationSessionScope::new(acp::SessionId::new(session))
                 .tool_call_id(tool_call_id(call)),
             schema,
         ),
         "Answer the agent's questions",
-    ))
-    .ok()?;
+    );
+    if lody {
+        request = request.meta(crate::lody::elicitation_meta(None));
+    }
+    let mut params = serde_json::to_value(request).ok()?;
     let serialized = params["requestedSchema"]["properties"]
         .as_object_mut()
         .expect("a serialized schema carries its properties as an object");
@@ -293,7 +404,9 @@ pub(crate) async fn question(
                     let selection = content.get(&format!("q{index}"));
                     let selected: Vec<String> = match selection {
                         None => Vec::new(),
-                        Some(Value::String(value)) if !question.multi_select => vec![value.clone()],
+                        Some(Value::String(value)) if !question.multi_select || lody => {
+                            vec![value.clone()]
+                        }
                         Some(Value::Array(values)) if question.multi_select => values
                             .iter()
                             .map(|value| value.as_str().map(str::to_owned))

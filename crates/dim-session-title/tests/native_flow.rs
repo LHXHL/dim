@@ -1,6 +1,6 @@
 use crate::support;
 use axum::{Router, routing::post};
-use dim_agent_capabilities::{adapters::MockTools, defaults};
+use dim_agent_capabilities::{defaults, defaults::adapters::MockTools};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
@@ -15,81 +15,84 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 type Generation = (
-    dim_app_server::account::TitleRequest,
+    dim_app_server::provider::account::TitleRequest,
     oneshot::Sender<Value>,
 );
 
 struct Generator(mpsc::UnboundedSender<Generation>);
-impl dim_app_server::account::AccountOperations for Generator {
+impl dim_app_server::provider::account::AccountOperations for Generator {
     fn availability(
         &self,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::AvailabilityReply>
-    {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::AvailabilityReply,
+    > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no account",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no account"))
         })
     }
     fn subscribe(
         &self,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::AvailabilityReply>
-    {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::AvailabilityReply,
+    > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no account",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no account"))
         })
     }
     fn catalog(
         &self,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::CatalogReply> {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::CatalogReply,
+    > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no catalog",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no catalog"))
         })
     }
     fn credential(
         &self,
-        _request: dim_app_server::account::CredentialRequest,
+        _request: dim_app_server::provider::account::CredentialRequest,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::CredentialReply> {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::CredentialReply,
+    > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no credential",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no credential"))
         })
     }
     fn rejected(
         &self,
-        _request: dim_app_server::account::RejectedRequest,
+        _request: dim_app_server::provider::account::RejectedRequest,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, ()> {
+    ) -> dim_app_server::provider::account::AccountFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
     fn search(
         &self,
-        _request: dim_app_server::managed_provider::WebSearchRequest,
+        _request: dim_app_server::provider::managed_provider::WebSearchRequest,
         _cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<
+    ) -> dim_app_server::provider::account::AccountFuture<
         '_,
-        dim_app_server::managed_provider::WebSearchResponse,
+        dim_app_server::provider::managed_provider::WebSearchResponse,
     > {
         Box::pin(async {
-            Err(dim_app_server::account::AccountError::unavailable(
-                "no search",
-            ))
+            Err(dim_app_server::provider::account::AccountError::unavailable("no search"))
         })
     }
     fn title(
         &self,
-        request: dim_app_server::account::TitleRequest,
+        request: dim_app_server::provider::account::TitleRequest,
         cancel: CancellationToken,
-    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::TitleReply> {
+    ) -> dim_app_server::provider::account::AccountFuture<
+        '_,
+        dim_app_server::provider::account::TitleReply,
+    > {
         let (release, reply) = oneshot::channel();
         self.0.send((request, release)).unwrap();
         Box::pin(async move {
@@ -99,7 +102,7 @@ impl dim_app_server::account::AccountOperations for Generator {
                     Ok(serde_json::from_value(value).unwrap())
                 }
                 _ = cancel.cancelled() => {
-                    Ok(dim_app_server::account::TitleReply::Cancelled)
+                    Ok(dim_app_server::provider::account::TitleReply::Cancelled)
                 }
             }
         })
@@ -112,7 +115,9 @@ impl rutis::Plugin for GeneratorPlugin {
         "TitleGeneratorFixture"
     }
     async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
-        ctx.provide(dim_app_server::account::DimAccount::new(self.0.clone()))?;
+        ctx.provide(dim_app_server::provider::account::DimAccount::new(
+            self.0.clone(),
+        ))?;
         Ok(())
     }
 }
@@ -192,7 +197,7 @@ fn title_builder(provider: &str) -> AgentBuilder {
     dim_session_title::install(&mut builder);
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         Some(dim_agent_runtime::ConfigureUpdate {
             sources: vec![],
             model: Some(dim_agent_types::ModelSelection {
@@ -958,6 +963,151 @@ async fn session_title_renames_and_falls_back_to_excerpt_without_provider_servic
     idle(&mut client, &excerpt_session).await;
 
     drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_attach_receives_concurrent_auto_title_and_rename_from_second_client() {
+    let store = Store::new();
+    let (generated, mut generations) = mpsc::unbounded_channel::<Generation>();
+    let mut builder = title_builder("018ec73f-0000-7000-8000-00000000000d");
+    builder.plugin(|names| {
+        Ok(Box::new(dim_app_server::settings::SettingsPlugin::new(
+            names,
+            0,
+            vec![],
+        )?))
+    });
+    builder.plugin({
+        let generator = Arc::new(Generator(generated));
+        move |_| Ok(Box::new(GeneratorPlugin(generator.clone())))
+    });
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(
+                PathBuf::from("/tmp")
+                    .join(format!("dim-title-{}/server.sock", uuid::Uuid::new_v4())),
+            ),
+            product_home: None,
+            file_roots: vec![store.0.clone()],
+            ..store.config()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut second = client(&server).await;
+    let id = create(&mut second, &store.0, true).await;
+    submit(&mut second, &id, "investigate attach title race").await;
+    let (_, release_auto) = tokio::time::timeout(Duration::from_secs(10), generations.recv())
+        .await
+        .expect("automatic title generation starts")
+        .expect("generator channel stays open");
+
+    let mut first = client(&server).await;
+    let hold = server
+        .hold_next_attach_registration()
+        .expect("the ConnectionHub exists");
+    let attach_auto = tokio::spawn({
+        let id = id.clone();
+        async move {
+            let reply = first
+                .rpc("session.attach", json!({"sessionId": id}))
+                .await
+                .unwrap();
+            (first, reply)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.entered.notified())
+        .await
+        .expect("first attach pauses before listener registration");
+    release_auto
+        .send(json!({"kind":"generated","title":"Generated during attach"}))
+        .unwrap();
+    titled(&mut second, &id, "Generated during attach", "auto").await;
+    hold.release.notify_one();
+    let (first, auto_reply) = attach_auto.await.unwrap();
+    assert_eq!(auto_reply["title"], "Generated during attach");
+    assert_eq!(auto_reply["titleSource"], "auto");
+    assert_eq!(auto_reply["titleRevision"], 1);
+    drop(first);
+
+    let mut third = client(&server).await;
+    let hold = server
+        .hold_next_attach_registration()
+        .expect("the ConnectionHub exists");
+    let attach_manual = tokio::spawn({
+        let id = id.clone();
+        async move {
+            let reply = third
+                .rpc("session.attach", json!({"sessionId": id}))
+                .await
+                .unwrap();
+            (third, reply)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.entered.notified())
+        .await
+        .expect("attach pauses before listener registration for manual rename");
+    let renamed = when_served(
+        &mut second,
+        "session.rename",
+        json!({"sessionId": id, "title": "Renamed from second client"}),
+    )
+    .await;
+    assert_eq!(renamed["revision"], 2);
+    titled(&mut second, &id, "Renamed from second client", "manual").await;
+    hold.release.notify_one();
+    let (third, manual_reply) = attach_manual.await.unwrap();
+    assert_eq!(manual_reply["title"], "Renamed from second client");
+    assert_eq!(manual_reply["titleSource"], "manual");
+    assert_eq!(manual_reply["titleRevision"], 2);
+    drop(third);
+
+    let mut fourth = client(&server).await;
+    let hold = server
+        .hold_next_attach_publish()
+        .expect("the ConnectionHub exists");
+    let attach_publish = tokio::spawn({
+        let id = id.clone();
+        async move {
+            let reply = fourth
+                .rpc("session.attach", json!({"sessionId": id}))
+                .await
+                .unwrap();
+            (fourth, reply)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.entered.notified())
+        .await
+        .expect("attach pauses after title read and before publish");
+    let renamed = when_served(
+        &mut second,
+        "session.rename",
+        json!({"sessionId": id, "title": "Renamed after read"}),
+    )
+    .await;
+    assert_eq!(renamed["revision"], 3);
+    titled(&mut second, &id, "Renamed after read", "manual").await;
+    hold.release.notify_one();
+    let (mut fourth, publish_reply) = attach_publish.await.unwrap();
+    assert_eq!(publish_reply["title"], "Renamed from second client");
+    assert_eq!(publish_reply["titleSource"], "manual");
+    assert_eq!(publish_reply["titleRevision"], 2);
+    let converged = titled_by_notice(&mut fourth, &id, |current| {
+        current["title"] == "Renamed after read"
+            && current["titleSource"] == "manual"
+            && current["titleRevision"] == 3
+    })
+    .await;
+    assert_eq!(converged["title"], "Renamed after read");
+    assert_eq!(converged["titleSource"], "manual");
+    assert_eq!(converged["titleRevision"], 3);
+
+    idle(&mut second, &id).await;
+    drop((fourth, second));
     server.shutdown();
     server.join().await.unwrap();
 }

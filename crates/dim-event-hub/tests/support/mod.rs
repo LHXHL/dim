@@ -5,7 +5,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_agent_types::*;
-use dim_app_server::session_typescript::SessionTypeScriptConfig;
+use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_client::{Client, ConnectionConfig, Server};
 use dim_event_hub::{
@@ -270,7 +270,7 @@ async fn start_full(
 ) -> (RunningServer, Arc<ProducerState>) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
-    dim_agent_capabilities::wait::install(&mut builder);
+    dim_agent_capabilities::agent_loop::wait::install(&mut builder);
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_agent_capabilities::workspace_tools::install(
         &mut builder,

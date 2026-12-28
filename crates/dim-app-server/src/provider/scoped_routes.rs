@@ -1,12 +1,12 @@
 use super::{CredentialAuthority, ProviderService, ProviderSummary, StaticAuth, startup};
 use dim_agent_capabilities::methods::{Caller, RpcError};
-use dim_agent_capabilities::provider_service::StartupConnectionInput;
+use dim_agent_capabilities::model_provider::service::StartupConnectionInput;
 use dim_agent_types::{ModelProtocol, ModelSelection, RequestMetadata, StartupConnectionSource};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-const LOGICAL_PROVIDER: &str = "scopedRouteProvider";
+const LOGICAL_PROVIDER: &str = RequestMetadata::SCOPED_ROUTE_PROVIDER;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,6 +186,10 @@ impl ProviderService {
         Ok(sets_route || before.is_none_or(|previous| previous.is_some()))
     }
 
+    pub(crate) fn has_scoped_routes(&self, scope: &str) -> bool {
+        self.startup.lock().unwrap().routes.contains_key(scope)
+    }
+
     pub(crate) fn scoped_route_destination(
         &self,
         scope: &str,
@@ -323,5 +327,5 @@ fn disabled() -> RpcError {
 }
 
 pub(crate) fn logical_provider(metadata: Option<&RequestMetadata>) -> Option<&str> {
-    metadata?.extensions.get(LOGICAL_PROVIDER)?.as_str()
+    metadata?.logical_provider()
 }

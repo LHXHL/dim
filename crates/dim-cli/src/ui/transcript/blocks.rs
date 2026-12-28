@@ -560,7 +560,7 @@ fn render_compaction(
                     format!(
                         "{} {}",
                         t(compaction_part_label(part.part)),
-                        crate::usage::format_tokens(part.tokens)
+                        crate::wire::usage::format_tokens(part.tokens)
                     )
                 })
                 .collect();
@@ -778,7 +778,7 @@ pub(crate) fn render_block(
             if *reportable {
                 rows.extend(gutter_text(
                     STATUS_MARK,
-                    t(crate::report::HINT),
+                    t(crate::projection::report::HINT),
                     width,
                     &p.muted,
                 ));

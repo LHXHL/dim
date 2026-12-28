@@ -2,8 +2,11 @@ use crate::app_server;
 use crate::rule::{self, Comparison, Counts, Worse};
 use crate::scenario_eval::text_tokens;
 use dim_agent_capabilities::{
-    context_block,
-    context_model::{ProductContextModel, output_allowance},
+    context::block as context_block,
+    context::model::{ProductContextModel, output_allowance},
+    context::summary_strategy::{
+        LengthSentence, ProductSummaryStrategyConfig, SummaryReasoning, SummaryStrategy, TargetRule,
+    },
     history::{HistoryEntry, summary_message},
     host::{
         CompactionCheckpoint, CompactionCut, CompactionInput, CompactionStrategy, ContextModel,
@@ -11,9 +14,6 @@ use dim_agent_capabilities::{
         ResolveContextModel, StrategyOutcome,
     },
     model_provider::{RecoveryContext, invoke_with_recovery},
-    summary_strategy::{
-        LengthSentence, ProductSummaryStrategyConfig, SummaryReasoning, SummaryStrategy, TargetRule,
-    },
 };
 use dim_agent_types::{
     BaselineSource, CompactionTrigger, Message, MessageContent, MessagePart, ModelConfig, ModelId,
@@ -746,6 +746,7 @@ impl PreparedStep {
             delta_tokens: None,
             provider_budget: None,
             prior: None,
+            replan_chunk_tokens: Default::default(),
         }
     }
 }
@@ -1791,7 +1792,7 @@ mod tests {
         ResolvedModelConnection, StrategyDiagnostics,
     };
     use dim_agent_types::{CompactionStrategyRecord, ModelCapabilitySnapshot};
-    use dim_app_server::model_catalog::FieldUpdate;
+    use dim_app_server::provider::model_catalog::FieldUpdate;
     use dim_app_server::provider::{CreateProvider, PreferencesPatch};
     use std::sync::Mutex;
 
@@ -2558,7 +2559,7 @@ mod tests {
                 "contextWindow": 128_000, "maxOutputTokens": 16_384}
         }))
         .unwrap();
-        let config = dim_agent_capabilities::context_model::adopted_config(Some(&snapshot), None);
+        let config = dim_agent_capabilities::context::model::adopted_config(Some(&snapshot), None);
         ModelSelection {
             provider_id: "fake".into(),
             model_id: "fake".into(),

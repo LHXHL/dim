@@ -1,4 +1,5 @@
 use dim_agent_capabilities::methods::{RpcError, params};
+use dim_agent_capabilities::{SessionMetadata, Title, TitleSource};
 use dim_agent_runtime::{ModelId, PermissionPolicy};
 pub use dim_agent_types::portable::{
     MAX_PORTABLE_ARCHIVE_BYTES, PORTABLE_ARCHIVE_VERSION, PortableSessionArchive,
@@ -8,7 +9,7 @@ use dim_agent_types::{InputMode, JS_MAX_SAFE_INTEGER, JsonObject, UserInput, v1}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub use dim_agent_types::PROTOCOL_VERSION;
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) async fn canonical_cwd(cwd: &str) -> Result<std::path::PathBuf, RpcError> {
@@ -68,34 +69,6 @@ impl<'de> Deserialize<'de> for RequestId {
 pub(crate) fn agent_unknown() -> RpcError {
     RpcError::app(-32000, "agent_unknown", "Agent is closed or does not exist")
 }
-impl From<crate::agents::AgentOpError> for RpcError {
-    fn from(error: crate::agents::AgentOpError) -> Self {
-        match error {
-            crate::agents::AgentOpError::Unknown(_) => agent_unknown(),
-            crate::agents::AgentOpError::Default => Self::app(
-                -32000,
-                "agent_default",
-                "The default Agent cannot be modified or deleted",
-            ),
-            crate::agents::AgentOpError::DriverManaged => Self::app(
-                -32000,
-                "agent_driver_managed",
-                "External driver agents are managed by their plugin",
-            ),
-            crate::agents::AgentOpError::InUse(_) => Self::app(
-                -32000,
-                "agent_in_use",
-                "Agent is still referenced by one or more sessions",
-            ),
-            crate::agents::AgentOpError::InvalidProfile(message) => Self::invalid(message),
-            crate::agents::AgentOpError::Build(_) => {
-                Self::app(-32000, "agent_build_failed", "Agent initialization failed")
-            }
-            crate::agents::AgentOpError::Unload(_) => Self::wire(-32000, "Agent unload failed"),
-            crate::agents::AgentOpError::Settle(_) => Self::wire(-32000, "Agent settlement failed"),
-        }
-    }
-}
 
 #[derive(Debug)]
 pub struct Request {
@@ -151,6 +124,7 @@ impl BoundAccess {
             | "session.catalog.archived"
             | "session.attach.expectedCwd"
             | "session.history.latestTurn"
+            | "session.input.acrossBranches"
             | "session.submit.authorization.binding"
             | dim_agent_types::SESSION_LAGGED_FEATURE => Self::Read,
             "session.create.launchId"
@@ -307,9 +281,10 @@ pub const UI_HOST_METHODS: [&str; 6] = [
     "ui.replace",
 ];
 
+pub(crate) const SEARCH_PROJECT: &str = "workspace.files.search_project";
 pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "report.prepare",
-    crate::workspace_files::SEARCH_PROJECT,
+    SEARCH_PROJECT,
     "report.plan",
     "report.generate",
     "report.cancel",
@@ -463,6 +438,7 @@ pub const HOST_INSTRUCTIONS_UPDATE_FEATURE: &str = "session.host_config.update.i
 pub const HOST_INSTRUCTIONS_REENABLE_FEATURE: &str =
     "session.host_config.update.instructions.reenable";
 pub const HOST_SKILLS_FEATURE: &str = "session.host_config.skills";
+pub const HOST_SKILLS_UPDATE_FEATURE: &str = "session.host_config.update.skills";
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 14] = [
     "session.host_config.get",
@@ -555,6 +531,8 @@ pub struct UpdateHostConfig {
     pub project_instructions: Option<dim_agent_runtime::InstructionMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -608,6 +586,11 @@ pub struct StopExec {
     pub session_id: String,
     pub branch_id: String,
     pub task_id: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProviderTarget {
+    pub provider_id: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -688,7 +671,7 @@ pub struct SessionSkillsResult {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Hello {
     #[serde(default, deserialize_with = "optional_non_null")]
-    pub submission_authorization: Option<crate::managed_provider::ExecutionAuthorization>,
+    pub submission_authorization: Option<crate::provider::managed_provider::ExecutionAuthorization>,
     #[serde(deserialize_with = "protocol_version")]
     pub protocol_version: u32,
     pub client_kind: ClientKind,
@@ -732,14 +715,7 @@ pub struct ModelSelection {
     )]
     pub model_id: Option<String>,
 }
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CreateWorktree {
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub base: Option<String>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub branch: Option<String>,
-}
+pub use dim_agent_capabilities::CreateWorktree;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelPreview {
@@ -753,10 +729,41 @@ pub struct ModelPreview {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub agent_id: Option<String>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EnvProvisionProvider {
-    E2b,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct EnvProvisionProvider(String);
+
+impl EnvProvisionProvider {
+    pub const E2B: &'static str = "e2b";
+
+    pub fn e2b() -> Self {
+        Self(Self::E2B.to_owned())
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty()
+            || raw.len() > 64
+            || !raw
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(format!(
+                "invalid execution provider {raw:?}: use lowercase ASCII letters, digits, and `-`"
+            ));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EnvProvisionProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -872,7 +879,7 @@ pub struct AgentDriverConfigList {
 pub struct AgentDriverConfigPatch {
     pub agent_id: String,
     pub domain: String,
-    pub scope: dim_agent_capabilities::external_agent::ConfigScope,
+    pub scope: dim_agent_capabilities::agent_loop::external_agent::ConfigScope,
     pub entry_id: String,
     pub patch: Value,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -1230,7 +1237,7 @@ pub struct Attach {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Submit {
     #[serde(default, deserialize_with = "optional_non_null")]
-    pub authorization: Option<crate::managed_provider::ExecutionAuthorization>,
+    pub authorization: Option<crate::provider::managed_provider::ExecutionAuthorization>,
     pub session_id: String,
     #[serde(default, deserialize_with = "optional_uuid_string")]
     pub submission_id: Option<String>,
@@ -1248,6 +1255,8 @@ pub struct Submit {
     pub web_search: Option<bool>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub references: Option<Vec<dim_agent_types::InputReference>>,
+    #[serde(default)]
+    pub across_branches: bool,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1257,6 +1266,8 @@ pub struct InputLookup {
     pub branch_id: Option<String>,
     #[serde(deserialize_with = "uuid_string")]
     pub submission_id: String,
+    #[serde(default)]
+    pub across_branches: bool,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1491,6 +1502,13 @@ pub(crate) fn is_builtin_notification(name: &str) -> bool {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
+    decode_checked(bytes, None)
+}
+
+pub fn decode_checked(
+    bytes: &[u8],
+    bound_writes: Option<bool>,
+) -> Result<Request, (Option<RequestId>, RpcError)> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| (None, RpcError::wire(-32700, "Invalid JSON")))?;
     let Value::Object(mut obj) = value else {
@@ -1510,10 +1528,15 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             _ => None,
         })
         .ok_or_else(|| (Some(id.clone()), RpcError::wire(-32600, "Expected method")))?;
+    let bound_access = BoundAccess::method(&method);
+    if let Some(writes) = bound_writes
+        && !bound_access.allowed(writes)
+    {
+        return Err((Some(id), RpcError::unknown_method()));
+    }
     let raw_params = obj
         .remove("params")
         .unwrap_or_else(|| Value::Object(Default::default()));
-    let bound_access = BoundAccess::method(&method);
     let result = (|| -> Result<Call, RpcError> {
         Ok(match method.as_str() {
             "hello" => Call::Hello(params(raw_params)?),
@@ -1557,6 +1580,13 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 }
                 if input.require_default && input.branch_id.as_deref().is_none_or(str::is_empty) {
                     return Err(RpcError::invalid("requireDefault requires a branch"));
+                }
+                if input.across_branches
+                    && (!input.require_default || input.submission_id.is_none())
+                {
+                    return Err(RpcError::invalid(
+                        "acrossBranches requires requireDefault and submissionId",
+                    ));
                 }
                 Call::Submit(input)
             }
@@ -1825,7 +1855,10 @@ pub struct PingResult {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPreviewResult {
+    pub permission_policy: dim_agent_types::PermissionPolicy,
     pub model: ModelId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1835,7 +1868,7 @@ pub struct ModelPreviewResult {
 #[serde(rename_all = "camelCase")]
 pub struct AccountExpiration {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expiration: Option<crate::managed_provider::SubscriptionExpiration>,
+    pub expiration: Option<crate::provider::managed_provider::SubscriptionExpiration>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1852,7 +1885,7 @@ pub struct CreateResult {
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
     pub sequence: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<crate::worktrees::CreatedWorktreeReply>,
+    pub worktree: Option<crate::environment::worktrees::CreatedWorktreeReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compact_window_elevation: Option<crate::provider::AutoCompactWindowElevation>,
 }
@@ -1917,6 +1950,28 @@ impl SessionOrigin {
         }
     }
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleFields {
+    pub title: Option<String>,
+    pub title_source: Option<TitleSource>,
+    pub title_revision: u64,
+}
+impl From<SessionMetadata> for TitleFields {
+    fn from(metadata: SessionMetadata) -> Self {
+        let (title, title_source) = match metadata.title {
+            Some(Title { text, source }) => (Some(text), Some(source)),
+            None => (None, None),
+        };
+        Self {
+            title,
+            title_source,
+            title_revision: metadata.revision,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -1936,7 +1991,7 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<u64>,
     #[serde(flatten)]
-    pub title: Option<crate::storage::TitleFields>,
+    pub title: Option<TitleFields>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2113,7 +2168,7 @@ pub struct AgentInfo {
     pub description: String,
     pub sessions: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2124,12 +2179,33 @@ pub struct AgentDetail {
     pub description: String,
     pub sessions: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
     pub profile: crate::agents::AgentProfile,
 }
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubmissionState {
+    Queued,
+    Released,
+    Deleted,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionReceipt {
+    pub branch_id: String,
+    pub inserted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<SubmissionState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SubmitResult {
-    pub event: crate::tree_protocol::ProductEvent,
+    #[serde(flatten)]
+    pub receipt: Option<SubmissionReceipt>,
+    pub event: crate::connection::tree_protocol::ProductEvent,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<dim_agent_types::SubmitWarning>,
 }
@@ -2137,12 +2213,14 @@ pub struct SubmitResult {
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum InputLookupResult {
     Accepted {
+        #[serde(flatten)]
+        receipt: Option<SubmissionReceipt>,
         #[serde(
             rename = "executionAuthorized",
             skip_serializing_if = "std::ops::Not::not"
         )]
         execution_authorized: bool,
-        event: crate::tree_protocol::ProductEvent,
+        event: crate::connection::tree_protocol::ProductEvent,
     },
     Unknown,
 }
@@ -2170,23 +2248,23 @@ pub enum Reply {
     Attention(AttentionPage),
     Submit(SubmitResult),
     InputLookup(InputLookupResult),
-    History(crate::tree_protocol::HistoryResult),
-    HistoryDisplay(crate::tree_protocol::DisplayResult),
+    History(crate::connection::tree_protocol::HistoryResult),
+    HistoryDisplay(crate::connection::tree_protocol::DisplayResult),
     HistoryDetail(Box<serde_json::value::RawValue>),
-    Branches(crate::tree_protocol::BranchesResult),
-    BranchGet(crate::tree_protocol::BranchDirectoryView),
-    BranchRename(crate::tree_protocol::BranchInfo),
-    Keys(crate::tree_protocol::KeysResult),
-    BranchCreate(crate::tree_protocol::CreateResult),
-    BranchReplace(crate::tree_protocol::ReplaceResult),
-    BranchSetDefault(crate::tree_protocol::SetDefaultResult),
-    Barrier(crate::tree_protocol::BarrierResult),
+    Branches(crate::connection::tree_protocol::BranchesResult),
+    BranchGet(crate::connection::tree_protocol::BranchDirectoryView),
+    BranchRename(crate::connection::tree_protocol::BranchInfo),
+    Keys(crate::connection::tree_protocol::KeysResult),
+    BranchCreate(crate::connection::tree_protocol::CreateResult),
+    BranchReplace(crate::connection::tree_protocol::ReplaceResult),
+    BranchSetDefault(crate::connection::tree_protocol::SetDefaultResult),
+    Barrier(crate::connection::tree_protocol::BarrierResult),
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
     AgentDetail(AgentDetail),
-    AgentDriverProbe(dim_agent_capabilities::external_agent::ProbeReply),
-    AgentDriverConfigList(dim_agent_capabilities::external_agent::ConfigListReply),
-    AgentDriverConfigPatch(dim_agent_capabilities::external_agent::ConfigPatchReply),
+    AgentDriverProbe(dim_agent_capabilities::agent_loop::external_agent::ProbeReply),
+    AgentDriverConfigList(dim_agent_capabilities::agent_loop::external_agent::ConfigListReply),
+    AgentDriverConfigPatch(dim_agent_capabilities::agent_loop::external_agent::ConfigPatchReply),
     HostConfig(HostConfigResult),
     BasePrompt(BasePromptResult),
     Permission(PermissionResult),
@@ -2294,14 +2372,14 @@ notifications! {
     ApprovalCancelled(ApprovalCancelled) = "approval.cancelled",
     Closed(ClosedNotice) = "session.closed",
     Lagged(LaggedNotice) = "session.lagged",
-    TreeEvent(crate::tree_protocol::EventNotice) = "session.event",
-    Display(crate::tree_protocol::DisplayNotice) = "session.display",
-    BranchState(crate::tree_protocol::StateNotice) = "session.state",
-    TreeApprovalRequest(crate::tree_protocol::ApprovalRequest) = "approval.request",
-    TreeApprovalCancelled(crate::tree_protocol::ApprovalCancelled) = "approval.cancelled",
-    TreeApprovalResolved(crate::tree_protocol::ApprovalResolved) = "approval.resolved",
-    ModelProgress(crate::tree_protocol::ModelProgressNotice) = "session.model.progress",
-    Notice(crate::tree_protocol::ForwardedNotice) = "session.notice",
+    TreeEvent(crate::connection::tree_protocol::EventNotice) = "session.event",
+    Display(crate::connection::tree_protocol::DisplayNotice) = "session.display",
+    BranchState(crate::connection::tree_protocol::StateNotice) = "session.state",
+    TreeApprovalRequest(crate::connection::tree_protocol::ApprovalRequest) = "approval.request",
+    TreeApprovalCancelled(crate::connection::tree_protocol::ApprovalCancelled) = "approval.cancelled",
+    TreeApprovalResolved(crate::connection::tree_protocol::ApprovalResolved) = "approval.resolved",
+    ModelProgress(crate::connection::tree_protocol::ModelProgressNotice) = "session.model.progress",
+    Notice(crate::connection::tree_protocol::ForwardedNotice) = "session.notice",
     Progress(ProgressNotice) = "management.progress",
 }
 
@@ -2417,15 +2495,7 @@ fn protocol_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
     Ok(value as u32)
 }
 
-pub(crate) fn optional_worktree<'de, D>(deserializer: D) -> Result<Option<CreateWorktree>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-    CreateWorktree::deserialize(serde_json::Value::Object(fields))
-        .map(Some)
-        .map_err(serde::de::Error::custom)
-}
+pub(crate) use dim_agent_capabilities::optional_worktree;
 
 pub(crate) fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -2438,6 +2508,43 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_checked_denies_disallowed_methods_before_param_deserialization() {
+        for (method, writes) in [
+            ("session.stop", false),
+            ("session.stop", true),
+            ("daemon.shutdown", false),
+            ("daemon.shutdown", true),
+            ("session.submit", false),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": method,
+                "params": { "bad": 123 }
+            }))
+            .unwrap();
+            let (id, error) = decode_checked(&bytes, Some(writes)).unwrap_err();
+            assert_eq!(id, Some(RequestId::Number(7.into())), "{method}");
+            assert_eq!(error.code, -32601, "{method}: {error:?}");
+            assert_eq!(
+                error.data.as_ref().map(|data| data.app_error.as_str()),
+                Some("unknown_method"),
+                "{method}: {error:?}"
+            );
+        }
+
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session.stop",
+            "params": { "bad": 123 }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&bytes, None).unwrap_err();
+        assert_eq!(error.code, -32602, "{error:?}");
+    }
 
     #[test]
     fn approval_respond_decodes_with_and_without_reason() {

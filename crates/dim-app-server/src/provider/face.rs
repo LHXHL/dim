@@ -1,17 +1,17 @@
 use super::{
     ConnectionUse, CredentialAuthority, ProductResolver, ProviderService, managed_authority,
 };
-use dim_agent_capabilities::auxiliary_model::{self, Collected};
 use dim_agent_capabilities::host::{
     HostError, HostErrorKind, ModelConnection, ModelDecisionReply, ModelDecisionRequest,
     ModelFailurePolicy, ModelPortError, ResolveModelConnection, ResolvedModelConnection,
 };
-use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
-use dim_agent_capabilities::provider_service::{
+use dim_agent_capabilities::model_provider::auxiliary::{self as auxiliary_model, Collected};
+use dim_agent_capabilities::model_provider::service::{
     AdoptStartupFn, AdoptStartupReply, AdoptStartupRequest, CredentialReply, CredentialRequest,
     InvokeMode, InvokeReply, InvokeRequest, MediaRouteReply, MediaRouteRequest, PreferencesRequest,
     ProviderOperations, ResolveRequest, RetainStartupRequest, SelectableReply, SelectableRequest,
 };
+use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_types::{ModelId, ModelSelection};
 use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -97,10 +97,31 @@ impl ProviderOperations for Face {
         request: InvokeRequest,
         cancel: CancellationToken,
     ) -> dim_agent_capabilities::host::HostFuture<'_, InvokeReply> {
+        self.invoke_observed(
+            request,
+            Instant::now(),
+            auxiliary_model::FirstChunkTiming::default(),
+            cancel,
+        )
+    }
+
+    fn invoke_observed(
+        &self,
+        request: InvokeRequest,
+        started: Instant,
+        first_chunk: auxiliary_model::FirstChunkTiming,
+        cancel: CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, InvokeReply> {
         let owner = self.0.clone();
         Box::pin(async move {
             let operation = owner.stop.child_token();
-            let call = invoke(owner.clone(), request, operation.clone());
+            let call = invoke(
+                owner.clone(),
+                request,
+                started,
+                first_chunk,
+                operation.clone(),
+            );
             tokio::pin!(call);
             tokio::select! {
                 result = &mut call => result,
@@ -361,6 +382,8 @@ fn retain_startup_for(
 async fn invoke(
     owner: Arc<ProviderService>,
     InvokeRequest { mut request, mode }: InvokeRequest,
+    started: Instant,
+    first_chunk: auxiliary_model::FirstChunkTiming,
     cancel: CancellationToken,
 ) -> Result<InvokeReply, HostError> {
     let model = ModelId {
@@ -379,7 +402,7 @@ async fn invoke(
         }
     }
     if let (Some(config), Some(snapshot)) = (&mut request.config, &request.capability_snapshot) {
-        let allowance = dim_agent_capabilities::context_model::output_allowance(
+        let allowance = dim_agent_capabilities::context::model::output_allowance(
             snapshot.capabilities.context_window,
             snapshot.capabilities.max_output_tokens,
         ) as f64;
@@ -425,15 +448,24 @@ async fn invoke(
     if mode == InvokeMode::Once {
         resolved.failure_policy = Some(Arc::new(OncePolicy));
     }
-    let started = Instant::now();
+    let mut observer = auxiliary_model::FirstChunkObserver {
+        started,
+        first_chunk,
+    };
     let result = invoke_with_recovery(
         &owner.host,
         &request,
         RecoveryContext::Standalone,
         resolved,
         &cancel,
-        &mut (),
-        |stream, _, _, _| Box::pin(auxiliary_model::collect(stream)),
+        &mut observer,
+        |stream, observer, _, _| {
+            Box::pin(auxiliary_model::collect_observed(
+                stream,
+                observer.started,
+                &observer.first_chunk,
+            ))
+        },
     )
     .await;
     auxiliary_model::record(&model, started, result.as_ref());

@@ -21,6 +21,14 @@ const MANIFEST_CANDIDATES: ReadonlyArray<{ format: CompatFormat; relative: strin
   { format: 'claude', relative: path.join('.claude-plugin', 'plugin.json') },
 ]
 
+const UNSUPPORTED_COMPONENTS: ReadonlyArray<{ key: string; hint: string }> = [
+  { key: 'commands', hint: 'use skills/ in Dim' },
+  { key: 'agents', hint: 'use skills/ in Dim' },
+  { key: 'statusLine', hint: 'not supported in Dim' },
+  { key: 'lspServers', hint: 'not supported in Dim' },
+  { key: 'outputStyles', hint: 'use skills/ in Dim' },
+]
+
 export const PROVENANCE_FILE = 'dim-install.json'
 
 function optionalString(record: Record<string, unknown>, key: string): string | undefined {
@@ -47,8 +55,11 @@ export async function detectManifest(
   return null
 }
 
-export async function readManifest(bundleDir: string): Promise<CompatManifest> {
-  const detected = await detectManifest(bundleDir)
+async function readManifestWithWarnings(
+  bundleDir: string,
+): Promise<{ manifest: CompatManifest; warnings: string[] }> {
+  const realRoot = await fs.realpath(bundleDir)
+  const detected = await detectManifest(realRoot)
   if (!detected) {
     throw new CompatError(
       'invalid_manifest',
@@ -84,17 +95,32 @@ export async function readManifest(bundleDir: string): Promise<CompatManifest> {
   const skills = optionalString(parsed, 'skills')
   const hooks = optionalString(parsed, 'hooks')
   const mcpServers = optionalString(parsed, 'mcpServers')
-  return {
-    name,
-    format: detected.format,
-    manifestPath: detected.manifestPath,
-    version,
-    description: description ?? iface?.shortDescription,
-    interface: iface,
-    skills,
-    hooks,
-    mcpServers,
+  const warnings: string[] = []
+  for (const { key, hint } of UNSUPPORTED_COMPONENTS) {
+    const hasField = parsed[key] !== undefined && parsed[key] !== null
+    const hasDir = (await statKind(path.join(realRoot, key))) === 'dir'
+    if (hasField || hasDir) {
+      warnings.push(`Unsupported component '${key}' ignored; ${hint}`)
+    }
   }
+  return {
+    manifest: {
+      name,
+      format: detected.format,
+      manifestPath: detected.manifestPath,
+      version,
+      description: description ?? iface?.shortDescription,
+      interface: iface,
+      skills,
+      hooks,
+      mcpServers,
+    },
+    warnings,
+  }
+}
+
+export async function readManifest(bundleDir: string): Promise<CompatManifest> {
+  return (await readManifestWithWarnings(bundleDir)).manifest
 }
 
 export async function readProvenance(bundleDir: string): Promise<CompatProvenance | undefined> {
@@ -133,8 +159,7 @@ export async function inspectBundleDir(
   readOnly: boolean,
 ): Promise<DiscoveredBundle> {
   const realRoot = await fs.realpath(bundleDir)
-  const manifest = await readManifest(realRoot)
-  const warnings: string[] = []
+  const { manifest, warnings } = await readManifestWithWarnings(realRoot)
 
   let skillsDir: string | undefined
   if (manifest.skills) {

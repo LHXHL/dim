@@ -981,4 +981,68 @@ mod tests {
         let translated = translate_policy(&plan, &[PathBuf::from(r"C:\")], &[], &[], &ops).unwrap();
         assert_eq!(translated.denied_paths, vec![r"C:\work\nested".to_owned()]);
     }
+
+    #[test]
+    fn session_temp_root_is_denied_while_own_session_temp_dir_stays_writable() {
+        let mut ops = FakeOps::new();
+        for dir in [
+            r"C:\",
+            r"C:\work",
+            r"C:\temp",
+            r"C:\temp\dim-s",
+            r"C:\temp\dim-s\inst1",
+            r"C:\temp\dim-s\inst1\sess-a",
+            r"C:\temp\dim-s\inst1\sess-b",
+        ] {
+            ops.add_dir(dir);
+        }
+        let plan = PlanInputs {
+            strict: false,
+            network: true,
+            writable_dirs: vec![(PathBuf::from(r"C:\work"), PathBuf::from(r"C:\work"))],
+            writable_files: Vec::new(),
+            read_only_dirs: Vec::new(),
+            read_only_files: Vec::new(),
+            denied_dirs: vec![PathBuf::from(r"C:\temp\dim-s")],
+            denied_files: Vec::new(),
+            inner_read_only_dirs: Vec::new(),
+            inner_read_only_files: Vec::new(),
+            inner_writable_dirs: vec![(
+                PathBuf::from(r"C:\temp\dim-s\inst1\sess-a"),
+                PathBuf::from(r"C:\temp\dim-s\inst1\sess-a"),
+            )],
+            inner_writable_files: Vec::new(),
+            product_homes: Vec::new(),
+        };
+        let translated = translate_policy(
+            &plan,
+            &[PathBuf::from(r"C:\")],
+            &[PathBuf::from(r"C:\")],
+            &[PathBuf::from(r"C:\Windows")],
+            &ops,
+        )
+        .unwrap();
+        assert!(
+            translated
+                .denied_paths
+                .contains(&r"C:\temp\dim-s".to_owned()),
+            "{:?}",
+            translated.denied_paths
+        );
+        assert!(
+            translated
+                .readwrite_paths
+                .contains(&r"C:\temp\dim-s\inst1\sess-a".to_owned()),
+            "{:?}",
+            translated.readwrite_paths
+        );
+        assert!(
+            !translated
+                .readwrite_paths
+                .iter()
+                .any(|path| path.contains("sess-b")),
+            "{:?}",
+            translated.readwrite_paths
+        );
+    }
 }

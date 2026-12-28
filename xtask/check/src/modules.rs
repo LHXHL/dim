@@ -120,7 +120,6 @@ struct Module {
     imports: Vec<Import>,
     paths: BTreeSet<Vec<String>>,
     macros: BTreeSet<String>,
-    business_document: bool,
 }
 #[derive(Default)]
 struct SourceGraph {
@@ -357,7 +356,6 @@ impl SourceGraph {
             imports: vec![],
             paths: BTreeSet::new(),
             macros: BTreeSet::new(),
-            business_document: false,
         };
         let mut children = vec![];
         for item in items {
@@ -422,7 +420,6 @@ impl SourceGraph {
             visitor.visit_item(&item);
             module.paths.extend(visitor.paths);
             module.macros.extend(visitor.macros);
-            module.business_document |= visitor.business_document;
         }
         self.modules.insert(id.to_owned(), module);
         for (child, source, child_directory, items, child_test) in children {
@@ -664,7 +661,7 @@ impl SourceGraph {
             }
             if within(from, "dim_app_server::protocol")
                 && within(to, "dim_app_server")
-                && (within(to, "dim_app_server::skills_management")
+                && (within(to, "dim_app_server::plugin_manager::skills_management")
                     || to.split("::").any(|part| part == "management"))
             {
                 return Err(format!("protocol management dependency: {from} -> {to}").into());
@@ -677,14 +674,6 @@ impl SourceGraph {
                 .into());
             }
         }
-        if let Some(id) = self.modules.iter().find_map(|(id, module)| {
-            (module.business_document
-                && (id == "dim_app_server::settings"
-                    || id.starts_with("dim_app_server::settings::")))
-            .then_some(id)
-        }) {
-            return Err(format!("settings business document: {id}").into());
-        }
         Ok(())
     }
 }
@@ -694,20 +683,11 @@ fn cli_layer_violation(from: &str, to: &str) -> Option<&'static str> {
     if !within(from, "dim_cli") || !within(to, "dim_cli") || to == "dim_cli" {
         return None;
     }
-    const LINE_CLIENT: &[&str] = &[
-        "dim_cli::session",
-        "dim_cli::display",
-        "dim_cli::input",
-        "dim_cli::composer",
-    ];
+    const LINE_CLIENT: &[&str] = &["dim_cli::line_client"];
     const SHARED: &[&str] = &[
-        "dim_cli::attachments",
-        "dim_cli::clipboard",
-        "dim_cli::images",
+        "dim_cli::media",
         "dim_cli::client",
         "dim_cli::wire",
-        "dim_cli::mcp",
-        "dim_cli::configure",
         "dim_cli::model",
     ];
     let into = |roots: &[&str]| roots.iter().any(|root| within(to, root));
@@ -813,17 +793,8 @@ fn item_name(item: &Item) -> Option<String> {
 struct Paths {
     paths: BTreeSet<Vec<String>>,
     macros: BTreeSet<String>,
-    business_document: bool,
 }
 impl<'ast> Visit<'ast> for Paths {
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        self.business_document |= node.trait_.as_ref().is_some_and(|(_, path, _)| {
-            path.segments
-                .last()
-                .is_some_and(|segment| segment.ident == "BusinessDocument")
-        });
-        syn::visit::visit_item_impl(self, node);
-    }
     fn visit_visibility(&mut self, _: &'ast syn::Visibility) {}
     fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {}
     fn visit_item_use(&mut self, _: &'ast syn::ItemUse) {}
@@ -880,9 +851,9 @@ mod tests {
     #[test]
     fn cli_layers_reject_upward_and_cross_client_dependencies() {
         for (from, to) in [
-            ("dim_cli::mcp", "dim_cli::display"),
-            ("dim_cli::attachments", "dim_cli::ui::composer"),
-            ("dim_cli::ui::tui", "dim_cli::composer"),
+            ("dim_cli::client::mcp", "dim_cli::line_client::display"),
+            ("dim_cli::media::attachments", "dim_cli::ui::composer"),
+            ("dim_cli::ui::tui", "dim_cli::line_client::composer"),
             ("dim_cli::session_host", "dim_cli::ui::composer"),
             ("dim_cli::ui::text", "dim_cli::ui::theme"),
             (
@@ -898,9 +869,9 @@ mod tests {
             ("dim_cli::ui::tui", "dim_cli::ui::composer"),
             ("dim_cli::ui::transcript::stream", "dim_cli::ui::render"),
             ("dim_cli::ui::render::panel", "dim_cli::ui::text"),
-            ("dim_cli::session_host", "dim_cli::mcp"),
-            ("dim_cli::mcp_command", "dim_cli::input"),
-            ("dim_cli::ui::composer", "dim_cli::attachments"),
+            ("dim_cli::session_host", "dim_cli::client::mcp"),
+            ("dim_cli::mcp_command", "dim_cli::line_client::input"),
+            ("dim_cli::ui::composer", "dim_cli::media::attachments"),
         ] {
             assert!(cli_layer_violation(from, to).is_none(), "{from} -> {to}");
         }
@@ -933,24 +904,12 @@ mod tests {
                 Some("settings business dependency"),
             ),
             (
-                "mod settings {
-                     pub trait BusinessDocument {}
-                     mod native { struct Approvals; impl super::BusinessDocument for Approvals {} }
-                 }",
-                Some("settings business document"),
-            ),
-            (
-                "mod settings { pub trait BusinessDocument {} }
-                 mod hooks { struct Rules; impl crate::settings::BusinessDocument for Rules {} }",
-                None,
-            ),
-            (
                 "mod protocol { use crate::aliases::*; pub fn decode(_: Request) {} }",
                 Some("protocol management dependency"),
             ),
             (
-                "mod skills_management { pub struct Request; }
-                 mod protocol { pub type Request = crate::skills_management::Request; }",
+                "mod plugin_manager { pub mod skills_management { pub struct Request; } }
+                 mod protocol { pub type Request = crate::plugin_manager::skills_management::Request; }",
                 Some("protocol management dependency"),
             ),
         ] {

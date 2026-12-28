@@ -1,5 +1,5 @@
 use crate::rpc::Rpc;
-use agent_client_protocol::{Error, schema::v1 as acp};
+use agent_client_protocol::{Error, v1::schema as acp, v2::schema as v2};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{ContentBlock, ImageSource, ImageSourceType, UserInput};
 use serde::Deserialize;
@@ -14,10 +14,6 @@ pub(crate) enum Part {
     },
 }
 
-fn unsupported() -> Error {
-    Error::new(-32001, "Unsupported prompt content").data(json!({"code":"unsupported_content"}))
-}
-
 pub(crate) fn parse(blocks: Vec<acp::ContentBlock>, attachments: bool) -> Result<Vec<Part>, Error> {
     if blocks.is_empty() {
         return Err(Error::invalid_params());
@@ -30,50 +26,86 @@ pub(crate) fn parse(blocks: Vec<acp::ContentBlock>, attachments: bool) -> Result
                 acp::ContentBlock::ResourceLink(link) => ContentBlock::Text {
                     text: format!("@{}", link.uri),
                 },
-                acp::ContentBlock::Image(image) => {
-                    if !matches!(
-                        image.mime_type.as_str(),
-                        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                    ) || STANDARD.decode(&image.data).is_err()
-                    {
-                        return Err(Error::invalid_params());
+                acp::ContentBlock::Image(i) => return image(i.data, i.mime_type),
+                acp::ContentBlock::Resource(r) => match r.resource {
+                    acp::EmbeddedResourceResource::TextResourceContents(r) => {
+                        return resource(r.uri, r.text, r.mime_type, attachments);
                     }
-                    ContentBlock::Image {
-                        source: ImageSource {
-                            file_id: None,
-                            source_type: ImageSourceType::Base64,
-                            media_type: image.mime_type,
-                            data: Some(image.data),
-                            url: None,
-                        },
-                    }
-                }
-                acp::ContentBlock::Resource(resource) => match resource.resource {
-                    acp::EmbeddedResourceResource::TextResourceContents(resource) => {
-                        if resource.text.len() > 10 * 1024 * 1024 {
-                            return Err(Error::invalid_params());
-                        }
-                        if resource.text.len() > 32 * 1024 {
-                            if !attachments {
-                                return Err(unsupported());
-                            }
-                            return Ok(Part::Attachment {
-                                uri: resource.uri,
-                                text: resource.text,
-                                media_type: resource.mime_type,
-                            });
-                        }
-                        ContentBlock::Text {
-                            text: format!("{}\n{}", resource.uri, resource.text),
-                        }
-                    }
-                    _ => return Err(unsupported()),
+                    _ => return Err(crate::protocol::unsupported_content()),
                 },
-                _ => return Err(unsupported()),
+                _ => return Err(crate::protocol::unsupported_content()),
             };
             Ok(Part::Inline(inline))
         })
         .collect()
+}
+
+pub(crate) fn parse_v2(
+    blocks: Vec<v2::ContentBlock>,
+    attachments: bool,
+) -> Result<Vec<Part>, Error> {
+    blocks
+        .into_iter()
+        .map(|b| match b {
+            v2::ContentBlock::Text(t) => Ok(Part::Inline(ContentBlock::Text { text: t.text })),
+            v2::ContentBlock::ResourceLink(r) => Ok(Part::Inline(ContentBlock::Text {
+                text: format!("@{}", r.uri),
+            })),
+            v2::ContentBlock::Image(i) => image(i.data, i.mime_type.to_string()),
+            v2::ContentBlock::Resource(r) => match r.resource {
+                v2::EmbeddedResourceResource::TextResourceContents(r) => resource(
+                    r.uri,
+                    r.text,
+                    r.mime_type.map(|m| m.to_string()),
+                    attachments,
+                ),
+                _ => Err(crate::protocol::unsupported_content()),
+            },
+            _ => Err(crate::protocol::unsupported_content()),
+        })
+        .collect()
+}
+
+fn image(data: String, media_type: String) -> Result<Part, Error> {
+    if !matches!(
+        media_type.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) || STANDARD.decode(&data).is_err()
+    {
+        return Err(Error::invalid_params());
+    }
+    Ok(Part::Inline(ContentBlock::Image {
+        source: ImageSource {
+            file_id: None,
+            source_type: ImageSourceType::Base64,
+            media_type,
+            data: Some(data),
+            url: None,
+        },
+    }))
+}
+fn resource(
+    uri: String,
+    text: String,
+    media_type: Option<String>,
+    attachments: bool,
+) -> Result<Part, Error> {
+    if text.len() > 10 * 1024 * 1024 {
+        return Err(Error::invalid_params());
+    }
+    if text.len() > 32 * 1024 {
+        if !attachments {
+            return Err(crate::protocol::unsupported_content());
+        }
+        return Ok(Part::Attachment {
+            uri,
+            text,
+            media_type,
+        });
+    }
+    Ok(Part::Inline(ContentBlock::Text {
+        text: format!("{uri}\n{text}"),
+    }))
 }
 
 pub(crate) async fn upload(

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use crate::commands::update::Offer;
 use crate::ui::i18n::{t, tf};
 use crate::ui::prompts::Effect;
 use crate::ui::render::panel::{bordered, choices, confirm_panel, visible_width, wrap_words};
@@ -7,7 +8,6 @@ use crate::ui::terminal::{KeyCode, KeyEvent};
 use crate::ui::text::truncate_cells;
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::fg;
-use crate::update::Offer;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Choice {

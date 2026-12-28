@@ -1,4 +1,4 @@
-use crate::{AimuxModels, driver::AimuxDriver, identity::ModelIdentity};
+use crate::{AimuxModels, ModelRequestRecording, driver::AimuxDriver, identity::ModelIdentity};
 use dim_agent_capabilities::host::*;
 use dim_agent_runtime::{Names, SessionConfig, SessionScope};
 use dim_agent_types::{Message, SystemPrompt, ToolDefinition};
@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 pub struct AimuxPlugin {
     files: Option<Key<SessionFiles>>,
     identity: ModelIdentity,
+    recording: Option<ModelRequestRecording>,
 }
 impl AimuxPlugin {
     pub fn with_files(files: Key<SessionFiles>) -> Self {
@@ -21,6 +22,10 @@ impl AimuxPlugin {
     }
     pub fn with_identity(mut self, identity: ModelIdentity) -> Self {
         self.identity = identity;
+        self
+    }
+    pub fn with_recording(mut self, recording: ModelRequestRecording) -> Self {
+        self.recording = Some(recording);
         self
     }
 }
@@ -39,8 +44,13 @@ impl DynPlugin for AimuxPlugin {
                 .map(|key| ctx.require_at(key))
                 .transpose()?;
             let identity = self.identity.clone();
-            let driver = AimuxDriver::with_files(ctx.cancellation_token(), files, identity)
-                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
+            let recording = self.recording.clone().or_else(|| {
+                ctx.get::<ModelRequestRecording>()
+                    .map(|shared| (*shared).clone())
+            });
+            let driver =
+                AimuxDriver::with_recording(ctx.cancellation_token(), files, identity, recording)
+                    .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
             let owned = driver.clone();
             if let Err(error) = ctx.effect(move || async move {
                 owned.close().await;
@@ -69,13 +79,14 @@ impl Plugin for ConfiguredModelsPlugin {
         });
         ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
         ctx.provide(ModalityConnectionHost(resolver.clone()))?;
-        let face = dim_agent_capabilities::provider_service::ProviderService::new(Arc::new(
-            crate::face::ConfiguredFace {
+        let face = dim_agent_capabilities::model_provider::service::ProviderService::with_emitter(
+            Arc::new(crate::face::ConfiguredFace {
                 models: self.0.clone(),
                 connection: resolver,
                 host,
-            },
-        ));
+            }),
+            ctx,
+        );
         ctx.provide(face)?;
         Ok(())
     }
@@ -88,7 +99,7 @@ pub(crate) struct ConfiguredConnection {
 impl ConfiguredConnection {
     pub(crate) fn resolve(
         &self,
-        request: dim_agent_capabilities::provider_service::ResolveRequest,
+        request: dim_agent_capabilities::model_provider::service::ResolveRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'static, dim_agent_types::ModelSelection> {
         let models = self.models.clone();
@@ -303,7 +314,7 @@ impl PrepareModel for Prepare {
         let mut settings =
             ModelSettings::new(&self.config.model.provider_id, &self.config.model.model_id);
         settings.capability_snapshot = self.config.model.capability_snapshot.clone();
-        settings.config = dim_agent_capabilities::context_model::adopted_config(
+        settings.config = dim_agent_capabilities::context::model::adopted_config(
             settings.capability_snapshot.as_ref(),
             Some(self.config.model.config.as_ref().unwrap_or(&self.defaults)),
         );

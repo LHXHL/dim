@@ -60,6 +60,17 @@ function readMcp(value: unknown, at: string): import("./protocol").McpToolIdenti
   return { serverId: str(source, "serverId", at), toolName: str(source, "toolName", at) }
 }
 
+function readApprovalGrant(value: unknown, at: string): ApprovalRequest["grant"] {
+  if (value === undefined || value === null) return undefined
+  const source = obj(value, at)
+  const path = str(source, "path", at)
+  const kind = str(source, "kind", at)
+  if (kind !== "file" && kind !== "dir") fail(`${at}.kind`, "file or dir")
+  const mode = str(source, "mode", at)
+  if (mode !== "read" && mode !== "write") fail(`${at}.mode`, "read or write")
+  return { path, kind, mode }
+}
+
 function fail(at: string, expected: string): never {
   throw new ProtocolError(`Invalid ${at}: expected ${expected}`)
 }
@@ -884,9 +895,10 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
     case "step/model-output-end": {
       const status = str(data, "status", at)
       const failed = status === "failed"
-      const error = failed ? str(data, "error", at) : undefined
-      const presentation = failed ? readPresentation(data.presentation, `${at}.presentation`) : undefined
-      const failure = failed ? readModelFailure(data.failure, `${at}.failure`) : undefined
+      const recovering = failed && data.budget !== undefined && data.budget !== null
+      const error = failed && !recovering ? str(data, "error", at) : undefined
+      const presentation = failed && !recovering ? readPresentation(data.presentation, `${at}.presentation`) : undefined
+      const failure = failed && !recovering ? readModelFailure(data.failure, `${at}.failure`) : undefined
       const cancelled = status === "cancelled" ? str(data, "reason", at) : undefined
       return {
         kind: "model-end",
@@ -1006,6 +1018,7 @@ function readApproval(params: Json): ApprovalRequest {
   const callId = source.kind === "tool" ? str(source, "call_id", `${at}.source`) : undefined
   const env = optStr(params, "env", at)
   const mcp = readMcp(call.mcp, `${at}.call.mcp`)
+  const grant = readApprovalGrant(params.grant, `${at}.grant`)
   return {
     sessionId: str(params, "sessionId", at),
     branchId: str(params, "branchId", at),
@@ -1014,6 +1027,7 @@ function readApproval(params: Json): ApprovalRequest {
     call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`), ...(mcp === undefined ? {} : { mcp }) },
     reason: str(params, "reason", at),
     ...(env === undefined ? {} : { env }),
+    ...(grant === undefined ? {} : { grant }),
   }
 }
 
@@ -1034,11 +1048,18 @@ export function readSessionEnvironments(value: unknown): SessionEnvironmentsRepl
         return root
       }),
     }
+    const services = entry.services === undefined
+      ? []
+      : arr(entry.services, `${at}.envs[${index}].services`).map((service) => {
+        if (typeof service !== "string") fail(`${at}.envs[${index}].services`, "strings")
+        return service
+      })
     return {
       target: str(entry, "target", `${at}.envs[${index}]`),
       cwd: str(entry, "cwd", `${at}.envs[${index}]`),
       online: bool(entry, "online", `${at}.envs[${index}]`),
       onDemand: entry.onDemand === undefined ? false : bool(entry, "onDemand", `${at}.envs[${index}]`),
+      services,
       ...(manifest === undefined ? {} : { manifest }),
     }
   })

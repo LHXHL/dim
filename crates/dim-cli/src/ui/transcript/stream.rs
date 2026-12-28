@@ -1104,7 +1104,7 @@ mod tests {
         let mut written: Vec<String> = Vec::new();
         let mut frame = |live: &[TextBlock], settled: &[&str], written: &mut Vec<String>| {
             let ids: Vec<String> = settled.iter().map(|id| id.to_string()).collect();
-            let fresh = commits.plan(&ids).fresh;
+            let fresh = commits.plan(&ids, || false).fresh;
             let unwritten: Vec<TextBlock> = settled
                 .iter()
                 .filter(|id| fresh.iter().any(|f| f == *id))

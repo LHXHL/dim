@@ -17,6 +17,7 @@ pub struct EventNotice {
     pub session_id: String,
     pub branch_id: String,
     pub event: Event,
+    pub usage_source: Option<UsageSource>,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +34,7 @@ impl From<DisplayNotice> for EventNotice {
             session_id: notice.session_id,
             branch_id: notice.branch_id,
             event: notice.item,
+            usage_source: None,
         }
     }
 }
@@ -86,6 +88,11 @@ impl From<AdoptedModel> for Configuration {
         }
     }
 }
+pub struct DeletedInput {
+    pub input_id: String,
+    pub replaced_by: Option<String>,
+}
+
 pub enum EventContent {
     BranchCreate(BranchCreateData),
     BranchStart(BranchStartData),
@@ -96,7 +103,7 @@ pub enum EventContent {
     Configuration(Configuration),
     Input(InputMessageData),
     InputApplied(InputAppliedData),
-    InputDeleted(InputDeletedData),
+    InputDeleted(DeletedInput),
     TurnEnd(TurnEndData),
     ExecStarted(ExecStartedData),
     ExecEnded(ExecEndedData),
@@ -152,6 +159,8 @@ impl<'de> Deserialize<'de> for Event {
             title: Option<String>,
             r#type: String,
             name: String,
+            #[serde(rename = "replacedBy")]
+            replaced_by: Option<String>,
             data: serde_json::Value,
         }
         let wire = Wire::deserialize(deserializer)?;
@@ -194,9 +203,14 @@ impl<'de> Deserialize<'de> for Event {
             ("input", "applied") => EventContent::InputApplied(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
-            ("input", "deleted") => EventContent::InputDeleted(
-                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
-            ),
+            ("input", "deleted") => {
+                let data: InputDeletedData =
+                    serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?;
+                EventContent::InputDeleted(DeletedInput {
+                    input_id: data.input_id,
+                    replaced_by: wire.replaced_by,
+                })
+            }
             ("turn", "end") => EventContent::TurnEnd(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
@@ -451,13 +465,21 @@ pub struct Attached {
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub title_revision: u64,
     #[serde(default)]
+    pub title_source: Option<String>,
+    #[serde(default)]
     pub auto_compact_window: Option<u64>,
     #[serde(default)]
     pub auto_compact_window_explicit: bool,
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 impl Attached {
     pub fn configuration(&self) -> Option<Configuration> {
@@ -543,6 +565,7 @@ pub struct TurnRead {
     pub output: Option<dim_agent_types::ActiveOutput>,
     #[serde(default)]
     pub input_deleted: bool,
+    pub replaced_by: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

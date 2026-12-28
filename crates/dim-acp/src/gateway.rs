@@ -1,13 +1,19 @@
+mod prompts;
 use crate::outbox::{Outbox, Reply as Responder};
 use crate::{
-    config::Config,
+    config::{Config, Initial, InitialPolicy, SelectedModel},
+    goal::{self, Cancel},
+    lody::{ActionName, GoalControl},
     projection::Projection,
     rpc::{self, Native, Rpc},
 };
-use agent_client_protocol::{Client, ConnectionTo, Error, UntypedMessage, schema::v1 as acp};
+use agent_client_protocol::{
+    Client, ConnectionTo, Error, UntypedMessage, schema::ProtocolVersion, v1::schema as acp,
+    v2::schema as v2,
+};
 use dim_agent_types::{
-    ModelPreferenceUpdate, PermissionPreset, PreferenceUpdate, ROOT_BRANCH_ID,
-    SessionConfigExpectation, ToolCallView, TurnOutcome, UserInput,
+    GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PreferenceUpdate,
+    ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome, UserInput,
 };
 use dim_client::window::{
     DisplayMode, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES_LIMIT, LOAD_ROW_IDENTITY_LIMIT, Window,
@@ -15,7 +21,8 @@ use dim_client::window::{
 };
 use dim_client::wire::{
     Attached, DisplayNotice, DisplayPage, Event, EventContent, EventNotice, HistoryWindow,
-    PendingDelegations, PendingInputs, PendingQuestions, PendingTasks, Progress, TurnRead,
+    PendingDelegations, PendingInputs, PendingQuestions, PendingTasks, Progress, TurnBoundary,
+    TurnRead,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +34,8 @@ use std::{
 };
 use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+mod suggestion;
 
 pub(crate) enum Incoming {
     Request(UntypedMessage, Box<Responder>),
@@ -46,6 +55,16 @@ pub(crate) struct Refreshed {
 }
 
 pub(crate) enum Work {
+    PromptV2(String, prompts::Action),
+    Response {
+        reply: Responder,
+        result: Result<Value, Error>,
+    },
+    Closed {
+        id: String,
+        result: Result<Value, Error>,
+    },
+    Suggestion(suggestion::Request, bool),
     Providers {
         reply: Responder,
         mutating: bool,
@@ -53,12 +72,13 @@ pub(crate) enum Work {
     },
     Initialized {
         reply: Responder,
+        session_title: bool,
         result: Result<Vec<crate::auth::Method>, Error>,
     },
     Authenticated {
         reply: Responder,
-        provider: String,
-        result: Result<acp::AuthenticateResponse, Error>,
+        providers: Vec<String>,
+        result: Result<Value, Error>,
     },
     Created {
         reply: Responder,
@@ -81,10 +101,12 @@ pub(crate) enum Work {
     Submitted {
         id: String,
         submission: String,
-        result: Result<Submitted, Error>,
+        result: Result<Submission, Error>,
         sent: bool,
     },
     Cancelled {
+        cancel: Cancel,
+        paused: Option<u64>,
         id: String,
         submission: Option<String>,
         result: Result<Value, Error>,
@@ -108,9 +130,18 @@ pub(crate) enum Work {
         method: &'static str,
         args: Option<Value>,
     },
+    AnswerResult {
+        key: String,
+        result: Result<Value, Error>,
+    },
     Usage {
         id: String,
         result: Result<Value, Error>,
+    },
+    Goal(String, u64, Option<Responder>, Result<GoalRead, Error>),
+    RateLimits {
+        reply: Option<Responder>,
+        result: Result<crate::lody::Snapshot, Error>,
     },
     Command {
         id: String,
@@ -133,6 +164,10 @@ pub(crate) struct Created {
     session_id: String,
 }
 
+pub(crate) enum Submission {
+    Input(String),
+    Goal(u64),
+}
 #[derive(Deserialize)]
 pub(crate) struct Submitted {
     event: Event,
@@ -157,9 +192,11 @@ pub(crate) struct HistoryPage {
 const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub(crate) struct RecoveredSession {
+    retired_compactions: HashSet<u64>,
     prepared: Prepared,
-    input: Option<Event>,
+    input: Option<String>,
     prompt_turn: Option<TurnRead>,
+    goal_inputs: Vec<(String, String, TurnRead)>,
 }
 
 pub(crate) struct SegmentHistory {
@@ -169,7 +206,10 @@ pub(crate) struct SegmentHistory {
 }
 
 pub(crate) struct Prepared {
+    directory: Option<dim_client::wire::BranchDirectory>,
+    goal: Option<GoalRead>,
     branch: String,
+    grantable: bool,
     history: Vec<SegmentHistory>,
     chain: Chain,
     child_low: Option<u64>,
@@ -178,13 +218,15 @@ pub(crate) struct Prepared {
     config: Config,
     title: Option<String>,
     title_revision: u64,
+    title_source: Option<String>,
     questions: HashMap<String, (u64, Vec<dim_agent_types::PendingQuestionBatch>)>,
     tasks: Vec<dim_agent_types::PendingExec>,
     delegations: Vec<dim_agent_types::PendingDelegation>,
     inputs: Vec<dim_agent_types::PendingInput>,
-    turn: Option<String>,
+    turn: Option<TurnBoundary>,
     output: Option<dim_agent_types::ActiveOutput>,
     model_through: u64,
+    agent_id: Option<String>,
 }
 
 impl Prepared {
@@ -339,39 +381,135 @@ struct Loading {
     buffered: Vec<(String, Value)>,
     previous: Option<Box<Session>>,
 }
+type PromptResult = Result<acp::PromptResponse, Error>;
 struct Prompt {
+    generation: u64,
+    goal: Option<goal::Run>,
     reply: Responder,
     submission: String,
     input: Option<String>,
+    input_state: goal::Input,
     turn: Option<String>,
     cancelled: bool,
     cancelling: bool,
-    terminal: Option<Result<acp::PromptResponse, Error>>,
+    stopped: bool,
+    recovered: bool,
+    terminal: Option<PromptResult>,
     uploading: CancellationToken,
     cancel_uncertain: bool,
+    applied: HashMap<String, goal::Input>,
     consumed: HashMap<String, String>,
-    ended: HashMap<String, TurnOutcome>,
-    deleted: HashSet<String>,
+    ended: HashMap<String, EndedTurn>,
+    deleted: HashMap<String, Option<String>>,
+    model: LastModel,
+}
+struct EndedTurn {
+    outcome: TurnOutcome,
+    failure: Option<FailureReason>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureReason {
+    RateLimit,
+    AuthRejected,
+}
+#[derive(Default)]
+struct LastModel {
+    turn: Option<String>,
+    error: Option<String>,
+    failure: Option<FailureReason>,
+}
+impl LastModel {
+    fn event(&mut self, content: &EventContent, turn: Option<&str>) {
+        let (turn_id, failure) = match content {
+            EventContent::ModelStart(data) => (Some(data.turn_id.clone()), None),
+            EventContent::ModelEnd(data) => {
+                (Some(data.turn_id.clone()), model_failure(&data.outcome))
+            }
+            _ => return,
+        };
+        if turn.is_some_and(|turn| Some(turn) != turn_id.as_deref()) {
+            return;
+        }
+        self.turn = turn_id;
+        self.error = failure.map(|(error, _)| error.to_owned());
+        self.failure = failure.map(|(_, reason)| reason);
+    }
+    fn failure(&self, turn: &str, outcome: &TurnOutcome) -> Option<FailureReason> {
+        let TurnOutcome::Failed { error } = outcome else {
+            return None;
+        };
+        self.failure.filter(|_| {
+            self.turn.as_deref() == Some(turn) && self.error.as_deref() == Some(error.as_str())
+        })
+    }
+}
+fn model_failure(outcome: &ModelOutputOutcome) -> Option<(&str, FailureReason)> {
+    let ModelOutputOutcome::Failed { error, failure, .. } = outcome else {
+        return None;
+    };
+    let failure = failure.as_deref()?;
+    let reason = match failure.kind {
+        ModelFailureKind::RateLimited => FailureReason::RateLimit,
+        ModelFailureKind::AuthRejected => FailureReason::AuthRejected,
+        _ => return None,
+    };
+    Some((error.as_str(), reason))
 }
 impl Prompt {
-    fn accepted(&mut self, input: String) -> Option<Result<acp::PromptResponse, Error>> {
-        let deleted = self.deleted.remove(&input);
+    fn accepted(&mut self, mut input: String, projection: &mut Projection) -> Option<PromptResult> {
+        while let Some(replacement) = self.deleted.remove(&input) {
+            let Some(next) = replacement else {
+                return Some(Ok(cancelled_prompt(false)));
+            };
+            input = next;
+        }
         self.deleted.clear();
-        if self.turn.is_none() {
+        if self.input.as_ref() != Some(&input) {
             self.turn = self.consumed.remove(&input);
+            self.input_state = if self.turn.is_some() {
+                goal::Input::Consumed
+            } else {
+                self.applied.remove(&input).unwrap_or(goal::Input::Queued)
+            };
+        }
+        if self.turn.is_none() {
+            projection.silent_inputs.insert(input.clone());
         }
         self.input = Some(input);
+        self.applied.clear();
         self.consumed.clear();
-        let outcome = self.turn.as_ref().and_then(|turn| self.ended.remove(turn));
+        let ended = self.turn.as_ref().and_then(|turn| self.ended.remove(turn));
         self.ended.clear();
-        if deleted {
-            Some(Ok(cancelled_prompt(false)))
-        } else {
-            outcome.map(|outcome| prompt_outcome(self.cancelled, &outcome))
+        ended.map(|ended| prompt_outcome(self.cancelled, &ended.outcome, ended.failure))
+    }
+
+    fn cancel(&mut self, turn: Option<&str>) -> Option<Cancel> {
+        let id = self.input.as_ref()?;
+        if self.stopped {
+            return None;
+        }
+        let starting = self.input_state == goal::Input::StartingTurn;
+        if goal::stops_turn(self.turn.as_deref(), turn, starting) {
+            self.stopped = true;
+            return Some(Cancel::Stop);
+        }
+        match self.input_state {
+            goal::Input::Queued => {
+                self.input_state = goal::Input::Withdrawing;
+                Some(Cancel::Withdraw(id.clone()))
+            }
+            goal::Input::Withdrawing => self.recovered.then_some(Cancel::Finish(true)),
+            goal::Input::AppliedDuringTurn | goal::Input::StartingTurn | goal::Input::Consumed => {
+                Some(Cancel::Finish(true))
+            }
         }
     }
 }
-fn prompt_outcome(cancelled: bool, outcome: &TurnOutcome) -> Result<acp::PromptResponse, Error> {
+fn prompt_outcome(
+    cancelled: bool,
+    outcome: &TurnOutcome,
+    failure: Option<FailureReason>,
+) -> PromptResult {
     if cancelled {
         return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
     }
@@ -382,7 +520,13 @@ fn prompt_outcome(cancelled: bool, outcome: &TurnOutcome) -> Result<acp::PromptR
         TurnOutcome::Completed { .. } => Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
         TurnOutcome::Cancelled { .. } => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
         TurnOutcome::Failed { error } => {
-            Err(Error::new(-32001, error.clone()).data(json!({"code":"turn_failed"})))
+            let data = match failure {
+                Some(FailureReason::RateLimit) => {
+                    json!({"code":"turn_failed","errorKind":"rate_limit"})
+                }
+                None | Some(FailureReason::AuthRejected) => json!({"code":"turn_failed"}),
+            };
+            Err(Error::new(-32001, error.clone()).data(data))
         }
     }
 }
@@ -400,6 +544,24 @@ fn cancelled_prompt(unconfirmed: bool) -> acp::PromptResponse {
     }
 }
 
+fn submission_rejected(error: &Error) -> bool {
+    error.data.as_ref().is_some_and(|data| {
+        data["code"] == "request_too_large"
+            || matches!(
+                data["nativeAppError"].as_str(),
+                Some(
+                    "invalid_params"
+                        | "session_invalid_input"
+                        | "session_closed"
+                        | "session_build_failed"
+                        | "service_reloading"
+                        | "unknown_method"
+                        | "input_blocked"
+                )
+            )
+    })
+}
+
 fn submission_unknown(session: &str, submission: &str) -> Error {
     Error::new(
         -32001,
@@ -412,6 +574,7 @@ struct Interaction {
     session: String,
     token: CancellationToken,
     member: Option<MemberInteraction>,
+    approval: Option<crate::interaction::Approval>,
 }
 struct MemberInteraction {
     branch: String,
@@ -424,38 +587,90 @@ struct Command {
     compact: bool,
     cancelled: CancellationToken,
 }
+#[derive(Default)]
+struct RateLimits {
+    scheduled: bool,
+    again: bool,
+}
 struct Session {
+    v2: prompts::State,
+    suggestion: suggestion::State,
+    goal: goal::State,
     cwd: String,
+    grantable: bool,
     projection: Projection,
     prompt: Option<Prompt>,
     command: Option<Command>,
     config: Config,
+    agent_id: Option<String>,
     configuring: bool,
     policy_revision: u64,
     model_through: u64,
     questions: dim_client::question::Pending,
     question_through: HashMap<String, u64>,
     usage_pending: bool,
+    usage_scope: Option<crate::lody::UsageScope>,
     title_revision: Option<u64>,
     subagents: crate::lody::Subagents,
     stopping: bool,
     removing: bool,
+    approvals: TaskTracker,
     pending_remove: Option<(&'static str, Responder)>,
     recovery: Option<Vec<(String, Value)>>,
     chain: Option<Chain>,
     before: Option<u64>,
 }
+impl Session {
+    fn cancel_pending(&mut self, reason: Option<String>) -> Result<(), Error> {
+        if let Some(command) = self.command.take() {
+            command.cancelled.cancel();
+            command
+                .reply
+                .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
+        }
+        if let Some(prompt) = self.prompt.take() {
+            if !prompt.cancelled
+                && let Some(reason) = reason
+            {
+                prompt.reply.respond_with_error(
+                    Error::new(-32001, reason).data(json!({"code":"session_closed"})),
+                )?;
+            } else {
+                prompt
+                    .reply
+                    .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 enum Slot {
     Loading(Loading),
     Ready(Box<Session>),
 }
 
+#[derive(PartialEq)]
+enum CloseStage {
+    Waiting,
+    Sent,
+    Acknowledged,
+}
+struct Closing {
+    method: &'static str,
+    replies: Vec<Responder>,
+    stage: CloseStage,
+}
+
 pub(crate) struct Gateway {
+    closing: HashMap<String, Closing>,
     rpc: Rpc,
     cx: ConnectionTo<Client>,
+    protocol: ProtocolVersion,
     incoming: mpsc::Sender<Incoming>,
     tasks: TaskTracker,
     stop: CancellationToken,
+    work_stop: CancellationToken,
     agent_id: Option<String>,
     version: String,
     initialized: bool,
@@ -466,12 +681,15 @@ pub(crate) struct Gateway {
     creating: usize,
     sessions: HashMap<String, Slot>,
     interactions: HashMap<String, Interaction>,
+    refused: HashMap<String, (String, String)>,
     form: bool,
     login: Option<crate::auth::Login>,
     auth_methods: Vec<crate::auth::Method>,
     authenticating: std::collections::HashSet<String>,
-    subagent_events: bool,
+    declarations: crate::lody::Declarations,
     compaction_updates: bool,
+    rate_limits: RateLimits,
+    rate_limits_read: Arc<tokio::sync::Mutex<()>>,
     recovering: bool,
     recovering_sessions: usize,
     outbox: Outbox,
@@ -482,7 +700,7 @@ pub(crate) struct Gateway {
 fn busy() -> Error {
     Error::new(-32001, "Session or gateway is busy").data(json!({"code":"session_busy"}))
 }
-fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
+pub(crate) fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|_| Error::invalid_params())
 }
 
@@ -510,6 +728,15 @@ fn stored_file_unreadable(error: &Error) -> bool {
     })
 }
 
+async fn canonical(path: &Path) -> Result<String, Error> {
+    tokio::fs::canonicalize(path)
+        .await
+        .map_err(|_| Error::invalid_params())?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::invalid_params())
+}
+
 fn establishment(cwd: &Path, roots: usize) -> Result<(), Error> {
     if !cwd.is_absolute() {
         return Err(Error::invalid_params());
@@ -523,11 +750,89 @@ fn establishment(cwd: &Path, roots: usize) -> Result<(), Error> {
     Ok(())
 }
 
+fn provider_changed(before: Option<&str>, after: &Config) -> bool {
+    before != after.model.as_ref().map(|model| model.provider_id.as_str())
+}
+
+fn replace_config(session: &mut Session, config: Config) -> bool {
+    let before = session
+        .config
+        .model
+        .as_ref()
+        .map(|model| model.provider_id.clone());
+    session.config = config;
+    provider_changed(before.as_deref(), &session.config)
+}
+
 impl Gateway {
-    fn capabilities(&self) -> acp::AgentCapabilities {
+    fn managed(&self) -> Vec<String> {
+        self.auth_methods
+            .iter()
+            .map(|m| m.provider.clone())
+            .collect()
+    }
+
+    fn options_supported(&self) -> bool {
+        [
+            "session.model.preview",
+            "provider.models.query",
+            "session.model.update",
+        ]
+        .iter()
+        .all(|method| self.rpc.supports(method))
+    }
+
+    fn initialize_v2(&self) -> v2::InitializeResponse {
+        let rpc = &self.rpc;
+        let mcp = self.mcp.supported().then(|| {
+            v2::McpCapabilities::new()
+                .stdio(
+                    rpc.supports("mcp.temporary.stdio")
+                        .then(v2::McpStdioCapabilities::new),
+                )
+                .http(v2::McpHttpCapabilities::new())
+        });
+        let mut session = v2::SessionCapabilities::new().mcp(mcp).prompt(
+            v2::PromptCapabilities::new()
+                .image(v2::PromptImageCapabilities::new())
+                .embedded_context(v2::PromptEmbeddedContextCapabilities::new()),
+        );
+        session.options = self
+            .options_supported()
+            .then(v2::SessionOptionsCapabilities::new);
+        session.title = rpc
+            .supports("session.rename")
+            .then(v2::SessionTitleCapabilities::new);
+        session.delete = rpc
+            .supports("session.delete")
+            .then(v2::SessionDeleteCapabilities::new);
+        v2::InitializeResponse::new(
+            self.protocol,
+            v2::Implementation::new("dimcode", &self.version),
+        )
+        .auth_methods(
+            self.auth_methods
+                .iter()
+                .map(crate::auth::Method::v2_value)
+                .collect(),
+        )
+        .capabilities(
+            v2::AgentCapabilities::new()
+                .session(session)
+                .providers(crate::providers::supported(rpc).then(v2::ProvidersCapabilities::new)),
+        )
+    }
+
+    fn missing(&self, id: String) -> Error {
+        if self.protocol == ProtocolVersion::V2 {
+            v2::Error::session_not_found(id).into()
+        } else {
+            crate::protocol::session_not_found(id)
+        }
+    }
+
+    fn capabilities(&self, session_title: bool) -> acp::AgentCapabilities {
         let fork = self.rpc.supports("session.fork") && self.rpc.supports("session.turn.get");
-        let mut lody = acp::Meta::new();
-        lody.insert("lody".into(), crate::lody::capabilities(fork));
         acp::AgentCapabilities::new()
             .load_session(true)
             .prompt_capabilities(
@@ -553,7 +858,13 @@ impl Gateway {
                     .sse(self.mcp.supported()),
             )
             .providers(crate::providers::supported(&self.rpc).then(acp::ProvidersCapabilities::new))
-            .meta(lody)
+            .meta(crate::protocol::lody(crate::lody::capabilities(
+                fork,
+                &self.declarations,
+                session_title,
+                self.rate_limits_supported(),
+                self.goals(),
+            )))
     }
 
     #[expect(
@@ -563,9 +874,11 @@ impl Gateway {
     pub(crate) fn new(
         rpc: Rpc,
         cx: ConnectionTo<Client>,
+        protocol: ProtocolVersion,
         incoming: mpsc::Sender<Incoming>,
         tasks: TaskTracker,
         stop: CancellationToken,
+        work_stop: CancellationToken,
         agent_id: Option<String>,
         version: String,
         login: Option<crate::auth::Login>,
@@ -575,11 +888,14 @@ impl Gateway {
         Self {
             rpc,
             cx,
+            protocol,
             incoming,
             tasks,
             stop,
+            work_stop,
             agent_id,
             version,
+            closing: HashMap::new(),
             initialized: false,
             provider_routes_used: false,
             pending_provider_routes: 0,
@@ -588,12 +904,15 @@ impl Gateway {
             creating: 0,
             sessions: HashMap::new(),
             interactions: HashMap::new(),
+            refused: HashMap::new(),
             form: false,
             login,
             auth_methods: Vec::new(),
             authenticating: std::collections::HashSet::new(),
-            subagent_events: false,
+            declarations: crate::lody::Declarations::default(),
             compaction_updates: false,
+            rate_limits: RateLimits::default(),
+            rate_limits_read: Arc::new(tokio::sync::Mutex::new(())),
             recovering: false,
             recovering_sessions: 0,
             outbox,
@@ -612,7 +931,7 @@ impl Gateway {
         future: impl Future<Output = Work> + Send + 'static,
     ) {
         let incoming = self.incoming.clone();
-        let stop = self.stop.clone();
+        let stop = self.work_stop.clone();
         self.tasks.spawn(async move {
             tokio::select! {
                 () = stop.cancelled() => {},
@@ -622,6 +941,85 @@ impl Gateway {
                 }
             }
         });
+    }
+
+    fn request_approval(&mut self, mut approval: crate::interaction::Approval) {
+        let Some(Slot::Ready(session)) = self.sessions.get(&approval.session_id) else {
+            return;
+        };
+        if self.closing.contains_key(&approval.session_id) {
+            return;
+        }
+        let active = session.approvals.token();
+        let (cwd, grantable) = (session.cwd.clone(), session.grantable);
+        let key = crate::interaction::approval_key(&approval);
+        if self.interactions.contains_key(&key) {
+            return;
+        }
+        if let Some((_, error)) = self.refused.get(&key) {
+            approval.retry = Some(error.clone());
+        }
+        let token = self.work_stop.child_token();
+        let member = (approval.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW)
+            .then(|| {
+                approval
+                    .call
+                    .input
+                    .get("approvalId")
+                    .and_then(Value::as_str)
+                    .map(|route| MemberInteraction {
+                        branch: approval.branch_id.clone(),
+                        route: route.into(),
+                        request: approval.request_id.clone(),
+                    })
+            })
+            .flatten();
+        self.interactions.insert(
+            key.clone(),
+            Interaction {
+                session: approval.session_id.clone(),
+                token: token.clone(),
+                member,
+                approval: Some(approval.clone()),
+            },
+        );
+        let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
+        self.spawn(async move {
+            let _active = active;
+            Work::Answer {
+                key,
+                method: "approval.respond",
+                args: crate::interaction::approval(
+                    cx, outbox, token, approval, cwd, grantable, rpc,
+                )
+                .await,
+            }
+        });
+    }
+
+    fn ask_refused(&mut self, id: &str) {
+        if !matches!(self.sessions.get(id), Some(Slot::Ready(_))) {
+            return;
+        }
+        let approvals: Vec<_> = self
+            .interactions
+            .iter()
+            .filter_map(|(key, interaction)| {
+                (interaction.session == id
+                    && interaction
+                        .approval
+                        .as_ref()
+                        .is_some_and(|approval| approval.retry.is_none())
+                    && self.refused.contains_key(key))
+                .then(|| interaction.approval.clone())
+                .flatten()
+            })
+            .collect();
+        for approval in approvals {
+            self.interactions
+                .remove(&crate::interaction::approval_key(&approval));
+            self.request_approval(approval);
+        }
     }
 
     async fn replay_update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
@@ -634,6 +1032,14 @@ impl Gateway {
     async fn replay_notify(&self, method: &str, params: Value) -> Result<(), Error> {
         self.outbox.wait_for_room(method, &params).await?;
         self.outbox.notify(&self.cx, method, params)
+    }
+
+    fn update_v2(&self, id: &str, update: v2::SessionUpdate) -> Result<(), Error> {
+        self.outbox.notify(
+            &self.cx,
+            "session/update",
+            encode_native(v2::UpdateSessionNotification::new(id, update))?,
+        )
     }
 
     async fn update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
@@ -691,14 +1097,23 @@ impl Gateway {
         Ok(())
     }
 
-    async fn update_configured(
-        &self,
-        id: &str,
-        options: Vec<acp::SessionConfigOption>,
-    ) -> Result<(), Error> {
+    async fn update_configured(&self, id: &str) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return Ok(());
+        };
+        if self.protocol == ProtocolVersion::V2 {
+            return self.update_v2(
+                id,
+                v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(
+                    session.config.v2_options(),
+                )),
+            );
+        }
         self.update(
             id,
-            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
+            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(
+                session.config.options(),
+            )),
         )
         .await
     }
@@ -773,6 +1188,7 @@ impl Gateway {
         self.next_preparation += 1;
         let preparation = self.next_preparation;
         let rpc = self.rpc.clone();
+        let goals = self.goals();
         let expected_cwd = (!matches!(waiter.kind, Preparation::New)).then(|| cwd.clone());
         let mcp = self.mcp.clone();
         let previous = match self.sessions.remove(&id) {
@@ -801,7 +1217,7 @@ impl Gateway {
                     expected_config.as_ref(),
                     route_admission,
                     None,
-                    false,
+                    goals,
                 )
                 .await?;
                 mcp.ensure(&id).await?;
@@ -820,63 +1236,84 @@ impl Gateway {
         if self.recovering || !self.rpc.ready() {
             return reply.respond_with_error(rpc::unavailable());
         }
-        if request.method == "initialize" {
-            if self.initialized || self.initializing {
-                return reply.respond_with_error(Error::invalid_request());
-            }
-            self.subagent_events = request
-                .params
-                .pointer("/clientCapabilities/_meta/lody/subagentEvents/version")
-                == Some(&json!(1));
-            let initialize: acp::InitializeRequest = match params(request.params) {
-                Ok(value) => value,
-                Err(error) => return reply.respond_with_error(error),
+        let v2 = self.protocol == ProtocolVersion::V2;
+        macro_rules! read {
+            ($ty:ty) => {
+                match params::<$ty>(request.params) {
+                    Ok(value) => value,
+                    Err(error) => return reply.respond_with_error(error),
+                }
             };
-            self.form = initialize
-                .client_capabilities
-                .elicitation
-                .as_ref()
-                .is_some_and(|capabilities| capabilities.supports_form());
-            self.compaction_updates = initialize
-                .client_capabilities
-                .session
-                .as_ref()
-                .is_some_and(|capabilities| capabilities.compaction.is_some());
-            if ![
-                "session.create",
-                "session.attach",
-                "session.detach",
-                "session.submit",
-                "session.input_lookup",
-                "session.history",
-                "session.stop",
-            ]
-            .iter()
-            .all(|method| self.rpc.supports(method))
-            {
-                return reply.respond_with_error(Error::new(
-                    -32001,
-                    "App Server lacks required ACP session methods",
-                ));
-            }
+        }
+        if request.method == "initialize" {
+            let terminal = if v2 {
+                let init = read!(v2::InitializeRequest);
+                if ![
+                    "session.create",
+                    "session.history",
+                    "session.history.latestTurn",
+                    "session.input.acrossBranches",
+                    "session.submit.requireDefault",
+                    "session.branches",
+                ]
+                .iter()
+                .all(|method| self.rpc.supports(method))
+                {
+                    return reply.respond_with_error(rpc::unavailable());
+                }
+                init.capabilities
+                    .auth
+                    .is_some_and(|auth| auth.terminal.is_some())
+            } else {
+                if self.initialized || self.initializing {
+                    return reply.respond_with_error(Error::invalid_request());
+                }
+                let initialize = read!(acp::InitializeRequest);
+                self.declarations =
+                    crate::lody::Declarations::read(initialize.client_capabilities.meta.as_ref());
+                self.form = initialize
+                    .client_capabilities
+                    .elicitation
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.supports_form());
+                self.compaction_updates = initialize
+                    .client_capabilities
+                    .session
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.compaction.is_some());
+                if ![
+                    "session.create",
+                    "session.attach",
+                    "session.detach",
+                    "session.submit",
+                    "session.input_lookup",
+                    "session.history",
+                    "session.stop",
+                ]
+                .iter()
+                .all(|method| self.rpc.supports(method))
+                {
+                    return reply.respond_with_error(Error::new(
+                        -32001,
+                        "App Server lacks required ACP session methods",
+                    ));
+                }
+                crate::protocol::terminal_auth(&initialize.client_capabilities)
+            };
+            self.declarations.usage &= self.rpc.supports(dim_agent_types::USAGE_SOURCE_FEATURE);
             self.initializing = true;
             let rpc = self.rpc.clone();
             let login = self.login.clone();
+            let declared = self.declarations.lody;
             self.spawn(async move {
+                let (session_title, result) = tokio::join!(
+                    crate::lody::announces_session_title(&rpc, declared),
+                    crate::auth::discover(&rpc, login.as_ref(), terminal, v2)
+                );
                 Work::Initialized {
                     reply,
-                    result: crate::auth::discover(
-                        &rpc,
-                        login.as_ref(),
-                        initialize.client_capabilities.auth.terminal
-                            || initialize
-                                .client_capabilities
-                                .meta
-                                .as_ref()
-                                .and_then(|meta| meta.get("terminal-auth"))
-                                == Some(&json!(true)),
-                    )
-                    .await,
+                    session_title,
+                    result,
                 }
             });
             return Ok(());
@@ -884,11 +1321,130 @@ impl Gateway {
         if !self.initialized {
             return reply.respond_with_error(Error::invalid_request());
         }
-        let controls = match crate::lody::controls(&request.method, &request.params) {
-            Ok(controls) => controls,
-            Err(error) => return reply.respond_with_error(error),
-        };
         let rpc = self.rpc.clone();
+        let controls = if v2 {
+            match request.method.as_str() {
+                #[cfg(feature = "testing")]
+                "_test/attach" => {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Attach {
+                        session_id: String,
+                        cwd: String,
+                    }
+                    let args = read!(Attach);
+                    if self.sessions.contains_key(&args.session_id) {
+                        return reply.respond_with_error(busy());
+                    }
+                    self.prepare(
+                        args.session_id,
+                        args.cwd,
+                        Waiter {
+                            reply,
+                            kind: Preparation::Resume,
+                        },
+                        false,
+                        None,
+                        None,
+                    );
+                    return Ok(());
+                }
+                "session/prompt" => return self.prompt_v2(read!(v2::PromptRequest), reply),
+                "session/set_title" if rpc.supports("session.rename") => {
+                    let args = read!(v2::SetSessionTitleRequest);
+                    self.spawn(async move {
+                        let id = args.session_id;
+                        let result = rpc
+                            .typed::<v2::SetSessionTitleResponse>(
+                                "session.rename",
+                                json!({"sessionId": id,"title":args.title}),
+                            )
+                            .await
+                            .map_err(|error| {
+                                if error
+                                    .data
+                                    .as_ref()
+                                    .is_some_and(|data| data["nativeAppError"] == "session_closed")
+                                {
+                                    v2::Error::session_not_found(id).into()
+                                } else {
+                                    error
+                                }
+                            })
+                            .and_then(encode_native);
+                        Work::Response { reply, result }
+                    });
+                    return Ok(());
+                }
+                "session/options" if self.options_supported() => {
+                    let args = read!(v2::SessionOptionsRequest);
+                    let path = args.cwd.into_inner();
+                    if !path.is_absolute() {
+                        return reply.respond_with_error(Error::invalid_params());
+                    }
+                    let active = if let Some(id) = args.session_id {
+                        let Some(Slot::Ready(session)) = self.sessions.get(id.0.as_ref()) else {
+                            return reply.respond_with_error(self.missing(id.to_string()));
+                        };
+                        Some((session.cwd.clone(), session.config.v2_options()))
+                    } else {
+                        None
+                    };
+                    let admission = self.provider_route_admission.clone();
+                    let agent = self.agent_id.clone();
+                    let managed = self.managed();
+                    self.spawn(async move {
+                        let result = async {
+                            let cwd = canonical(&path).await?;
+                            let options = if let Some((expected, options)) = active {
+                                if cwd != expected {
+                                    return Err(Error::invalid_params());
+                                }
+                                options
+                            } else {
+                                let _guard = admission.read().await;
+                                let (config, _) = Config::preview(
+                                    &rpc,
+                                    &cwd,
+                                    agent.as_deref(),
+                                    &managed,
+                                    Vec::new(),
+                                )
+                                .await?;
+                                config.v2_options()
+                            };
+                            encode_native(v2::SessionOptionsResponse::new().config_options(options))
+                        }
+                        .await;
+                        Work::Response { reply, result }
+                    });
+                    return Ok(());
+                }
+                "session/delete" if !rpc.supports("session.delete") => {
+                    return reply.respond_with_error(Error::method_not_found());
+                }
+                "auth/login" | "auth/logout" if !self.auth_methods.is_empty() => {
+                    crate::lody::Controls::default()
+                }
+                "providers/list"
+                | "providers/set"
+                | "providers/disable"
+                | "session/new"
+                | "session/list"
+                | "session/close"
+                | "session/delete"
+                | "session/set_config_option" => crate::lody::Controls::default(),
+                _ => return reply.respond_with_error(Error::method_not_found()),
+            }
+        } else {
+            match crate::lody::controls(&request.method, &request.params, self.goals()) {
+                Ok(controls) => controls,
+                Err(error) => return reply.respond_with_error(error),
+            }
+        };
+        if request.method.starts_with("_lody/") {
+            return self.extension(&request.method, request.params, reply);
+        }
         match request.method.as_str() {
             "providers/list" | "providers/set" | "providers/disable"
                 if crate::providers::supported(&rpc) =>
@@ -904,24 +1460,11 @@ impl Gateway {
                     } else {
                         None
                     };
-                    let result = async {
-                        match method.as_str() {
-                            "providers/list" => {
-                                let _: acp::ListProvidersRequest = params(value)?;
-                                Ok((encode_native(crate::providers::list(&rpc).await?)?, false))
-                            }
-                            "providers/set" => Ok((
-                                encode_native(crate::providers::set(&rpc, params(value)?).await?)?,
-                                true,
-                            )),
-                            _ => {
-                                let changed =
-                                    crate::providers::disable(&rpc, params(value)?).await?;
-                                Ok((encode_native(acp::DisableProviderResponse::new())?, changed))
-                            }
-                        }
-                    }
-                    .await;
+                    let result = if v2 {
+                        crate::providers::v2::request(&rpc, &method, value).await
+                    } else {
+                        crate::providers::v1::request(&rpc, &method, value).await
+                    };
                     Work::Providers {
                         reply,
                         mutating,
@@ -929,61 +1472,115 @@ impl Gateway {
                     }
                 });
             }
-            "authenticate" => {
-                let args: acp::AuthenticateRequest = match params(request.params) {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
+            "authenticate" | "auth/login" | "auth/logout"
+                if v2 || request.method == "authenticate" =>
+            {
+                let (method, providers) = if request.method == "auth/logout" {
+                    let _ = read!(v2::LogoutAuthRequest);
+                    if !self.authenticating.is_empty() {
+                        return reply.respond_with_error(busy());
+                    }
+                    self.authenticating.extend(self.managed());
+                    (None, self.authenticating.iter().cloned().collect())
+                } else {
+                    let id = if v2 {
+                        read!(v2::LoginAuthRequest).method_id.to_string()
+                    } else {
+                        read!(acp::AuthenticateRequest).method_id.to_string()
+                    };
+                    let Some(method) = self
+                        .auth_methods
+                        .iter()
+                        .find(|m| m.id == id && m.terminal.is_none())
+                        .cloned()
+                    else {
+                        return reply.respond_with_error(Error::invalid_params());
+                    };
+                    if !self.authenticating.insert(method.provider.clone()) {
+                        return reply.respond_with_error(busy());
+                    }
+                    let providers = vec![method.provider.clone()];
+                    (Some(method), providers)
                 };
-                let Some(method) = self
-                    .auth_methods
-                    .iter()
-                    .find(|method| {
-                        method.id == args.method_id.to_string() && method.terminal.is_none()
-                    })
-                    .cloned()
-                else {
-                    return reply.respond_with_error(Error::invalid_params());
-                };
-                if !self.authenticating.insert(method.provider.clone()) {
-                    return reply.respond_with_error(busy());
-                }
-                let login = self
-                    .login
-                    .clone()
-                    .expect("advertised agent login has a host");
+                let login = self.login.clone().expect("advertised login has a host");
                 let cancel = reply.cancellation();
-                let stop = self.stop.clone();
+                let stop = self.work_stop.clone();
                 let incoming = self.incoming.clone();
                 let generation = self.rpc.generation();
                 self.tasks.spawn(async move {
-                    let provider = method.provider.clone();
-                    let result = crate::auth::authenticate(rpc, login, method, cancel, stop).await;
+                    let result = async {
+                        if let Some(method) = method {
+                            let result =
+                                crate::auth::authenticate(rpc, login, method, cancel, stop).await;
+                            if !v2 {
+                                result?;
+                                return encode_native(acp::AuthenticateResponse::new());
+                            }
+                            result.map_err(|error| {
+                                if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED
+                                {
+                                    error
+                                } else {
+                                    v2::Error::auth_required().into()
+                                }
+                            })?;
+                            return encode_native(v2::LoginAuthResponse::new());
+                        }
+                        for provider in &providers {
+                            rpc.call("account.logout", json!({"providerId":provider}))
+                                .await?;
+                        }
+                        encode_native(v2::LogoutAuthResponse::new())
+                    }
+                    .await;
+                    let work = Work::Authenticated {
+                        reply,
+                        providers,
+                        result,
+                    };
                     let _ = incoming
-                        .send(Incoming::Work(
-                            generation,
-                            Box::new(Work::Authenticated {
-                                reply,
-                                provider,
-                                result,
-                            }),
-                        ))
+                        .send(Incoming::Work(generation, Box::new(work)))
                         .await;
                 });
             }
             "session/new" => {
-                let request: acp::NewSessionRequest = match params(request.params) {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
+                let (path, roots, servers, initial) = if v2 {
+                    let args = read!(v2::NewSessionRequest);
+                    let mut ids = HashSet::new();
+                    if args.system_prompt.is_some()
+                        || !args.config_options.is_empty() && !self.options_supported()
+                        || args.config_options.iter().any(|item| {
+                            !ids.insert(&item.config_id)
+                                || matches!(item.value, v2::SessionConfigOptionValue::Other(_))
+                        })
+                        || !args.mcp_servers.is_empty() && !self.mcp.supported()
+                    {
+                        return reply.respond_with_error(Error::invalid_params());
+                    }
+                    (
+                        args.cwd.into_inner(),
+                        0,
+                        crate::mcp::v2_servers(
+                            args.mcp_servers,
+                            rpc.supports("mcp.temporary.stdio"),
+                        ),
+                        args.config_options,
+                    )
+                } else {
+                    let args = read!(acp::NewSessionRequest);
+                    (
+                        args.cwd,
+                        args.additional_directories.len(),
+                        crate::mcp::servers(args.mcp_servers),
+                        Vec::new(),
+                    )
                 };
-                let servers = match crate::mcp::servers(request.mcp_servers) {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
-                };
-                if let Err(error) =
-                    establishment(&request.cwd, request.additional_directories.len())
+                let servers = match servers
+                    .and_then(|servers| establishment(&path, roots).map(|()| servers))
                 {
-                    return reply.respond_with_error(error);
-                }
+                    Ok(value) => value,
+                    Err(error) => return reply.respond_with_error(error),
+                };
                 let config = controls.configuration;
                 if matches!(config.reasoning_effort, Some(PreferenceUpdate::Clear(_)))
                     && !rpc.supports("session.create.clearModelPreferences")
@@ -998,94 +1595,83 @@ impl Gateway {
                 self.creating += 1;
                 let agent = self.agent_id.clone();
                 let admission = self.provider_route_admission.clone();
-                let managed: Vec<_> = self
-                    .auth_methods
-                    .iter()
-                    .map(|method| method.provider.clone())
-                    .collect();
+                let managed = self.managed();
                 self.spawn(async move {
-                    let mut cwd = request.cwd.to_string_lossy().into_owned();
+                    let mut cwd = path.to_string_lossy().into_owned();
                     let result = async {
-                        cwd = tokio::fs::canonicalize(&request.cwd)
-                            .await
-                            .map_err(|_| Error::invalid_params())?
-                            .into_os_string()
-                            .into_string()
-                            .map_err(|_| Error::invalid_params())?;
-                        let model = if let Some(model) = config.model_id {
-                            if !rpc.supports("provider.models.query") {
-                                return Err(Error::invalid_params());
-                            }
-                            let choices = crate::config::models(&rpc).await?;
-                            let selected = choices
-                                .into_iter()
-                                .find(|choice| choice.id == model)
-                                .ok_or_else(Error::invalid_params)?;
-                            crate::auth::ensure(&rpc, &selected.provider, &managed).await?;
-                            Some(SelectedModel {
-                                provider: selected.provider,
-                                model_id: selected.id,
-                            })
+                        cwd = canonical(&path).await?;
+                        let (guard, initial) = if !initial.is_empty() {
+                            let guard = admission.clone().read_owned().await;
+                            let (_, selected) =
+                                Config::preview(&rpc, &cwd, agent.as_deref(), &managed, initial)
+                                    .await?;
+                            (Some(guard), selected)
                         } else {
-                            None
+                            let model = if let Some(model) = config.model_id {
+                                if !rpc.supports("provider.models.query") {
+                                    return Err(Error::invalid_params());
+                                }
+                                let choices = crate::config::models(&rpc).await?;
+                                Some(
+                                    SelectedModel::find(&choices, &model)
+                                        .ok_or_else(Error::invalid_params)?,
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(model) = &model {
+                                crate::auth::ensure(&rpc, &model.provider, &managed).await?;
+                            } else if !managed.is_empty() && rpc.supports("provider.selection") {
+                                #[derive(Deserialize)]
+                                struct Selection {
+                                    selection: Option<Selected>,
+                                }
+                                #[derive(Deserialize)]
+                                struct Selected {
+                                    provider_id: String,
+                                }
+                                let selected: Selection =
+                                    rpc.typed("provider.selection", json!({"cwd":cwd})).await?;
+                                if let Some(selected) = selected.selection {
+                                    crate::auth::ensure(&rpc, &selected.provider_id, &managed)
+                                        .await?;
+                                }
+                            }
+                            (
+                                None,
+                                Initial {
+                                    model,
+                                    permission_policy: config
+                                        .permission_preset
+                                        .map(|preset| InitialPolicy::Preset { preset }),
+                                    model_preferences: ModelPreferenceUpdate {
+                                        reasoning_effort: config.reasoning_effort,
+                                        service_tier: None,
+                                    },
+                                },
+                            )
                         };
-                        if model.is_none()
-                            && !managed.is_empty()
-                            && rpc.supports("provider.selection")
-                        {
-                            #[derive(Deserialize)]
-                            struct Selection {
-                                selection: Option<Selected>,
-                            }
-                            #[derive(Deserialize)]
-                            struct Selected {
-                                provider_id: String,
-                            }
-                            let selected: Selection =
-                                rpc.typed("provider.selection", json!({"cwd":cwd})).await?;
-                            if let Some(selected) = selected.selection {
-                                crate::auth::ensure(&rpc, &selected.provider_id, &managed).await?;
-                            }
-                        }
-                        #[derive(Serialize)]
-                        #[serde(rename_all = "camelCase")]
-                        struct SelectedModel {
-                            provider: String,
-                            model_id: String,
-                        }
-                        #[derive(Serialize)]
-                        struct Policy {
-                            preset: PermissionPreset,
-                        }
                         #[derive(Serialize)]
                         #[serde(rename_all = "camelCase")]
                         struct Create<'a> {
                             cwd: &'a str,
-                            #[serde(skip_serializing_if = "Option::is_none")]
-                            model: Option<SelectedModel>,
-                            #[serde(skip_serializing_if = "Option::is_none")]
-                            permission_policy: Option<Policy>,
-                            #[serde(skip_serializing_if = "ModelPreferenceUpdate::is_empty")]
-                            model_preferences: ModelPreferenceUpdate,
+                            #[serde(flatten)]
+                            initial: Initial,
                             #[serde(skip_serializing_if = "Option::is_none")]
                             origin: Option<&'static str>,
                             #[serde(skip_serializing_if = "Option::is_none")]
                             agent_id: Option<String>,
                         }
-                        let route_admission = admission.read_owned().await;
+                        let route_admission = match guard {
+                            Some(guard) => guard,
+                            None => admission.read_owned().await,
+                        };
                         let created = rpc
                             .typed(
                                 "session.create",
                                 encode_native(Create {
                                     cwd: &cwd,
-                                    model,
-                                    permission_policy: config
-                                        .permission_preset
-                                        .map(|preset| Policy { preset }),
-                                    model_preferences: ModelPreferenceUpdate {
-                                        reasoning_effort: config.reasoning_effort,
-                                        service_tier: None,
-                                    },
+                                    initial,
                                     origin: rpc.supports("session.create.origin").then_some("acp"),
                                     agent_id: agent,
                                 })?,
@@ -1171,11 +1757,33 @@ impl Gateway {
                             && !self.mcp.supported()
                         {
                             let response = session.config.response();
+                            let meta = self
+                                .declarations
+                                .lody
+                                .then(|| {
+                                    crate::lody::model_capabilities(
+                                        &session.config,
+                                        session.agent_id.as_deref(),
+                                    )
+                                })
+                                .flatten()
+                                .map(crate::protocol::lody);
+                            if let Some(read) = &session.goal.read
+                                && !session.goal.stale()
+                            {
+                                let update = crate::lody::goal_update(read);
+                                let message = crate::projection::notification(&id, update);
+                                self.outbox.notify(&self.cx, "session/update", message)?;
+                            } else if session.goal.reading.is_none() {
+                                session.goal.dirty = session.projection.through;
+                                self.goal_read(&id, None)?;
+                            }
                             self.commands(&id)?;
                             return reply.respond(
                                 acp::ResumeSessionResponse::new()
                                     .modes(response.modes)
-                                    .config_options(response.config_options),
+                                    .config_options(response.config_options)
+                                    .meta(meta),
                             );
                         }
                         let added = match self.mcp.plan(&id, servers) {
@@ -1210,124 +1818,6 @@ impl Gateway {
                     }
                 }
             }
-            "_lody/session/history/read" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct Request {
-                    session_id: String,
-                    version: Option<u32>,
-                    before: Option<u64>,
-                    through: Option<u64>,
-                    limit: Option<u64>,
-                }
-                let args: Request = match params(request.params) {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
-                };
-                if args.version != Some(2) {
-                    return reply.respond_with_error(
-                        Error::new(-32602, "History requires paged version 2")
-                            .data(json!({"code":"unsupported_history_version","version":2})),
-                    );
-                }
-                let mode = DisplayMode::negotiate(|feature| self.rpc.supports(feature));
-                let default_limit = if mode == DisplayMode::Entries {
-                    if args.before.is_none() {
-                        INITIAL_ENTRIES_LIMIT as u64
-                    } else {
-                        EARLIER_ENTRIES_LIMIT as u64
-                    }
-                } else {
-                    64
-                };
-                let limit = args.limit.unwrap_or(default_limit);
-                if !(1..=256).contains(&limit) || args.before.is_some() && args.through.is_none() {
-                    return reply.respond_with_error(Error::invalid_params());
-                }
-                let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply
-                        .respond_with_error(Error::resource_not_found(Some(args.session_id)));
-                };
-                if session.prompt.is_some()
-                    || session.configuring
-                    || session.removing
-                    || session.stopping
-                {
-                    return reply.respond_with_error(busy());
-                }
-                let conversation = session.projection.branch.clone();
-                let rpc = self.rpc.clone();
-                if conversation == ROOT_BRANCH_ID {
-                    self.spawn(async move {
-                        let query = mode.page_params(
-                            &args.session_id,
-                            &conversation,
-                            args.before,
-                            args.through,
-                            limit as usize,
-                        );
-                        let result = if rpc.supports("session.history.display")
-                            && rpc.supports("session.history.detail")
-                        {
-                            rpc.typed::<DisplayPage>("session.history.display", query)
-                                .await
-                                .map(Into::into)
-                        } else {
-                            rpc.typed("session.history", query).await
-                        };
-                        Work::History {
-                            id: args.session_id,
-                            reply,
-                            before: args.before,
-                            through: args.through,
-                            result: result.map(HistoryOutcome::Page),
-                        }
-                    });
-                } else {
-                    if args.before.is_some_and(|before| before <= 1) {
-                        return reply.respond_with_error(invalid_cursor());
-                    }
-                    let Some(chain) = session.chain.clone() else {
-                        return reply.respond_with_error(busy());
-                    };
-                    let cwd = session.cwd.clone();
-                    let compaction_updates = self.compaction_updates;
-                    let display = rpc.supports("session.history.display")
-                        && rpc.supports("session.history.detail");
-                    let cancellation = reply.cancellation();
-                    self.spawn(async move {
-                        let context = PageContext {
-                            rpc: &rpc,
-                            session: &args.session_id,
-                            mode,
-                            display,
-                        };
-                        let result = tokio::select! {
-                            _ = cancellation.cancelled() => Err(Error::request_cancelled()),
-                            page = read_chain_page(
-                                &context,
-                                &chain,
-                                cwd,
-                                compaction_updates,
-                                args.before,
-                                args.through,
-                                limit as usize,
-                            ) => page.map(|page| HistoryOutcome::Inherited {
-                                conversation,
-                                chain,
-                                page,
-                            }),
-                        };
-                        Work::History {
-                            id: args.session_id,
-                            reply,
-                            before: args.before,
-                            through: args.through,
-                            result,
-                        }
-                    });
-                }
-            }
             "session/fork" if self.rpc.supports("session.fork") => {
                 let expected_config = (controls.configuration
                     != SessionConfigExpectation::default())
@@ -1341,10 +1831,7 @@ impl Gateway {
                         "App Server lacks session.turn.get required for ACP session/fork",
                     ));
                 }
-                let args: acp::ForkSessionRequest = match params(request.params) {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
-                };
+                let args = read!(acp::ForkSessionRequest);
                 let servers = match crate::mcp::servers(args.mcp_servers) {
                     Ok(value) => value,
                     Err(error) => return reply.respond_with_error(error),
@@ -1431,13 +1918,10 @@ impl Gateway {
                 });
             }
             "session/prompt" => {
-                let request: acp::PromptRequest = match params(request.params) {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
-                };
+                let request = read!(acp::PromptRequest);
                 let id = request.session_id.to_string();
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
                 };
                 if session.prompt.is_some()
                     || session.command.is_some()
@@ -1446,7 +1930,16 @@ impl Gateway {
                 {
                     return reply.respond_with_error(busy());
                 }
-                if let Some((name, words)) = crate::commands::parse(&request.prompt) {
+                if let Some(turn) = session.suggestion.clear() {
+                    self.outbox.suggestion(&self.cx, &id, &turn, None)?;
+                }
+                if let Some(control) = &controls.goal {
+                    if !session.config.methods.contains(control.action.method())
+                        || !session.config.methods.contains("session.goal.get")
+                    {
+                        return reply.respond_with_error(crate::lody::unsupported("goalControl"));
+                    }
+                } else if let Some((name, words)) = crate::commands::parse(&request.prompt) {
                     if session.configuring {
                         return reply.respond_with_error(busy());
                     }
@@ -1484,12 +1977,16 @@ impl Gateway {
                     return Ok(());
                 }
                 let source_references = session.config.methods.contains("session.sources");
-                let parts = match crate::content::parse(
-                    request.prompt,
-                    session.config.methods.contains("attachment.put"),
-                ) {
-                    Ok(parts) => parts,
-                    Err(error) => return reply.respond_with_error(error),
+                let parts = if controls.goal.is_some() {
+                    Vec::new()
+                } else {
+                    match crate::content::parse(
+                        request.prompt,
+                        session.config.methods.contains("attachment.put"),
+                    ) {
+                        Ok(parts) => parts,
+                        Err(error) => return reply.respond_with_error(error),
+                    }
                 };
                 let submission = uuid::Uuid::new_v4().to_string();
                 let provider = session
@@ -1504,27 +2001,64 @@ impl Gateway {
                     .collect();
                 let uploading = CancellationToken::new();
                 session.prompt = Some(Prompt {
+                    generation: rpc.generation(),
+                    goal: controls
+                        .goal
+                        .as_ref()
+                        .map(|c| goal::Run::new(c.action.driving())),
                     reply,
                     submission: submission.clone(),
                     input: None,
+                    input_state: goal::Input::Queued,
                     turn: None,
                     cancelled: false,
                     cancelling: false,
+                    stopped: false,
+                    recovered: false,
                     terminal: None,
                     uploading: uploading.clone(),
                     cancel_uncertain: false,
+                    applied: HashMap::new(),
                     consumed: HashMap::new(),
                     ended: HashMap::new(),
-                    deleted: HashSet::new(),
+                    deleted: HashMap::new(),
+                    model: LastModel::default(),
                 });
                 let conversation = session.projection.branch.clone();
                 let mcp = self.mcp.clone();
                 self.spawn(async move {
                     let mut sent = false;
                     let result = async {
-                        mcp.ensure(&id).await?;
-                        if let Some(provider) = provider {
-                            crate::auth::ensure(&rpc, &provider, &managed).await?;
+                        if controls.goal.as_ref().is_none_or(|c| c.action.driving()) {
+                            mcp.ensure(&id).await?;
+                            if let Some(provider) = provider {
+                                crate::auth::ensure(&rpc, &provider, &managed).await?;
+                            }
+                        }
+                        if let Some(control) = controls.goal {
+                            let action = control.action;
+                            if action == ActionName::Resume
+                                && read_goal(&rpc, &id, &conversation, 0).await?.goal.is_none()
+                            {
+                                return Err(Error::invalid_params());
+                            }
+                            if action == ActionName::Resume && uploading.is_cancelled() {
+                                return Err(Error::request_cancelled());
+                            }
+                            sent = true;
+                            let change = change_goal(&rpc, &id, &conversation, action,
+                                control.objective);
+                            return change.await.map(Submission::Goal).map_err(|mut error| {
+                                if action == ActionName::Resume
+                                    && error
+                                        .data
+                                        .as_ref()
+                                        .is_some_and(|data| data["nativeAppError"] == "no_goal")
+                                {
+                                    error.code = agent_client_protocol::ErrorCode::INVALID_PARAMS;
+                                }
+                                error
+                            });
                         }
                         let user = tokio::select! {
                             () = uploading.cancelled() => return Err(Error::new(-32800, "Request cancelled before submission")),
@@ -1534,20 +2068,23 @@ impl Gateway {
                         };
                         if uploading.is_cancelled() { return Err(Error::new(-32800, "Request cancelled before submission")); }
                         sent = true;
-                        rpc.typed("session.submit", json!({"sessionId":id,"branchId":conversation,"submissionId":submission,"user":user,"mode":"queue"})).await
+                        let params = json!({"sessionId":id,"branchId":conversation,"submissionId":submission,"user":user,"mode":"queue"});
+                        let submitted: Submitted = rpc.typed("session.submit", params).await?;
+                        Ok(Submission::Input(submitted.event.id))
                     }.await;
                     Work::Submitted { id, submission, result,sent }
                 });
             }
             "session/close" | "session/delete" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Request {
-                    session_id: String,
-                }
-                let args: Request = match params(request.params) {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
+                let id = match (v2, request.method.as_str()) {
+                    (true, "session/close") => {
+                        read!(v2::CloseSessionRequest).session_id.to_string()
+                    }
+                    (true, _) => read!(v2::DeleteSessionRequest).session_id.to_string(),
+                    (false, "session/close") => {
+                        read!(acp::CloseSessionRequest).session_id.to_string()
+                    }
+                    (false, _) => read!(acp::DeleteSessionRequest).session_id.to_string(),
                 };
                 let method = if request.method == "session/close" {
                     "session.close"
@@ -1557,19 +2094,44 @@ impl Gateway {
                 if !self.rpc.supports(method) {
                     return reply.respond_with_error(Error::method_not_found());
                 }
-                if method == "session.delete" && !self.sessions.contains_key(&args.session_id) {
+                if v2 {
+                    if let Some(pending) = self.closing.get_mut(&id) {
+                        if pending.method != method {
+                            return reply.respond_with_error(busy());
+                        }
+                        pending.replies.push(reply);
+                        return Ok(());
+                    }
+                    if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
+                        if session.configuring {
+                            return reply.respond_with_error(busy());
+                        }
+                        session.removing = true;
+                        session.v2.close();
+                        self.release_interactions(&id);
+                        self.closing.insert(
+                            id.clone(),
+                            Closing {
+                                method,
+                                replies: vec![reply],
+                                stage: CloseStage::Waiting,
+                            },
+                        );
+                        return self.drive_v2(id);
+                    }
+                    if method == "session.close" {
+                        return reply.respond(v2::CloseSessionResponse::new());
+                    }
+                }
+                if method == "session.delete" && !self.sessions.contains_key(&id) {
                     self.spawn(async move {
-                        let id = args.session_id;
-                        let result = rpc
-                            .call(method, json!({"sessionId":id,"requireInactive":true}))
-                            .await
-                            .and_then(|result| {
-                                if result["deleted"] == false {
-                                    Err(Error::resource_not_found(Some(id.clone())))
-                                } else {
-                                    Ok(result)
-                                }
-                            });
+                        let result = Self::delete_inactive(&rpc, &id).await.and_then(|result| {
+                            if !v2 && result["deleted"] == false {
+                                Err(crate::protocol::session_not_found(id.clone()))
+                            } else {
+                                Ok(result)
+                            }
+                        });
                         Work::Removed {
                             id,
                             method,
@@ -1579,44 +2141,48 @@ impl Gateway {
                     });
                     return Ok(());
                 }
-                let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
-                    return reply
-                        .respond_with_error(Error::resource_not_found(Some(args.session_id)));
+                let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
                 };
                 if session.removing || session.configuring {
                     return reply.respond_with_error(busy());
                 }
                 session.removing = true;
                 session.pending_remove = Some((method, reply));
-                self.remove(&args.session_id);
+                self.remove(&id);
             }
             "session/set_mode" | "session/set_config_option" => {
                 let mode = request.method == "session/set_mode";
-                let parsed = if mode {
-                    params::<acp::SetSessionModeRequest>(request.params).map(|args| {
-                        (
-                            args.session_id.to_string(),
-                            "mode".to_owned(),
-                            args.mode_id.to_string(),
-                        )
-                    })
+                let (id, key, value) = if mode {
+                    let args = read!(acp::SetSessionModeRequest);
+                    (
+                        args.session_id.to_string(),
+                        "mode".to_owned(),
+                        args.mode_id.to_string(),
+                    )
+                } else if v2 {
+                    let args = read!(v2::SetSessionConfigOptionRequest);
+                    let Some(value) = args.value.as_id() else {
+                        return reply.respond_with_error(Error::invalid_params());
+                    };
+                    (
+                        args.session_id.to_string(),
+                        args.config_id.to_string(),
+                        value.to_string(),
+                    )
                 } else {
-                    params::<acp::SetSessionConfigOptionRequest>(request.params).and_then(|args| {
-                        let acp::SessionConfigOptionValue::ValueId { value } = args.value else {
-                            return Err(Error::invalid_params());
-                        };
-                        Ok((
-                            args.session_id.to_string(),
-                            args.config_id.to_string(),
-                            value.to_string(),
-                        ))
-                    })
+                    let args = read!(acp::SetSessionConfigOptionRequest);
+                    let acp::SessionConfigOptionValue::ValueId { value } = args.value else {
+                        return reply.respond_with_error(Error::invalid_params());
+                    };
+                    (
+                        args.session_id.to_string(),
+                        args.config_id.to_string(),
+                        value.to_string(),
+                    )
                 };
-                let (id, key, value) = match parsed {
-                    Ok(args) => args,
-                    Err(error) => return reply.respond_with_error(error),
-                };
-                if key == "model"
+                if !v2
+                    && key == "model"
                     && !self.sessions.contains_key(&id)
                     && rpc.supports("session.model.update.requireExpiredRoute")
                     && rpc.supports("session.model.get")
@@ -1640,7 +2206,7 @@ impl Gateway {
                     return Ok(());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply.respond_with_error(self.missing(id));
                 };
                 if session.configuring
                     || session.removing
@@ -1659,7 +2225,7 @@ impl Gateway {
                 self.spawn(async move {
                     let result = config
                         .clone()
-                        .set(&rpc, &id, &conversation, &key, &value)
+                        .set(&rpc, &id, &conversation, &key, &value, v2)
                         .await;
                     let refreshed = if let Err(error) = &result {
                         match error
@@ -1668,21 +2234,18 @@ impl Gateway {
                             .and_then(|data| data["nativeAppError"].as_str())
                         {
                             Some("permission_conflict") => {
-                                let current = rpc
-                                    .typed(
-                                        "session.permission.get",
-                                        json!({"sessionId":id,"branchId":conversation}),
-                                    )
-                                    .await;
-                                current.ok().map(|policy| {
-                                    let mut config = config;
-                                    config.policy = Some(policy);
-                                    Refreshed {
-                                        branch: conversation.clone(),
-                                        model_through: None,
-                                        config,
-                                    }
-                                })
+                                crate::config::permission(&rpc, &id, &conversation)
+                                    .await
+                                    .ok()
+                                    .map(|policy| {
+                                        let mut config = config;
+                                        config.preset = Some(policy.policy.preset);
+                                        Refreshed {
+                                            branch: conversation.clone(),
+                                            model_through: None,
+                                            config,
+                                        }
+                                    })
                             }
                             Some("configuration_superseded") => async {
                                 let attached: Attached = rpc
@@ -1734,15 +2297,20 @@ impl Gateway {
                 });
             }
             "session/list" if self.rpc.supports("session.list") => {
-                let request: acp::ListSessionsRequest = match params(request.params) {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
+                let (cwd, invalid) = if v2 {
+                    let args = read!(v2::ListSessionsRequest);
+                    (
+                        args.cwd.map(v2::AbsolutePath::into_inner),
+                        args.cursor.is_some(),
+                    )
+                } else {
+                    let args = read!(acp::ListSessionsRequest);
+                    (
+                        args.cwd,
+                        args.cursor.is_some_and(|cursor| !cursor.is_empty()),
+                    )
                 };
-                if request
-                    .cursor
-                    .as_ref()
-                    .is_some_and(|cursor| !cursor.is_empty())
-                {
+                if invalid || v2 && cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
                     return reply.respond_with_error(Error::invalid_params());
                 }
                 let agent = self.agent_id.clone();
@@ -1753,13 +2321,27 @@ impl Gateway {
                             args["agentId"] = json!(agent);
                         }
                         let method = if rpc.supports("session.summaries") {
+                            if v2 {
+                                args["includeClosed"] = json!(true);
+                            }
                             "session.summaries"
                         } else {
                             "session.list"
                         };
                         let mut sessions: Vec<SessionInfo> = rpc.typed(method, args).await?;
-                        if let Some(cwd) = request.cwd {
-                            sessions.retain(|session| Path::new(&session.cwd) == cwd);
+                        if v2 {
+                            sessions.retain(|session| Path::new(&session.cwd).is_absolute());
+                        }
+                        if let Some(cwd) = cwd {
+                            let canonical = if v2 {
+                                tokio::fs::canonicalize(&cwd).await.ok()
+                            } else {
+                                None
+                            };
+                            sessions.retain(|session| {
+                                Path::new(&session.cwd) == cwd
+                                    || canonical.as_deref() == Some(Path::new(&session.cwd))
+                            });
                         }
                         Ok(sessions)
                     }
@@ -1772,8 +2354,235 @@ impl Gateway {
         Ok(())
     }
 
+    fn extension(&mut self, method: &str, value: Value, reply: Responder) -> Result<(), Error> {
+        match method {
+            "_lody/session/goal" if self.goals() => {
+                let args: GoalControl = match params(value) {
+                    Ok(args) => args,
+                    Err(error) => return reply.respond_with_error(error),
+                };
+                let id = args.session_id;
+                if id.trim().is_empty() || args.action.driving() {
+                    return reply.respond_with_error(Error::invalid_params());
+                }
+                let session = match self.sessions.get(&id) {
+                    Some(Slot::Ready(session)) if !session.removing => session,
+                    Some(_) => return reply.respond_with_error(busy()),
+                    None => {
+                        return reply.respond_with_error(crate::protocol::session_not_found(id));
+                    }
+                };
+                if !session.config.methods.contains(args.action.method())
+                    || !session.config.methods.contains("session.goal.get")
+                {
+                    return reply.respond_with_error(Error::method_not_found());
+                }
+                let rpc = self.rpc.clone();
+                let branch = session.projection.branch.clone();
+                let owner = session.goal.owner;
+                self.spawn(async move {
+                    let result = async {
+                        let at = change_goal(&rpc, &id, &branch, args.action, None).await?;
+                        read_goal(&rpc, &id, &branch, at).await
+                    }
+                    .await;
+                    Work::Goal(id, owner, Some(reply), result)
+                });
+                Ok(())
+            }
+            "_lody/session/history/read" => self.history_read(value, reply),
+            "_lody/rate_limits/get" => self.rate_limits_get(value, reply),
+            _ => reply.respond_with_error(Error::method_not_found()),
+        }
+    }
+
+    fn history_read(&mut self, value: Value, reply: Responder) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            session_id: String,
+            version: Option<u32>,
+            before: Option<u64>,
+            through: Option<u64>,
+            limit: Option<u64>,
+        }
+        let args: Request = match params(value) {
+            Ok(args) => args,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        if args.version != Some(2) {
+            return reply.respond_with_error(
+                Error::new(-32602, "History requires paged version 2")
+                    .data(json!({"code":"unsupported_history_version","version":2})),
+            );
+        }
+        let mode = DisplayMode::negotiate(|feature| self.rpc.supports(feature));
+        let default_limit = if mode == DisplayMode::Entries {
+            if args.before.is_none() {
+                INITIAL_ENTRIES_LIMIT as u64
+            } else {
+                EARLIER_ENTRIES_LIMIT as u64
+            }
+        } else {
+            64
+        };
+        let limit = args.limit.unwrap_or(default_limit);
+        if !(1..=256).contains(&limit) || args.before.is_some() && args.through.is_none() {
+            return reply.respond_with_error(Error::invalid_params());
+        }
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
+            return reply.respond_with_error(crate::protocol::session_not_found(args.session_id));
+        };
+        if session.prompt.is_some() || session.configuring || session.removing || session.stopping {
+            return reply.respond_with_error(busy());
+        }
+        let conversation = session.projection.branch.clone();
+        let rpc = self.rpc.clone();
+        if conversation == ROOT_BRANCH_ID {
+            self.spawn(async move {
+                let query = mode.page_params(
+                    &args.session_id,
+                    &conversation,
+                    args.before,
+                    args.through,
+                    limit as usize,
+                );
+                let result = if rpc.supports("session.history.display")
+                    && rpc.supports("session.history.detail")
+                {
+                    rpc.typed::<DisplayPage>("session.history.display", query)
+                        .await
+                        .map(Into::into)
+                } else {
+                    rpc.typed("session.history", query).await
+                };
+                Work::History {
+                    id: args.session_id,
+                    reply,
+                    before: args.before,
+                    through: args.through,
+                    result: result.map(HistoryOutcome::Page),
+                }
+            });
+        } else {
+            if args.before.is_some_and(|before| before <= 1) {
+                return reply.respond_with_error(invalid_cursor());
+            }
+            let Some(chain) = session.chain.clone() else {
+                return reply.respond_with_error(busy());
+            };
+            let cwd = session.cwd.clone();
+            let compaction_updates = self.compaction_updates;
+            let display =
+                rpc.supports("session.history.display") && rpc.supports("session.history.detail");
+            let cancellation = reply.cancellation();
+            self.spawn(async move {
+                let context = PageContext {
+                    rpc: &rpc,
+                    session: &args.session_id,
+                    mode,
+                    display,
+                };
+                let result = tokio::select! {
+                    _ = cancellation.cancelled() => Err(Error::request_cancelled()),
+                    page = read_chain_page(
+                        &context,
+                        &chain,
+                        cwd,
+                        compaction_updates,
+                        args.before,
+                        args.through,
+                        limit as usize,
+                    ) => page.map(|page| HistoryOutcome::Inherited {
+                        conversation,
+                        chain,
+                        page,
+                    }),
+                };
+                Work::History {
+                    id: args.session_id,
+                    reply,
+                    before: args.before,
+                    through: args.through,
+                    result,
+                }
+            });
+        }
+
+        Ok(())
+    }
+
+    fn rate_limits_get(&mut self, value: Value, reply: Responder) -> Result<(), Error> {
+        let value = if value.is_null() { json!({}) } else { value };
+        if !self.rate_limits_supported() {
+            return reply.respond_with_error(Error::method_not_found());
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            session_id: Option<String>,
+            account_id: Option<String>,
+            model_id: Option<String>,
+        }
+        let args: Request = match params(value) {
+            Ok(args) => args,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        if args.account_id.is_some() {
+            return reply.respond_with_error(crate::lody::unsupported("accountId"));
+        }
+        if args.model_id.is_some() {
+            return reply.respond_with_error(crate::lody::unsupported("modelId"));
+        }
+        let provider = match args.session_id {
+            Some(id) => match self.sessions.get(&id) {
+                Some(Slot::Ready(session)) => match &session.config.model {
+                    Some(model) => Some(model.provider_id.clone()),
+                    None => return reply.respond(crate::lody::Snapshot::default()),
+                },
+                _ => {
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
+                }
+            },
+            None => None,
+        };
+        let rpc = self.rpc.clone();
+        let reading = Arc::clone(&self.rate_limits_read);
+        let cancelled = reply.cancellation();
+        self.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => Err(Error::request_cancelled()),
+                guard = reading.lock() => {
+                    let _guard = guard;
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => Err(Error::request_cancelled()),
+                        result = crate::lody::rate_limits(&rpc, provider.as_deref()) => result,
+                    }
+                }
+            };
+            Work::RateLimits {
+                reply: Some(reply),
+                result,
+            }
+        });
+        Ok(())
+    }
+
     fn cancel(&mut self, notification: UntypedMessage) -> Result<(), Error> {
         if notification.method != "session/cancel" {
+            return Ok(());
+        }
+        if self.protocol == ProtocolVersion::V2 {
+            if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
+                let id = request.session_id.to_string();
+                if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+                    s.cancel_v2(!self.recovering && self.rpc.ready());
+                    self.release_interactions(&id);
+                    return self.drive_v2(id);
+                }
+            }
             return Ok(());
         }
         let Ok(request) = params::<acp::CancelNotification>(notification.params) else {
@@ -1795,7 +2604,7 @@ impl Gateway {
         if let Some(prompt) = &mut session.prompt {
             prompt.cancelled = true;
             prompt.uploading.cancel();
-            if prompt.cancelling || prompt.input.is_none() {
+            if prompt.cancelling || prompt.input.is_none() && prompt.goal.is_none() {
                 return Ok(());
             }
         }
@@ -1810,38 +2619,58 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
             return;
         };
-        session.stopping = true;
+        if session.stopping {
+            return;
+        }
         let conversation = session.projection.branch.clone();
-        let (submission, input) = match &mut session.prompt {
+        let (submission, cancel) = match &mut session.prompt {
             Some(prompt) => {
+                if prompt.cancelling {
+                    return;
+                }
+                let state = &session.projection;
+                let step = match &mut prompt.goal {
+                    Some(run) => run.cancel(state.through, state.turn.as_deref()),
+                    None => prompt.cancel(state.turn.as_deref()),
+                };
+                let Some(step) = step else {
+                    return;
+                };
                 prompt.cancelling = true;
-                (Some(prompt.submission.clone()), prompt.input.clone())
+                (Some(prompt.submission.clone()), step)
             }
-            None => (None, None),
+            None => (None, Cancel::Stop),
         };
-        let withdraw = input.is_some();
+        session.stopping = true;
         let rpc = self.rpc.clone();
         self.spawn(async move {
-            let result = async {
-                if withdraw {
-                    let value = rpc
-                        .call(
-                            "session.input.withdraw",
-                            json!({"sessionId":id,"branchId":conversation,"inputId":input}),
-                        )
-                        .await?;
-                    if value["status"] == "deleted" {
-                        return Ok(value);
-                    }
+            let mut paused = None;
+            let result = match &cancel {
+                Cancel::Pause => change_goal(&rpc, &id, &conversation, ActionName::Pause, None)
+                    .await
+                    .map(|sequence| {
+                        paused = Some(sequence);
+                        Value::Null
+                    }),
+                Cancel::Finish(_) => Ok(Value::Null),
+                Cancel::Withdraw(input) => {
+                    rpc.call(
+                        "session.input.withdraw",
+                        json!({"sessionId":id,"branchId":conversation,"inputId":input}),
+                    )
+                    .await
                 }
-                rpc.call(
-                    "session.stop",
-                    json!({"sessionId":id,"branchId":conversation}),
-                )
-                .await
-            }
-            .await;
+                Cancel::Stop => {
+                    rpc.call(
+                        "session.stop",
+                        json!({"sessionId":id,"branchId":conversation}),
+                    )
+                    .await
+                }
+            };
             Work::Cancelled {
+                cancel,
+                paused,
                 id,
                 submission,
                 result,
@@ -1850,9 +2679,12 @@ impl Gateway {
     }
 
     async fn work(&mut self, generation: u64, work: Work) -> Result<(), Error> {
+        if let Work::Authenticated { providers, .. } = &work {
+            self.authenticating.retain(|id| !providers.contains(id));
+        }
         if generation != self.rpc.generation() {
             match work {
-                Work::Submitted { .. } => {}
+                Work::Submitted { .. } | Work::PromptV2(_, prompts::Action::Cancel(_)) => {}
                 Work::Created { reply, result, .. } => {
                     self.creating -= 1;
                     let mut error = rpc::unavailable();
@@ -1867,23 +2699,68 @@ impl Gateway {
                     self.initializing = false;
                     return reply.respond_with_error(rpc::unavailable());
                 }
-                Work::Authenticated {
-                    reply, provider, ..
-                } => {
-                    self.authenticating.remove(&provider);
-                    return reply.respond_with_error(rpc::unavailable());
-                }
-                Work::Providers { reply, .. }
+                Work::Authenticated { reply, .. }
+                | Work::Goal(_, _, Some(reply), _)
+                | Work::Providers { reply, .. }
+                | Work::Response { reply, .. }
                 | Work::Listed { reply, .. }
                 | Work::History { reply, .. }
                 | Work::Removed { reply, .. }
-                | Work::Configured { reply, .. } => {
+                | Work::Configured { reply, .. }
+                | Work::RateLimits {
+                    reply: Some(reply), ..
+                } => {
                     return reply.respond_with_error(rpc::unavailable());
                 }
                 _ => return Ok(()),
             }
         }
         match work {
+            Work::PromptV2(id, action) => return self.action_v2(id, action),
+            Work::Suggestion(request, accepted) => self.suggestion(
+                &request.session_id,
+                &request.turn_id,
+                suggestion::Update::Reply(accepted),
+            )?,
+            Work::Goal(id, owner, reply, result) => {
+                let slot = self.sessions.get_mut(&id);
+                if let Some(reply) = reply {
+                    let response = result.as_ref().map(crate::lody::goal).map_err(Clone::clone);
+                    if let Ok(read) = result
+                        && matches!(slot, Some(Slot::Ready(s)) if s.goal.owner == owner)
+                    {
+                        self.goal_read(&id, Some(read))?;
+                    }
+                    return reply.respond_with_result(response);
+                }
+                let session = match slot {
+                    Some(Slot::Ready(s)) if s.goal.owner == owner => s,
+                    _ => return Ok(()),
+                };
+                let state = &mut session.goal;
+                let Some(at) = state.reading.take() else {
+                    return Ok(());
+                };
+                if let Err(error) = &result
+                    && (state.stale() || state.retry)
+                {
+                    state.floor = state.floor.max(state.dirty);
+                    state.read = None;
+                    let retried = std::mem::take(&mut state.retry);
+                    if session.prompt.as_ref().is_some_and(|p| {
+                        !p.cancelled && p.goal.as_ref().is_some_and(|run| run.sequence.is_some())
+                    }) {
+                        if retried {
+                            let prompt = session.prompt.take().unwrap();
+                            return prompt.reply.respond_with_error(error.clone());
+                        }
+                        state.retry = true;
+                    } else if state.dirty <= at {
+                        state.dirty = 0;
+                    }
+                }
+                self.goal_read(&id, result.ok())?;
+            }
             Work::Providers {
                 reply,
                 mutating,
@@ -1898,37 +2775,35 @@ impl Gateway {
                     Err(error) => reply.respond_with_error(error)?,
                 }
             }
-            Work::Initialized { reply, result } => {
+            Work::Initialized {
+                reply,
+                session_title,
+                result,
+            } => {
                 self.initializing = false;
                 match result {
                     Ok(methods) => {
                         self.auth_methods = methods;
                         self.initialized = true;
+                        if self.protocol == ProtocolVersion::V2 {
+                            return reply.respond(self.initialize_v2());
+                        }
                         reply.respond(
-                            acp::InitializeResponse::new(
-                                agent_client_protocol::schema::ProtocolVersion::LATEST,
-                            )
-                            .agent_info(acp::Implementation::new("dimcode", &self.version))
-                            .auth_methods(
-                                self.auth_methods
-                                    .iter()
-                                    .map(|method| method.value())
-                                    .collect(),
-                            )
-                            .agent_capabilities(self.capabilities()),
+                            acp::InitializeResponse::new(self.protocol)
+                                .agent_info(acp::Implementation::new("dimcode", &self.version))
+                                .auth_methods(
+                                    self.auth_methods
+                                        .iter()
+                                        .map(|method| method.value())
+                                        .collect(),
+                                )
+                                .agent_capabilities(self.capabilities(session_title)),
                         )?;
                     }
                     Err(error) => reply.respond_with_error(error)?,
                 }
             }
-            Work::Authenticated {
-                reply,
-                provider,
-                result,
-            } => {
-                self.authenticating.remove(&provider);
-                reply.respond_with_result(result)?;
-            }
+            Work::Authenticated { reply, result, .. } => reply.respond_with_result(result)?,
             Work::Created {
                 reply,
                 cwd,
@@ -1968,7 +2843,7 @@ impl Gateway {
                     return reply.respond_with_error(Error::request_cancelled());
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply.respond_with_error(crate::protocol::session_not_found(id));
                 };
                 match result {
                     Ok(HistoryOutcome::Page(page)) => {
@@ -2053,13 +2928,29 @@ impl Gateway {
                             matches!(waiter.kind, Preparation::Load)
                                 && !waiter.reply.cancellation().is_cancelled()
                         });
+                        let provider_moved = loading.previous.as_ref().is_some_and(|previous| {
+                            let model = previous.config.model.as_ref();
+                            provider_changed(
+                                model.map(|m| m.provider_id.as_str()),
+                                &prepared.config,
+                            )
+                        });
                         let branch = prepared.branch.clone();
                         let before = delivered(loading.previous.as_deref(), &prepared, replay);
                         let complete = before.is_none() && prepared.chain.reaches_root;
                         let chain_through = prepared.cursor_through();
                         let chain = (branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
+                        if let Some(previous) = &mut loading.previous
+                            && let Some(turn) = previous.suggestion.clear()
+                        {
+                            self.outbox.suggestion(&self.cx, &id, &turn, None)?;
+                        }
                         let mut session = Session {
+                            v2: prompts::State::default(),
+                            suggestion: suggestion::State::Idle,
+                            goal: goal::State::new(preparation),
                             cwd: loading.cwd.clone(),
+                            grantable: prepared.grantable,
                             projection: Projection::new(
                                 branch.clone(),
                                 loading.cwd,
@@ -2068,15 +2959,24 @@ impl Gateway {
                             prompt: None,
                             command: None,
                             config: prepared.config,
+                            agent_id: prepared.agent_id,
                             configuring: false,
                             policy_revision: 0,
                             model_through: prepared.model_through,
                             questions: dim_client::question::Pending::default(),
                             question_through: HashMap::new(),
                             usage_pending: false,
+                            usage_scope: self.declarations.usage.then(|| {
+                                loading
+                                    .previous
+                                    .as_mut()
+                                    .and_then(|s| s.usage_scope.take())
+                                    .unwrap_or_else(crate::lody::UsageScope::new)
+                            }),
                             title_revision: None,
                             stopping: false,
                             removing: false,
+                            approvals: TaskTracker::new(),
                             pending_remove: None,
                             recovery: None,
                             chain,
@@ -2087,6 +2987,9 @@ impl Gateway {
                                 .map(|previous| std::mem::take(&mut previous.subagents))
                                 .unwrap_or_default(),
                         };
+                        if let Some(scope) = &mut session.usage_scope {
+                            scope.resume(prepared.directory, &branch, prepared.through);
+                        }
                         let segments = prepared.history;
                         let inherited = segments.len() > 1;
                         let mut entered = session.projection.branch.clone();
@@ -2111,7 +3014,7 @@ impl Gateway {
                                 let updates = session.projection.event(&event);
                                 let snapshots =
                                     session.subagents.event(&id, &segment.branch, &event);
-                                if self.subagent_events {
+                                if self.declarations.subagents {
                                     for snapshot in snapshots {
                                         self.replay_notify("_lody/subagents/event", snapshot)
                                             .await?;
@@ -2129,7 +3032,7 @@ impl Gateway {
                                 }
                             }
                         }
-                        session.projection.turn = prepared.turn;
+                        session.projection.turn = prepared.turn.map(|turn| turn.turn_id);
                         if let Some(output) = prepared.output {
                             session.projection.active_output(&output);
                         }
@@ -2144,7 +3047,7 @@ impl Gateway {
                         }
                         for request in prepared.delegations {
                             let snapshot = session.subagents.pending(&id, &branch, &request);
-                            if self.subagent_events {
+                            if self.declarations.subagents {
                                 self.replay_notify("_lody/subagents/event", snapshot)
                                     .await?;
                             }
@@ -2173,14 +3076,51 @@ impl Gateway {
                             }
                         }
                         session.projection.through = prepared.through;
-                        let state = session.config.response();
+                        let opened = (self.protocol == ProtocolVersion::V2).then(|| {
+                            v2::NewSessionResponse::new(id.clone())
+                                .config_options(session.config.v2_options())
+                                .available_commands(crate::commands::v2_commands(&session.config))
+                        });
+                        let state = if opened.is_some() {
+                            Default::default()
+                        } else {
+                            session.config.response()
+                        };
+                        let lody = self
+                            .declarations
+                            .lody
+                            .then(|| {
+                                crate::lody::model_capabilities(
+                                    &session.config,
+                                    session.agent_id.as_deref(),
+                                )
+                            })
+                            .flatten();
                         self.sessions
                             .insert(id.clone(), Slot::Ready(Box::new(session)));
-                        self.commands(&id)?;
-                        if prepared.title_revision > 0 {
-                            self.title(&id, prepared.title, prepared.title_revision)
-                                .await?;
+                        if provider_moved {
+                            self.rate_limits_refresh(&id);
                         }
+                        self.commands(&id)?;
+                        self.goal_read(&id, prepared.goal)?;
+                        if prepared.title_revision > 0 {
+                            self.title(
+                                &id,
+                                prepared.title,
+                                prepared.title_revision,
+                                prepared.title_source,
+                            )
+                            .await?;
+                        }
+                        let mut meta = if before.is_some() || !complete {
+                            history(chain_through, before, complete, false)
+                        } else {
+                            acp::Meta::new()
+                        };
+                        if let Some(lody) = &lody {
+                            meta.extend(crate::protocol::lody(lody.clone()));
+                        }
+                        let meta = (!meta.is_empty()).then_some(meta);
                         for waiter in loading.waiters {
                             if !matches!(waiter.kind, Preparation::New)
                                 && waiter.reply.cancellation().is_cancelled()
@@ -2190,26 +3130,28 @@ impl Gateway {
                                     .respond_with_error(Error::request_cancelled())?;
                                 continue;
                             }
-                            let meta = (before.is_some() || !complete)
-                                .then(|| history(chain_through, before, complete, false));
+                            if let Some(opened) = &opened {
+                                waiter.reply.respond(opened)?;
+                                continue;
+                            }
                             match waiter.kind {
                                 Preparation::New => waiter.reply.respond(
                                     acp::NewSessionResponse::new(id.clone())
                                         .modes(state.modes.clone())
                                         .config_options(state.config_options.clone())
-                                        .meta(meta),
+                                        .meta(meta.clone()),
                                 )?,
                                 Preparation::Load => waiter.reply.respond(
                                     acp::LoadSessionResponse::new()
                                         .modes(state.modes.clone())
                                         .config_options(state.config_options.clone())
-                                        .meta(meta),
+                                        .meta(meta.clone()),
                                 )?,
                                 Preparation::Resume => waiter.reply.respond(
                                     acp::ResumeSessionResponse::new()
                                         .modes(state.modes.clone())
                                         .config_options(state.config_options.clone())
-                                        .meta(meta),
+                                        .meta(meta.clone()),
                                 )?,
                             }
                         }
@@ -2218,6 +3160,7 @@ impl Gateway {
                         }
                         self.questions(&id);
                         self.usage(&id);
+                        self.ask_refused(&id);
                     }
                     Err(mut error) => {
                         let buffered = loading.buffered;
@@ -2230,9 +3173,12 @@ impl Gateway {
                                 error.data = Some(json!({"sessionId":id}));
                             }
                         }
-                        if let Some(previous) = loading.previous {
+                        if let Some(mut previous) = loading.previous {
+                            previous.goal.owner = preparation;
+                            previous.goal.reading = None;
                             self.sessions.insert(id.clone(), Slot::Ready(previous));
-                        } else if error.code != agent_client_protocol::ErrorCode::ResourceNotFound
+                            self.goal_read(&id, None)?;
+                        } else if error.code != agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
                             && !error.data.as_ref().is_some_and(|data| {
                                 matches!(
                                     data["nativeAppError"].as_str(),
@@ -2259,6 +3205,7 @@ impl Gateway {
                         for (method, params) in buffered {
                             self.notice(method, params).await?;
                         }
+                        self.ask_refused(&id);
                     }
                 }
             }
@@ -2277,27 +3224,23 @@ impl Gateway {
                     .is_some_and(|prompt| prompt.submission == submission)
                 {
                     match result {
-                        Ok(result) => {
+                        Ok(Submission::Goal(sequence)) => {
                             let prompt = session.prompt.as_mut().unwrap();
-                            if prompt.turn.is_none()
-                                && !prompt.consumed.contains_key(&result.event.id)
-                                && !prompt.deleted.contains(&result.event.id)
+                            prompt.goal.as_mut().unwrap().accept(sequence);
+                            session.goal.dirty = session.goal.dirty.max(sequence);
+                            self.goal_read(&id, None)?;
+                        }
+                        Ok(Submission::Input(input)) => {
+                            let prompt = session.prompt.as_mut().unwrap();
+                            if prompt.input.is_none()
+                                && let Some(finish) =
+                                    prompt.accepted(input, &mut session.projection)
                             {
-                                session
-                                    .projection
-                                    .silent_inputs
-                                    .insert(result.event.id.clone());
-                            }
-                            if let Some(finish) = prompt.accepted(result.event.id) {
                                 if prompt.cancelling {
                                     prompt.terminal = Some(finish);
                                 } else {
-                                    session
-                                        .prompt
-                                        .take()
-                                        .unwrap()
-                                        .reply
-                                        .respond_with_result(finish)?;
+                                    let prompt = session.prompt.take().unwrap();
+                                    return self.reply_prompt(&id, prompt, finish);
                                 }
                             }
                             if !self.recovering
@@ -2321,25 +3264,25 @@ impl Gateway {
                             }
                             let prompt = session.prompt.take().unwrap();
                             let rejected = !sent
-                                || error.data.as_ref().is_some_and(|data| {
-                                    data["code"] == "request_too_large"
-                                        || matches!(
-                                            data["nativeAppError"].as_str(),
-                                            Some(
-                                                "invalid_params"
-                                                    | "session_invalid_input"
-                                                    | "session_closed"
-                                                    | "session_build_failed"
-                                                    | "service_reloading"
-                                                    | "unknown_method"
-                                                    | "input_blocked"
+                                || submission_rejected(&error)
+                                || prompt.goal.is_some()
+                                    && error.data.as_ref().is_some_and(|data| {
+                                        data["nativeAppError"].as_str().is_some_and(|code| {
+                                            !matches!(
+                                                code,
+                                                "operation_interrupted" | "publication_unknown"
                                             )
-                                        )
-                                });
+                                        })
+                                    });
                             if prompt.cancelled {
-                                prompt.reply.respond(cancelled_prompt(false))?;
+                                prompt.reply.respond(cancelled_prompt(
+                                    prompt.goal.is_some() && !rejected,
+                                ))?;
                             } else if !rejected {
-                                prompt.reply.respond_with_error(Error::new(-32001,"Submission outcome is unknown; load this Session before sending again").data(json!({"code":"submission_unknown","sessionId":id,"submissionId":prompt.submission})))?;
+                                prompt.reply.respond_with_error(submission_unknown(
+                                    &id,
+                                    &prompt.submission,
+                                ))?;
                             } else if error
                                 .data
                                 .as_ref()
@@ -2364,6 +3307,8 @@ impl Gateway {
                 }
             }
             Work::Cancelled {
+                cancel,
+                paused,
                 id,
                 submission,
                 result,
@@ -2372,25 +3317,45 @@ impl Gateway {
                     return Ok(());
                 };
                 session.stopping = false;
-                if session
-                    .prompt
-                    .as_ref()
-                    .is_some_and(|prompt| submission.as_ref() == Some(&prompt.submission))
+                if let Some(prompt) = &mut session.prompt
+                    && submission.as_ref() == Some(&prompt.submission)
                 {
-                    let prompt = session.prompt.as_mut().unwrap();
                     prompt.cancelling = false;
-                    if prompt.turn.is_none()
-                        || prompt.terminal.is_some()
-                        || result.is_err()
-                        || result
-                            .as_ref()
-                            .is_ok_and(|result| result["status"] == "deleted")
-                    {
+                    let deleted = result.as_ref().is_ok_and(|v| v["status"] == "deleted");
+                    let finish = if let Some(run) = &mut prompt.goal {
+                        run.paused = paused.or(run.paused);
+                        if let (Cancel::Withdraw(id), true) = (&cancel, deleted) {
+                            run.deleted(id, None);
+                        }
+                        matches!(cancel, Cancel::Finish(_))
+                    } else {
+                        deleted
+                            || prompt.terminal.is_some()
+                            || matches!(cancel, Cancel::Finish(_))
+                            || matches!(cancel, Cancel::Stop) && prompt.turn.is_none()
+                    };
+                    if result.is_err() || finish {
+                        let unknown = result.is_err() || matches!(cancel, Cancel::Finish(true));
                         let prompt = session.prompt.take().unwrap();
-                        prompt.reply.respond(cancelled_prompt(result.is_err()))?;
+                        prompt.reply.respond(cancelled_prompt(unknown))?;
+                    } else if prompt.goal.is_none()
+                        && prompt.cancelled
+                        && !self.recovering
+                        && self.rpc.ready()
+                    {
+                        self.cancel_input(id.clone());
                     }
+                    self.goal_read(&id, None)?;
                 }
                 self.remove(&id);
+            }
+            Work::Closed { id, result } => {
+                if let Some(close) = self.closing.get_mut(&id) {
+                    close.stage = CloseStage::Acknowledged;
+                    if result.is_err() || !self.sessions.contains_key(&id) {
+                        self.finish_close(&id, result.map(|_| ()))?;
+                    }
+                }
             }
             Work::Removed {
                 id,
@@ -2399,20 +3364,13 @@ impl Gateway {
                 result,
             } => match result {
                 Ok(_) => {
+                    if self.protocol == ProtocolVersion::V2 {
+                        return reply.respond(v2::DeleteSessionResponse::new());
+                    }
                     self.mcp.forget(&id);
                     self.release_interactions(&id);
                     if let Some(Slot::Ready(mut session)) = self.sessions.remove(&id) {
-                        if let Some(command) = session.command.take() {
-                            command.cancelled.cancel();
-                            command
-                                .reply
-                                .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
-                        }
-                        if let Some(prompt) = session.prompt.take() {
-                            prompt
-                                .reply
-                                .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
-                        }
+                        session.cancel_pending(None)?;
                     }
                     match method {
                         "session.close" => reply.respond(acp::CloseSessionResponse::new())?,
@@ -2442,83 +3400,61 @@ impl Gateway {
                     }));
                 };
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
-                    return reply.respond_with_error(Error::resource_not_found(Some(id)));
+                    return reply.respond_with_error(self.missing(id));
                 };
                 session.configuring = false;
-                match result {
-                    Ok(updated) => {
-                        let mut config = updated.config;
-                        if cursor.policy_revision != session.policy_revision
-                            && let (Some(policy), Some(current)) =
-                                (&mut config.policy, &session.config.policy)
-                        {
-                            policy.policy = current.policy.clone();
-                        }
-                        match updated.model_through {
-                            Some(through) if through < session.model_through => {
-                                config.model.clone_from(&session.config.model);
-                            }
-                            Some(through) => {
-                                session.model_through = through;
-                            }
-                            None if cursor.model_through != session.model_through => {
-                                config.model.clone_from(&session.config.model);
-                            }
-                            None => {}
-                        }
-                        session.config = config;
-                        let options = session.config.options();
-                        let current_mode = session
-                            .config
-                            .policy
-                            .as_ref()
-                            .map(|policy| policy.policy.preset);
-                        if mode {
-                            reply.respond(acp::SetSessionModeResponse::new())?;
-                        } else {
-                            reply.respond(acp::SetSessionConfigOptionResponse::new(
-                                options.clone(),
-                            ))?;
-                        }
-                        self.update_configured(&id, options).await?;
-                        if mode && let Some(mode) = current_mode {
-                            self.update(
-                                &id,
-                                acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(
-                                    crate::config::mode(mode),
-                                )),
-                            )
-                            .await?;
-                        }
-                    }
+                let (mut config, through, error) = match result {
+                    Ok(updated) => (updated.config, updated.model_through, None),
                     Err(error) => {
-                        if let Some(refreshed) = refreshed
-                            && refreshed.branch == session.projection.branch
-                        {
-                            let mut config = refreshed.config;
-                            if cursor.policy_revision != session.policy_revision
-                                && let (Some(policy), Some(current)) =
-                                    (&mut config.policy, &session.config.policy)
-                            {
-                                policy.policy = current.policy.clone();
-                            }
-                            if let Some(through) = refreshed.model_through {
-                                if through < session.model_through {
-                                    config.model.clone_from(&session.config.model);
-                                } else {
-                                    session.model_through = through;
-                                }
-                            } else {
-                                config.model.clone_from(&session.config.model);
-                            }
-                            session.config = config;
-                            let options = session.config.options();
+                        let Some(current) =
+                            refreshed.filter(|r| r.branch == session.projection.branch)
+                        else {
                             reply.respond_with_error(error)?;
-                            self.update_configured(&id, options).await?;
-                        } else {
-                            reply.respond_with_error(error)?;
-                        }
+                            return self.commands(&id);
+                        };
+                        (current.config, current.model_through, Some(error))
                     }
+                };
+                if cursor.policy_revision != session.policy_revision
+                    && config.preset.is_some()
+                    && session.config.preset.is_some()
+                {
+                    config.preset = session.config.preset;
+                }
+                match through {
+                    Some(sequence) if sequence >= session.model_through => {
+                        session.model_through = sequence
+                    }
+                    None if error.is_none() && cursor.model_through == session.model_through => {}
+                    _ => config.model.clone_from(&session.config.model),
+                }
+                let provider_moved = replace_config(session, config);
+                let current_mode = session.config.preset.filter(|_| mode && error.is_none());
+                if let Some(error) = error {
+                    reply.respond_with_error(error)?;
+                } else if self.protocol == ProtocolVersion::V2 {
+                    reply.respond(v2::SetSessionConfigOptionResponse::new(
+                        session.config.v2_options(),
+                    ))?;
+                } else if mode {
+                    reply.respond(acp::SetSessionModeResponse::new())?;
+                } else {
+                    reply.respond(acp::SetSessionConfigOptionResponse::new(
+                        session.config.options(),
+                    ))?;
+                }
+                self.update_configured(&id).await?;
+                if let Some(mode) = current_mode {
+                    self.update(
+                        &id,
+                        acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(
+                            crate::config::mode(mode),
+                        )),
+                    )
+                    .await?;
+                }
+                if provider_moved {
+                    self.rate_limits_refresh(&id);
                 }
                 self.commands(&id)?;
             }
@@ -2527,11 +3463,35 @@ impl Gateway {
                     && !interaction.token.is_cancelled()
                     && let Some(args) = args
                 {
-                    interaction.token.cancel();
                     let rpc = self.rpc.clone();
-                    self.tasks.spawn(async move {
-                        let _ = rpc.call(method, args).await;
-                    });
+                    if method == "approval.respond"
+                        && args.get("grantScope").and_then(Value::as_str) == Some("session")
+                    {
+                        self.spawn_generation(generation, async move {
+                            Work::AnswerResult {
+                                key,
+                                result: rpc.call(method, args).await,
+                            }
+                        });
+                    } else {
+                        interaction.token.cancel();
+                        self.tasks.spawn(async move {
+                            let _ = rpc.call(method, args).await;
+                        });
+                    }
+                }
+            }
+            Work::AnswerResult { key, result } => {
+                if let Err(error) = result
+                    && crate::interaction::retryable(&error)
+                    && let Some(interaction) = self
+                        .interactions
+                        .get(&key)
+                        .filter(|interaction| !interaction.token.is_cancelled())
+                {
+                    let session = interaction.session.clone();
+                    self.refused.insert(key, (session.clone(), error.message));
+                    self.ask_refused(&session);
                 }
             }
             Work::Command {
@@ -2554,7 +3514,7 @@ impl Gateway {
                 let text = match result {
                     Ok(text) => text,
                     Err(error)
-                        if error.code == agent_client_protocol::ErrorCode::RequestCancelled =>
+                        if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED =>
                     {
                         cancelled = true;
                         None
@@ -2619,6 +3579,24 @@ impl Gateway {
                     }
                 }
             }
+            Work::RateLimits { reply, result } => match reply {
+                Some(reply) => reply.respond_with_result(result)?,
+                None => {
+                    self.rate_limits.scheduled = false;
+                    if let Ok(snapshot) = &result
+                        && !snapshot.rate_limits.is_empty()
+                    {
+                        self.outbox.notify(
+                            &self.cx,
+                            "_lody/rate_limits/update",
+                            serde_json::to_value(snapshot).map_err(|_| Error::internal_error())?,
+                        )?;
+                    }
+                    if std::mem::take(&mut self.rate_limits.again) {
+                        self.start_rate_limits_read();
+                    }
+                }
+            },
             Work::Recovered { id, result } => {
                 if let Err(error) = &*result
                     && error
@@ -2626,23 +3604,35 @@ impl Gateway {
                         .as_ref()
                         .is_some_and(|data| data["code"] == "daemon_unavailable")
                 {
-                    return self.fail_connection().await;
+                    return self.fail_connection();
                 }
                 self.recovering_sessions -= 1;
-                if self.recovering_sessions == 0 {
-                    self.recovering = false;
-                }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
+                    self.finish_recovery();
                     return Ok(());
                 };
-                let buffered = session.recovery.take().unwrap_or_default();
-                match *result {
+                let buffered = std::mem::take(session.recovery.as_mut().unwrap());
+                let goal = match *result {
                     Ok(RecoveredSession {
+                        retired_compactions,
                         prepared,
                         input,
                         prompt_turn,
+                        goal_inputs,
                     }) => {
                         let moved = session.projection.branch != prepared.branch;
+                        if let Some(prompt) = session.prompt.take_if(|p| {
+                            p.goal.as_ref().is_some_and(|run| {
+                                moved || run.sequence.is_none() || p.cancel_uncertain
+                            })
+                        }) {
+                            let unknown = submission_unknown(&id, &prompt.submission);
+                            let result = prompt.cancelled.then(|| cancelled_prompt(true));
+                            prompt.reply.respond_with_result(result.ok_or(unknown))?;
+                        }
+                        self.next_preparation += 1;
+                        session.goal = goal::State::new(self.next_preparation);
+                        session.grantable = prepared.grantable;
                         let previous_through = session.projection.through;
                         let before = delivered(Some(&**session), &prepared, false);
                         let complete = before.is_none() && prepared.chain.reaches_root;
@@ -2650,19 +3640,53 @@ impl Gateway {
                         session.chain =
                             (prepared.branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
                         session.before = before;
-                        let previous_through = if moved { 0 } else { previous_through };
+                        let v2 = self.protocol == ProtocolVersion::V2;
+                        let previous_through = if moved && v2 {
+                            prepared.through
+                        } else if moved {
+                            0
+                        } else {
+                            previous_through
+                        };
                         let branch = prepared.branch.clone();
-                        session.projection = Projection::new(
-                            branch.clone(),
-                            session.cwd.clone(),
-                            self.compaction_updates,
-                        );
+                        if let Some(scope) = &mut session.usage_scope {
+                            scope.resume(prepared.directory, &branch, prepared.through);
+                        }
+                        let moved_idle = if moved && v2 {
+                            session.switch_v2()
+                        } else {
+                            None
+                        };
+                        let announced = moved_idle.is_some();
+                        if let Some(update) = moved_idle {
+                            self.outbox.notify(
+                                &self.cx,
+                                "session/update",
+                                encode_native(v2::UpdateSessionNotification::new(
+                                    id.clone(),
+                                    update,
+                                ))?,
+                            )?;
+                        }
+                        if !v2 || moved {
+                            session.projection = Projection::new(
+                                branch.clone(),
+                                session.cwd.clone(),
+                                self.compaction_updates,
+                            );
+                        }
                         session.questions = dim_client::question::Pending::default();
                         session.question_through.clear();
                         let title = prepared.title;
                         let title_revision = prepared.title_revision;
-                        session.config = prepared.config;
+                        let title_source = prepared.title_source;
+                        let provider_moved = replace_config(session, prepared.config);
                         session.model_through = prepared.model_through;
+                        let child = prepared
+                            .history
+                            .into_iter()
+                            .next_back()
+                            .expect("a history window");
                         for (branch, (cut, batches)) in prepared.questions {
                             session.questions.clear_branch(&branch);
                             session.question_through.insert(branch.clone(), cut);
@@ -2687,16 +3711,19 @@ impl Gateway {
                         }
                         if let Some(prompt) = &mut session.prompt
                             && let Some(input) = input
+                            && let Some(finish) = prompt.accepted(input, &mut session.projection)
                         {
-                            if prompt.turn.is_none()
-                                && !prompt.consumed.contains_key(&input.id)
-                                && !prompt.deleted.contains(&input.id)
-                            {
-                                session.projection.silent_inputs.insert(input.id.clone());
-                            }
-                            if let Some(finish) = prompt.accepted(input.id.clone()) {
-                                prompt.terminal = Some(finish);
-                            }
+                            prompt.terminal = Some(finish);
+                        }
+                        if let Some(update) = session.retire_compactions(retired_compactions) {
+                            self.outbox.notify(
+                                &self.cx,
+                                "session/update",
+                                encode_native(v2::UpdateSessionNotification::new(
+                                    id.clone(),
+                                    update,
+                                ))?,
+                            )?;
                         }
                         if let Some(prompt) = &mut session.prompt
                             && let Some(read) = prompt_turn
@@ -2705,9 +3732,18 @@ impl Gateway {
                                 prompt.terminal = Some(Ok(cancelled_prompt(false)));
                             } else if let Some(turn) = read.turn {
                                 prompt.turn = Some(turn.turn_id.clone());
+                                prompt.input_state = goal::Input::Consumed;
+                                let mut model = LastModel::default();
+                                for event in &child.events {
+                                    model.event(&event.content, Some(&turn.turn_id));
+                                }
+                                prompt.model = model;
                                 if let Some(outcome) = turn.outcome {
-                                    prompt.terminal =
-                                        Some(prompt_outcome(prompt.cancelled, &outcome));
+                                    prompt.terminal = Some(prompt_outcome(
+                                        prompt.cancelled,
+                                        &outcome,
+                                        prompt.model.failure(&turn.turn_id, &outcome),
+                                    ));
                                 } else if turn.ended {
                                     prompt.terminal = Some(Err(Error::new(-32001,"The accepted input's turn outcome is unavailable").data(json!({"code":"turn_outcome_unavailable","inputId":prompt.input,"turnId":turn.turn_id}))));
                                 }
@@ -2721,12 +3757,31 @@ impl Gateway {
                             prompt.terminal =
                                 Some(Err(submission_unknown(&id, &prompt.submission)));
                         }
-                        let child = prepared
-                            .history
-                            .into_iter()
-                            .next_back()
-                            .expect("a history window");
-                        session.projection.enter_branch(branch.clone());
+                        if !v2 {
+                            session.projection.enter_branch(branch.clone());
+                            if let Some(turn) = &prepared.turn
+                                && child
+                                    .events
+                                    .first()
+                                    .is_some_and(|event| event.sequence > turn.sequence)
+                            {
+                                session.projection.turn = Some(turn.turn_id.clone());
+                            }
+                        }
+                        let current_turn = prepared.turn.map(|turn| turn.turn_id);
+                        if let Some(prompt) = &mut session.prompt {
+                            if let Some(run) = &mut prompt.goal {
+                                run.recovered = true;
+                                if run.turn != current_turn {
+                                    run.turn = None;
+                                }
+                                session.projection.turn = current_turn.clone();
+                                session.goal.dirty = run.sequence.unwrap_or_default();
+                                session.goal.retry = prepared.goal.is_none();
+                            } else {
+                                prompt.recovered = true;
+                            }
+                        }
                         for (input, user) in &child.inputs {
                             session
                                 .projection
@@ -2741,7 +3796,7 @@ impl Gateway {
                         for request in prepared.delegations {
                             snapshots.push(session.subagents.pending(&id, &branch, &request));
                         }
-                        if self.subagent_events {
+                        if self.declarations.subagents {
                             for snapshot in snapshots {
                                 self.outbox
                                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
@@ -2749,12 +3804,15 @@ impl Gateway {
                         }
                         for event in child.events {
                             if event.sequence <= previous_through {
-                                if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
+                                if !v2
+                                    && let Some(Slot::Ready(session)) = self.sessions.get_mut(&id)
+                                {
                                     session.projection.event(&event);
                                     session.projection.through = event.sequence;
                                 }
                             } else {
                                 self.event_notice(EventNotice {
+                                    usage_source: None,
                                     session_id: id.clone(),
                                     branch_id: branch.clone(),
                                     event,
@@ -2763,14 +3821,38 @@ impl Gateway {
                             }
                         }
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                            session.projection.turn = prepared.turn;
+                            session.recovery = None;
+                            if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
+                            {
+                                for (old, latest, read) in goal_inputs {
+                                    run.restore_input(&old, latest, read, current_turn.as_deref());
+                                }
+                            }
+                            if v2 {
+                                for update in session.sync_v2(
+                                    &prepared.tasks,
+                                    current_turn,
+                                    moved && !announced,
+                                ) {
+                                    self.outbox.notify(
+                                        &self.cx,
+                                        "session/update",
+                                        encode_native(v2::UpdateSessionNotification::new(
+                                            id.clone(),
+                                            update,
+                                        ))?,
+                                    )?;
+                                }
+                            } else {
+                                session.projection.turn = current_turn;
+                            }
                             if let Some(output) = prepared.output {
                                 session.projection.active_output(&output);
                             }
                             for input in prepared.inputs {
                                 session.projection.pending_input(input);
                             }
-                            for task in prepared.tasks {
+                            for task in prepared.tasks.into_iter().filter(|_| !v2) {
                                 let update = session.projection.pending_exec(&task);
                                 self.outbox.notify(
                                     &self.cx,
@@ -2780,17 +3862,17 @@ impl Gateway {
                             }
                             session.projection.through = prepared.through;
                             if session.prompt.as_ref().is_some_and(|prompt| {
-                                prompt.terminal.is_some() && !prompt.cancelling
+                                prompt.goal.is_none()
+                                    && prompt.terminal.is_some()
+                                    && !prompt.cancelling
                             }) {
                                 let mut prompt = session.prompt.take().unwrap();
                                 prompt
                                     .reply
                                     .respond_with_result(prompt.terminal.take().unwrap())?;
-                            } else if session
-                                .prompt
-                                .as_ref()
-                                .is_some_and(|prompt| prompt.input.is_none())
-                            {
+                            } else if session.prompt.as_ref().is_some_and(|prompt| {
+                                prompt.input.is_none() && prompt.goal.is_none()
+                            }) {
                                 let prompt = session.prompt.take().unwrap();
                                 if prompt.cancelled {
                                     prompt.reply.respond(cancelled_prompt(true))?;
@@ -2809,9 +3891,11 @@ impl Gateway {
                                 prompt.reply.respond(cancelled_prompt(true))?;
                             }
                         }
-                        self.title(&id, title, title_revision).await?;
+                        self.title(&id, title, title_revision, title_source).await?;
                         self.commands(&id)?;
-                        if let Some(Slot::Ready(session)) = self.sessions.get(&id) {
+                        if self.protocol == ProtocolVersion::V2 {
+                            self.update_configured(&id).await?;
+                        } else if let Some(Slot::Ready(session)) = self.sessions.get(&id) {
                             self.update(
                                 &id,
                                 acp::SessionUpdate::ConfigOptionUpdate(
@@ -2821,8 +3905,13 @@ impl Gateway {
                             )
                             .await?;
                         }
+                        if provider_moved {
+                            self.rate_limits_refresh(&id);
+                        }
+                        prepared.goal
                     }
                     Err(error) => {
+                        session.v2.abandon()?;
                         if let Some(prompt) = session.prompt.take() {
                             if prompt.cancelled {
                                 prompt.reply.respond(cancelled_prompt(true))?;
@@ -2832,60 +3921,116 @@ impl Gateway {
                         }
                         self.sessions.remove(&id);
                         self.release_interactions(&id);
+                        None
                     }
-                }
+                };
                 for (method, params) in buffered {
                     self.notice(method, params).await?;
                 }
+                self.goal_read(&id, goal)?;
                 self.questions(&id);
-                if self.recovering_sessions == 0 {
-                    self.recovering = false;
-                    let cancelled: Vec<_> = self
-                        .sessions
-                        .iter()
-                        .filter_map(|(id, slot)| match slot {
-                            Slot::Ready(session)
-                                if session.prompt.as_ref().is_some_and(|prompt| {
-                                    prompt.cancelled && !prompt.cancel_uncertain
-                                }) =>
-                            {
-                                Some(id.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    for id in cancelled {
-                        self.cancel_input(id);
-                    }
+                if self.protocol == ProtocolVersion::V2 {
+                    self.drive_v2(id.clone())?;
                 }
+                self.finish_recovery();
             }
+            Work::Response { reply, result } => reply.respond_with_result(result)?,
             Work::Listed { reply, result } => match result {
                 Ok(sessions) => {
-                    let sessions = sessions
-                        .into_iter()
-                        .map(|session| {
-                            let updated_at = session
-                                .updated_at
-                                .map(|timestamp| {
-                                    time::OffsetDateTime::from_unix_timestamp_nanos(
-                                        i128::from(timestamp) * 1_000_000,
-                                    )
-                                    .map_err(|_| Error::internal_error())?
-                                    .format(&time::format_description::well_known::Rfc3339)
-                                    .map_err(|_| Error::internal_error())
-                                })
-                                .transpose()?;
-                            Ok(acp::SessionInfo::new(session.session_id, session.cwd)
-                                .title(session.title)
-                                .updated_at(updated_at))
-                        })
-                        .collect::<Result<Vec<_>, Error>>()?;
-                    reply.respond(acp::ListSessionsResponse::new(sessions))?;
+                    let mut v1_list = Vec::new();
+                    let mut v2_list = Vec::new();
+                    for row in sessions {
+                        let updated_at = row
+                            .updated_at
+                            .map(|timestamp| {
+                                time::OffsetDateTime::from_unix_timestamp_nanos(
+                                    i128::from(timestamp) * 1_000_000,
+                                )
+                                .map_err(|_| Error::internal_error())?
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .map_err(|_| Error::internal_error())
+                            })
+                            .transpose()?;
+                        if self.protocol == ProtocolVersion::V2 {
+                            v2_list.push(
+                                v2::SessionInfo::new(row.session_id, row.cwd)
+                                    .title(row.title)
+                                    .updated_at(updated_at),
+                            );
+                        } else {
+                            v1_list.push(
+                                acp::SessionInfo::new(row.session_id, row.cwd)
+                                    .title(row.title)
+                                    .updated_at(updated_at),
+                            );
+                        }
+                    }
+                    if self.protocol == ProtocolVersion::V2 {
+                        return reply.respond(v2::ListSessionsResponse::new(v2_list));
+                    }
+                    reply.respond(acp::ListSessionsResponse::new(v1_list))?;
                 }
                 Err(error) => reply.respond_with_error(error)?,
             },
         }
         Ok(())
+    }
+
+    async fn delete_inactive(rpc: &Rpc, id: &str) -> Result<Value, Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Delete<'a> {
+            session_id: &'a str,
+            require_inactive: bool,
+        }
+        rpc.call(
+            "session.delete",
+            encode_native(Delete {
+                session_id: id,
+                require_inactive: true,
+            })?,
+        )
+        .await
+    }
+
+    fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
+        if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
+            session.removing = false;
+            if let Some(update) = session.reopen_v2() {
+                self.update_v2(id, update)?;
+            }
+        }
+        if let Some(close) = self.closing.remove(id) {
+            for reply in close.replies {
+                match &result {
+                    Err(error) => reply.respond_with_error(error.clone())?,
+                    Ok(()) if close.method == "session.close" => {
+                        reply.respond(v2::CloseSessionResponse::new())?
+                    }
+                    Ok(()) => reply.respond(v2::DeleteSessionResponse::new())?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_recovery(&mut self) {
+        if self.recovering_sessions == 0 {
+            self.recovering = false;
+            let mut cancelled = Vec::new();
+            for (id, slot) in &self.sessions {
+                if let Slot::Ready(session) = slot
+                    && let Some(p) = &session.prompt
+                    && p.cancelled
+                    && !p.cancel_uncertain
+                {
+                    cancelled.push(id.clone());
+                }
+            }
+            for id in cancelled {
+                self.cancel_input(id);
+            }
+        }
     }
 
     async fn notice(&mut self, method: String, params: Value) -> Result<(), Error> {
@@ -2901,25 +4046,12 @@ impl Gateway {
             self.mcp.forget(&closed.session_id);
             match self.sessions.remove(&closed.session_id) {
                 Some(Slot::Ready(mut session)) => {
-                    if let Some(command) = session.command.take() {
-                        command.cancelled.cancel();
-                        command
-                            .reply
-                            .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
+                    if self.protocol == ProtocolVersion::V2
+                        && let Some(idle) = session.closed_v2()?
+                    {
+                        self.update_v2(&closed.session_id, idle)?;
                     }
-                    if let Some(prompt) = session.prompt.take() {
-                        if !prompt.cancelled
-                            && let Some(reason) = closed.reason
-                        {
-                            prompt.reply.respond_with_error(
-                                Error::new(-32001, reason).data(json!({"code":"session_closed"})),
-                            )?;
-                        } else {
-                            prompt
-                                .reply
-                                .respond(acp::PromptResponse::new(acp::StopReason::Cancelled))?;
-                        }
-                    }
+                    session.cancel_pending(closed.reason)?;
                     if let Some((method, reply)) = session.pending_remove.take() {
                         if method == "session.close" {
                             reply.respond(acp::CloseSessionResponse::new())?;
@@ -2932,12 +4064,27 @@ impl Gateway {
                     for waiter in loading.waiters {
                         waiter
                             .reply
-                            .respond_with_error(Error::resource_not_found(Some(
+                            .respond_with_error(crate::protocol::session_not_found(
                                 closed.session_id.clone(),
-                            )))?;
+                            ))?;
                     }
                 }
                 None => {}
+            }
+            let id = closed.session_id;
+            if let Some(close) = self.closing.get_mut(&id) {
+                match close.stage {
+                    CloseStage::Sent => {}
+                    CloseStage::Waiting if close.method == "session.delete" => {
+                        close.stage = CloseStage::Sent;
+                        let rpc = self.rpc.clone();
+                        self.spawn(async move {
+                            let result = Self::delete_inactive(&rpc, &id).await;
+                            Work::Closed { id, result }
+                        });
+                    }
+                    _ => self.finish_close(&id, Ok(()))?,
+                }
             }
             return Ok(());
         }
@@ -2974,6 +4121,12 @@ impl Gateway {
                     if progress.branch_id != session.projection.branch {
                         return Ok(());
                     }
+                    if self.protocol == ProtocolVersion::V2 {
+                        if let Some(update) = session.progress_v2(progress) {
+                            self.update_v2(&id, update)?;
+                        }
+                        return Ok(());
+                    }
                     let updates = session.projection.progress(progress);
                     for update in updates {
                         self.update(&id, update).await?;
@@ -2981,55 +4134,7 @@ impl Gateway {
                 }
             }
             "approval.request" => {
-                let approval: crate::interaction::Approval = decode_native(params)?;
-                let cwd = match self.sessions.get(&approval.session_id) {
-                    Some(Slot::Ready(session)) => session.cwd.clone(),
-                    _ => return Ok(()),
-                };
-                let key = crate::interaction::key(
-                    "approval",
-                    &approval.session_id,
-                    &approval.branch_id,
-                    &approval.request_id,
-                    "",
-                );
-                if self.interactions.contains_key(&key) {
-                    return Ok(());
-                }
-                let token = self.stop.child_token();
-                let member = if approval.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW {
-                    approval
-                        .call
-                        .input
-                        .get("approvalId")
-                        .and_then(Value::as_str)
-                        .map(|route| MemberInteraction {
-                            branch: approval.branch_id.clone(),
-                            route: route.into(),
-                            request: approval.request_id.clone(),
-                        })
-                } else {
-                    None
-                };
-                self.interactions.insert(
-                    key.clone(),
-                    Interaction {
-                        session: approval.session_id.clone(),
-                        token: token.clone(),
-                        member,
-                    },
-                );
-                let cx = self.cx.clone();
-                let outbox = self.outbox.clone();
-                let rpc = self.rpc.clone();
-                self.spawn(async move {
-                    Work::Answer {
-                        key,
-                        method: "approval.respond",
-                        args: crate::interaction::approval(cx, outbox, token, approval, cwd, rpc)
-                            .await,
-                    }
-                });
+                self.request_approval(decode_native(params)?);
             }
             "approval.resolved" | "approval.cancelled" => {
                 #[derive(Deserialize)]
@@ -3050,6 +4155,7 @@ impl Gateway {
                 if let Some(interaction) = self.interactions.remove(&key) {
                     interaction.token.cancel();
                 }
+                self.refused.remove(&key);
             }
             "session.notice" => {
                 #[derive(Deserialize)]
@@ -3065,9 +4171,20 @@ impl Gateway {
                 struct Title {
                     title: Option<String>,
                     title_revision: u64,
+                    title_source: Option<String>,
                 }
                 let notice: Notice = decode_native(params)?;
-                if notice.source == "Collaboration" && notice.kind == "memberApprovalEnded" {
+                if notice.source == "PromptSuggestion" && self.declarations.suggestions {
+                    let Some(turn) = notice.data["turnId"].as_str() else {
+                        return Ok(());
+                    };
+                    let update = match (notice.kind.as_str(), notice.data["text"].as_str()) {
+                        ("offer", Some(text)) => suggestion::Update::Offer(text.to_owned()),
+                        ("cleared", _) => suggestion::Update::Cleared,
+                        _ => return Ok(()),
+                    };
+                    self.suggestion(&notice.session_id, turn, update)?;
+                } else if notice.source == "Collaboration" && notice.kind == "memberApprovalEnded" {
                     let ended: dim_agent_types::MemberApprovalEnded = decode_native(notice.data)?;
                     let keys: Vec<_> = self
                         .interactions
@@ -3093,8 +4210,13 @@ impl Gateway {
                     }
                 } else if notice.source == "SessionStore" && notice.kind == "title" {
                     let title: Title = decode_native(notice.data)?;
-                    self.title(&notice.session_id, title.title, title.title_revision)
-                        .await?;
+                    self.title(
+                        &notice.session_id,
+                        title.title,
+                        title.title_revision,
+                        title.title_source,
+                    )
+                    .await?;
                 }
             }
             _ => {}
@@ -3102,7 +4224,8 @@ impl Gateway {
         Ok(())
     }
 
-    async fn fail_connection(&mut self) -> Result<(), Error> {
+    fn fail_connection(&mut self) -> Result<(), Error> {
+        self.outbox.fail(&rpc::unavailable());
         self.recovering = true;
         for (_, interaction) in self.interactions.drain() {
             interaction.token.cancel();
@@ -3110,12 +4233,16 @@ impl Gateway {
         for (id, slot) in &mut self.sessions {
             match slot {
                 Slot::Ready(session) => {
+                    session.v2.abandon()?;
                     if let Some(command) = session.command.take() {
                         command.cancelled.cancel();
                         command.reply.respond_with_error(rpc::unavailable())?;
                     }
+                    if let Some(turn) = session.suggestion.clear() {
+                        self.outbox.suggestion(&self.cx, id, &turn, None)?;
+                    }
                     for snapshot in session.subagents.disconnected(id) {
-                        if self.subagent_events {
+                        if self.declarations.subagents {
                             self.outbox
                                 .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                         }
@@ -3138,21 +4265,38 @@ impl Gateway {
                 }
             }
         }
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(5), self.outbox.drained()).await;
+        self.outbox.close_inflight();
         Err(rpc::unavailable())
     }
 
-    async fn title(&mut self, id: &str, title: Option<String>, revision: u64) -> Result<(), Error> {
+    async fn title(
+        &mut self,
+        id: &str,
+        title: Option<String>,
+        revision: u64,
+        source: Option<String>,
+    ) -> Result<(), Error> {
+        let source = if self.declarations.lody {
+            crate::lody::title_source(source.as_deref())
+        } else {
+            None
+        };
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id)
             && session.title_revision.is_none_or(|old| revision > old)
         {
             session.title_revision = Some(revision);
-            self.update(
-                id,
-                acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().title(title)),
-            )
-            .await?;
+            if self.protocol == ProtocolVersion::V2 {
+                return self.update_v2(
+                    id,
+                    v2::SessionUpdate::SessionInfoUpdate(v2::SessionInfoUpdate::new().title(title)),
+                );
+            }
+            let mut update = acp::SessionInfoUpdate::new().title(title);
+            if let Some(source) = source {
+                update = update.meta(crate::protocol::lody(json!({"titleSource":source})));
+            }
+            self.update(id, acp::SessionUpdate::SessionInfoUpdate(update))
+                .await?;
         }
         Ok(())
     }
@@ -3166,11 +4310,17 @@ impl Gateway {
                 true
             }
         });
+        self.refused.retain(|_, (session, _)| session != id);
     }
 
     fn lost(&mut self) -> Result<(), Error> {
+        for id in self.closing.keys().cloned().collect::<Vec<_>>() {
+            self.finish_close(&id, Err(rpc::unavailable()))?;
+        }
+
         self.recovering = true;
         self.recovering_sessions = 0;
+        self.rate_limits = RateLimits::default();
         for token in self
             .interactions
             .drain()
@@ -3203,6 +4353,11 @@ impl Gateway {
             if let Some((_, reply)) = session.pending_remove.take() {
                 reply.respond_with_error(rpc::unavailable())?;
             }
+            if self.protocol == ProtocolVersion::V2
+                && let Some(update) = session.disconnected_v2()
+            {
+                self.update_v2(&id, update)?;
+            }
             session.stopping = false;
             session.removing = false;
             session.configuring = false;
@@ -3211,9 +4366,12 @@ impl Gateway {
                 command.reply.respond_with_error(rpc::unavailable())?;
             }
             session.usage_pending = false;
+            if let Some(turn) = session.suggestion.clear() {
+                self.outbox.suggestion(&self.cx, &id, &turn, None)?;
+            }
             session.recovery = Some(Vec::new());
             for snapshot in session.subagents.disconnected(&id) {
-                if self.subagent_events {
+                if self.declarations.subagents {
                     self.outbox
                         .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                 }
@@ -3225,8 +4383,9 @@ impl Gateway {
 
     fn restore(&mut self, same_instance: bool, generation: u64, deadline: tokio::time::Instant) {
         if !same_instance {
-            eprintln!("ACP reconnected to a new App Server instance; restoring persisted sessions");
+            rpc::report_new_instance();
         }
+        let v2 = self.protocol == ProtocolVersion::V2;
         let sessions: Vec<_> = self
             .sessions
             .iter()
@@ -3235,19 +4394,25 @@ impl Gateway {
                     id.clone(),
                     session.cwd.clone(),
                     session.projection.branch.clone(),
+                    v2.then(|| session.replay_from()),
                     session
                         .prompt
                         .as_ref()
-                        .filter(|prompt| prompt.input.is_none())
+                        .filter(|prompt| prompt.input.is_none() && prompt.goal.is_none())
                         .map(|prompt| prompt.submission.clone()),
                     session
                         .prompt
                         .as_ref()
                         .and_then(|prompt| prompt.input.clone()),
+                    session.prompt.as_ref().and_then(|p| p.turn.clone()),
                     session
                         .prompt
                         .as_ref()
-                        .and_then(|prompt| prompt.turn.clone()),
+                        .filter(|p| !p.cancel_uncertain)
+                        .and_then(|p| p.goal.as_ref())
+                        .filter(|run| run.sequence.is_some())
+                        .map(goal::Run::unconsumed)
+                        .unwrap_or_default(),
                 )),
                 _ => None,
             })
@@ -3256,12 +4421,15 @@ impl Gateway {
         if sessions.is_empty() {
             self.recovering = false;
         }
-        for (id, cwd, conversation, submission, accepted_input, turn_id) in sessions {
+        let goals = self.goals();
+        for (id, cwd, conversation, compactions, submission, accepted_input, turn_id, pending) in
+            sessions
+        {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
             self.spawn_generation(generation, async move {
                 let result = tokio::time::timeout_at(deadline, async {
-                    let mut input = None;
+                    let mut input = accepted_input;
                     if let Some(submission) = submission {
                         #[derive(Deserialize)]
                         #[serde(tag = "status", rename_all = "lowercase")]
@@ -3277,7 +4445,7 @@ impl Gateway {
                             });
                             match rpc.typed("session.input_lookup", query).await? {
                                 Lookup::Accepted { event } => {
-                                    input = Some(*event);
+                                    input = Some(event.id);
                                     break;
                                 }
                                 Lookup::Unknown
@@ -3289,37 +4457,47 @@ impl Gateway {
                             }
                         }
                     }
-                    let prepared =
-                        read_history(&rpc, &id, Some(cwd), None, None, Some(deadline), true).await?;
-                    let input_id = input
-                        .as_ref()
-                        .map(|event| event.id.clone())
-                        .or(accepted_input);
+                    let history =
+                        read_history(&rpc, &id, Some(cwd), None, None, Some(deadline), goals);
+                    let mut prepared = history.await?;
                     let kept = conversation == prepared.branch;
-                    let prompt_turn = if kept && (turn_id.is_some() || input_id.is_some()) {
-                        let mut query =
-                            json!({"sessionId":id,"branchId":prepared.branch.clone(),"through":prepared.through});
-                        if let Some(turn) = turn_id {
-                            query["turnId"] = json!(turn);
-                        } else if let Some(input) = input_id {
-                            if !rpc.supports("session.turn.get.inputId") {
-                                return Err(Error::new(
-                                    -32001,
-                                    "App Server lacks selected input turn lookup",
-                                )
-                                .data(json!({"code":"input_turn_lookup_unavailable"})));
-                            }
-                            query["inputId"] = json!(input);
-                        }
+                    let retired_compactions = if let Some(active) = compactions.filter(|_| kept) {
+                        prompts::recover_gap(&rpc, &id, &mut prepared, active, same_instance)
+                            .await?
+                    } else {
+                        HashSet::new()
+                    };
+                    let prompt_turn = if !kept {
+                        None
+                    } else if let Some(turn) = turn_id {
+                        let query = json!({
+                            "sessionId":id,"branchId":prepared.branch,
+                            "through":prepared.through,"turnId":turn
+                        });
                         Some(rpc.typed("session.turn.get", query).await?)
+                    } else if let Some(input) = &mut input {
+                        Some(input_turn(&rpc, &id, &prepared, input).await?)
                     } else {
                         None
                     };
+                    let mut goal_inputs = Vec::new();
+                    if kept
+                        && rpc.supports("session.turn.get.inputId")
+                        && rpc.supports("session.turn.get.replacedBy")
+                    {
+                        for old in pending {
+                            let mut latest = old.clone();
+                            let read = input_turn(&rpc, &id, &prepared, &mut latest).await?;
+                            goal_inputs.push((old, latest, read));
+                        }
+                    }
                     mcp.ensure(&id).await?;
                     Ok(RecoveredSession {
+                        retired_compactions,
                         prepared,
                         input,
                         prompt_turn,
+                        goal_inputs,
                     })
                 })
                 .await
@@ -3363,34 +4541,86 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) else {
             return Ok(());
         };
+        if let Some(scope) = &mut session.usage_scope
+            && let Some(update) = scope.event(&notice)
+        {
+            self.outbox
+                .notify(&self.cx, "_lody/session/usage_update", update)?;
+        }
+        if self.protocol == ProtocolVersion::V2
+            && (notice.branch_id != session.projection.branch
+                || notice.event.sequence <= session.projection.through)
+        {
+            session.v2.event(&notice)?;
+            return self.drive_v2(notice.session_id);
+        }
         if notice.branch_id != session.projection.branch {
             return Ok(());
         }
+        let provider = session
+            .config
+            .model
+            .as_ref()
+            .map(|model| model.provider_id.clone());
         if matches!(notice.event.content, EventContent::Configuration(_))
             && notice.event.sequence > session.model_through
         {
             session.config.event(&notice.event);
             session.model_through = notice.event.sequence;
         }
+        let provider_changed = matches!(notice.event.content, EventContent::Configuration(_))
+            && provider_changed(provider.as_deref(), &session.config);
         if notice.event.sequence <= session.projection.through {
+            if provider_changed {
+                self.rate_limits_refresh(&notice.session_id);
+            }
             return Ok(());
         }
+        if matches!(
+            &notice.event.content,
+            EventContent::Input(_) | EventContent::InputApplied(_) | EventContent::TurnStart(_)
+        ) && let Some(turn) = session.suggestion.clear()
+        {
+            self.outbox
+                .suggestion(&self.cx, &notice.session_id, &turn, None)?;
+        }
+        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
+        session
+            .goal
+            .event(&notice.event, run, session.projection.turn.as_deref());
         let mut finish = None;
         if let Some(prompt) = &mut session.prompt {
+            prompt.model.event(&notice.event.content, None);
             match &notice.event.content {
+                EventContent::TurnEnd(data) if prompt.goal.is_some() => {
+                    let failure = prompt.model.failure(&data.turn_id, &data.outcome);
+                    prompt.terminal = Some(prompt_outcome(false, &data.outcome, failure));
+                }
+                _ if prompt.goal.is_some() => {}
                 EventContent::Input(data)
-                    if data.submission_id.as_deref() == Some(&prompt.submission) =>
+                    if prompt.input.is_none()
+                        && data.submission_id.as_deref() == Some(&prompt.submission) =>
                 {
-                    finish = prompt.accepted(notice.event.id.clone());
-                    session
-                        .projection
-                        .silent_inputs
-                        .insert(notice.event.id.clone());
+                    finish = prompt.accepted(notice.event.id.clone(), &mut session.projection);
+                }
+                EventContent::InputApplied(data)
+                    if prompt.turn.is_none() && prompt.input.as_deref() == Some(&data.input_id) =>
+                {
+                    prompt.input_state = goal::Input::applied(session.projection.turn.as_deref());
+                }
+                EventContent::InputApplied(data) if prompt.input.is_none() => {
+                    prompt.applied.insert(
+                        data.input_id.clone(),
+                        goal::Input::applied(session.projection.turn.as_deref()),
+                    );
                 }
                 EventContent::InputConsumed(data)
-                    if prompt.input.as_deref() == Some(&data.input_id) =>
+                    if prompt.turn.is_none() && prompt.input.as_deref() == Some(&data.input_id) =>
                 {
-                    prompt.turn.clone_from(&session.projection.turn)
+                    prompt.turn.clone_from(&session.projection.turn);
+                    if prompt.turn.is_some() {
+                        prompt.input_state = goal::Input::Consumed;
+                    }
                 }
                 EventContent::InputConsumed(data) if prompt.input.is_none() => {
                     if let Some(turn) = &session.projection.turn {
@@ -3400,28 +4630,35 @@ impl Gateway {
                 EventContent::InputDeleted(data)
                     if prompt.input.as_deref() == Some(&data.input_id) =>
                 {
-                    finish = Some(Ok(cancelled_prompt(false)))
+                    finish = match &data.replaced_by {
+                        Some(next) => prompt.accepted(next.clone(), &mut session.projection),
+                        None => Some(Ok(cancelled_prompt(false))),
+                    };
                 }
                 EventContent::InputDeleted(data) if prompt.input.is_none() => {
-                    prompt.deleted.insert(data.input_id.clone());
+                    prompt
+                        .deleted
+                        .insert(data.input_id.clone(), data.replaced_by.clone());
                 }
                 EventContent::TurnEnd(data) if prompt.turn.as_deref() == Some(&data.turn_id) => {
-                    finish = Some(prompt_outcome(prompt.cancelled, &data.outcome));
+                    finish = Some(prompt_outcome(
+                        prompt.cancelled,
+                        &data.outcome,
+                        prompt.model.failure(&data.turn_id, &data.outcome),
+                    ));
                 }
                 EventContent::TurnEnd(data) if prompt.input.is_none() => {
-                    prompt
-                        .ended
-                        .insert(data.turn_id.clone(), data.outcome.clone());
+                    prompt.ended.insert(
+                        data.turn_id.clone(),
+                        EndedTurn {
+                            outcome: data.outcome.clone(),
+                            failure: prompt.model.failure(&data.turn_id, &data.outcome),
+                        },
+                    );
                 }
                 _ => {}
             }
         }
-        let updates = session.projection.event(&notice.event);
-        let snapshots = session.subagents.event(
-            &notice.session_id,
-            &session.projection.branch,
-            &notice.event,
-        );
         if matches!(&notice.event.content, EventContent::PermissionChanged(_)) {
             session.config.event(&notice.event);
             session.policy_revision += 1;
@@ -3429,8 +4666,32 @@ impl Gateway {
         let config_update = matches!(
             &notice.event.content,
             EventContent::Configuration(_) | EventContent::PermissionChanged(_)
-        )
-        .then(|| session.config.options());
+        );
+        if self.protocol == ProtocolVersion::V2 {
+            session.projection.through = notice.event.sequence;
+            if config_update {
+                return self.update_configured(&notice.session_id).await;
+            }
+            let updates = session.project_v2(&notice.event);
+            for update in updates {
+                self.outbox.notify(
+                    &self.cx,
+                    "session/update",
+                    encode_native(v2::UpdateSessionNotification::new(
+                        notice.session_id.clone(),
+                        update,
+                    ))?,
+                )?;
+            }
+            session.v2.event(&notice)?;
+            return self.drive_v2(notice.session_id);
+        }
+        let updates = session.projection.event(&notice.event);
+        let snapshots = session.subagents.event(
+            &notice.session_id,
+            &session.projection.branch,
+            &notice.event,
+        );
         let mode_update = match &notice.event.content {
             EventContent::PermissionChanged(data) => Some(data.policy.preset),
             _ => None,
@@ -3444,18 +4705,18 @@ impl Gateway {
             session.prompt.as_mut().unwrap().terminal = finish.take();
         }
         let completed =
-            finish.and_then(|result| session.prompt.take().map(|prompt| (prompt.reply, result)));
+            finish.and_then(|result| session.prompt.take().map(|prompt| (prompt, result)));
         for update in updates {
             self.update(&notice.session_id, update).await?;
         }
-        if self.subagent_events {
+        if self.declarations.subagents {
             for snapshot in snapshots {
                 self.outbox
                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
             }
         }
-        if let Some(options) = config_update {
-            self.update_configured(&notice.session_id, options).await?;
+        if config_update {
+            self.update_configured(&notice.session_id).await?;
             self.commands(&notice.session_id)?;
         }
         if let Some(mode) = mode_update {
@@ -3467,14 +4728,50 @@ impl Gateway {
             )
             .await?;
         }
-        if let Some((reply, result)) = completed {
-            reply.respond_with_result(result)?;
+        self.goal_read(&notice.session_id, None)?;
+        if let Some((prompt, result)) = completed {
+            self.reply_prompt(&notice.session_id, prompt, result)?;
+        }
+        if !self.recovering
+            && self.rpc.ready()
+            && self.sessions.get(&notice.session_id).is_some_and(|slot| {
+                matches!(
+                    slot,
+                    Slot::Ready(session)
+                        if session.prompt.as_ref().is_some_and(|prompt| {
+                            prompt.goal.is_none() && prompt.cancelled && !prompt.cancelling
+                        })
+                )
+            })
+        {
+            self.cancel_input(notice.session_id.clone());
         }
         if matches!(
             &notice.event.content,
             EventContent::TurnEnd(_) | EventContent::Configuration(_)
         ) {
             self.usage(&notice.session_id);
+        }
+        if matches!(&notice.event.content, EventContent::TurnEnd(_)) || provider_changed {
+            self.rate_limits_refresh(&notice.session_id);
+        }
+        Ok(())
+    }
+
+    fn reply_prompt(
+        &mut self,
+        id: &str,
+        prompt: Prompt,
+        result: PromptResult,
+    ) -> Result<(), Error> {
+        let completed = matches!(&result, Ok(r) if r.stop_reason == acp::StopReason::EndTurn);
+        prompt.reply.respond_with_result(result)?;
+        if completed
+            && let Some(turn) = prompt
+                .turn
+                .or_else(|| prompt.goal.and_then(goal::Run::suggestion_turn))
+        {
+            self.suggest(id, turn, prompt.generation)?;
         }
         Ok(())
     }
@@ -3520,29 +4817,42 @@ impl Gateway {
             if self.interactions.contains_key(&key) {
                 continue;
             }
-            let token = self.stop.child_token();
+            let token = self.work_stop.child_token();
             self.interactions.insert(
                 key.clone(),
                 Interaction {
                     session: id.to_owned(),
                     token: token.clone(),
                     member: None,
+                    approval: None,
                 },
             );
             let cx = self.cx.clone();
             let outbox = self.outbox.clone();
             let id = id.to_owned();
+            let lody_elicitation = self.declarations.elicitation;
             self.spawn(async move {
                 Work::Answer {
                     key,
                     method: "session.question.respond",
-                    args: crate::interaction::question(cx, outbox, token, &id, &call).await,
+                    args: crate::interaction::question(
+                        cx,
+                        outbox,
+                        token,
+                        &id,
+                        &call,
+                        lody_elicitation,
+                    )
+                    .await,
                 }
             });
         }
     }
 
     fn commands(&self, id: &str) -> Result<(), Error> {
+        if self.protocol == ProtocolVersion::V2 {
+            return Ok(());
+        }
         if let Some(Slot::Ready(session)) = self.sessions.get(id) {
             self.outbox.notify(
                 &self.cx,
@@ -3558,7 +4868,109 @@ impl Gateway {
         Ok(())
     }
 
+    fn goals(&self) -> bool {
+        self.declarations.lody && self.rpc.supports("session.goal")
+    }
+
+    fn goal_read(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
+        let goals = self.goals();
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        if session.recovery.is_some() {
+            return Ok(());
+        }
+        if !goals || !session.config.methods.contains("session.goal.get") {
+            if let Some(prompt) = session.prompt.take_if(|p| p.goal.is_some()) {
+                return prompt.reply.respond_with_error(Error::method_not_found());
+            }
+            return Ok(());
+        }
+        if let Some(read) = read
+            && session.goal.adopt(read)
+        {
+            let update = crate::lody::goal_update(session.goal.read.as_ref().unwrap());
+            let message = crate::projection::notification(id, update);
+            self.outbox.notify(&self.cx, "session/update", message)?;
+        }
+        if let Some(prompt) = &session.prompt
+            && let Some(run) = &prompt.goal
+        {
+            if prompt.cancelled {
+                if !self.recovering && self.rpc.ready() {
+                    self.cancel_input(id.to_owned());
+                }
+                return Ok(());
+            }
+            if session.projection.turn.is_none() && run.finished(&session.goal) {
+                let mut prompt = session.prompt.take().unwrap();
+                let end = acp::PromptResponse::new(acp::StopReason::EndTurn);
+                let result = prompt.terminal.take().unwrap_or(Ok(end));
+                return self.reply_prompt(id, prompt, result);
+            }
+        }
+        if (session.goal.stale() || session.goal.retry) && session.goal.reading.is_none() {
+            let at = session.goal.dirty;
+            let owner = session.goal.owner;
+            session.goal.reading = Some(at);
+            let rpc = self.rpc.clone();
+            let branch = session.projection.branch.clone();
+            let id = id.to_owned();
+            self.spawn(async move {
+                let result = read_goal(&rpc, &id, &branch, at).await;
+                Work::Goal(id, owner, None, result)
+            });
+        }
+        Ok(())
+    }
+
+    fn rate_limits_supported(&self) -> bool {
+        self.rpc.supports("account.providers")
+            && self.rpc.supports("account.status")
+            && self.rpc.supports("account.usage")
+    }
+
+    fn rate_limits_eligible(&self, id: &str) -> bool {
+        if !self.declarations.lody || !self.rate_limits_supported() {
+            return false;
+        }
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return false;
+        };
+        let Some(model) = session.config.model.as_ref() else {
+            return false;
+        };
+        session.config.usage_providers.contains(&model.provider_id)
+    }
+
+    fn rate_limits_refresh(&mut self, id: &str) {
+        if !self.rate_limits_eligible(id) {
+            return;
+        }
+        if self.rate_limits.scheduled {
+            self.rate_limits.again = true;
+            return;
+        }
+        self.start_rate_limits_read();
+    }
+
+    fn start_rate_limits_read(&mut self) {
+        self.rate_limits.scheduled = true;
+        let rpc = self.rpc.clone();
+        let reading = Arc::clone(&self.rate_limits_read);
+        self.spawn(async move {
+            let _reading = reading.lock().await;
+            Work::RateLimits {
+                reply: None,
+                result: crate::lody::rate_limits(&rpc, None).await,
+            }
+        });
+    }
+
     fn usage(&mut self, id: &str) {
+        if self.protocol == ProtocolVersion::V2 {
+            return;
+        }
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return;
         };
@@ -3587,41 +4999,56 @@ impl Gateway {
         mut incoming: mpsc::Receiver<Incoming>,
         mut native: mpsc::Receiver<Native>,
     ) -> Result<(), Error> {
-        loop {
-            tokio::select! {
-                () = self.cx.incoming_closed() => return Ok(()),
-                () = self.stop.cancelled() => return Ok(()),
-                message = incoming.recv() => match message {
-                    Some(Incoming::Request(request, reply)) => self.request(request, *reply)?,
-                    Some(Incoming::Notification(notification)) => self.cancel(notification)?,
-                    Some(Incoming::Work(generation,work)) => {
-                        for _ in 0..native.len() {
-                            let Ok(message) = native.try_recv() else { break };
-                            if self.handle_native(Some(message)).await? {
-                                return Ok(());
+        let cx = self.cx.clone();
+        let stop = self.stop.clone();
+        let work_stop = self.work_stop.clone();
+        let outbox = self.outbox.clone();
+        let run = async {
+            loop {
+                tokio::select! {
+                    message = incoming.recv() => match message {
+                        Some(Incoming::Request(request, reply)) => self.request(request, *reply)?,
+                        Some(Incoming::Notification(notification)) => self.cancel(notification)?,
+                        Some(Incoming::Work(generation, work)) => {
+                            for _ in 0..native.len() {
+                                let Ok(message) = native.try_recv() else { break };
+                                self.handle_native(Some(message)).await?;
                             }
+                            self.work(generation, *work).await?;
                         }
-                        self.work(generation,*work).await?;
-                    }
-                    None => return Ok(()),
-                },
-                message = native.recv() => {
-                    if self.handle_native(message).await? {
-                        return Ok(());
-                    }
-                },
+                        None => return Ok(()),
+                    },
+                    message = native.recv() => self.handle_native(message).await?,
+                }
             }
+        };
+        let result = tokio::select! {
+            biased;
+            () = cx.incoming_closed() => {
+                outbox.close_inflight();
+                work_stop.cancel();
+                Ok(())
+            }
+            () = stop.cancelled() => {
+                outbox.close_inflight();
+                work_stop.cancel();
+                Ok(())
+            }
+            result = run => result,
+        };
+        if outbox.failure().is_some() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), outbox.drained()).await;
         }
+        result
     }
 
-    async fn handle_native(&mut self, message: Option<Native>) -> Result<bool, Error> {
+    async fn handle_native(&mut self, message: Option<Native>) -> Result<(), Error> {
         match message {
             Some(Native::Notice { method, params }) => self.notice(method, params).await?,
             Some(Native::Lost)
                 if self.provider_routes_used || self.pending_provider_routes != 0 =>
             {
-                self.fail_connection().await?;
-                return Ok(true);
+                return self.fail_connection();
             }
             Some(Native::Lost) => self.lost()?,
             Some(Native::Restored {
@@ -3633,11 +5060,10 @@ impl Gateway {
             }
             Some(Native::Restored { .. }) => {}
             Some(Native::Closed) | None => {
-                self.fail_connection().await?;
-                return Ok(true);
+                return self.fail_connection();
             }
         }
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -3663,7 +5089,7 @@ fn decode_native<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Erro
     })
 }
 
-fn encode_native(value: impl Serialize) -> Result<Value, Error> {
+pub(crate) fn encode_native(value: impl Serialize) -> Result<Value, Error> {
     serde_json::to_value(value).map_err(|_| Error::internal_error())
 }
 
@@ -3955,6 +5381,75 @@ async fn read_chain_page(
     }
 }
 
+async fn change_goal(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    action: ActionName,
+    objective: Option<String>,
+) -> Result<u64, Error> {
+    #[derive(Deserialize)]
+    struct Changed {
+        sequence: u64,
+    }
+    let query = GoalQuery {
+        session_id: id,
+        branch_id: branch,
+        objective,
+    };
+    let result: Changed = rpc.typed(action.method(), encode_native(query)?).await?;
+    Ok(result.sequence)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GoalQuery<'a> {
+    session_id: &'a str,
+    branch_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objective: Option<String>,
+}
+
+async fn input_turn(
+    rpc: &Rpc,
+    id: &str,
+    prepared: &Prepared,
+    input: &mut String,
+) -> Result<TurnRead, Error> {
+    if !rpc.supports("session.turn.get.inputId") {
+        return Err(
+            Error::new(-32001, "App Server lacks selected input turn lookup")
+                .data(json!({"code":"input_turn_lookup_unavailable"})),
+        );
+    }
+    loop {
+        let query = json!({
+            "sessionId":id,"branchId":prepared.branch,"through":prepared.through,"inputId":input
+        });
+        let read: TurnRead = rpc.typed("session.turn.get", query).await?;
+        if read.input_deleted
+            && let Some(next) = read.replaced_by
+        {
+            *input = next;
+        } else {
+            return Ok(read);
+        }
+    }
+}
+
+async fn read_goal(rpc: &Rpc, id: &str, branch: &str, at: u64) -> Result<GoalRead, Error> {
+    let query = GoalQuery {
+        session_id: id,
+        branch_id: branch,
+        objective: None,
+    };
+    let read: GoalRead = rpc.typed("session.goal.get", encode_native(query)?).await?;
+    if read.branch_id != branch || read.through < at {
+        return Err(Error::new(-32001, "Invalid goal snapshot position"));
+    }
+    Ok(read)
+}
+
 async fn read_history(
     rpc: &Rpc,
     id: &str,
@@ -3962,7 +5457,7 @@ async fn read_history(
     expected_config: Option<&SessionConfigExpectation>,
     route_admission: Option<OwnedRwLockReadGuard<()>>,
     ancestor_deadline: Option<tokio::time::Instant>,
-    recover: bool,
+    goals: bool,
 ) -> Result<Prepared, Error> {
     if expected_cwd.is_some() && !rpc.supports("session.attach.expectedCwd") {
         return Err(
@@ -4000,7 +5495,7 @@ async fn read_history(
                 .as_ref()
                 .is_some_and(|data| data["nativeAppError"] == "session_closed")
             {
-                Error::resource_not_found(Some(id.to_owned()))
+                crate::protocol::session_not_found(id)
             } else {
                 error
             }
@@ -4014,6 +5509,11 @@ async fn read_history(
     } else {
         None
     };
+    let grantable = attached
+        .origin
+        .as_deref()
+        .is_some_and(|origin| origin != "internal")
+        && attached.parent_session_id.is_none();
     let conversation = attached
         .default_branch
         .as_ref()
@@ -4127,7 +5627,11 @@ async fn read_history(
     }
     let mut segments = Vec::new();
     let mut before_cursor = chain.encode(current, child_low);
-    if conversation != ROOT_BRANCH_ID && !recover && before.is_none() && child_low.is_none() {
+    if conversation != ROOT_BRANCH_ID
+        && ancestor_deadline.is_none()
+        && before.is_none()
+        && child_low.is_none()
+    {
         let mut cursor = chain.encode(current, None);
         let mut rows = count_row_identities(&history);
         let mut pages = 0;
@@ -4271,12 +5775,17 @@ async fn read_history(
         )
         .await?;
     let output = turn.output;
-    let turn = turn
-        .turn
-        .filter(|turn| !turn.ended)
-        .map(|turn| turn.turn_id);
+    let turn = turn.turn.filter(|t| !t.ended);
+    let goal = if goals && config.methods.contains("session.goal.get") {
+        read_goal(rpc, id, &conversation, through).await.ok()
+    } else {
+        None
+    };
     Ok(Prepared {
+        directory,
+        goal,
         branch: conversation,
+        grantable,
         history: segments,
         chain,
         child_low,
@@ -4285,6 +5794,7 @@ async fn read_history(
         config,
         title: attached.title,
         title_revision: attached.title_revision,
+        title_source: attached.title_source,
         questions,
         tasks,
         delegations,
@@ -4292,5 +5802,6 @@ async fn read_history(
         turn,
         output,
         model_through,
+        agent_id: attached.agent_id,
     })
 }

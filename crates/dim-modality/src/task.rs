@@ -1,9 +1,10 @@
 use crate::adapter::AdapterProgress;
 use dim_agent_capabilities::file_storage::Bytes;
-use dim_agent_types::ModelId;
-use dim_app_server::plugin_files::{
-    NameRequest, PluginFileError, PluginFiles, WithLock, WithLockChange,
+use dim_agent_capabilities::file_storage::plugin_files::{
+    NameRequest, PAGE_BYTES, PluginFileError, PluginFiles, Read as PluginRead, WithLock,
+    WithLockChange,
 };
+use dim_agent_types::ModelId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -341,11 +342,16 @@ enum SourceFailure {
 }
 
 fn source_error(error: io::Error, failed: &Mutex<Option<SourceFailure>>) -> PluginFileError {
-    if error.kind() == io::ErrorKind::InvalidData {
-        *failed.lock().unwrap() = Some(SourceFailure::Decode);
-        PluginFileError::InvalidData
-    } else {
-        PluginFileError::Io(error.to_string())
+    match error.kind() {
+        io::ErrorKind::InvalidData => {
+            *failed.lock().unwrap() = Some(SourceFailure::Decode);
+            PluginFileError::InvalidData
+        }
+        io::ErrorKind::UnexpectedEof => {
+            *failed.lock().unwrap() = Some(SourceFailure::Length);
+            PluginFileError::Io("the input is shorter than its admitted length".into())
+        }
+        _ => PluginFileError::Io(error.to_string()),
     }
 }
 
@@ -373,7 +379,6 @@ pub async fn write_input(
             let digest = counted.clone();
             let failed = source_failed.clone();
             Box::pin(async move {
-                let mut buffer = vec![0; 64 * 1024];
                 let remaining = admitted.saturating_sub(digest.bytes());
                 if remaining == 0 {
                     let mut probe = [0u8; 1];
@@ -390,20 +395,14 @@ pub async fn write_input(
                         "the input is longer than its admitted length".into(),
                     ));
                 }
-                let wanted = buffer.len().min(remaining as usize);
-                let count = source
+                let mut buffer = vec![0; remaining.min(64 * 1024) as usize];
+                source
                     .lock()
                     .unwrap()
-                    .read(&mut buffer[..wanted])
+                    .read_exact(&mut buffer)
                     .map_err(|error| source_error(error, &failed))?;
-                if count == 0 {
-                    *failed.lock().unwrap() = Some(SourceFailure::Length);
-                    return Err(PluginFileError::Io(
-                        "the input is shorter than its admitted length".into(),
-                    ));
-                }
-                digest.update(&buffer[..count]);
-                Ok(Some(Bytes::new(&buffer[..count])))
+                digest.update(&buffer);
+                Ok(Some(Bytes::new(buffer)))
             })
         },
     )
@@ -546,10 +545,10 @@ pub async fn stage_result_from(
             Box::pin(async move {
                 let at = *page.lock().unwrap();
                 let reply = files_ref
-                    .read(dim_app_server::plugin_files::Read {
+                    .read(PluginRead {
                         name: source_name.clone(),
                         offset: at,
-                        length: dim_app_server::plugin_files::PAGE_BYTES,
+                        length: PAGE_BYTES,
                     })
                     .await?;
                 let mut wanted = wanted.lock().unwrap();
@@ -625,10 +624,10 @@ pub async fn commit_staged_result(
             Box::pin(async move {
                 let at = *page.lock().unwrap();
                 let reply = files_ref
-                    .read(dim_app_server::plugin_files::Read {
+                    .read(PluginRead {
                         name: staging,
                         offset: at,
-                        length: dim_app_server::plugin_files::PAGE_BYTES,
+                        length: PAGE_BYTES,
                     })
                     .await?;
                 let Some(data) = reply.data else {

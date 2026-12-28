@@ -367,6 +367,24 @@ test("model-end reads the retry boundary and a steer cancellation", () => {
   assert.equal(plain.event.content.failure.thinkingPartId, undefined)
 })
 
+test("a recovering context rejection does not become a client error", () => {
+  const recovering = readNotification("session.event", {
+    sessionId: "s",
+    branchId: "main",
+    event: event("step", "model-output-end", {
+      turn_id: "t",
+      request_id: "r",
+      status: "failed",
+      error: "The conversation is longer than the model accepts",
+      failure: { kind: "context_too_long", cause: [], attempts: 1, waitedMs: 0 },
+      budget: { inputTokens: 34153, contextWindow: 1000000, requestedMaxTokens: 8000, allowedMaxTokens: 0, ratio: 1 },
+    }, 6),
+  })
+  assert.equal(recovering.event.content.kind, "model-end")
+  assert.equal(recovering.event.content.error, undefined)
+  assert.equal(recovering.event.content.failure, undefined)
+})
+
 test("structured MCP identity is read strictly from v3 projections", () => {
   const mcp = { serverId: "docs", toolName: "lookup/item" }
   const notice = (name, data) => readNotification("session.event", {
@@ -560,12 +578,13 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     sessionId: "s1",
     data: {
       envs: [
-        { target: "local", cwd: "/repo", online: true, onDemand: false },
+        { target: "local", cwd: "/repo", online: true, onDemand: false, services: [] },
         {
           target: "gpu-box",
           cwd: "/work",
           online: false,
           onDemand: false,
+          services: [],
           manifest: { os: "linux", arch: "x86_64", home: "/home/user", roots: ["/work"] },
         },
       ],
@@ -581,9 +600,10 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     data: {
       envs: [
         { target: "box", cwd: "/work", online: false, onDemand: true },
+        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fileStorage"] },
       ],
       defaultEnv: "box",
-      onDemandEnvs: ["box"],
+      onDemandEnvs: ["box", "files-box"],
       version: 4,
     },
   }), {
@@ -591,7 +611,8 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     sessionId: "s1",
     data: {
       envs: [
-        { target: "box", cwd: "/work", online: false, onDemand: true },
+        { target: "box", cwd: "/work", online: false, onDemand: true, services: [] },
+        { target: "files-box", cwd: "/srv", online: true, onDemand: true, services: ["fileStorage"] },
       ],
       defaultEnv: "box",
       version: 4,
@@ -635,4 +656,39 @@ test("auto-review protocol readers decode preset, extension events, and usage to
   })
   assert.equal(totals.total.totalTokens, 250)
   assert.equal(totals.approvalReview.totalTokens, 50)
+})
+
+test("approval.request decodes optional grant and rejects malformed grant", () => {
+  assert.deepEqual(readNotification("approval.request", {
+    sessionId: "s1",
+    branchId: "main",
+    requestId: "r-grant",
+    source: { kind: "tool", call_id: "c1" },
+    call: { name: "write", input: { path: "./data" } },
+    reason: "PreToolUse hook asked for review",
+    env: "local",
+    grant: { path: "/outside/real-secret.txt", kind: "file", mode: "write" },
+  }), {
+    method: "approval.request",
+    request: {
+      sessionId: "s1",
+      branchId: "main",
+      requestId: "r-grant",
+      callId: "c1",
+      call: { name: "write", input: { path: "./data" } },
+      reason: "PreToolUse hook asked for review",
+      env: "local",
+      grant: { path: "/outside/real-secret.txt", kind: "file", mode: "write" },
+    },
+  })
+
+  assert.throws(() => readNotification("approval.request", {
+    sessionId: "s1",
+    branchId: "main",
+    requestId: "r-bad-grant",
+    source: { kind: "tool", call_id: "c1" },
+    call: { name: "write", input: { path: "./data" } },
+    reason: "review",
+    grant: { path: "/outside/real-secret.txt", kind: "socket", mode: "write" },
+  }))
 })

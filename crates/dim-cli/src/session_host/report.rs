@@ -1,6 +1,6 @@
 use super::Worker;
 use crate::model::session::Update;
-use crate::report::{
+use crate::projection::report::{
     Action, Captured, Draft, LocalGeneration, Reply, Request, Target, session_admission_failed,
 };
 use serde::Serialize;
@@ -175,7 +175,7 @@ mod tests {
     use super::*;
     use crate::args::Options;
     use crate::model::session::SwitchKind;
-    use crate::report::Operation;
+    use crate::projection::report::Operation;
     use rutis::host::CtxHost;
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

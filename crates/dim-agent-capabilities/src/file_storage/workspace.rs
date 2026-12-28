@@ -1,11 +1,11 @@
 use super::{FileError, FileStorage};
 use crate::host::CancelledFn;
 use crate::host_platform::{
-    HostPlatform, HostPlatformError, OutputLimits, SpawnWithStdinRequest, SpawnWithStdinStatus,
+    FileToolBoundary, HostPlatform, HostPlatformError, OutputLimits, SpawnWithStdinRequest,
+    SpawnWithStdinStatus, canonical_prefix, path::Access,
 };
 use crate::workspace_tools::files::{
-    Access, WorkspaceFs, WorkspaceReadReply, WorkspaceWriteReply, WriteBindingInput,
-    canonical_prefix,
+    WorkspaceFs, WorkspaceReadReply, WorkspaceWriteReply, WriteBindingInput,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use dim_agent_types::{JsonObject, ToolResult};
@@ -169,7 +169,7 @@ pub struct WorkspaceBoundary {
     pub read_only_roots: Vec<String>,
 }
 impl WorkspaceBoundary {
-    fn boundary(&self) -> Result<crate::workspace_tools::files::FileToolBoundary, FileError> {
+    fn boundary(&self) -> Result<FileToolBoundary, FileError> {
         let path = |display: &str, what: &str| {
             if display.is_empty() || !Path::new(display).is_absolute() {
                 return Err(FileError::invalid(format!(
@@ -178,7 +178,7 @@ impl WorkspaceBoundary {
             }
             Ok(PathBuf::from(display))
         };
-        Ok(crate::workspace_tools::files::FileToolBoundary {
+        Ok(FileToolBoundary {
             workspace: path(&self.workspace, "workspace")?,
             home: path(&self.home, "home")?,
             write_roots: self
@@ -194,8 +194,8 @@ impl WorkspaceBoundary {
         })
     }
 }
-impl From<&crate::workspace_tools::files::FileToolBoundary> for WorkspaceBoundary {
-    fn from(boundary: &crate::workspace_tools::files::FileToolBoundary) -> Self {
+impl From<&FileToolBoundary> for WorkspaceBoundary {
+    fn from(boundary: &FileToolBoundary) -> Self {
         Self {
             workspace: boundary.workspace.to_string_lossy().into_owned(),
             home: boundary.home.to_string_lossy().into_owned(),
@@ -246,7 +246,7 @@ pub(crate) async fn workspace_fs(
         .lock()
         .unwrap()
         .as_ref()
-        .and_then(|ctx| ctx.get::<crate::images::ImageDecodeBudget>())
+        .and_then(|ctx| ctx.get::<crate::file_storage::images::ImageDecodeBudget>())
         .unwrap_or_else(|| storage.image_decode_budget.clone());
     let requested = boundary.map(|boundary| boundary.boundary()).transpose()?;
     let effective = match (host, requested) {
@@ -307,18 +307,16 @@ pub(crate) async fn workspace_fs(
     })
 }
 
-fn canonicalize_boundary(
-    boundary: &crate::workspace_tools::files::FileToolBoundary,
-) -> Result<crate::workspace_tools::files::FileToolBoundary, FileError> {
+fn canonicalize_boundary(boundary: &FileToolBoundary) -> Result<FileToolBoundary, FileError> {
     boundary
         .canonicalize()
         .map_err(|error| FileError::invalid(format!("workspace boundary cannot resolve: {error}")))
 }
 
 pub(crate) fn intersect_boundaries(
-    host: &crate::workspace_tools::files::FileToolBoundary,
-    boundary: &crate::workspace_tools::files::FileToolBoundary,
-) -> Result<crate::workspace_tools::files::FileToolBoundary, FileError> {
+    host: &FileToolBoundary,
+    boundary: &FileToolBoundary,
+) -> Result<FileToolBoundary, FileError> {
     let covered = |target: &PathBuf| {
         host.write_space().any(|root| target.starts_with(root))
             || target.starts_with(&host.home)
@@ -356,7 +354,7 @@ pub(crate) fn intersect_boundaries(
         .filter(|root| covered(root))
         .cloned()
         .collect();
-    Ok(crate::workspace_tools::files::FileToolBoundary {
+    Ok(FileToolBoundary {
         workspace: boundary.workspace.clone(),
         home: boundary.home.clone(),
         write_roots,
@@ -432,7 +430,7 @@ pub(crate) async fn workspace_resolve(
     let cwd_blocking = cwd.clone();
     let boundary_blocking = boundary.clone();
     let resolved = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf), String> {
-        let path = crate::workspace_tools::files::resolve_path(
+        let path = crate::host_platform::path::resolve_path(
             &cwd_blocking,
             &home,
             boundary_blocking.as_ref(),

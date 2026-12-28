@@ -1868,7 +1868,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(
         builder,
@@ -2233,16 +2233,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     if cfg!(target_os = "linux") {
         assert!(skill["filePath"].as_str().unwrap().contains('\u{fffd}'));
     }
+    assert_eq!(skill["enabled"], false, "{skill}");
     let skill_id = skill["id"].clone();
-    assert_ok(
-        &client
-            .rpc(
-                "skills.set_enabled",
-                json!({"cwd":work,"id":skill_id,"enabled":false}),
-            )
-            .await,
-    );
-    skills_posted(&session, false).await;
     assert_ok(
         &client
             .rpc(
@@ -2252,6 +2244,15 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
             .await,
     );
     skills_posted(&session, true).await;
+    assert_ok(
+        &client
+            .rpc(
+                "skills.set_enabled",
+                json!({"cwd":work,"id":skill_id,"enabled":false}),
+            )
+            .await,
+    );
+    skills_posted(&session, false).await;
     assert_ok(&client.rpc("session.skills", branch.clone()).await);
 
     assert_ok(&client.rpc("session.submit", json!({"sessionId":sid,"branchId":"main","text":"tool:write {\"path\":\"result.txt\",\"content\":\"product output\\n\"}"})).await);
@@ -2352,7 +2353,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
         "beta"
     );
 
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
     let adopted = || {
         session
             .line("main")
@@ -2563,7 +2564,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
             .unwrap()
             .entries
             .keys()
-            .any(|(source, _)| source == dim_agent_capabilities::prompt_sources::SESSION)
+            .any(|(source, _)| source == dim_agent_capabilities::prompt::sources::SESSION)
     );
     let before = adopted();
     assert_eq!(
@@ -3391,7 +3392,7 @@ impl Plugin for ContextHostPlugin {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_progress_follows_a_reloaded_provider() {
     use dim_agent_capabilities::{
-        adapters::{DefaultPrepareModelPlugin, EchoModel},
+        defaults::adapters::{DefaultPrepareModelPlugin, EchoModel},
         history::HistoryRenderer,
         host::{CompactionStrategyHost, ContextModelHost, ModelHost},
     };

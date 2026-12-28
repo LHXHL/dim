@@ -1,9 +1,9 @@
 use dim_agent_capabilities::host::{ModelProtocol, cancelled_on};
-use dim_app_server::account::{
+use dim_app_server::provider::account::{
     AccountError, AccountFuture, AccountOperations, AvailabilityReply, CatalogReply,
     CredentialReply, CredentialRequest, DimAccount, RejectedRequest, TitleReply, TitleRequest,
 };
-use dim_app_server::managed_provider::{
+use dim_app_server::provider::managed_provider::{
     AccountSnapshot, AccountView, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError,
     ManagedFuture, ManagedProvider, ManagedProviderBinding, ManagedProviders,
     ManagedProvidersPlugin, ProviderDescriptor, WebSearchHit, WebSearchRequest, WebSearchResponse,
@@ -57,7 +57,7 @@ struct Fixture {
     observe_resume: Notify,
     empty_catalog: AtomicBool,
     catalog_size: AtomicUsize,
-    service_tier: Mutex<Option<dim_app_server::model_catalog::ModelServiceTier>>,
+    service_tier: Mutex<Option<dim_app_server::provider::model_catalog::ModelServiceTier>>,
     watch: Mutex<Option<watch::Sender<Option<bool>>>>,
     status_reads: AtomicUsize,
     completed_attempt: AtomicBool,
@@ -232,12 +232,12 @@ impl ManagedProvider for Provider {
             let models = if empty {
                 vec![]
             } else if catalog_size > 1 {
-                let mut entry = dim_app_server::model_catalog::BundledCatalog::load()
+                let mut entry = dim_app_server::provider::model_catalog::BundledCatalog::load()
                     .unwrap()
                     .model("deepseek", "deepseek-v4-flash")
                     .unwrap();
                 entry.metadata.get_or_insert_default().service_tier = service_tier;
-                let mut models = vec![dim_app_server::managed_provider::ManagedModel {
+                let mut models = vec![dim_app_server::provider::managed_provider::ManagedModel {
                     entry,
                     protocol: ModelProtocol::OpenaiCompatible,
                     unavailable_reason: None,
@@ -247,7 +247,7 @@ impl ManagedProvider for Provider {
                     let mut entry = models[0].entry.clone();
                     entry.model_id = format!("fixture-{index:04}");
                     entry.display_name = format!("Fixture {index:04}");
-                    models.push(dim_app_server::managed_provider::ManagedModel {
+                    models.push(dim_app_server::provider::managed_provider::ManagedModel {
                         entry,
                         protocol: ModelProtocol::OpenaiCompatible,
                         unavailable_reason: None,
@@ -256,12 +256,12 @@ impl ManagedProvider for Provider {
                 }
                 models
             } else {
-                let mut entry = dim_app_server::model_catalog::BundledCatalog::load()
+                let mut entry = dim_app_server::provider::model_catalog::BundledCatalog::load()
                     .unwrap()
                     .model("deepseek", "deepseek-v4-flash")
                     .unwrap();
                 entry.metadata.get_or_insert_default().service_tier = service_tier;
-                vec![dim_app_server::managed_provider::ManagedModel {
+                vec![dim_app_server::provider::managed_provider::ManagedModel {
                     entry,
                     protocol: ModelProtocol::OpenaiCompatible,
                     unavailable_reason: None,
@@ -1127,9 +1127,12 @@ async fn model_pages_survive_refresh_removal_and_an_unbound_empty_account() {
                 home.join("native.sqlite"),
             )),
             root.plugin(
-                dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap(),
+                dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0)
+                    .unwrap(),
             ),
-            root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap()),
+            root.plugin(
+                dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap(),
+            ),
             root.plugin(dim_agent_aimux::AimuxPlugin::default()),
         ];
         for dependency in &dependencies {
@@ -1203,7 +1206,7 @@ async fn model_pages_survive_refresh_removal_and_an_unbound_empty_account() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_account_catalogs_service_tier_states_only_a_usable_set() {
-    use dim_app_server::model_catalog::ModelServiceTier;
+    use dim_app_server::provider::model_catalog::ModelServiceTier;
     use dim_app_server::provider::{ProviderError, ProviderPlugin, ProviderService};
 
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -1221,9 +1224,12 @@ async fn an_account_catalogs_service_tier_states_only_a_usable_set() {
                 home.join("native.sqlite"),
             )),
             root.plugin(
-                dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap(),
+                dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0)
+                    .unwrap(),
             ),
-            root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap()),
+            root.plugin(
+                dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap(),
+            ),
             root.plugin(dim_agent_aimux::AimuxPlugin::default()),
         ];
         for dependency in &dependencies {
@@ -1387,8 +1393,10 @@ async fn an_account_catalog_summary_write_scopes_to_its_target() {
         root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
             home.join("native.sqlite"),
         )),
-        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap()),
-        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap()),
+        root.plugin(
+            dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap(),
+        ),
+        root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap()),
         root.plugin(dim_agent_aimux::AimuxPlugin::default()),
     ];
     for dependency in &dependencies {

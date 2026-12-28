@@ -1,19 +1,18 @@
 use dim_agent_capabilities::{
     defaults,
-    execution_settings::ExecutionSettings,
     file_storage::FileStorage,
     file_storage::FileStoragePlugin,
-    hooks::{HookSourcesHost, NoHookSources},
+    hooks::HookSources,
     host::{
         SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService,
         StoredSessionFile,
     },
+    host_platform::execution_settings::ExecutionSettings,
+    host_platform::toolchain::Toolchains,
     host_platform::{HostFacts, HostPlatform, ShellStatus},
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
-    skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
-    toolchain::ToolchainSourceHost,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -36,7 +35,7 @@ struct GraphPlatform {
     home: PathBuf,
     storage: Key<FileStorage>,
     execution: Key<ExecutionSettings>,
-    toolchain: Key<ToolchainSourceHost>,
+    toolchain: Key<Toolchains>,
 }
 impl DynPlugin for GraphPlatform {
     fn name(&self) -> &str {
@@ -162,7 +161,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
     });
     defaults::mock_model_hosts(&mut builder);
     builder.session_value(Arc::new(PermissionRules::empty()));
-    builder.session_value(Arc::new(HookSourcesHost(Arc::new(NoHookSources))));
+    builder.session_value(Arc::new(HookSources::empty()));
     defaults::install_local_execution(
         &mut builder,
         ModelProviderPlugin::new,
@@ -172,20 +171,22 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_agent_capabilities::prompt_suggestion::install_local(&mut builder);
+    dim_agent_capabilities::agent_loop::prompt_suggestion::install_local(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     dim_agent_attachments::install(&mut builder);
     dim_agent_questions::install(&mut builder);
-    builder.plugin(|names| Ok(Box::new(SkillsCatalogPlugin::new(names)?)));
+    builder.plugin(|names| {
+        Ok(Box::new(SkillsCatalogPlugin::with_settings(
+            names,
+            Arc::new(MemorySkillSettings::default()),
+        )?))
+    });
     let agent = MinimalHost::start_with(&builder, |root, _| {
-        root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
-            MemorySkillSettings::default(),
-        ))))?;
-        root.provide_as::<SessionFiles>(Arc::new(SessionFiles(Arc::new(GraphFiles))))?;
+        root.provide_as::<SessionFiles>(Arc::new(SessionFiles::new(Arc::new(GraphFiles))))?;
         root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
             Default::default(),
         )))?;
-        root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
+        root.provide_as::<Toolchains>(Arc::new(Toolchains::fixed(vec![])))?;
         Ok(())
     })
     .await?;

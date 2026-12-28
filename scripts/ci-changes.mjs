@@ -11,7 +11,7 @@ const cargoManifest=/(?:^|\/)Cargo\.toml$/;
 // crates/dim-app-server/tests/named_pipe_flow.rs, the workspace write path in
 // crates/dim-agent-capabilities/src/workspace_tools/files.rs, files/edit.rs,
 // files/read.rs, files/search.rs and files/write.rs, the worktree removal refusal
-// in crates/dim-app-server/src/worktrees.rs and its
+// in crates/dim-app-server/src/environment/worktrees/ and its
 // flow in crates/dim-app-server/tests/worktree_removal_flow.rs, the test targets
 // that include them, and the runner that selects them. A file
 // missing here still reaches the Windows step on the daily sweep, so add it when
@@ -23,13 +23,13 @@ const cargoManifest=/(?:^|\/)Cargo\.toml$/;
 // never runs, the daily sweep included.
 const windowsNative=[
   /^crates\/dim-agent-capabilities\/(?:build\.rs|build\/sandbox_policy\.rs|resources\/sandbox-policy\.json)$/,
-  /^crates\/dim-agent-capabilities\/src\/(?:file_storage\.rs|file_storage\/|host_platform\.rs|host_platform\/|bin\/dim_windows_sandbox_helper\.rs|execution_settings\/prompt\.rs$)/,
+  /^crates\/dim-agent-capabilities\/src\/(?:file_storage\.rs|file_storage\/|host_platform\.rs|host_platform\/|bin\/dim_windows_sandbox_helper\.rs)/,
   /^crates\/dim-agent-capabilities\/src\/workspace_tools\/files(?:\.rs|\/(?:edit|read|search|write)\.rs)$/,
-  /^crates\/dim-agent-capabilities\/src\/(?:permission|session_grants)\.rs$/,
+  /^crates\/dim-agent-capabilities\/src\/permission(?:\.rs|\/session_grants\.rs)$/,
   /^crates\/dim-agent-capabilities\/src\/workspace_tools\/(?:mod|resource_request)\.rs$/,
   /^crates\/dim-agent-capabilities\/tests\/(?:capabilities_flow|file_storage_flow|host_platform_windows_flow|workspace_files)\.rs$/,
-  /^crates\/dim-app-server\/src\/(?:lib|transport|pipe_client|cli|worktrees|permission_rules|session_grants)\.rs$/,
-  /^crates\/dim-app-server\/src\/storage\/(?:migrate|timeline)\.rs$/,
+  /^crates\/dim-app-server\/src\/(?:lib|transport|cli\/(?:mod|pipe_client)|environment\/worktrees\/.*|permissions\/(?:rules|session_grants))\.rs$/,
+  /^crates\/dim-app-server\/src\/storage\/(?:migrate\.rs|timeline\/.*\.rs)$/,
   /^crates\/dim-app-server\/tests\/(?:app_server_flow|named_pipe_flow|storage_flow|worktree_removal_flow|windows_output_isolation_flow|windows_write_grant_revocation_flow)\.rs$/,
   /^scripts\/test-windows-native\.mjs$/,
 ];
@@ -46,7 +46,7 @@ const rules=[
   [/^web\//,['web']],
   [/^runtime\/native-sharing\/|^crates\/dim-terminal-transport\//,['rust','sharing']],
   [/^crates\/dim-app-server\/tests\/fixtures\/sharing_shutdown\.rs$/,['rust','node','sharing']],
-  [/^crates\/dim-cli\/src\/(?:sharing(?:\/.*)?|ui\/remote_access)\.rs$/,['rust','windows','sharing']],
+  [/^crates\/dim-cli\/src\/(?:commands\/sharing(?:\/.*)?|ui\/remote_access)\.rs$/,['rust','windows','sharing']],
   [/^scripts\/(?:build-sharing|ci-sharing-modules|native-sharing-flow)\.mjs$/,['rust','scripts','sharing']],
   [/^scripts\/run-rust-test\.mjs$/,groups],
   [/^scripts\/test-macos-native(?:\.test)?\.mjs$/,['rust','scripts']],
@@ -60,10 +60,11 @@ const rules=[
   [/^scripts\//,['scripts']],
   [/^docker\//,['scripts']],
   // The startup, replacement and update paths these acceptances protect.
-  [/^crates\/dim-cli\/src\/(?:client\.rs|update(?:\.rs|\/))/,['rust','windows','debug']],
-  [/^crates\/dim-cli\/src\/(?:lib\.rs|plugins\.rs|session_host(?:\.rs|\/)|ui\/)/,['rust','windows','debug']],
+  [/^crates\/dim-cli\/src\/(?:client(?:\/mod)?\.rs|commands\/update(?:\.rs|\/))/,['rust','windows','debug']],
+  [/^crates\/dim-cli\/src\/(?:lib\.rs|commands\/plugins\.rs|session_host(?:\.rs|\/)|ui\/)/,['rust','windows','debug']],
   [/^crates\/dim-cli\//,['rust','windows']],
   [/^crates\/dim-client\//,['rust','windows','node']],
+  [/^crates\/dim-agent-types\/src\/lib\.rs$/,['rust','windows','node','web','scripts']],
   [/^crates\/dim-agent-types\//,['rust','windows','node']],
   // Debug-build acceptances (#2218) leave ordinary workspace tests. The owning
   // test files and the production paths they protect select the dedicated step.
@@ -75,8 +76,8 @@ const rules=[
   [/^crates\/dim-agent-capabilities\/src\/build\.rs$/,['rust','node','debug']],
   [/^crates\/dim-app-server\/src\/transport\.rs$/,['rust','node','debug']],
   [/^crates\/dim-app-server\/src\/protocol\.rs$/,['rust','node','web','scripts']],
-  [/^crates\/dim-app-server\/src\/storage\/sqlite\.rs$/,['rust','node','scripts','macos_scripts','debug']],
-  [/^crates\/dim-app-server\/src\/cli\.rs$/,['rust','node','debug']],
+  [/^crates\/dim-app-server\/src\/storage\/sqlite\//,['rust','node','scripts','macos_scripts','debug']],
+  [/^crates\/dim-app-server\/src\/cli\/mod\.rs$/,['rust','node','debug']],
   [/^crates\/dim-app-server\/resources\//,['rust','node','scripts']],
   [/^crates\/dim-agent-capabilities\/(?:build\.rs|build\/sandbox_policy\.rs|resources\/sandbox-policy\.json)$/,['rust','node','execution']],
   [/^crates\/dim-agent-capabilities\/src\/(workspace_tools\/(background|exec)|host_platform)/,['rust','node','execution']],

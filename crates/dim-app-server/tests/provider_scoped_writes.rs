@@ -1,8 +1,8 @@
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_runtime::Names;
 use dim_app_server::{
-    managed_provider::ManagedProvidersPlugin,
-    model_catalog::ModelEntry,
+    provider::managed_provider::ManagedProvidersPlugin,
+    provider::model_catalog::ModelEntry,
     provider::{ProviderPlugin, ProviderService, read_work},
     storage::SqliteStoragePlugin,
 };
@@ -54,8 +54,10 @@ async fn provider_root(home: &Path) -> (Ctx, std::sync::Arc<ProviderService>) {
     let catalog = dim_app_server::catalog();
     let build = Build::default();
     let names = Names::copy(&catalog, &build);
-    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap());
-    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap());
+    root.plugin(
+        dim_app_server::provider::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap(),
+    );
+    root.plugin(dim_app_server::provider::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap());
     root.plugin(dim_agent_aimux::AimuxPlugin::default());
     active(&root.plugin(ProviderPlugin::new(&names).unwrap())).await;
     let provider = root.get::<ProviderService>().unwrap();

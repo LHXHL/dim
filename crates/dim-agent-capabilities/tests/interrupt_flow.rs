@@ -1,14 +1,14 @@
 use crate::support;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoop,
-    context_preparation::ContextPreparation,
+    agent_loop::input_queue::InputQueue,
+    context::preparation::ContextPreparation,
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     history::HistoryRenderer,
     host::*,
-    input_queue::InputQueue,
     model_provider::{ModelProgress, ModelProvider, ToolProgress},
-    tool_executor::ToolExecutor,
+    workspace_tools::tool_executor::ToolExecutor,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
@@ -1048,7 +1048,7 @@ fn replaced_terminal(events: &[Arc<AgentEvent>], request_id: &str) -> bool {
                 request_id: id,
                 outcome: ModelOutputOutcome::Cancelled { reason },
                 ..
-            }) if id == request_id && reason == dim_agent_capabilities::steer::REPLACED_BY_STEER)
+            }) if id == request_id && reason == dim_agent_capabilities::agent_loop::steer::REPLACED_BY_STEER)
     })
 }
 
@@ -1704,14 +1704,11 @@ impl ToolDriver for HoldingTools {
             })
             .to_vec()
     }
-    fn concurrency(
-        &self,
-        call: &ToolCall,
-    ) -> dim_agent_capabilities::tool_registry::ToolConcurrency {
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
         if self.concurrent.contains(&call.name.as_str()) {
-            dim_agent_capabilities::tool_registry::ToolConcurrency::Concurrent
+            ToolConcurrency::Concurrent
         } else {
-            dim_agent_capabilities::tool_registry::ToolConcurrency::Exclusive
+            ToolConcurrency::Exclusive
         }
     }
     fn execute(

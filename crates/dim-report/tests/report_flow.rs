@@ -5,7 +5,7 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::{
-        EmptyPromptHost, HostError, HostErrorKind, HostFuture, ModelConnection, ModelDriver,
+        EmptyPrompt, HostError, HostErrorKind, HostFuture, ModelConnection, ModelDriver,
         ModelStream,
     },
 };
@@ -308,7 +308,7 @@ fn report_builder(home: &std::path::Path) -> AgentBuilder {
     builder.process_value(Arc::new(platform));
     defaults::install_with_prompt(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         Some(ConfigureUpdate {
             sources: vec![],
             model: Some(ModelSelection {

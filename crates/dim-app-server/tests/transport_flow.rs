@@ -7,8 +7,8 @@ mod content_encoding;
 mod launch_server;
 
 use dim_agent_capabilities::{
-    adapters::MockTools,
     defaults,
+    defaults::adapters::MockTools,
     history::HistoryRenderer,
     host::{HostFuture, ModelDriver, ToolDriver, ToolExecutionContext},
 };
@@ -16,7 +16,7 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature};
 use dim_agent_types::{EventKind, ToolCall, ToolDefinition, ToolResult};
-use dim_app_server::session_typescript::{PythonConfig, SessionTypeScriptConfig};
+use dim_app_server::plugin_manager::session_typescript::{PythonConfig, SessionTypeScriptConfig};
 use dim_app_server::{RunningServer, ServerConfig, ShutdownReason, serve};
 use futures_util::{SinkExt, StreamExt};
 use rutis::Plugin;
@@ -112,6 +112,9 @@ impl std::io::Write for Capture {
     }
 }
 
+#[path = "transport_flow/acp_v2.rs"]
+mod acp_v2;
+
 #[path = "transport_flow/approval.rs"]
 mod approval;
 #[path = "transport_flow/call_channel.rs"]
@@ -198,6 +201,9 @@ mod compaction;
 
 #[path = "transport_flow/compaction_settings.rs"]
 mod compaction_settings;
+
+#[path = "transport_flow/context_overflow.rs"]
+mod context_overflow;
 
 #[path = "transport_flow/default_effort.rs"]
 mod default_effort;
@@ -2122,7 +2128,7 @@ impl dim_agent_capabilities::host::ModelDriver for LargeModel {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_live_event_has_no_32mib_outbound_cap_and_slow_client_is_local() {
     use dim_agent_capabilities::{
-        adapters::DefaultPrepareModelPlugin,
+        defaults::adapters::DefaultPrepareModelPlugin,
         host::{
             CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
             PrepareContextHost,
@@ -2992,21 +2998,22 @@ async fn configured_binary_shares_public_execution_and_persists_settings() {
         let catalog = client.rpc("skills.catalog", json!({"cwd":work})).await;
         assert_ok(&catalog);
         let review = catalog["result"]["entries"].as_array().unwrap().iter().find(|entry| entry["name"] == "review").unwrap();
-        assert_eq!(review["enabled"], !restart);
+        assert_eq!(review["enabled"], restart);
         let database = rusqlite::Connection::open(home.join("dimcode.sqlite")).unwrap();
         let read_skills = || database.query_row("SELECT version, document FROM settings_documents WHERE source='user/skills'", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).unwrap();
         let before = read_skills();
         let persisted: Value = serde_json::from_str(&before.1).unwrap();
         assert_eq!(persisted["future"], json!({"keep":7}));
         assert!(persisted["disabledSkillIds"].as_array().unwrap().contains(&json!("user:absent")));
-        assert_ok(&client.rpc("skills.set_enabled", json!({"cwd":work,"id":review["id"],"enabled":false})).await);
+        assert_ok(&client.rpc("skills.set_enabled", json!({"cwd":work,"id":review["id"],"enabled":true})).await);
         let saved = read_skills();
         let persisted: Value = serde_json::from_str(&saved.1).unwrap();
         assert_eq!(persisted["future"], json!({"keep":7}));
         assert!(persisted["disabledSkillIds"].as_array().unwrap().contains(&json!("user:absent")));
-        assert!(persisted["disabledSkillIds"].as_array().unwrap().contains(&review["id"]));
+        assert!(persisted["enabledProjectSkillIds"].as_array().unwrap().contains(&review["id"]));
+        assert!(!persisted["disabledSkillIds"].as_array().unwrap().contains(&review["id"]));
         if restart { assert_eq!(saved, before, "a no-op does not rewrite the native document"); }
-        assert_ok(&client.rpc("skills.set_enabled", json!({"cwd":work,"id":review["id"],"enabled":false})).await);
+        assert_ok(&client.rpc("skills.set_enabled", json!({"cwd":work,"id":review["id"],"enabled":true})).await);
         assert_eq!(read_skills(), saved, "repeated no-op preserves revision and bytes");
         assert!(client.rpc("skills.set_enabled", json!({"cwd":work,"id":"missing-skill","enabled":false})).await.get("error").is_some());
         assert_eq!(read_skills(), saved, "an unknown skill cannot change settings");

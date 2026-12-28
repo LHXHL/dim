@@ -4,6 +4,7 @@ mod discovery;
 mod install;
 mod management;
 mod session;
+pub mod settings;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -13,10 +14,13 @@ pub use catalog::{
 };
 pub use install::selection_path;
 pub use management::{SkillsManagement, management_key};
-pub(crate) use session::{INSTRUCTIONS_SOURCE, SessionSkills};
+pub(crate) use session::{
+    INSTRUCTIONS_SOURCE, LIST, SUBMIT_CHECK, SessionSkills, carries_promoted_skill,
+    expands_promoted_skills, reject_promoted_skills,
+};
 pub use session::{SkillsBranch, SkillsBranchPlugin, SkillsPlugin};
 
-use crate::skill_settings::SkillInstallation;
+use crate::skills::settings::SkillInstallation;
 use dim_agent_runtime::{AgentBuilder, PartRegistry, PartScope};
 use rutis::{Ctx, Error};
 use std::{
@@ -77,7 +81,7 @@ pub struct SkillDefinition {
     pub allowed_tools: Vec<String>,
     pub model_invocable: bool,
     pub user_invocable: bool,
-    #[serde(with = "crate::os_string")]
+    #[serde(with = "crate::host_platform::os_string")]
     pub file_path: PathBuf,
     pub body: String,
 }
@@ -363,7 +367,7 @@ impl SkillView {
             "disabled": disabled,
         });
         Self {
-            version: crate::prompt_sources::sha256_version(&identity.to_string()),
+            version: crate::prompt::sources::sha256_version(&identity.to_string()),
             skills,
             disabled,
             list,
@@ -386,11 +390,11 @@ fn render_skill_metadata(skills: &BTreeMap<String, Arc<SkillDefinition>>) -> Str
     let list = skills
         .values()
         .map(|skill| {
-            let name = crate::context_block::text(&skill.name);
+            let name = crate::context::block::text(&skill.name);
             if described.contains(skill.name.as_str()) {
                 format!(
                     "- {name}: {}",
-                    crate::context_block::text(&skill.description)
+                    crate::context::block::text(&skill.description)
                 )
             } else {
                 format!("- {name}")

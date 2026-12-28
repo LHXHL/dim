@@ -1,6 +1,6 @@
 use super::exec::{background_result, disconnected_background_result, recovered_result};
 use crate::{
-    context_block,
+    context::block as context_block,
     environment::{
         MountTarget, RemoteEnvError, RemotePlatformClient, remote_error_to_platform_error,
     },
@@ -8,7 +8,7 @@ use crate::{
         HostPlatform, HostPlatformError, OutputFileRequest, OutputPageReply, OutputRequest,
         TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
     },
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, Dispatcher, Names, QueryComparison, QueryFilter, QueryOperand,
@@ -59,6 +59,11 @@ pub(crate) enum StopReport {
     Disconnected,
 }
 
+pub(crate) struct AdoptedTask {
+    pub(crate) task_id: String,
+    pub(crate) output_path: String,
+}
+
 pub(crate) enum AdoptRefusal {
     Disconnected,
     Closing { stop: StopReport },
@@ -94,9 +99,6 @@ pub enum WaitError {
     #[error("the task did not end before the timeout")]
     Timeout,
 }
-
-pub const OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
-pub const OUTPUT_PAGE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
 const STOP_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -482,6 +484,7 @@ impl BackgroundExec {
             .unwrap_or(MountTarget::Local);
         self.adopt_target(request, target.clone(), false, None)
             .await
+            .map(|adopted| adopted.task_id)
             .map_err(|refusal| match refusal {
                 AdoptRefusal::Disconnected => AdoptError::EnvOffline {
                     target: target.as_str().to_owned(),
@@ -581,7 +584,7 @@ impl BackgroundExec {
         if limit == 0 {
             return Err(OutputPageError::InvalidLimit);
         }
-        let limit = limit.min(OUTPUT_PAGE_BYTES_MAX) as usize;
+        let limit = limit.min(crate::host_platform::output::OUTPUT_PAGE_BYTES_MAX) as usize;
         self.page(&task_id, cursor, limit).await
     }
 
@@ -607,20 +610,30 @@ impl BackgroundExec {
         let (host_task_id, target, output_path) = match current {
             Some(current) => current,
             None => {
-                let start = self
-                    .started(task_id, self.inner.timeline.committed())
+                let through = self.inner.timeline.committed();
+                let found = match self
+                    .started(task_id, through)
                     .await
                     .map_err(OutputPageError::Read)?
-                    .ok_or(OutputPageError::Unknown)?;
+                {
+                    Some(start) => {
+                        let target = start
+                            .env
+                            .as_deref()
+                            .and_then(|value| MountTarget::parse(value).ok())
+                            .unwrap_or(MountTarget::Local);
+                        Some((target, start.output_path))
+                    }
+                    None => self
+                        .foreground_output(task_id, through)
+                        .await
+                        .map_err(OutputPageError::Read)?,
+                };
+                let (target, output_path) = found.ok_or(OutputPageError::Unknown)?;
                 if self.inner.state.lock().unwrap().closed {
                     return Err(OutputPageError::Closed);
                 }
-                let target = start
-                    .env
-                    .as_deref()
-                    .and_then(|value| MountTarget::parse(value).ok())
-                    .unwrap_or(MountTarget::Local);
-                (None, target, start.output_path)
+                (None, target, output_path)
             }
         };
         match &target {
@@ -649,6 +662,45 @@ impl BackgroundExec {
                             )));
                         }
                     }
+                }
+                if output_path.starts_with(crate::host::BLOB_REF_PREFIX) {
+                    let files = self
+                        .inner
+                        .ctx
+                        .get::<crate::host::SessionFiles>()
+                        .ok_or(OutputPageError::Unavailable)?;
+                    let budget = limit + crate::host_platform::output::PAGE_CHAR_TRAILING_BYTES;
+                    let range = AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*files)
+                        .read_output_range(
+                            self.inner.scope.session_id(),
+                            output_path,
+                            cursor,
+                            budget as u64,
+                            self.inner.lifecycle.child_token(),
+                        )
+                        .await
+                        .map_err(|error| match error.code {
+                            crate::host::SessionFileErrorCode::NotFound
+                            | crate::host::SessionFileErrorCode::Missing
+                            | crate::host::SessionFileErrorCode::Disappeared => {
+                                OutputPageError::Unavailable
+                            }
+                            crate::host::SessionFileErrorCode::Cancelled => OutputPageError::Closed,
+                            _ => OutputPageError::Read(AgentError::fault(
+                                "BackgroundExec",
+                                error.to_string(),
+                            )),
+                        })?;
+                    let truncated =
+                        range.total_bytes >= crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT;
+                    let mut page = crate::host_platform::output::decode_page(
+                        &range.bytes,
+                        cursor,
+                        limit,
+                        truncated,
+                    )?;
+                    page.total_bytes = range.total_bytes;
+                    return Ok(page);
                 }
                 crate::host_platform::output::page_file(
                     std::path::Path::new(&output_path),
@@ -974,6 +1026,79 @@ impl BackgroundExec {
             }))
     }
 
+    async fn foreground_output(
+        &self,
+        task_id: &str,
+        through: u64,
+    ) -> dim_agent_runtime::Result<Option<(MountTarget, String)>> {
+        let mut query = self.query(
+            through,
+            QueryFilter::And {
+                conditions: vec![
+                    in_field("kind", &["step/tool-result"]),
+                    QueryFilter::Any {
+                        field: "data.results".into(),
+                        condition: Box::new(QueryFilter::And {
+                            conditions: vec![
+                                QueryFilter::Compare {
+                                    left: QueryOperand::Element {
+                                        path: "result.structuredContent.taskId".into(),
+                                    },
+                                    comparison: QueryComparison::Eq,
+                                    right: QueryOperand::Value {
+                                        value: task_id.into(),
+                                    },
+                                },
+                                QueryFilter::Present {
+                                    value: QueryOperand::Element {
+                                        path: "result.structuredContent.outputPath".into(),
+                                    },
+                                },
+                            ],
+                        }),
+                    },
+                ],
+            },
+        );
+        query.from = self.inner.imported_from.clone();
+        query.query.pick = Some(QueryPick::Last);
+        query.page = Some(QueryPage {
+            limit: std::num::NonZeroU64::MIN,
+            after: None,
+        });
+        let QueryOutput::Events { events } = self.inner.timeline.query(query).await?.result else {
+            unreachable!("foreground tool result selection");
+        };
+        let Some(row) = events.into_iter().next() else {
+            return Ok(None);
+        };
+        let EventKind::ToolResult(data) = &row.event.kind else {
+            unreachable!("foreground tool result kind");
+        };
+        for call in &data.results {
+            let Some(fields) = &call.result.structured_content else {
+                continue;
+            };
+            if fields.get("taskId").and_then(serde_json::Value::as_str) != Some(task_id) {
+                continue;
+            }
+            let Some(output_path) = fields
+                .get("outputPath")
+                .and_then(serde_json::Value::as_str)
+                .filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            let target = fields
+                .get("env")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| MountTarget::parse(value).ok())
+                .unwrap_or(MountTarget::Local);
+            return Ok(Some((target, output_path.to_owned())));
+        }
+        Ok(None)
+    }
+
     async fn terminal(
         &self,
         task_id: &str,
@@ -997,7 +1122,7 @@ pub(crate) async fn adopt_target(
     target: MountTarget,
     on_demand: bool,
     launched_on: Option<RemotePlatformClient>,
-) -> Result<String, AdoptRefusal> {
+) -> Result<AdoptedTask, AdoptRefusal> {
     background
         .adopt_target(request, target, on_demand, launched_on)
         .await
@@ -1018,7 +1143,7 @@ impl BackgroundExec {
         target: MountTarget,
         on_demand: bool,
         launched_on: Option<RemotePlatformClient>,
-    ) -> Result<String, AdoptRefusal> {
+    ) -> Result<AdoptedTask, AdoptRefusal> {
         #[cfg(feature = "testing")]
         testing::pause(&request.output_path).await;
         let _handover = self.inner.tasks.token();
@@ -1048,6 +1173,38 @@ impl BackgroundExec {
                 return Err(AdoptRefusal::Disconnected);
             }
         }
+        let (recorded_output_path, local_spill_path) = if target.is_local()
+            && let Some(files) = self
+                .inner
+                .ctx
+                .get::<crate::host::SessionFiles>()
+                .filter(|files| {
+                    AsRef::<dyn crate::host::SessionFilesService>::as_ref(files.as_ref())
+                        .uses_blob_store()
+                }) {
+            match AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*files)
+                .reserve_output(
+                    self.inner.scope.session_id(),
+                    format!("{}.log", request.task_id),
+                )
+                .await
+            {
+                Ok(Some(blob_ref)) => (
+                    blob_ref,
+                    Some(std::path::PathBuf::from(&request.output_path)),
+                ),
+                Ok(None) => (request.output_path.clone(), None),
+                Err(error) => {
+                    let stop = stop_owner(&exec_platform, &request.host_task_id).await;
+                    return Err(AdoptRefusal::Timeline {
+                        reason: error.to_string(),
+                        stop,
+                    });
+                }
+            }
+        } else {
+            (request.output_path.clone(), None)
+        };
         let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
         let release_hold = CancellationToken::new();
         let wait_hold = release_hold.clone();
@@ -1088,7 +1245,7 @@ impl BackgroundExec {
                         task_id: request.task_id,
                         description: request.description,
                         title: request.title,
-                        output_path: request.output_path,
+                        output_path: recorded_output_path,
                         env: env_label.clone(),
                     })
                     .into(),
@@ -1118,13 +1275,14 @@ impl BackgroundExec {
                 let stop = stop_owner(&exec_platform, &host_task_id).await;
                 drop(release_hold);
                 let _ = hold_task.await;
-                return Err(if self.inner.state.lock().unwrap().closing {
-                    AdoptRefusal::Closing { stop }
-                } else {
-                    AdoptRefusal::Timeline {
+                #[cfg(feature = "testing")]
+                testing::pause_failed_commit(&request.output_path).await;
+                return Err(match error {
+                    AgentError::Closed(_) => AdoptRefusal::Closing { stop },
+                    error => AdoptRefusal::Timeline {
                         reason: error.to_string(),
                         stop,
-                    }
+                    },
                 });
             }
         };
@@ -1133,6 +1291,7 @@ impl BackgroundExec {
         };
         let task_id = data.task_id.clone();
         let output_path = data.output_path.clone();
+        let returned_output_path = output_path.clone();
         let owner = Arc::clone(&self.inner);
         let platform = exec_platform;
         let supervised = task_id.clone();
@@ -1148,7 +1307,40 @@ impl BackgroundExec {
                     }
                 }
                 let (status, result) = match outcome {
-                    OwnerWait::Ended(reply) => {
+                    OwnerWait::Ended(mut reply) => {
+                        if let Some(local_path) = local_spill_path.as_ref() {
+                            if owner.lifecycle.is_cancelled() {
+                                reply.output_path = None;
+                            } else if let Some(files) = owner.ctx.get::<crate::host::SessionFiles>()
+                                && local_path.exists()
+                            {
+                                let upload_cancel = owner.lifecycle.child_token();
+                                match AsRef::<dyn crate::host::SessionFilesService>::as_ref(&*files)
+                                    .store_output(
+                                        owner.scope.session_id(),
+                                        format!("{supervised}.log"),
+                                        local_path.clone(),
+                                        upload_cancel,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(blob_ref)) => {
+                                        reply.output_path = Some(blob_ref);
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        reply.output_path = None;
+                                        if !owner.lifecycle.is_cancelled() {
+                                            reply.failure = Some(TaskFailure::OutputWriteFailed {
+                                                message: error.to_string(),
+                                            });
+                                        }
+                                    }
+                                }
+                            } else {
+                                reply.output_path = None;
+                            }
+                        }
                         background_result(&supervised, env_label.as_deref(), &reply)
                     }
                     OwnerWait::Disconnected => disconnected_background_result(
@@ -1172,6 +1364,9 @@ impl BackgroundExec {
                     .into(),
                 );
                 let _ = platform.settle(&host_task_id).await;
+                if let Some(local_path) = local_spill_path {
+                    let _ = tokio::fs::remove_file(local_path).await;
+                }
                 drop(release_hold);
                 let _ = hold_task.await;
                 if let Ok(event) = &ended {
@@ -1197,7 +1392,10 @@ impl BackgroundExec {
                 run.await
             }
         });
-        Ok(task_id)
+        Ok(AdoptedTask {
+            task_id,
+            output_path: returned_output_path,
+        })
     }
 
     async fn rebuild(&self) -> dim_agent_runtime::Result<(u64, Vec<UnpostedWake>)> {
@@ -1673,6 +1871,7 @@ pub mod testing {
 
     type Hold = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
+    static FAILED_COMMIT_HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
     type RetainHold = (String, oneshot::Sender<()>, oneshot::Receiver<()>);
     static RETAIN_HOLDS: Mutex<Vec<RetainHold>> = Mutex::new(Vec::new());
@@ -1687,10 +1886,10 @@ pub mod testing {
         }
     }
 
-    pub fn hold_start(dir: &Path) -> HeldStart {
+    fn hold_in(holds: &Mutex<Vec<Hold>>, dir: &Path) -> HeldStart {
         let (arrive, arrived) = oneshot::channel();
         let (release, released) = oneshot::channel();
-        HOLDS
+        holds
             .lock()
             .unwrap()
             .push((dir.to_owned(), arrive, released));
@@ -1700,9 +1899,9 @@ pub mod testing {
         }
     }
 
-    pub(super) async fn pause(output_path: &str) {
+    async fn pause_in(holds: &Mutex<Vec<Hold>>, output_path: &str) {
         let hold = {
-            let mut holds = HOLDS.lock().unwrap();
+            let mut holds = holds.lock().unwrap();
             let index = holds
                 .iter()
                 .position(|(dir, ..)| Path::new(output_path).starts_with(dir));
@@ -1712,6 +1911,26 @@ pub mod testing {
             let _ = arrive.send(());
             let _ = released.await;
         }
+    }
+
+    pub fn hold_start(dir: &Path) -> HeldStart {
+        hold_in(&HOLDS, dir)
+    }
+
+    pub(super) async fn pause(output_path: &str) {
+        pause_in(&HOLDS, output_path).await;
+    }
+
+    pub fn hold_failed_commit(dir: &Path) -> HeldStart {
+        hold_in(&FAILED_COMMIT_HOLDS, dir)
+    }
+
+    pub(super) async fn pause_failed_commit(output_path: &str) {
+        pause_in(&FAILED_COMMIT_HOLDS, output_path).await;
+    }
+
+    pub async fn closing(background: &super::BackgroundExec) {
+        background.inner.lifecycle.cancelled().await;
     }
 
     pub struct HeldRetain {
@@ -1795,6 +2014,7 @@ mod tests {
             stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
+            temp_scope: None,
         }
     }
 

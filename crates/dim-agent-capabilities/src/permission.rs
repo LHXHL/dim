@@ -1,18 +1,24 @@
+pub mod approval;
+pub mod file_access;
+pub mod session_grants;
 use crate::{
     environment::{LOCAL_TARGET, RemoteEnvError, RemoteFsClient, ResolvedSessionEnv},
-    file_access::FileAccessFacts,
     file_storage::{WorkspaceResolveReply, WorkspaceResolveRequest},
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled, read_until_cancelled},
-    host_platform::HostPlatform,
-    mcp_names::LegacyAlias,
-    session_grants::{BoundGrantTarget, SessionGrantsHost, resolve_grant_path_with_home},
-    tool_binding::ToolBinding,
+    host_platform::{
+        HostPlatform,
+        path::{
+            Access, PathFailure, canonical_prefix, resolve_bounded_path, resolve_path_failure,
+            windows_path,
+        },
+    },
+    permission::file_access::FileAccessFacts,
+    permission::session_grants::{BoundGrantTarget, SessionGrants, resolve_grant_path_with_home},
+    tool_registry::mcp_names::LegacyAlias,
+    workspace_tools::tool_binding::ToolBinding,
     workspace_tools::{
         REQUEST_RESOURCE_ACCESS_TOOL,
-        files::{
-            Access, PathFailure, canonical_prefix, local_boundary, not_sent_message,
-            resolve_bounded_path, resolve_path_failure, scope_failure_text, windows_path,
-        },
+        files::{local_boundary, not_sent_message, scope_failure_text},
         is_human_required_tool, resource_request,
     },
 };
@@ -78,9 +84,55 @@ pub(crate) enum GrantEligibility {
     Unsupported(&'static str),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdmittedTarget {
+    Local(PathBuf),
+    Remote {
+        target: crate::environment::MountTarget,
+        path: String,
+    },
+}
+
+impl AdmittedTarget {
+    pub(crate) fn display(&self) -> String {
+        match self {
+            Self::Local(path) => path.display().to_string(),
+            Self::Remote { target, path } => format!("{target}:{path}"),
+        }
+    }
+}
+
+pub(crate) fn target_changed_reason(
+    expected: Option<&AdmittedTarget>,
+    current: Option<&AdmittedTarget>,
+) -> Option<String> {
+    let expected = expected?;
+    if current == Some(expected) {
+        return None;
+    }
+    Some(match current {
+        Some(actual) => format!(
+            "Approval target changed while waiting: approved {}, now resolves to {}",
+            expected.display(),
+            actual.display()
+        ),
+        None => format!(
+            "Approval target changed while waiting: approved {}, target can no longer be resolved",
+            expected.display()
+        ),
+    })
+}
+
+pub(crate) struct JudgedCall {
+    pub decision: Decision,
+    pub grant: GrantEligibility,
+    pub target: Option<AdmittedTarget>,
+}
+
 pub(crate) struct AdmissionEvaluation {
     pub reply: DecisionReply,
     pub grant: GrantEligibility,
+    pub target: Option<AdmittedTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
@@ -115,6 +167,22 @@ pub type AdviceFn = Arc<
         + Send
         + Sync,
 >;
+
+pub(crate) struct AdvisorOutcome {
+    pub reply: AdviceReply,
+    pub run: AdvisorRun,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdvisorRun {
+    HooksRan,
+    HooksIdle,
+    NotHooks,
+}
+
+type AdvisorFuture = BoxFuture<'static, std::result::Result<AdvisorOutcome, Error>>;
+
+type AdvisorFn = Arc<dyn Fn(AdviceRequest) -> AdvisorFuture + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PermissionState {
@@ -168,6 +236,44 @@ impl PermissionRules {
         Self(read)
     }
 
+    pub fn from_settings(settings: Arc<crate::settings::Settings>, source: String) -> Self {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Document {
+            #[serde(default)]
+            command_rules: Vec<CommandRule>,
+        }
+        struct SettingsRules {
+            settings: Arc<crate::settings::Settings>,
+            source: String,
+        }
+        impl ReadCommandRules for SettingsRules {
+            fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
+                Box::pin(async move {
+                    match crate::settings::read_private(
+                        &self.settings,
+                        &self.source,
+                        crate::settings::SettingsScope::User,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok(snapshot) => {
+                            let document: Document = serde_json::from_value(snapshot.document)
+                                .map_err(|error| HostError::failed(error.to_string()))?;
+                            Ok(document.command_rules)
+                        }
+                        Err(crate::settings::SettingsError::Cancelled) => {
+                            Err(HostError::Cancelled("command rules read cancelled".into()))
+                        }
+                        Err(error) => Err(HostError::failed(error.to_string())),
+                    }
+                })
+            }
+        }
+        Self(Arc::new(SettingsRules { settings, source }))
+    }
+
     pub fn empty() -> Self {
         struct Empty;
         impl ReadCommandRules for Empty {
@@ -214,7 +320,7 @@ pub struct Permission {
     closed: CancellationToken,
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrants>>,
     platform: Key<HostPlatform>,
     binding: Key<ToolBinding>,
     environments: Key<crate::environment::SessionEnvironments>,
@@ -223,7 +329,7 @@ pub struct Permission {
     interactive: bool,
     collaboration_role: CollaborationRole,
     inner: Mutex<Inner>,
-    advisors: Arc<Registrations<AdviceFn>>,
+    advisors: Arc<Registrations<AdvisorFn>>,
 }
 
 fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
@@ -281,8 +387,21 @@ impl Permission {
         + Sync
         + 'static,
     ) -> Result<(), Error> {
+        let advise = Arc::new(advise);
         self.advisors
-            .register(ctx, name, Arc::new(advise))
+            .register(
+                ctx,
+                name,
+                Arc::new(move |request| {
+                    let advise = advise.clone();
+                    Box::pin(async move {
+                        Ok(AdvisorOutcome {
+                            reply: advise(request).await?,
+                            run: AdvisorRun::NotHooks,
+                        })
+                    })
+                }),
+            )
             .map(|_| ())
     }
 
@@ -346,9 +465,18 @@ impl Permission {
         pinned: Option<&LegacyAlias>,
     ) -> Result<AdmissionEvaluation, DecisionError> {
         self.while_open(cancel, |effective| async move {
-            let (decision, mut grant) = self
-                .judge_call_with_grant(&request.call, request.risk.as_deref(), &effective, pinned)
+            let judged = self
+                .judge_call_detailed(
+                    &request.call,
+                    request.risk.as_deref(),
+                    false,
+                    &effective,
+                    pinned,
+                )
                 .await?;
+            let decision = judged.decision;
+            let mut grant = judged.grant;
+            let mut target = judged.target;
             if let Decision::Deny { .. } = decision {
                 return Ok(AdmissionEvaluation {
                     reply: DecisionReply {
@@ -356,14 +484,20 @@ impl Permission {
                         advisor_approval: false,
                     },
                     grant,
+                    target,
                 });
             }
             let (mut allow, mut ask, mut deny) = (false, None, None);
-            for registration in self.advisors.all() {
+            let mut waited = false;
+            for advisor in self.advisors.all() {
                 if effective.is_cancelled() {
                     return Err(DecisionError::Cancelled {
                         reason: CANCELLED.into(),
                     });
+                }
+                if !is_current(&self.advisors, &advisor) {
+                    waited = true;
+                    continue;
                 }
                 let request = AdviceRequest {
                     source: request.source.clone(),
@@ -371,10 +505,11 @@ impl Permission {
                     risk: request.risk.clone(),
                     decision: decision.clone(),
                 };
+                let mut pending = false;
                 let advised = tokio::select! {
                     biased;
-                    advised = (registration.value)(request) => Some(advised),
-                    _ = withdrawn(&self.advisors, &registration) => None,
+                    advised = (advisor.value)(request) => Some(advised),
+                    _ = async { pending = true; withdrawn(&self.advisors, &advisor).await } => None,
                     _ = effective.cancelled() => {
                         return Err(DecisionError::Cancelled {
                             reason: CANCELLED.into(),
@@ -386,15 +521,27 @@ impl Permission {
                         reason: CANCELLED.into(),
                     });
                 }
-                match advised {
-                    None | Some(Err(_)) | Some(Ok(AdviceReply::None)) => {}
-                    Some(Ok(AdviceReply::Deny { reason })) => {
-                        deny.get_or_insert(reason);
+                match advised.filter(|_| is_current(&self.advisors, &advisor)) {
+                    None => waited = true,
+                    Some(Err(_)) => waited |= pending,
+                    Some(Ok(outcome)) => {
+                        match outcome.run {
+                            AdvisorRun::HooksRan => waited = true,
+                            AdvisorRun::HooksIdle => {}
+                            AdvisorRun::NotHooks if pending => waited = true,
+                            AdvisorRun::NotHooks => {}
+                        }
+                        match outcome.reply {
+                            AdviceReply::None => {}
+                            AdviceReply::Deny { reason } => {
+                                deny.get_or_insert(reason);
+                            }
+                            AdviceReply::Ask { reason } => {
+                                ask.get_or_insert(reason);
+                            }
+                            AdviceReply::Allow => allow = true,
+                        }
                     }
-                    Some(Ok(AdviceReply::Ask { reason })) => {
-                        ask.get_or_insert(reason);
-                    }
-                    Some(Ok(AdviceReply::Allow)) => allow = true,
                 }
             }
             let human_required = is_human_required_tool(&request.call.name);
@@ -403,19 +550,42 @@ impl Permission {
                 (Some(reason), _) => Decision::Deny { reason },
                 (None, Some(reason)) => Decision::Ask { reason },
                 (None, None) if allow && !human_required => {
-                    match self
-                        .judge_call_with_grant(
+                    let rejudged = self
+                        .judge_call_detailed(
                             &request.call,
                             request.risk.as_deref(),
+                            target.is_some(),
                             &effective,
                             pinned,
                         )
-                        .await?
-                        .0
-                    {
+                        .await?;
+                    match rejudged.decision {
                         Decision::Deny { reason } => Decision::Deny { reason },
-                        _ => Decision::Allow,
+                        _ => {
+                            if let Some(reason) =
+                                target_changed_reason(target.as_ref(), rejudged.target.as_ref())
+                            {
+                                Decision::Deny { reason }
+                            } else {
+                                target = rejudged.target;
+                                Decision::Allow
+                            }
+                        }
                     }
+                }
+                (None, None) if waited && !allow && decision == Decision::Allow => {
+                    let rejudged = self
+                        .judge_call_detailed(
+                            &request.call,
+                            request.risk.as_deref(),
+                            false,
+                            &effective,
+                            pinned,
+                        )
+                        .await?;
+                    grant = rejudged.grant;
+                    target = rejudged.target;
+                    rejudged.decision
                 }
                 (None, None) => decision,
             };
@@ -429,6 +599,11 @@ impl Permission {
                 grant = self
                     .resolve_file_grant_target(&request.call, &effective)
                     .await?;
+                if target.is_none()
+                    && let GrantEligibility::Eligible(bound) = &grant
+                {
+                    target = Some(AdmittedTarget::Local(bound.path.clone()));
+                }
             }
             Ok(AdmissionEvaluation {
                 reply: DecisionReply {
@@ -436,7 +611,23 @@ impl Permission {
                     decision: final_decision,
                 },
                 grant,
+                target,
             })
+        })
+        .await
+    }
+
+    pub(crate) async fn recheck_call(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        require_target: bool,
+        cancel: &CancellationToken,
+        pinned: Option<&LegacyAlias>,
+    ) -> Result<JudgedCall, DecisionError> {
+        self.while_open(cancel, |effective| async move {
+            self.judge_call_detailed(call, risk, require_target, &effective, pinned)
+                .await
         })
         .await
     }
@@ -448,13 +639,10 @@ impl Permission {
         cancel: &CancellationToken,
         pinned: Option<&LegacyAlias>,
     ) -> Result<Decision, DecisionError> {
-        self.while_open(cancel, |effective| async move {
-            Ok(self
-                .judge_call_with_grant(call, risk, &effective, pinned)
-                .await?
-                .0)
-        })
-        .await
+        Ok(self
+            .recheck_call(call, risk, false, cancel, pinned)
+            .await?
+            .decision)
     }
 
     async fn in_managed_worktree(
@@ -594,13 +782,14 @@ impl Permission {
         Ok(self.bound_file_grant(call, false, &resolved.0, &resolved.1))
     }
 
-    async fn judge_call_with_grant(
+    async fn judge_call_detailed(
         &self,
         call: &ApprovalCallData,
         risk: Option<&str>,
+        require_target: bool,
         cancel: &CancellationToken,
         pinned: Option<&LegacyAlias>,
-    ) -> Result<(Decision, GrantEligibility), DecisionError> {
+    ) -> Result<JudgedCall, DecisionError> {
         let category = PermissionRisk::of(risk);
         let write = category == PermissionRisk::WriteFilesystem;
         let resolved_env = if matches!(
@@ -612,14 +801,15 @@ impl Permission {
             match envs.get().resolve(requested) {
                 Ok(env) => Some(env),
                 Err(error) => {
-                    return Ok((
-                        Decision::Deny {
+                    return Ok(JudgedCall {
+                        decision: Decision::Deny {
                             reason: error.to_string(),
                         },
-                        GrantEligibility::Unsupported(
+                        grant: GrantEligibility::Unsupported(
                             "grantScope is not supported for this approval",
                         ),
-                    ));
+                        target: None,
+                    });
                 }
             }
         } else {
@@ -650,14 +840,15 @@ impl Permission {
                 (None, Some(platform)) => match platform.info().await {
                     Ok(info) => Some(PathBuf::from(info.home)),
                     Err(error) => {
-                        return Ok((
-                            Decision::Deny {
+                        return Ok(JudgedCall {
+                            decision: Decision::Deny {
                                 reason: format!("Host home could not be read: {error}"),
                             },
-                            GrantEligibility::Unsupported(
+                            grant: GrantEligibility::Unsupported(
                                 "grantScope is not supported for this approval",
                             ),
-                        ));
+                            target: None,
+                        });
                     }
                 },
                 (None, None) => None,
@@ -673,7 +864,9 @@ impl Permission {
             .get("path")
             .and_then(|path| path.as_str())
             .filter(|path| !path.is_empty());
-        let target = if remote_env.is_some() {
+        let target = if remote_env.is_some()
+            || path.is_some_and(|raw| raw.starts_with(crate::host::BLOB_REF_PREFIX))
+        {
             None
         } else {
             self.resolve_target(
@@ -681,10 +874,15 @@ impl Permission {
                 category,
                 home,
                 read_facts.is_some(),
+                require_target,
                 local_cwd.as_deref(),
                 cancel,
             )
             .await?
+        };
+        let mut admitted_target = match &target {
+            Some(Ok((_, resolved))) => Some(AdmittedTarget::Local(resolved.clone())),
+            _ => None,
         };
         let file_grant = match (&remote_env, &target) {
             (Some(_), _)
@@ -727,17 +925,20 @@ impl Permission {
         let alias = legacy.spelling();
         let unique = legacy.unique();
         let matches_allow = |item: &String| {
-            (item == name && !crate::mcp_names::is_legacy_spelling(item))
+            (item == name && !crate::tool_registry::mcp_names::is_legacy_spelling(item))
                 || Some(item.as_str()) == unique
         };
         let matches_deny = |item: &String| item == name || Some(item.as_str()) == alias;
         if policy.disallowed_tools.iter().any(matches_deny) {
-            return Ok((
-                Decision::Deny {
+            return Ok(JudgedCall {
+                decision: Decision::Deny {
                     reason: format!("Tool `{name}` is disallowed by the permission policy"),
                 },
-                GrantEligibility::Unsupported("grantScope is not supported for this approval"),
-            ));
+                grant: GrantEligibility::Unsupported(
+                    "grantScope is not supported for this approval",
+                ),
+                target: admitted_target,
+            });
         }
         if name == REQUEST_RESOURCE_ACCESS_TOOL {
             return self
@@ -747,15 +948,20 @@ impl Permission {
         if write
             && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &matches_allow)
         {
-            return Ok((decision, file_grant));
+            return Ok(JudgedCall {
+                decision,
+                grant: file_grant,
+                target: admitted_target,
+            });
         }
         if write && access == FileAccess::ReadOnly {
-            return Ok((
-                Decision::Deny {
+            return Ok(JudgedCall {
+                decision: Decision::Deny {
                     reason: "File writes are not allowed by the read-only preset".into(),
                 },
-                file_grant,
-            ));
+                grant: file_grant,
+                target: admitted_target,
+            });
         }
         if write
             && access != FileAccess::Unrestricted
@@ -767,63 +973,83 @@ impl Permission {
                 .in_managed_worktree(&platform, workspace, resolved, cancel)
                 .await?
         {
-            return Ok((
-                Decision::Deny {
+            return Ok(JudgedCall {
+                decision: Decision::Deny {
                     reason: format!(
                         "Writing to Dim's product home directory is not allowed: {}",
                         resolved.display()
                     ),
                 },
-                GrantEligibility::Unsupported(
+                grant: GrantEligibility::Unsupported(
                     "Write grants cannot target Dim's product home directory",
                 ),
-            ));
+                target: admitted_target,
+            });
         }
         if write && access != FileAccess::Unrestricted {
             if let Some(remote) = remote_env {
                 if access == FileAccess::WorkspaceReadWrite {
                     let Some(raw_path) = path else {
-                        return Ok((
-                            Decision::Ask {
+                        return Ok(JudgedCall {
+                            decision: Decision::Ask {
                                 reason: format!(
                                     "A file write on `{}` without a verified workspace target requires approval",
                                     remote.target
                                 ),
                             },
-                            file_grant,
-                        ));
+                            grant: file_grant,
+                            target: None,
+                        });
                     };
                     let resolved = match self.resolve_remote_facts(remote, raw_path, cancel).await?
                     {
                         Ok(resolved) => resolved,
-                        Err(decision) => return Ok((decision, file_grant)),
+                        Err(decision) => {
+                            return Ok(JudgedCall {
+                                decision,
+                                grant: file_grant,
+                                target: None,
+                            });
+                        }
                     };
+                    admitted_target = Some(AdmittedTarget::Remote {
+                        target: remote.target.clone(),
+                        path: resolved.path.clone(),
+                    });
                     if self.state.get().version != dispatched.version {
-                        return Box::pin(self.judge_call_with_grant(call, risk, cancel, pinned))
-                            .await;
+                        return Box::pin(self.judge_call_detailed(
+                            call,
+                            risk,
+                            require_target,
+                            cancel,
+                            pinned,
+                        ))
+                        .await;
                     }
                     if resolved.system {
-                        return Ok((
-                            Decision::Deny {
+                        return Ok(JudgedCall {
+                            decision: Decision::Deny {
                                 reason:
                                     "Writing to a system path is not allowed by the workspace-write preset"
                                         .into(),
                             },
-                            file_grant,
-                        ));
+                            grant: file_grant,
+                            target: admitted_target,
+                        });
                     }
                     if self.is_remote_owned(remote, &resolved.path, cancel).await? {
-                        return Ok((
-                            Decision::Deny {
+                        return Ok(JudgedCall {
+                            decision: Decision::Deny {
                                 reason:
                                     "Writing to a session-owned file is not allowed by the workspace-write preset"
                                         .into(),
                             },
-                            file_grant,
-                        ));
+                            grant: file_grant,
+                            target: admitted_target,
+                        });
                     }
-                    return Ok((
-                        if resolved.workspace {
+                    return Ok(JudgedCall {
+                        decision: if resolved.workspace {
                             decide(&policy, name, risk, &matches_allow)
                         } else {
                             Decision::Ask {
@@ -833,8 +1059,9 @@ impl Permission {
                                 ),
                             }
                         },
-                        file_grant,
-                    ));
+                        grant: file_grant,
+                        target: admitted_target,
+                    });
                 }
             } else {
                 let facts = self.ctx.get_at(&self.facts);
@@ -860,17 +1087,24 @@ impl Permission {
                             return Err(DecisionError::Cancelled { reason });
                         }
                         Err(error) => {
-                            return Ok((
-                                Decision::Deny {
+                            return Ok(JudgedCall {
+                                decision: Decision::Deny {
                                     reason: format!("File access facts could not be read: {error}"),
                                 },
-                                file_grant,
-                            ));
+                                grant: file_grant,
+                                target: admitted_target,
+                            });
                         }
                     };
                     if self.state.get().version != dispatched.version {
-                        return Box::pin(self.judge_call_with_grant(call, risk, cancel, pinned))
-                            .await;
+                        return Box::pin(self.judge_call_detailed(
+                            call,
+                            risk,
+                            require_target,
+                            cancel,
+                            pinned,
+                        ))
+                        .await;
                     }
                     let scope = match access {
                         FileAccess::ReadOnly => "the read-only preset",
@@ -878,31 +1112,37 @@ impl Permission {
                         FileAccess::Unrestricted => unreachable!("unrestricted skips the facts"),
                     };
                     if facts.system {
-                        return Ok((
-                            Decision::Deny {
+                        return Ok(JudgedCall {
+                            decision: Decision::Deny {
                                 reason: format!(
                                     "Writing to a system path is not allowed by {scope}"
                                 ),
                             },
-                            file_grant,
-                        ));
+                            grant: file_grant,
+                            target: admitted_target,
+                        });
                     }
                     if facts.owned {
-                        return Ok((
-                            Decision::Deny {
+                        return Ok(JudgedCall {
+                            decision: Decision::Deny {
                                 reason: format!(
                                     "Writing to a session-owned file is not allowed by {scope}"
                                 ),
                             },
-                            file_grant,
-                        ));
+                            grant: file_grant,
+                            target: admitted_target,
+                        });
                     }
                     if access == FileAccess::WorkspaceReadWrite {
                         if facts.workspace || facts.grant {
-                            return Ok((decide(&policy, name, risk, &matches_allow), file_grant));
+                            return Ok(JudgedCall {
+                                decision: decide(&policy, name, risk, &matches_allow),
+                                grant: file_grant,
+                                target: admitted_target,
+                            });
                         }
-                        return Ok((
-                            Decision::Ask {
+                        return Ok(JudgedCall {
+                            decision: Decision::Ask {
                                 reason: format!(
                                     "Writing outside the session workspace requires approval: {}{}",
                                     target.display(),
@@ -913,12 +1153,13 @@ impl Permission {
                                         .unwrap_or_default()
                                 ),
                             },
-                            file_grant,
-                        ));
+                            grant: file_grant,
+                            target: admitted_target,
+                        });
                     }
                 } else if access == FileAccess::WorkspaceReadWrite {
-                    return Ok((
-                        match target {
+                    return Ok(JudgedCall {
+                        decision: match target {
                             Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
                                 decide(&policy, name, risk, &matches_allow)
                             }
@@ -935,8 +1176,9 @@ impl Permission {
                                         .into(),
                             },
                         },
-                        file_grant,
-                    ));
+                        grant: file_grant,
+                        target: admitted_target,
+                    });
                 }
             }
         }
@@ -947,125 +1189,237 @@ impl Permission {
             if let Some(remote) = remote_env {
                 let resolved = match self.resolve_remote_facts(remote, raw_path, cancel).await? {
                     Ok(resolved) => resolved,
-                    Err(decision) => return Ok((decision, file_grant)),
+                    Err(decision) => {
+                        return Ok(JudgedCall {
+                            decision,
+                            grant: file_grant,
+                            target: None,
+                        });
+                    }
                 };
+                admitted_target = Some(AdmittedTarget::Remote {
+                    target: remote.target.clone(),
+                    path: resolved.path.clone(),
+                });
                 if self.state.get().version != dispatched.version {
-                    return Box::pin(self.judge_call_with_grant(call, risk, cancel, pinned)).await;
+                    return Box::pin(self.judge_call_detailed(
+                        call,
+                        risk,
+                        require_target,
+                        cancel,
+                        pinned,
+                    ))
+                    .await;
                 }
                 if !(resolved.workspace || resolved.system)
                     && !self.is_remote_owned(remote, &resolved.path, cancel).await?
                 {
-                    return Ok((
-                        Decision::Ask {
+                    return Ok(JudgedCall {
+                        decision: Decision::Ask {
                             reason: format!(
                                 "Reading outside the session workspace on `{}` requires approval: {}",
                                 remote.target, resolved.path
                             ),
                         },
-                        file_grant,
-                    ));
+                        grant: file_grant,
+                        target: admitted_target,
+                    });
                 }
             } else if let Some(facts) = &read_facts {
-                let (workspace, target) = match &target {
-                    Some(Ok((workspace, target))) => (workspace, target),
-                    Some(Err(reason)) => {
-                        return Ok((
-                            Decision::Deny {
-                                reason: reason.clone(),
-                            },
-                            file_grant,
-                        ));
-                    }
-                    None => {
-                        return Ok((
-                            Decision::Deny {
-                                reason: "A file read without a resolved target cannot be allowed"
-                                    .into(),
-                            },
-                            file_grant,
-                        ));
-                    }
-                };
-                let facts = tokio::select! {
-                    result = facts.0.facts(
-                        &self.session_id,
-                        access,
-                        target,
-                        GrantMode::Read,
-                        cancel.clone(),
-                    ) =>
-                        result,
-                    _ = cancel.cancelled() => {
+                if raw_path.starts_with(crate::host::BLOB_REF_PREFIX) {
+                    let blob_path = std::path::Path::new(raw_path);
+                    let facts = tokio::select! {
+                        result = facts.0.facts(
+                            &self.session_id,
+                            access,
+                            blob_path,
+                            GrantMode::Read,
+                            cancel.clone(),
+                        ) =>
+                            result,
+                        _ = cancel.cancelled() => {
                             return Err(DecisionError::Cancelled {
                                 reason: CANCELLED.into(),
                             });
                         }
-                };
-                let facts = match facts {
-                    Ok(facts) => facts,
-                    Err(HostError::Cancelled(reason)) => {
-                        return Err(DecisionError::Cancelled { reason });
+                    };
+                    let facts = match facts {
+                        Ok(facts) => facts,
+                        Err(HostError::Cancelled(reason)) => {
+                            return Err(DecisionError::Cancelled { reason });
+                        }
+                        Err(error) => {
+                            return Ok(JudgedCall {
+                                decision: Decision::Deny {
+                                    reason: format!("File access facts could not be read: {error}"),
+                                },
+                                grant: file_grant,
+                                target: admitted_target,
+                            });
+                        }
+                    };
+                    if self.state.get().version != dispatched.version {
+                        return Box::pin(self.judge_call_detailed(
+                            call,
+                            risk,
+                            require_target,
+                            cancel,
+                            pinned,
+                        ))
+                        .await;
                     }
-                    Err(error) => {
-                        return Ok((
-                            Decision::Deny {
-                                reason: format!("File access facts could not be read: {error}"),
+                    if !facts.owned {
+                        return Ok(JudgedCall {
+                            decision: Decision::Deny {
+                                reason: format!(
+                                    "Reading unowned blob reference is not allowed: {raw_path}"
+                                ),
                             },
-                            file_grant,
-                        ));
+                            grant: file_grant,
+                            target: admitted_target,
+                        });
                     }
-                };
-                if self.state.get().version != dispatched.version {
-                    return Box::pin(self.judge_call_with_grant(call, risk, cancel, pinned)).await;
+                } else {
+                    let (workspace, target) = match &target {
+                        Some(Ok((workspace, target))) => (workspace, target),
+                        Some(Err(reason)) => {
+                            return Ok(JudgedCall {
+                                decision: Decision::Deny {
+                                    reason: reason.clone(),
+                                },
+                                grant: file_grant,
+                                target: None,
+                            });
+                        }
+                        None => {
+                            return Ok(JudgedCall {
+                                decision: Decision::Deny {
+                                    reason:
+                                        "A file read without a resolved target cannot be allowed"
+                                            .into(),
+                                },
+                                grant: file_grant,
+                                target: None,
+                            });
+                        }
+                    };
+                    let facts = tokio::select! {
+                        result = facts.0.facts(
+                            &self.session_id,
+                            access,
+                            target,
+                            GrantMode::Read,
+                            cancel.clone(),
+                        ) =>
+                            result,
+                        _ = cancel.cancelled() => {
+                                return Err(DecisionError::Cancelled {
+                                    reason: CANCELLED.into(),
+                                });
+                            }
+                    };
+                    let facts = match facts {
+                        Ok(facts) => facts,
+                        Err(HostError::Cancelled(reason)) => {
+                            return Err(DecisionError::Cancelled { reason });
+                        }
+                        Err(error) => {
+                            return Ok(JudgedCall {
+                                decision: Decision::Deny {
+                                    reason: format!("File access facts could not be read: {error}"),
+                                },
+                                grant: file_grant,
+                                target: admitted_target,
+                            });
+                        }
+                    };
+                    if self.state.get().version != dispatched.version {
+                        return Box::pin(self.judge_call_detailed(
+                            call,
+                            risk,
+                            require_target,
+                            cancel,
+                            pinned,
+                        ))
+                        .await;
+                    }
+                    if !facts.owned
+                        && !facts.grant
+                        && let Some(platform) = self.ctx.get_at(&self.platform)
+                        && crate::host_platform::is_protected_product_home_path(&platform, target)
+                        && !self
+                            .in_managed_worktree(&platform, workspace, target, cancel)
+                            .await?
+                    {
+                        return Ok(JudgedCall {
+                            decision: Decision::Ask {
+                                reason: format!(
+                                    "Reading Dim's product home directory requires approval: {}",
+                                    target.display()
+                                ),
+                            },
+                            grant: file_grant,
+                            target: admitted_target,
+                        });
+                    }
+                    if !(facts.workspace || facts.system || facts.owned || facts.grant) {
+                        return Ok(JudgedCall {
+                            decision: Decision::Ask {
+                                reason: format!(
+                                    "Reading outside the session workspace requires approval: {}{}",
+                                    target.display(),
+                                    facts
+                                        .discovery_error
+                                        .as_ref()
+                                        .map(|error| format!(" (worktree discovery: {error})"))
+                                        .unwrap_or_default()
+                                ),
+                            },
+                            grant: file_grant,
+                            target: admitted_target,
+                        });
+                    }
                 }
-                if !facts.owned
-                    && !facts.grant
-                    && let Some(platform) = self.ctx.get_at(&self.platform)
-                    && crate::host_platform::is_protected_product_home_path(&platform, target)
-                    && !self
-                        .in_managed_worktree(&platform, workspace, target, cancel)
-                        .await?
-                {
-                    return Ok((
-                        Decision::Ask {
-                            reason: format!(
-                                "Reading Dim's product home directory requires approval: {}",
-                                target.display()
-                            ),
-                        },
-                        file_grant,
-                    ));
+            }
+        }
+        if require_target
+            && admitted_target.is_none()
+            && let (Some(remote), Some(raw_path)) = (remote_env, path)
+            && (write || category == PermissionRisk::ReadFilesystem)
+        {
+            match self.resolve_remote_facts(remote, raw_path, cancel).await? {
+                Ok(resolved) => {
+                    admitted_target = Some(AdmittedTarget::Remote {
+                        target: remote.target.clone(),
+                        path: resolved.path,
+                    });
                 }
-                if !(facts.workspace || facts.system || facts.owned || facts.grant) {
-                    return Ok((
-                        Decision::Ask {
-                            reason: format!(
-                                "Reading outside the session workspace requires approval: {}{}",
-                                target.display(),
-                                facts
-                                    .discovery_error
-                                    .as_ref()
-                                    .map(|error| format!(" (worktree discovery: {error})"))
-                                    .unwrap_or_default()
-                            ),
-                        },
-                        file_grant,
-                    ));
+                Err(decision) => {
+                    return Ok(JudgedCall {
+                        decision,
+                        grant: file_grant,
+                        target: None,
+                    });
                 }
             }
         }
         let (Some(command), Some(rules)) = (command, rules) else {
-            return Ok((decide(&policy, name, risk, &matches_allow), file_grant));
+            return Ok(JudgedCall {
+                decision: decide(&policy, name, risk, &matches_allow),
+                grant: file_grant,
+                target: admitted_target,
+            });
         };
         let rules = match rules {
             Ok(rules) => rules,
             Err(error) => {
-                return Ok((
-                    Decision::Deny {
+                return Ok(JudgedCall {
+                    decision: Decision::Deny {
                         reason: format!("Command rules could not be read: {error}"),
                     },
-                    file_grant,
-                ));
+                    grant: file_grant,
+                    target: admitted_target,
+                });
             }
         };
         if let Some(rule) = rules.iter().find(|rule| {
@@ -1078,18 +1432,19 @@ impl Permission {
                 CommandMatch::Exact => "exact",
                 CommandMatch::Prefix => "prefix",
             };
-            return Ok((
-                Decision::Deny {
+            return Ok(JudgedCall {
+                decision: Decision::Deny {
                     reason: format!(
                         "Command denied by command rule `{}` ({matching})",
                         rule.command
                     ),
                 },
-                file_grant,
-            ));
+                grant: file_grant,
+                target: admitted_target,
+            });
         }
-        Ok((
-            match decide(&policy, name, risk, &matches_allow) {
+        Ok(JudgedCall {
+            decision: match decide(&policy, name, risk, &matches_allow) {
                 Decision::Ask { .. }
                     if !command.contains(COMMAND_SEPARATORS)
                         && rules.iter().any(|rule| {
@@ -1100,8 +1455,9 @@ impl Permission {
                 }
                 decision => decision,
             },
-            file_grant,
-        ))
+            grant: file_grant,
+            target: admitted_target,
+        })
     }
 
     async fn is_remote_owned(
@@ -1187,26 +1543,28 @@ impl Permission {
         call: &ApprovalCallData,
         cwd_override: Option<&std::path::Path>,
         cancel: &CancellationToken,
-    ) -> Result<(Decision, GrantEligibility), DecisionError> {
+    ) -> Result<JudgedCall, DecisionError> {
         let unsupported =
             GrantEligibility::Unsupported("grantScope is not supported for this approval");
         if !self.interactive || self.collaboration_role != CollaborationRole::Leader {
-            return Ok((
-                Decision::Deny {
+            return Ok(JudgedCall {
+                decision: Decision::Deny {
                     reason: "request_resource_access requires a direct interactive human approval channel and is not available to non-interactive sessions or subagents.".into(),
                 },
-                unsupported,
-            ));
+                grant: unsupported,
+                target: None,
+            });
         }
         let request = match resource_request::parse(&call.input) {
             Ok(request) => request,
             Err(reason) => {
-                return Ok((
-                    Decision::Deny {
+                return Ok(JudgedCall {
+                    decision: Decision::Deny {
                         reason: format!("Invalid request_resource_access arguments: {reason}"),
                     },
-                    unsupported,
-                ));
+                    grant: unsupported,
+                    target: None,
+                });
             }
         };
         let cwd = cwd_override
@@ -1237,14 +1595,21 @@ impl Permission {
         let (workspace_root, resolved) = tokio::select! {
             result = resolved_task => match result {
                 Ok(Ok(pair)) => pair,
-                Ok(Err(reason)) => return Ok((Decision::Deny { reason }, unsupported)),
+                Ok(Err(reason)) => {
+                    return Ok(JudgedCall {
+                        decision: Decision::Deny { reason },
+                        grant: unsupported,
+                        target: None,
+                    });
+                }
                 Err(error) => {
-                    return Ok((
-                        Decision::Deny {
+                    return Ok(JudgedCall {
+                        decision: Decision::Deny {
                             reason: format!("Failed to resolve grant path: {error}"),
                         },
-                        unsupported,
-                    ));
+                        grant: unsupported,
+                        target: None,
+                    });
                 }
             },
             _ = cancel.cancelled() => {
@@ -1260,17 +1625,18 @@ impl Permission {
                 )
             })
         {
-            return Ok((
-                Decision::Deny {
+            return Ok(JudgedCall {
+                decision: Decision::Deny {
                     reason: format!(
                         "Write access to Dim's product home directory cannot be granted: {}",
                         resolved.display()
                     ),
                 },
-                GrantEligibility::Unsupported(
+                grant: GrantEligibility::Unsupported(
                     "Write grants cannot target Dim's product home directory",
                 ),
-            ));
+                target: None,
+            });
         }
         let bound = GrantEligibility::Eligible(BoundGrantTarget {
             workspace_root,
@@ -1279,12 +1645,15 @@ impl Permission {
             mode: request.mode,
         });
         if let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) {
-            let active = tokio::select! {
-                result = grants.0.grants(cancel.clone()) => result,
-                _ = cancel.cancelled() => {
-                    return Err(DecisionError::Cancelled {
-                        reason: CANCELLED.into(),
-                    });
+            let active = {
+                use crate::permission::session_grants::read_grants;
+                tokio::select! {
+                    result = read_grants(&grants, cancel.clone()) => result,
+                    _ = cancel.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
                 }
             };
             match active {
@@ -1293,19 +1662,24 @@ impl Permission {
                         .iter()
                         .any(|grant| grant.covers(&resolved, request.kind, request.mode))
                     {
-                        return Ok((Decision::Allow, bound));
+                        return Ok(JudgedCall {
+                            decision: Decision::Allow,
+                            grant: bound,
+                            target: None,
+                        });
                     }
                 }
                 Err(HostError::Cancelled(reason)) => {
                     return Err(DecisionError::Cancelled { reason });
                 }
                 Err(error) => {
-                    return Ok((
-                        Decision::Deny {
+                    return Ok(JudgedCall {
+                        decision: Decision::Deny {
                             reason: format!("Session grants could not be read: {error}"),
                         },
-                        unsupported,
-                    ));
+                        grant: unsupported,
+                        target: None,
+                    });
                 }
             }
         }
@@ -1317,24 +1691,30 @@ impl Permission {
             GrantMode::Read => "read",
             GrantMode::Write => "write",
         };
-        Ok((
-            Decision::Ask {
+        Ok(JudgedCall {
+            decision: Decision::Ask {
                 reason: format!(
                     "Grant {mode_label} access to {kind_label} {}: {}",
                     resolved.display(),
                     request.reason.trim()
                 ),
             },
-            bound,
-        ))
+            grant: bound,
+            target: None,
+        })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "target resolution depends on call risk, effective home, facts presence, and recheck requirement"
+    )]
     async fn resolve_target(
         &self,
         call: &ApprovalCallData,
         category: PermissionRisk,
         home: Option<PathBuf>,
         facts: bool,
+        require_target: bool,
         cwd_override: Option<&std::path::Path>,
         cancel: &CancellationToken,
     ) -> Result<Option<Result<(PathBuf, PathBuf), String>>, DecisionError> {
@@ -1348,14 +1728,16 @@ impl Permission {
                 path.is_some_and(|path| home.is_some() || std::path::Path::new(path).is_absolute())
             }
             PermissionRisk::ReadFilesystem => path.is_some_and(|path| {
-                facts && (home.is_some() || std::path::Path::new(path).is_absolute())
+                (facts || require_target)
+                    && (home.is_some() || std::path::Path::new(path).is_absolute())
             }),
             _ => false,
         };
         let Some(path) = path.filter(|_| resolvable) else {
             return Ok(None);
         };
-        if category != PermissionRisk::WriteFilesystem
+        if !require_target
+            && category != PermissionRisk::WriteFilesystem
             && self.state.get().policy.preset.file_access() == FileAccess::Unrestricted
         {
             return Ok(None);
@@ -1529,13 +1911,34 @@ impl Permission {
     }
 }
 
-async fn withdrawn(advisors: &Registrations<AdviceFn>, registration: &Arc<Registration<AdviceFn>>) {
+pub(crate) fn advise_hooks(
+    permission: &Permission,
+    ctx: &Ctx,
+    name: String,
+    advise: impl Fn(AdviceRequest) -> AdvisorFuture + Send + Sync + 'static,
+) -> Result<(), Error> {
+    permission
+        .advisors
+        .register(ctx, name, Arc::new(advise))
+        .map(|_| ())
+}
+
+fn is_current(
+    advisors: &Registrations<AdvisorFn>,
+    registration: &Arc<Registration<AdvisorFn>>,
+) -> bool {
+    advisors
+        .get(&registration.name)
+        .is_some_and(|current| Arc::ptr_eq(&current, registration))
+}
+
+async fn withdrawn(
+    advisors: &Registrations<AdvisorFn>,
+    registration: &Arc<Registration<AdvisorFn>>,
+) {
     let mut changes = advisors.changes();
     loop {
-        if !advisors
-            .get(&registration.name)
-            .is_some_and(|current| Arc::ptr_eq(&current, registration))
-        {
+        if !is_current(advisors, registration) {
             return;
         }
         if changes.changed().await.is_err() {
@@ -1611,7 +2014,7 @@ pub struct PermissionPlugin {
     config: Key<SessionScope>,
     rules: Key<PermissionRules>,
     facts: Key<FileAccessFacts>,
-    grants: Option<Key<SessionGrantsHost>>,
+    grants: Option<Key<SessionGrants>>,
     identity: Key<SessionScope>,
     branch_lifecycle: Key<BranchLifecycle>,
     session_lifecycle: Key<SessionLifecycle>,
@@ -1630,8 +2033,8 @@ impl PermissionPlugin {
             rules: names.key()?,
             facts: names.key()?,
             grants: names
-                .registered::<SessionGrantsHost>()
-                .then(|| names.key::<SessionGrantsHost>())
+                .registered::<SessionGrants>()
+                .then(|| names.key::<SessionGrants>())
                 .transpose()?,
             identity: names.key()?,
             branch_lifecycle: names.key()?,

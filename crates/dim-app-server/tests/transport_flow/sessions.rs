@@ -331,7 +331,7 @@ struct Setup {
     database: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
     target_home: Option<std::path::PathBuf>,
-    typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
+    typescript: Option<dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig>,
     store: Option<Arc<dyn dim_agent_runtime::TimelineStore>>,
     controls: Option<tokio::sync::mpsc::UnboundedSender<super::session_typescript::Control>>,
     rules: Option<HeldRules>,
@@ -640,9 +640,10 @@ async fn serve_with(setup: Setup) -> Served {
         None => defaults::install(&mut builder),
         Some(rules) => {
             use dim_agent_capabilities::{
-                host::EmptyPromptHost, model_provider::ModelProviderPlugin, prompt_sources,
+                host::EmptyPrompt, model_provider::ModelProviderPlugin,
+                prompt::sources as prompt_sources,
             };
-            prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+            prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPrompt), None);
             builder.require_feature(Feature::new("held-rules").session(
                 "held-rules",
                 move |names| {
@@ -659,7 +660,9 @@ async fn serve_with(setup: Setup) -> Served {
     match setup.model {
         None => defaults::mock_model_hosts(&mut builder),
         Some(model) => {
-            use dim_agent_capabilities::{adapters::DefaultPrepareModelPlugin, history, host};
+            use dim_agent_capabilities::{
+                defaults::adapters::DefaultPrepareModelPlugin, history, host,
+            };
             builder
                 .session_value(Arc::new(history::HistoryRenderer::default()))
                 .process_value(Arc::new(host::ModelHost(model)))
@@ -1420,16 +1423,28 @@ async fn idle_ends_reloading_on_an_index_reload_and_session_closed_on_close() {
         !idle.is_finished(),
         "the reload replaces the index, not the Session the wait holds"
     );
-    session.close().await.unwrap();
+    let mut held = dim_agent_runtime::testing::hold_close(session.id(), "main");
+    let closing = tokio::spawn({
+        let session = session.clone();
+        async move { session.close().await }
+    });
+    tokio::time::timeout(GUARD, held.arrived())
+        .await
+        .expect("the close paused before teardown");
     let ended = tokio::time::timeout(GUARD, idle)
         .await
-        .expect("idle did not end after the close")
+        .expect("idle did not end after the close started")
         .unwrap();
     assert_eq!(
         ended["ok"],
-        json!(true),
-        "the close settles the line, so the wait answers its cutoff: {ended}"
+        json!(false),
+        "the close ends the wait with Closed: {ended}"
     );
+    assert_eq!(ended["error"]["code"], "routed", "{ended}");
+    assert_eq!(ended["error"]["owner_code"], "Closed", "{ended}");
+    assert_eq!(ended["error"]["retryable"], json!(false), "{ended}");
+    held.release();
+    closing.await.unwrap().unwrap();
     let refused = sessions.line(&at, "idle", json!([])).await;
     assert_eq!(
         refused["error"]["code"], "no_session",
@@ -1527,7 +1542,7 @@ async fn a_consumer_launches_writes_waits_and_withdraws_by_input_id() {
 fn client_presence(kind: &EventKind) -> bool {
     let presence = format!(
         "<dim-state source=\"{}\">",
-        dim_agent_capabilities::environment_clients::CLIENTS
+        dim_agent_capabilities::agent_loop::environment_clients::CLIENTS
     );
     matches!(kind, EventKind::InputMessage(data)
         if data.user.is_none()
@@ -1934,9 +1949,12 @@ async fn a_consumer_deletes_its_launched_session_and_retries_a_failed_delete() {
     let ended = idle.await.unwrap();
     assert_eq!(
         ended["ok"],
-        json!(true),
-        "the delete settles the line, so the wait answers its cutoff: {ended}"
+        json!(false),
+        "the delete ends the wait with Closed: {ended}"
     );
+    assert_eq!(ended["error"]["code"], "routed", "{ended}");
+    assert_eq!(ended["error"]["owner_code"], "Closed", "{ended}");
+    assert_eq!(ended["error"]["retryable"], json!(false), "{ended}");
     assert!(agent.get_session(&id).is_none() && !stored(&id));
     for (started, method, args) in [
         (at.clone(), "idle", json!([])),
@@ -2588,7 +2606,8 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
 mod deferred_inputs;
 use deferred_inputs::DeferredInputs;
 
-fn settlement_parts() -> dim_app_server::session_typescript::SessionTypeScriptConfig {
+fn settlement_parts() -> dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig
+{
     let mut parts = super::session_typescript::fixture();
     parts.rows = vec![json!({
         "id":"settlement-owner", "name":parts.anchor.parent().unwrap().join("fixtures/input-settlement.ts"),
@@ -2727,7 +2746,16 @@ async fn node_input_settlement_outlives_reloads_and_a_resubmission_gets_its_rece
     assert_eq!(sessions.lookup(json!({"sessionId":target.id(),"branchId":"main","submissionId":"test:late-row-call"})).await, Value::Null);
     let history = branch_events(&target, "main", ..).await.unwrap();
     for id in ["settlement:index:publication", "settlement:row:append"] {
-        assert_eq!(history.iter().filter(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id))).count(), 1);
+        let count = history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id)
+                )
+            })
+            .count();
+        assert_eq!(count, 1);
     }
     server.shutdown();
     server.join().await.unwrap();
@@ -2786,7 +2814,16 @@ async fn rust_named_input_keeps_its_outcome_across_reload_and_a_dropped_result()
     );
     let history = branch_events(&target, "main", ..).await.unwrap();
     for id in ["settlement:rust:publication", "settlement:rust:dropped"] {
-        assert_eq!(history.iter().filter(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id))).count(), 1);
+        let count = history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id)
+                )
+            })
+            .count();
+        assert_eq!(count, 1);
     }
     server.shutdown();
     server.join().await.unwrap();
@@ -2889,8 +2926,17 @@ async fn submission_ids_survive_restart_and_legacy_duplicates_stay_ambiguous() {
     let history = branch_events(&agent.get_session(target.id()).unwrap(), "main", ..)
         .await
         .unwrap();
-    for (id, count) in [("test:durable", 1), ("test:legacy", 2)] {
-        assert_eq!(history.iter().filter(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id))).count(), count);
+    for (id, expected) in [("test:durable", 1), ("test:legacy", 2)] {
+        let count = history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(id)
+                )
+            })
+            .count();
+        assert_eq!(count, expected);
     }
     server.shutdown();
     server.join().await.unwrap();
@@ -3761,7 +3807,7 @@ async fn minted(session: &Session) -> String {
 }
 
 fn docs_legacy_spelling() -> String {
-    dim_agent_capabilities::mcp_names::legacy("docs", "lookup/item")
+    dim_agent_capabilities::tool_registry::mcp_names::legacy("docs", "lookup/item")
 }
 
 async fn decide(session: &Session, tool: &str) -> Decision {
@@ -3795,7 +3841,8 @@ async fn launch_inherits_a_legacy_allow_that_admits_only_the_registration_it_was
         std::env::temp_dir().join(format!("dim-launch-mcp-cwd-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&child_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let Served {
         server,
         agent,
@@ -3864,7 +3911,8 @@ async fn launch_cap_drops_a_cross_spelling_entry_and_inherits_it_for_no_lookalik
     std::fs::create_dir_all(&minted_cwd).unwrap();
     std::fs::create_dir_all(&legacy_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let Served {
         server,
         agent,
@@ -3944,7 +3992,8 @@ async fn a_legacy_spelling_squatter_keeps_its_own_allow_decision() {
     std::fs::create_dir_all(&ordinary_cwd).unwrap();
     std::fs::create_dir_all(&child_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let Served {
         server,
         agent,
@@ -4031,7 +4080,8 @@ async fn a_legacy_spelling_squatter_keeps_its_own_deny_decision() {
     std::fs::create_dir_all(&ordinary_cwd).unwrap();
     std::fs::create_dir_all(&child_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let Served {
         server,
         agent,
@@ -4169,7 +4219,8 @@ async fn a_forged_mcp_identity_cannot_take_a_saved_legacy_decision() {
     std::fs::create_dir_all(&allow_cwd).unwrap();
     std::fs::create_dir_all(&deny_cwd).unwrap();
     let legacy = docs_legacy_spelling();
-    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let minted_name =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let allow_report: ForgedReport = Arc::new(std::sync::Mutex::new(None));
     let deny_report: ForgedReport = Arc::new(std::sync::Mutex::new(None));
     let Served {
@@ -4380,7 +4431,7 @@ async fn line_state_answers_the_active_turns_identity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_config_tracks_late_handlers_and_keeps_live_mcp_calls_with_an_empty_list() {
-    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    use dim_agent_capabilities::prompt::state::PromptSnapshot;
     use dim_agent_capabilities::tool_registry::{ToolContribution, ToolRegistry, definition};
     let (url, stop) = docs_mcp().await;
     let home = private_temp_dir("dh-");
@@ -4398,7 +4449,8 @@ async fn host_config_tracks_late_handlers_and_keeps_live_mcp_calls_with_an_empty
     })
     .await;
     save_docs_mcp(&mut client, &url).await;
-    let expected = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let expected =
+        dim_agent_capabilities::tool_registry::mcp_names::mint("docs", "docs", "lookup/item");
     let session = client_session(
         &mut client,
         &agent,

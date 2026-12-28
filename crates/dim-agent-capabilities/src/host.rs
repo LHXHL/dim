@@ -1,3 +1,6 @@
+pub(crate) mod port_faces;
+pub mod session_broadcast;
+use crate::file_storage::images::ImageBudgetError;
 use crate::history::HistoryEntry;
 use dim_agent_runtime::{AgentError, CAPABILITY_RELOADING, PromptSourceTarget};
 use dim_agent_types::*;
@@ -28,6 +31,12 @@ pub enum HostError {
     },
     #[error("{0}")]
     Cancelled(String),
+}
+
+impl From<ImageBudgetError> for HostError {
+    fn from(error: ImageBudgetError) -> Self {
+        Self::classified(HostErrorKind::InvalidRequest, error.to_string())
+    }
 }
 
 impl From<rutis::host::CallError> for HostError {
@@ -96,6 +105,11 @@ pub enum HostErrorKind {
     FileMissing,
 }
 impl HostError {
+    pub(crate) fn is_context_window_stop(&self) -> bool {
+        matches!(self, Self::Failed { model: Some(facts), .. }
+            if facts.kind == ModelFailureKind::OutputLimit
+                && facts.provider_code.as_deref() == Some("model_context_window_exceeded"))
+    }
     pub fn failed(message: impl Into<String>) -> Self {
         Self::Failed {
             message: message.into(),
@@ -193,8 +207,8 @@ pub trait LoadPrompt: Send + Sync + 'static {
     ) -> HostFuture<'_, Option<PromptEntry>>;
 }
 
-pub struct EmptyPromptHost;
-impl LoadPrompt for EmptyPromptHost {
+pub struct EmptyPrompt;
+impl LoadPrompt for EmptyPrompt {
     fn load(
         &self,
         target: PromptSourceTarget,
@@ -258,7 +272,7 @@ pub enum ModelConnection {
     Http(HttpModelConnection),
     Bedrock(BedrockModelConnection),
 }
-pub use dim_agent_types::ModelProtocol;
+pub use dim_agent_types::{ModelProtocol, ModelRequest};
 pub fn reasoning_config(
     base: &ModelConfig,
     snapshot: &ModelCapabilitySnapshot,
@@ -517,13 +531,13 @@ where
     T::deserialize(deserializer).map(Some)
 }
 impl ModelConnection {
-    pub fn image_destination(&self) -> crate::images::ImageDestination<'_> {
+    pub fn image_destination(&self) -> crate::file_storage::images::ImageDestination<'_> {
         let (protocol, preset) = match self {
             Self::Http(connection) => (Some(connection.protocol), connection.preset.as_deref()),
             Self::Bedrock(_) => (Some(ModelProtocol::Bedrock), None),
             Self::Local => (None, None),
         };
-        crate::images::ImageDestination { protocol, preset }
+        crate::file_storage::images::ImageDestination { protocol, preset }
     }
 }
 
@@ -715,16 +729,16 @@ pub struct CredentialVariablesReply {
     pub variables: std::collections::BTreeSet<String>,
 }
 
-pub struct CredentialVariablesHost(CredentialVariableNames);
+pub struct CredentialVariables(CredentialVariableNames);
 
-impl CredentialVariablesHost {
+impl CredentialVariables {
     pub fn new(variables: CredentialVariableNames) -> Self {
         Self(variables)
     }
 }
 
 #[rutis::service]
-impl CredentialVariablesHost {
+impl CredentialVariables {
     pub fn variables(&self) -> CredentialVariablesReply {
         CredentialVariablesReply {
             variables: (self.0)(),
@@ -901,6 +915,13 @@ pub(crate) async fn observe_cell<T: Clone + Send + Sync + 'static>(
     .await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolConcurrency {
+    Concurrent,
+    Exclusive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolExecutionContext {
@@ -917,8 +938,8 @@ pub trait ToolDriver: Send + Sync + 'static {
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {
         Box::pin(async move { Ok(call) })
     }
-    fn concurrency(&self, _: &ToolCall) -> crate::tool_registry::ToolConcurrency {
-        crate::tool_registry::ToolConcurrency::Exclusive
+    fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
+        ToolConcurrency::Exclusive
     }
     fn execute(
         &self,
@@ -972,7 +993,7 @@ impl ToolHost {
         .await
     }
 
-    pub fn ordering(&self, call: ToolCall) -> crate::tool_registry::ToolConcurrency {
+    pub fn ordering(&self, call: ToolCall) -> ToolConcurrency {
         self.0.concurrency(&call)
     }
 }
@@ -992,6 +1013,7 @@ pub struct CompactionInput {
     pub delta_tokens: Option<f64>,
     pub provider_budget: Option<ProviderOutputBudgetFacts>,
     pub prior: Option<StrategyDiagnostics>,
+    pub replan_chunk_tokens: Arc<std::sync::OnceLock<f64>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionCut {
@@ -1137,6 +1159,14 @@ pub trait ResolveContextModel: Send + Sync + 'static {
 }
 pub struct ContextModelHost(pub Option<Arc<dyn ResolveContextModel>>);
 
+pub const BLOB_REF_PREFIX: &str = "blob:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBlobRange {
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredSessionFile {
@@ -1163,6 +1193,47 @@ pub struct SessionFileError {
     pub message: String,
 }
 pub trait SessionFilesService: Send + Sync + 'static {
+    fn uses_blob_store(&self) -> bool {
+        false
+    }
+
+    fn reserve_output(
+        &self,
+        session_id: String,
+        name: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, SessionFileError>> + Send + '_>> {
+        let _ = (session_id, name);
+        Box::pin(async { Ok(None) })
+    }
+
+    fn store_output(
+        &self,
+        session_id: String,
+        name: String,
+        source: PathBuf,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, SessionFileError>> + Send + '_>> {
+        let _ = (session_id, name, source, cancel);
+        Box::pin(async { Ok(None) })
+    }
+
+    fn read_output_range(
+        &self,
+        session_id: String,
+        output_ref: String,
+        offset: u64,
+        length: u64,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<OutputBlobRange, SessionFileError>> + Send + '_>> {
+        let _ = (session_id, output_ref, offset, length, cancel);
+        Box::pin(async {
+            Err(SessionFileError {
+                code: SessionFileErrorCode::Missing,
+                message: "Output blob reading is unavailable".into(),
+            })
+        })
+    }
+
     fn import(
         &self,
         session_id: String,
@@ -1334,7 +1405,13 @@ pub struct SessionFilePaths {
     pub paths: Vec<PathBuf>,
 }
 
-pub struct SessionFiles(pub Arc<dyn SessionFilesService>);
+pub struct SessionFiles(Arc<dyn SessionFilesService>);
+
+impl AsRef<dyn SessionFilesService> for SessionFiles {
+    fn as_ref(&self) -> &dyn SessionFilesService {
+        self.0.as_ref()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum InputFileError {
@@ -1345,6 +1422,10 @@ pub enum InputFileError {
 }
 
 impl SessionFiles {
+    pub fn new(service: Arc<dyn SessionFilesService>) -> Self {
+        Self(service)
+    }
+
     async fn file_size(
         files: Option<&Self>,
         session: &str,
@@ -1467,10 +1548,10 @@ impl SessionFiles {
             .iter()
             .map(|(media_type, bytes)| (media_type.as_str(), *bytes))
             .collect();
-        crate::images::RequestImageBudget::new(None)
+        crate::file_storage::images::RequestImageBudget::new(None)
             .check_submission(
                 &images,
-                crate::images::ImageDestination {
+                crate::file_storage::images::ImageDestination {
                     protocol: None,
                     preset: None,
                 },

@@ -1,8 +1,8 @@
 use crate::support;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoop,
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     host::*,
     model_provider::{ModelProgress, ToolProgress},
     tool_registry::definition,
@@ -1452,7 +1452,7 @@ async fn invalid_model_stream_is_cancelled_and_drained_before_settlement() {
 
 #[tokio::test]
 async fn mock_hosts_enforce_the_declared_output_byte_limit() {
-    use dim_agent_capabilities::adapters::MAX_MOCK_OUTPUT_BYTES;
+    use dim_agent_capabilities::defaults::adapters::MAX_MOCK_OUTPUT_BYTES;
     use futures_util::StreamExt;
     let request = Arc::new(ModelRequest::new(
         "mock",
@@ -3517,7 +3517,7 @@ async fn buffered_text_is_committed_once_a_second_old() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
-    use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
+    use dim_agent_capabilities::agent_loop::input_queue::{InputQueue, Withdrawal};
     tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
@@ -4140,7 +4140,7 @@ async fn a_handover_input_written_while_idle_starts_no_turn() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawn_handover_input_is_deleted_once() {
-    use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
+    use dim_agent_capabilities::agent_loop::input_queue::{InputQueue, Withdrawal};
     tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
@@ -4264,7 +4264,7 @@ fn tool_image(media_type: &str, data: Option<&str>, url: Option<&str>) -> ToolCo
         source: image_source(media_type, data, url),
     }
 }
-fn stored_png(id: &str) -> ImageSource {
+pub(super) fn stored_png(id: &str) -> ImageSource {
     ImageSource {
         source_type: ImageSourceType::File,
         media_type: "image/png".into(),
@@ -4273,7 +4273,7 @@ fn stored_png(id: &str) -> ImageSource {
         url: None,
     }
 }
-fn sent_parts(request: &ModelRequest) -> Vec<String> {
+pub(super) fn sent_parts(request: &ModelRequest) -> Vec<String> {
     request
         .messages
         .iter()
@@ -4447,7 +4447,7 @@ type SessionFileFuture<'a, T> =
     Pin<Box<dyn Future<Output = std::result::Result<T, SessionFileError>> + Send + 'a>>;
 
 #[derive(Default)]
-struct StoredImages(Mutex<HashMap<(String, String), Vec<u8>>>);
+pub(super) struct StoredImages(Mutex<HashMap<(String, String), Vec<u8>>>);
 
 impl SessionFilesService for StoredImages {
     fn put(
@@ -4525,7 +4525,7 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
         Arc::new(RecordingModel(requests.clone())),
         Arc::new(Screenshot(vec![tool_image.clone()])),
     );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
         .create_session(
@@ -4554,7 +4554,10 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
     }
     let mut large = bytes;
     large.resize(9 * 1024 * 1024, 0);
-    assert!(3 * dim_agent_capabilities::images::base64_len(large.len() as u64) > 32 * 1024 * 1024);
+    assert!(
+        3 * dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64)
+            > 32 * 1024 * 1024
+    );
     files
         .put(
             session.id().into(),
@@ -4767,7 +4770,7 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     defaults::install_with_process_model(&mut builder);
     let model = Arc::new(RecordingModel(requests.clone()));
     let agent = MinimalHost::start_with(&builder, move |root, _| {
@@ -4792,8 +4795,14 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
         .unwrap();
     let mut large = bytes;
     large.resize(9 * 1024 * 1024, 0);
-    assert!(2 * dim_agent_capabilities::images::base64_len(large.len() as u64) <= 32 * 1024 * 1024);
-    assert!(3 * dim_agent_capabilities::images::base64_len(large.len() as u64) > 32 * 1024 * 1024);
+    assert!(
+        2 * dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64)
+            <= 32 * 1024 * 1024
+    );
+    assert!(
+        3 * dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64)
+            > 32 * 1024 * 1024
+    );
     for name in ["frame.gif", "one.png", "two.png"] {
         files
             .put(
@@ -4900,7 +4909,7 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
                     Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
                 }),
             );
-        builder.process_value(Arc::new(SessionFiles(files.clone())));
+        builder.process_value(Arc::new(SessionFiles::new(files.clone())));
         defaults::install_with_process_model(&mut builder);
         let model = Arc::new(RecordingModel(requests.clone()));
         let agent = MinimalHost::start_with(&builder, move |root, _| {
@@ -4927,7 +4936,7 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
             .unwrap();
         let mut large = bytes;
         large.resize(9 * 1024 * 1024, 0);
-        let encoded = dim_agent_capabilities::images::base64_len(large.len() as u64);
+        let encoded = dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64);
         assert!(2 * encoded <= 32 * 1024 * 1024);
         assert!(3 * encoded > 32 * 1024 * 1024);
         for name in ["frame.gif", "photo.webp", "shot.png"] {
@@ -5038,7 +5047,7 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     defaults::install_with_process_model(&mut builder);
     let model = Arc::new(RecordingModel(requests.clone()));
     let agent = MinimalHost::start_with(&builder, move |root, _| {
@@ -5065,7 +5074,7 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
         .unwrap();
     let mut large = bytes;
     large.resize(9 * 1024 * 1024, 0);
-    let encoded = dim_agent_capabilities::images::base64_len(large.len() as u64);
+    let encoded = dim_agent_capabilities::file_storage::images::base64_len(large.len() as u64);
     assert!(2 * encoded <= 32 * 1024 * 1024);
     assert!(3 * encoded > 32 * 1024 * 1024);
     for name in ["frame.gif", "photo.webp", "shot.png"] {
@@ -5282,7 +5291,7 @@ async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_ret
                 mode: Some(InputMode::Append),
                 blocks: [state, branch]
                     .into_iter()
-                    .map(|text| dim_agent_capabilities::context_block::raw(text.into(), None))
+                    .map(|text| dim_agent_capabilities::context::block::raw(text.into(), None))
                     .collect(),
                 ..Default::default()
             },
@@ -5355,7 +5364,7 @@ async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_ret
         .input(
             InputMessageData {
                 mode: Some(InputMode::Queue),
-                blocks: vec![dim_agent_capabilities::context_block::raw(
+                blocks: vec![dim_agent_capabilities::context::block::raw(
                     "background completion".into(),
                     None,
                 )],
@@ -5407,7 +5416,7 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
         Arc::new(RecordingModel(requests.clone())),
         Arc::new(Screenshot(vec![tool_image])),
     );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
         .create_session(
@@ -5568,8 +5577,8 @@ async fn store_result_replaces_an_oversized_tool_image_with_its_size_and_limit()
         ]),
         ..Default::default()
     };
-    dim_agent_capabilities::session_files::store_result(
-        &SessionFiles(files.clone()),
+    dim_agent_capabilities::file_storage::session_files::store_result(
+        &SessionFiles::new(files.clone()),
         "session",
         &mut result,
         &Arc::default(),
@@ -5620,8 +5629,8 @@ async fn stored_blocks(blocks: Vec<ToolContentBlock>) -> (ToolResult, Arc<Stored
         content: ToolContent::Blocks(blocks),
         ..Default::default()
     };
-    dim_agent_capabilities::session_files::store_result(
-        &SessionFiles(files.clone()),
+    dim_agent_capabilities::file_storage::session_files::store_result(
+        &SessionFiles::new(files.clone()),
         "session",
         &mut result,
         &Arc::default(),
@@ -5683,7 +5692,8 @@ async fn store_result_replaces_an_image_two_bytes_above_the_limit() {
 async fn store_result_rejects_malformed_base64_at_the_encoded_limit() {
     let mut encoded = encoded_zeroes(IMAGE_LIMIT + 3);
     assert!(
-        encoded.len() as u64 > dim_agent_capabilities::images::base64_len(IMAGE_LIMIT as u64),
+        encoded.len() as u64
+            > dim_agent_capabilities::file_storage::images::base64_len(IMAGE_LIMIT as u64),
         "the encoding is above the limit's length, so only validation decides the outcome"
     );
     encoded.replace_range(8..9, "!");
@@ -5692,8 +5702,8 @@ async fn store_result_rejects_malformed_base64_at_the_encoded_limit() {
         content: ToolContent::Blocks(vec![image_block(encoded)]),
         ..Default::default()
     };
-    let error = dim_agent_capabilities::session_files::store_result(
-        &SessionFiles(files.clone()),
+    let error = dim_agent_capabilities::file_storage::session_files::store_result(
+        &SessionFiles::new(files.clone()),
         "session",
         &mut result,
         &Arc::default(),
@@ -5953,7 +5963,7 @@ async fn tool_result_estimates(with_image: bool) -> Vec<f64> {
         );
     defaults::install_compaction(
         &mut builder,
-        Arc::new(dim_agent_capabilities::context_model::ProductContextModel),
+        Arc::new(dim_agent_capabilities::context::model::ProductContextModel),
         Default::default(),
     );
     defaults::install(&mut builder);

@@ -16,6 +16,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Authorize and enable" => "許可して有効化",
         "Enable a connection method first." => "先に接続方法を有効にしてください。",
         "No authorized devices" => "許可済みデバイスはありません",
+        "Lists Dim-account authorizations only; LAN and Tailscale pairings stay under their own method." => {
+            "Dim アカウントの認可のみ表示します。LAN と Tailscale のペアリングは各方式に残ります。"
+        }
         "Revoke access" => "許可を取り消す",
         "Device authorization" => "デバイスの許可",
         "Revoke access?" => "許可を取り消しますか？",

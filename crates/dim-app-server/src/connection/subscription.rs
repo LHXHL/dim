@@ -1,18 +1,19 @@
 use super::*;
-use crate::outbound::Sender;
-use crate::session_tree::ended_head;
-use crate::session_tree::lines;
-use crate::tree_protocol as wire;
-use crate::{mcp_identity, mcp_identity::ToolIdentities};
-use dim_agent_capabilities::approval::ApprovalToolMetas;
-use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
-use dim_agent_capabilities::prompt_state::PromptSnapshot;
-use dim_agent_capabilities::session_broadcast::{
-    SessionBroadcast, SessionBroadcastEvent, session_channel,
+use crate::agents::session_tree::ended_head;
+use crate::agents::session_tree::lines;
+use crate::connection::outbound::Sender;
+use crate::connection::tree_protocol as wire;
+use crate::{mcp::identity as mcp_identity, mcp::identity::ToolIdentities};
+use dim_agent_capabilities::host::session_broadcast::{
+    SessionBroadcast, SessionBroadcastEvent, UsageCall, session_channel,
 };
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
+use dim_agent_capabilities::permission::approval::ApprovalToolMetas;
+use dim_agent_capabilities::prompt::state::PromptSnapshot;
 use dim_agent_runtime::BranchStatus;
 use dim_agent_types::{
-    APPROVAL_TOOL_FEATURE, AgentEvent, ApprovalToolMeta, EventKind, ROOT_BRANCH_ID,
+    APPROVAL_GRANT_FEATURE, APPROVAL_TOOL_FEATURE, AgentEvent, ApprovalToolMeta, EventKind,
+    ROOT_BRANCH_ID,
 };
 use futures_util::{StreamExt, future::BoxFuture as Pending, stream::FuturesUnordered};
 use rutis::Disposer;
@@ -366,7 +367,7 @@ impl Forward {
         let mut state = self.state.lock().await;
         match &mut *state {
             ForwardState::Buffering(buffered) => buffered.push(event),
-            ForwardState::Live => self.deliver(&event.record).await,
+            ForwardState::Live => self.deliver(&event).await,
         }
         Ok(None)
     }
@@ -388,13 +389,13 @@ impl Forward {
                 {
                     continue;
                 }
-                self.deliver(&event.record).await;
+                self.deliver(&event).await;
             }
         }
     }
 
-    async fn deliver(&self, record: &SessionBroadcastEvent) {
-        match record {
+    async fn deliver(&self, notice: &SessionBroadcast) {
+        match &notice.record {
             SessionBroadcastEvent::Closed => {
                 self.ended.store(true, Ordering::Relaxed);
                 self.acknowledge(u64::MAX);
@@ -455,20 +456,33 @@ impl Forward {
                             && names_identity(&event.kind))
                         .then(|| mcp_identity::live(&self.session, branch_id))
                         .flatten();
-                        let approval_tool = (version >= 3
-                            && connection.offers(APPROVAL_TOOL_FEATURE))
+                        let approval = (version >= 3
+                            && (connection.offers(APPROVAL_TOOL_FEATURE)
+                                || connection.offers(APPROVAL_GRANT_FEATURE)))
                         .then(|| match &event.kind {
                             EventKind::ApprovalRequest(data) => self
                                 .session
                                 .line(branch_id)
                                 .ok()
                                 .and_then(|owner| owner.get::<ApprovalToolMetas>())
-                                .and_then(|metas| {
-                                    metas
-                                        .get(&data.approval_id)
-                                        .map(|identity| identity.for_reader(&connection.id))
-                                }),
+                                .and_then(|metas| metas.get(&data.approval_id).cloned()),
                             _ => None,
+                        })
+                        .flatten();
+                        let approval_tool = (version >= 3
+                            && connection.offers(APPROVAL_TOOL_FEATURE))
+                        .then(|| {
+                            approval
+                                .as_ref()
+                                .map(|identity| identity.for_reader(&connection.id))
+                        })
+                        .flatten();
+                        let approval_grant = (version >= 3
+                            && connection.offers(APPROVAL_GRANT_FEATURE))
+                        .then(|| {
+                            approval
+                                .as_ref()
+                                .and_then(|identity| identity.grant.clone())
                         })
                         .flatten();
                         project(
@@ -483,7 +497,19 @@ impl Forward {
                                 web_search: connection.web_search_input(),
                                 thread_ref: connection.thread_ref_input(),
                                 replace: connection.replace_marker(),
+                                replaced_by: notice.replaced_by.clone(),
+                                usage_source: match (&event.kind, &notice.usage_call) {
+                                    (EventKind::ModelUsage(data), Some(call))
+                                        if version >= 3
+                                            && connection
+                                                .offers(dim_agent_types::USAGE_SOURCE_FEATURE) =>
+                                    {
+                                        Some(usage_source(call, &data.usage))
+                                    }
+                                    _ => None,
+                                },
                                 approval_tool,
+                                approval_grant,
                             },
                         )
                     };
@@ -518,13 +544,39 @@ impl Forward {
     }
 }
 
+fn usage_source(call: &UsageCall, usage: &dim_agent_types::Usage) -> dim_agent_types::UsageSource {
+    use dim_agent_types::ModelProtocol::*;
+    let checked = usage.cache_read_tokens.is_some_and(|read| {
+        let cached = read + usage.cache_write_tokens.unwrap_or_default();
+        match call.protocol {
+            Some(Anthropic) => cached == 0.0 || cached > usage.prompt_tokens - cached,
+            Some(
+                OpenaiChat | OpenaiCompatible | OpenaiResponses | Xai | XaiResponses | Gemini
+                | Bedrock,
+            ) => {
+                cached <= usage.prompt_tokens
+                    && usage.reasoning_tokens.unwrap_or_default() <= usage.completion_tokens
+            }
+            Some(Jev) | None => false,
+        }
+    });
+    dim_agent_types::UsageSource {
+        provider_id: call.provider_id.clone(),
+        model_id: call.model_id.clone(),
+        checked,
+    }
+}
+
 struct Projection {
+    usage_source: Option<dim_agent_types::UsageSource>,
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
     web_search: bool,
     thread_ref: bool,
     replace: bool,
+    replaced_by: Option<String>,
     approval_tool: Option<ApprovalToolMeta>,
+    approval_grant: Option<dim_agent_types::grant::SessionGrant>,
 }
 fn project(
     version: u32,
@@ -535,12 +587,15 @@ fn project(
     projection: Projection,
 ) -> Option<Notification> {
     let Projection {
+        usage_source,
         identities,
         mcp_identity,
         web_search,
         thread_ref,
         replace,
+        replaced_by,
         approval_tool,
+        approval_grant,
     } = projection;
     if display && let Some(item) = wire::CompactionItem::new(&event) {
         return Some(Notification::Display(wire::DisplayNotice {
@@ -557,6 +612,7 @@ fn project(
             data.clone(),
             identities.as_ref(),
             approval_tool,
+            approval_grant,
         )),
         EventKind::ApprovalCancelled(data) if version == 1 => {
             Some(Notification::ApprovalCancelled(ApprovalCancelled {
@@ -591,9 +647,14 @@ fn project(
             web_search,
         )
         .map(|event| event.with_thread_ref(thread_ref))
-        .map(|event| event.with_replace_offered(replace))
+        .map(|event| {
+            event
+                .with_replace_offered(replace)
+                .with_replacement(replaced_by)
+        })
         .map(|event| {
             Notification::TreeEvent(wire::EventNotice {
+                usage_source,
                 session_id: session_id.to_owned(),
                 branch_id: branch_id.to_owned(),
                 event,
@@ -609,6 +670,7 @@ fn approval_request(
     request: dim_agent_types::ApprovalRequestData,
     identities: Option<&Arc<ToolIdentities>>,
     approval_tool: Option<ApprovalToolMeta>,
+    approval_grant: Option<dim_agent_types::grant::SessionGrant>,
 ) -> Notification {
     if version == 1 {
         Notification::ApprovalRequest(ApprovalRequest {
@@ -639,6 +701,7 @@ fn approval_request(
             reason: request.reason,
             env: request.env,
             tool: approval_tool,
+            grant: approval_grant,
         })
     }
 }
@@ -842,11 +905,11 @@ impl Connection {
                 configuration_outcome(outcome)?;
                 let retained = match rpc
                     .ctx
-                    .get::<dim_agent_capabilities::provider_service::ProviderService>(
+                    .get::<dim_agent_capabilities::model_provider::service::ProviderService>(
                 ) {
                     Some(face) => face
                         .retain_startup(
-                            dim_agent_capabilities::provider_service::RetainStartupRequest {
+                            dim_agent_capabilities::model_provider::service::RetainStartupRequest {
                                 session_id: session.id().to_owned(),
                                 generation: session.instance().ok().map(|id| id.to_string()),
                                 model: route.model.clone(),
@@ -879,7 +942,7 @@ impl Connection {
             }
         }
         let SessionRecord {
-            info: record_info,
+            info: mut record_info,
             default_branch: record_default,
             turn_id,
         } = record;
@@ -911,6 +974,11 @@ impl Connection {
         if self.hub.take_attach_failure_before_registration() {
             return Err(RpcError::closed());
         }
+        #[cfg(feature = "testing")]
+        if let Some(hold) = self.hub.take_attach_registration_hold() {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
         let listener_forward = forward.clone();
         let listener = host
             .ctx
@@ -941,7 +1009,12 @@ impl Connection {
             None
         };
         let (availability, active) = availability.unzip();
-        let pending = crate::approval::pending(rpc.index.as_ref(), &session_id).await;
+        if version >= 3
+            && let Some(title) = rpc.index.session_title(&session_id).await
+        {
+            record_info.title = Some(title);
+        }
+        let pending = crate::permissions::approval::pending(rpc.index.as_ref(), &session_id).await;
         let mut pending_ids = HashSet::with_capacity(pending.len());
         let mut pending_notices = Vec::with_capacity(pending.len());
         for (branch_id, request) in pending {
@@ -949,17 +1022,28 @@ impl Connection {
             let identities = (version >= 3 && self.mcp_identity())
                 .then(|| mcp_identity::live(&session, &branch_id))
                 .flatten();
+            let approval = (version >= 3
+                && (self.offers(APPROVAL_TOOL_FEATURE) || self.offers(APPROVAL_GRANT_FEATURE)))
+            .then(|| {
+                session
+                    .line(&branch_id)
+                    .ok()
+                    .and_then(|owner| owner.get::<ApprovalToolMetas>())
+                    .and_then(|metas| metas.get(&request.approval_id).cloned())
+            })
+            .flatten();
             let approval_tool = (version >= 3 && self.offers(APPROVAL_TOOL_FEATURE))
                 .then(|| {
-                    session
-                        .line(&branch_id)
-                        .ok()
-                        .and_then(|owner| owner.get::<ApprovalToolMetas>())
-                        .and_then(|metas| {
-                            metas
-                                .get(&request.approval_id)
-                                .map(|identity| identity.for_reader(&self.id))
-                        })
+                    approval
+                        .as_ref()
+                        .map(|identity| identity.for_reader(&self.id))
+                })
+                .flatten();
+            let approval_grant = (version >= 3 && self.offers(APPROVAL_GRANT_FEATURE))
+                .then(|| {
+                    approval
+                        .as_ref()
+                        .and_then(|identity| identity.grant.clone())
                 })
                 .flatten();
             pending_notices.push(approval_request(
@@ -969,6 +1053,7 @@ impl Connection {
                 request,
                 identities.as_ref(),
                 approval_tool,
+                approval_grant,
             ));
         }
         #[cfg(feature = "testing")]
@@ -1361,7 +1446,7 @@ impl Connection {
             _ = cancel.cancelled() => return,
             result = session.closed() => result,
         };
-        if crate::control::is_shutdown_requested(&self.hub.control)
+        if crate::connection::control::is_shutdown_requested(&self.hub.control)
             && self
                 .hub
                 .ctx
@@ -1577,7 +1662,7 @@ mod tests {
     async fn a_full_progress_allowance_maps_to_dropped_and_recovers_after_a_read() {
         let (sender, mut queue) = Sender::new(
             tokio_util::sync::CancellationToken::new(),
-            crate::close::CloseRecorder::default(),
+            crate::connection::close::CloseRecorder::default(),
         );
         let notice = || {
             Notification::Lagged(crate::protocol::LaggedNotice {

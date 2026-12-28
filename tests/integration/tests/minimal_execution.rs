@@ -1,22 +1,21 @@
 use crate::compaction_support;
 use crate::process_support;
+use dim_agent_capabilities::host_platform::toolchain::Toolchains;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettings, Switches},
+    defaults::adapters::DefaultPrepareModelPlugin,
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
+    host_platform::execution_settings::{ExecutionSettings, Switches},
     host_platform::{
         ExecShellRuntime, HostFacts, HostPlatform, HostPlatformConfig, HostPlatformPlugin,
         OutputEncoding, ShellEdition, ShellSource, ShellStatus, resolve_shell, testing,
     },
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
-    shell_session::{CallContext, ShellCommandRequest, ShellSession},
-    skill_settings::SkillSettingsHost,
-    skills::{MemorySkillSettings, SkillsCatalogPlugin},
+    shell::session::{CallContext, ShellCommandRequest, ShellSession},
+    skills::SkillsCatalogPlugin,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -225,13 +224,10 @@ impl Harness {
         );
         builder.plugin(|names| Ok(Box::new(SkillsCatalogPlugin::new(names)?)));
         let agent = MinimalHost::start_with(&builder, |root, _| {
-            root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
-                MemorySkillSettings::default(),
-            ))))?;
             root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
                 Switches::default(),
             )))?;
-            root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
+            root.provide_as::<Toolchains>(Arc::new(Toolchains::fixed(vec![])))?;
             Ok(())
         })
         .await
@@ -655,7 +651,7 @@ async fn new_persistent_shells_and_environment_refresh_use_current_preferences()
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
         .unwrap()
-        .configure(dim_agent_capabilities::prompt_sources::refresh())
+        .configure(dim_agent_capabilities::prompt::sources::refresh())
         .await
         .unwrap();
     harness
@@ -844,7 +840,11 @@ async fn a_direct_shell_call_needs_no_title_and_rejects_an_invalid_one_before_st
             .await
             .unwrap_err();
         assert!(
-            error.reason.contains("nonblank single-line"),
+            matches!(
+                &error,
+                dim_agent_capabilities::shell::session::ShellCommandError::InvalidTitle { message }
+                    if message.contains("nonblank single-line")
+            ),
             "{title:?}: {error}"
         );
     }
@@ -1598,6 +1598,14 @@ async fn occupying_task_settles_after_large_output() {
     harness.shutdown().await;
 }
 
+const SHELL_RETAINED_KIB: usize = 64;
+
+fn occupying_burst() -> String {
+    const PTY_READ_KIB: usize = 4;
+    let kib_lines = SHELL_RETAINED_KIB + PTY_READ_KIB;
+    format!(r#"printf "%01023d\n" $(seq 1 {kib_lines}); sleep 1.2; echo burst-tail"#)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn occupying_task_settles_when_the_output_bursts_past_the_retained_window() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -1608,7 +1616,7 @@ async fn occupying_task_settles_when_the_output_bursts_past_the_retained_window(
             &[(
                 "execute",
                 json!({
-                    "command": "seq 1 400000; sleep 1.2; seq 400001 400100",
+                    "command": occupying_burst(),
                     "timeoutMs": 100
                 }),
             )],
@@ -1626,8 +1634,10 @@ async fn occupying_task_settles_when_the_output_bursts_past_the_retained_window(
         .unwrap()
         .to_owned();
     let output = std::fs::read_to_string(output_path).unwrap();
+    assert!(output.len() > SHELL_RETAINED_KIB * 1024);
+    assert!(output.lines().count() > SHELL_RETAINED_KIB);
     assert!(
-        output.ends_with("400100\n"),
+        output.ends_with("burst-tail\n"),
         "{}",
         &output[output.len() - 100..]
     );
@@ -1657,7 +1667,7 @@ async fn an_occupying_burst_settles_while_a_background_job_runs() {
             &[(
                 "execute",
                 json!({
-                    "command": "seq 1 400000; sleep 1.2; seq 400001 400100",
+                    "command": occupying_burst(),
                     "timeoutMs": 100
                 }),
             )],
@@ -1673,7 +1683,7 @@ async fn an_occupying_burst_settles_while_a_background_job_runs() {
 
     let events = until_settled(&session, "both ends", |events| ended(events).len() == 2).await;
     let ends = ended(&events);
-    for (task, expected) in [(&job, "done"), (&occupying, "400100\n")] {
+    for (task, expected) in [(&job, "done"), (&occupying, "burst-tail\n")] {
         let (_, end) = ends
             .iter()
             .find(|(_, data)| &data.task_id == task)

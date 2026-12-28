@@ -1,29 +1,127 @@
+use crate::commands;
+use crate::config::Config;
 use crate::projection::tool_id;
-use agent_client_protocol::Error;
+use crate::rpc::Rpc;
+use agent_client_protocol::{Error, v1::schema as acp};
 use dim_agent_types::{
     CollaborationDelivery, CollaborationOutcome, PreferenceUpdate, SessionConfigExpectation,
 };
 use dim_client::wire::{Event, EventContent};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+#[derive(Default)]
+pub(crate) struct Declarations {
+    pub(crate) lody: bool,
+    pub(crate) usage: bool,
+    pub(crate) subagents: bool,
+    pub(crate) elicitation: bool,
+    pub(crate) history: bool,
+    pub(crate) suggestions: bool,
+}
+impl Declarations {
+    pub(crate) fn read(meta: Option<&acp::Meta>) -> Self {
+        let lody = meta
+            .and_then(|meta| meta.get(crate::protocol::LODY))
+            .and_then(Value::as_object);
+        let version = |name: &str| {
+            lody.and_then(|lody| lody.get(name))
+                .and_then(Value::as_object)
+                .and_then(|capability| capability.get("version"))
+        };
+        Self {
+            lody: lody.is_some(),
+            usage: lody.is_some() && version("usage").is_none_or(|v| v == 1),
+            subagents: version("subagentEvents") == Some(&json!(1)),
+            elicitation: version("elicitation") == Some(&json!(1))
+                || meta
+                    .and_then(|meta| meta.get(crate::protocol::ELICITATION))
+                    .and_then(Value::as_object)
+                    .and_then(|capability| capability.get("version"))
+                    == Some(&json!(1)),
+            history: version("sessionHistory") == Some(&json!(2)),
+            suggestions: version(crate::protocol::PROMPT_SUGGESTIONS) == Some(&json!(1)),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Controls {
     pub configuration: SessionConfigExpectation,
     pub fork_turn: Option<String>,
+    pub goal: Option<Action>,
 }
-pub(crate) fn controls(method: &str, value: &Value) -> Result<Controls, Error> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct GoalControl {
+    pub session_id: String,
+    pub action: ActionName,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ActionName {
+    Set,
+    Pause,
+    Resume,
+    Clear,
+}
+
+impl ActionName {
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Set => "session.goal.set",
+            Self::Pause => "session.goal.pause",
+            Self::Resume => "session.goal.resume",
+            Self::Clear => "session.goal.clear",
+        }
+    }
+
+    pub fn driving(self) -> bool {
+        matches!(self, Self::Set | Self::Resume)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Action {
+    version: u32,
+    pub action: ActionName,
+    pub objective: Option<String>,
+}
+
+pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Controls, Error> {
     let Some(lody) = value.get("_meta").and_then(|meta| meta.get("lody")) else {
         return Ok(Controls::default());
     };
     let meta = lody.as_object().ok_or_else(Error::invalid_params)?;
-    for field in ["steer", "goalControl", "worktreeProject"] {
+    for field in ["steer", "worktreeProject"] {
         if meta.contains_key(field) {
             return Err(unsupported(field));
         }
     }
     let mut controls = Controls::default();
+    if let Some(value) = meta.get("goalControl") {
+        if !goals || method != "session/prompt" {
+            return Err(unsupported("goalControl"));
+        }
+        let control: Action =
+            serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
+        if control.version != 1
+            || match control.action {
+                ActionName::Set => control
+                    .objective
+                    .as_ref()
+                    .is_none_or(|text| text.trim().is_empty() || text.chars().count() > 4000),
+                _ => value.get("objective").is_some(),
+            }
+        {
+            return Err(Error::invalid_params());
+        }
+        controls.goal = Some(control);
+    }
     if let Some(value) = meta.get("sessionConfig") {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -118,12 +216,177 @@ pub(crate) fn unsupported(field: &str) -> Error {
         .data(json!({"code":"unsupported_control","field":field}))
 }
 
-pub(crate) fn capabilities(fork: bool) -> Value {
-    let mut value = json!({"sessionHistory":{"version":2},"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Snapshot {
+    pub(crate) rate_limits: Vec<Limit>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Limit {
+    limit_id: String,
+    scope: Scope,
+    windows: Vec<Window>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Scope {
+    provider_id: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Window {
+    used_percent: f64,
+    window_duration_seconds: Option<u64>,
+    resets_at_epoch_seconds: Option<u64>,
+}
+
+pub(crate) async fn rate_limits(rpc: &Rpc, provider: Option<&str>) -> Result<Snapshot, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Provider {
+        provider_id: String,
+    }
+    let mut providers: Vec<Provider> = rpc.typed("account.providers", json!({})).await?;
+    if let Some(provider) = provider {
+        providers.retain(|listed| listed.provider_id == provider);
+    }
+    let mut rate_limits = Vec::new();
+    for Provider { provider_id } in providers {
+        let Some(report) = commands::usage_report(rpc, &provider_id, None).await? else {
+            continue;
+        };
+        let windows: Vec<Window> = report.windows.iter().filter_map(window).collect();
+        if windows.is_empty() {
+            continue;
+        }
+        rate_limits.push(Limit {
+            limit_id: provider_id.clone(),
+            scope: Scope { provider_id },
+            windows,
+        });
+    }
+    Ok(Snapshot { rate_limits })
+}
+
+fn window(window: &commands::Window) -> Option<Window> {
+    if window.token_cap == 0 {
+        return None;
+    }
+    Some(Window {
+        used_percent: ((window.token_used as f64 / window.token_cap as f64) * 100.0)
+            .clamp(0.0, 100.0),
+        window_duration_seconds: window.duration_hours.checked_mul(3600),
+        resets_at_epoch_seconds: window.expires_at.as_deref().and_then(epoch_seconds),
+    })
+}
+
+fn epoch_seconds(value: &str) -> Option<u64> {
+    let at =
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()?;
+    u64::try_from(at.unix_timestamp())
+        .ok()
+        .filter(|seconds| *seconds > 0)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelCapabilities<'a> {
+    version: u32,
+    models: BTreeMap<&'a str, ModelEfforts<'a>>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelEfforts<'a> {
+    effort_values: &'a [String],
+}
+
+pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option<Value> {
+    if agent.is_some_and(|agent| agent.starts_with("external:")) {
+        return None;
+    }
+    let models: BTreeMap<_, _> = config
+        .declared_efforts()
+        .map(|(id, effort_values)| (id, ModelEfforts { effort_values }))
+        .collect();
+    if models.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "modelCapabilities": ModelCapabilities { version: 1, models }
+    }))
+}
+
+pub(crate) fn capabilities(
+    fork: bool,
+    declarations: &Declarations,
+    session_title: bool,
+    rate_limits: bool,
+    goals: bool,
+) -> Value {
+    let mut value = json!({"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+    if declarations.usage {
+        value["usage"] = json!({"version":1});
+    }
+    if goals {
+        let actions = ["set", "pause", "resume", "clear"];
+        value[crate::protocol::GOAL] = json!({
+            "version":1, "actions":actions, "controlActions":["pause","clear"], "promptActions":actions
+        });
+    }
+    if session_title {
+        value["sessionTitle"] = json!({"version":1});
+    }
+    if declarations.suggestions {
+        value[crate::protocol::PROMPT_SUGGESTIONS] = json!({"version":1});
+    }
+    if declarations.history {
+        value["sessionHistory"] = json!({"version":2});
+    }
     if fork {
         value["forkAtTurn"] = json!({"version":1});
     }
+    if rate_limits {
+        value["rateLimits"] = json!({"version":1,"query":true});
+    }
     value
+}
+
+pub(crate) fn elicitation_meta(custom_answer_for: Option<&str>) -> acp::Meta {
+    let elicitation = match custom_answer_for {
+        Some(question) => json!({"version":1,"customAnswerFor":question}),
+        None => json!({"version":1}),
+    };
+    crate::protocol::lody(json!({"elicitation": elicitation}))
+}
+
+pub(crate) fn title_source(source: Option<&str>) -> Option<&'static str> {
+    match source? {
+        "auto" => Some("generated"),
+        "manual" => Some("explicit"),
+        _ => None,
+    }
+}
+
+const SESSION_TITLE_SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) async fn announces_session_title(rpc: &Rpc, declared: bool) -> bool {
+    if !declared || !rpc.supports("settings.read") {
+        return false;
+    }
+    let settings = match tokio::time::timeout(
+        SESSION_TITLE_SETTINGS_TIMEOUT,
+        rpc.call(
+            "settings.read",
+            json!({"source":"session-title","scope":"user"}),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(settings)) => settings,
+        _ => return false,
+    };
+    settings.pointer("/document/enabled") == Some(&Value::Bool(true))
 }
 
 struct Run {
@@ -281,5 +544,299 @@ impl Subagents {
         }
         *self = Self::default();
         output
+    }
+}
+
+pub(crate) fn goal(read: &dim_agent_types::GoalRead) -> Value {
+    use dim_agent_types::GoalViewStatus::*;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Snapshot<'a> {
+        objective: &'a str,
+        status: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_reason: Option<&'a str>,
+    }
+    let snapshot = read.goal.as_ref().map(|view| {
+        let (status, last_reason) = match &view.status {
+            Active => ("active", Option::None),
+            Completed => ("complete", Option::None),
+            Blocked => ("blocked", Option::None),
+            Paused(reason) => ("paused", Some(reason.as_str())),
+            None => ("paused", Option::None),
+        };
+        Snapshot {
+            objective: &view.objective,
+            status,
+            last_reason,
+        }
+    });
+    json!({(crate::protocol::GOAL):snapshot})
+}
+
+pub(crate) fn goal_update(read: &dim_agent_types::GoalRead) -> acp::SessionUpdate {
+    acp::SessionUpdate::SessionInfoUpdate(
+        acp::SessionInfoUpdate::new().meta(crate::protocol::lody(goal(read))),
+    )
+}
+
+impl crate::outbox::Outbox {
+    pub(crate) fn suggestion(
+        &self,
+        cx: &agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
+        session_id: &str,
+        source_turn_id: &str,
+        text: Option<String>,
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Suggestion<'a> {
+            session_id: &'a str,
+            source_turn_id: &'a str,
+            result: Prediction,
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum Prediction {
+            Completed { text: Option<String> },
+        }
+        let params = Suggestion {
+            session_id,
+            source_turn_id,
+            result: Prediction::Completed { text },
+        };
+        self.notify(
+            cx,
+            "_lody/session/prompt_suggestion",
+            serde_json::to_value(params).map_err(|_| Error::internal_error())?,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_output_tokens: Option<u64>,
+    #[serde(rename = "costUSD", skip_serializing_if = "Option::is_none")]
+    cost_usd: Option<f64>,
+}
+
+impl ModelUsage {
+    fn split(usage: &dim_agent_types::Usage) -> Option<Self> {
+        let read = usage.cache_read_tokens?;
+        let write = usage.cache_write_tokens.unwrap_or_default();
+        let reasoning = usage.reasoning_tokens.unwrap_or_default();
+        if [
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+            read,
+            write,
+            reasoning,
+        ]
+        .into_iter()
+        .any(|n| {
+            n.fract() != 0.0 || !(0.0..=dim_agent_types::JS_MAX_SAFE_INTEGER as f64).contains(&n)
+        }) {
+            return None;
+        }
+        Some(Self {
+            input_tokens: (usage.prompt_tokens as u64).checked_sub(read as u64 + write as u64)?,
+            output_tokens: (usage.completion_tokens as u64).checked_sub(reasoning as u64)?,
+            cache_read_input_tokens: read as u64,
+            cache_creation_input_tokens: usage.cache_write_tokens.map(|n| n as u64),
+            reasoning_output_tokens: usage.reasoning_tokens.map(|n| n as u64),
+            cost_usd: usage.cost.filter(|cost| {
+                cost.is_finite()
+                    && *cost >= 0.0
+                    && usage
+                        .currency
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("USD"))
+            }),
+        })
+    }
+
+    fn plus(self, next: Self) -> Option<Self> {
+        let detail = |a: Option<u64>, b: Option<u64>| {
+            a.or(b)
+                .map(|_| a.unwrap_or_default() + b.unwrap_or_default())
+        };
+        let total = Self {
+            input_tokens: self.input_tokens + next.input_tokens,
+            output_tokens: self.output_tokens + next.output_tokens,
+            cache_read_input_tokens: self.cache_read_input_tokens + next.cache_read_input_tokens,
+            cache_creation_input_tokens: detail(
+                self.cache_creation_input_tokens,
+                next.cache_creation_input_tokens,
+            ),
+            reasoning_output_tokens: detail(
+                self.reasoning_output_tokens,
+                next.reasoning_output_tokens,
+            ),
+            cost_usd: self
+                .cost_usd
+                .zip(next.cost_usd)
+                .map(|(a, b)| a + b)
+                .filter(|n| n.is_finite()),
+        };
+        [
+            total.input_tokens,
+            total.output_tokens,
+            total.cache_read_input_tokens,
+            total.cache_creation_input_tokens.unwrap_or_default(),
+            total.reasoning_output_tokens.unwrap_or_default(),
+        ]
+        .into_iter()
+        .all(|n| n <= dim_agent_types::JS_MAX_SAFE_INTEGER)
+        .then_some(total)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageSnapshot<'a> {
+    usage: ModelUsage,
+    model_usage: &'a BTreeMap<String, ModelUsage>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageUpdate<'a> {
+    session_id: &'a str,
+    #[serde(flatten)]
+    snapshot: UsageSnapshot<'a>,
+    delta: UsageSnapshot<'a>,
+    #[serde(rename = "_meta")]
+    meta: UsageMeta<'a>,
+}
+
+#[derive(Serialize)]
+struct UsageMeta<'a> {
+    lody: UsageScopeMeta<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageScopeMeta<'a> {
+    usage_scope_id: &'a str,
+}
+
+struct PendingUsage {
+    turn: String,
+    request: String,
+    key: String,
+    usage: ModelUsage,
+}
+
+#[derive(Default)]
+struct BranchUsage {
+    through: u64,
+    pending: Option<PendingUsage>,
+}
+
+pub(crate) struct UsageScope {
+    id: String,
+    branches: HashMap<String, BranchUsage>,
+    totals: BTreeMap<String, ModelUsage>,
+}
+
+impl UsageScope {
+    pub(crate) fn new() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            branches: HashMap::new(),
+            totals: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn resume(
+        &mut self,
+        directory: Option<dim_client::wire::BranchDirectory>,
+        branch: &str,
+        through: u64,
+    ) {
+        for state in self.branches.values_mut() {
+            state.pending = None;
+        }
+        for entry in directory.into_iter().flat_map(|d| d.branches) {
+            if entry.branch_id != branch {
+                let state = self.branches.entry(entry.branch_id).or_default();
+                state.through = state.through.max(entry.head);
+            }
+        }
+        let state = self.branches.entry(branch.to_owned()).or_default();
+        state.through = state.through.max(through);
+    }
+
+    pub(crate) fn event(&mut self, notice: &dim_client::wire::EventNotice) -> Option<Value> {
+        let state = self.branches.entry(notice.branch_id.clone()).or_default();
+        if notice.event.sequence <= state.through {
+            return None;
+        }
+        state.through = notice.event.sequence;
+        match &notice.event.content {
+            EventContent::ModelUsage(data) => {
+                state.pending = notice
+                    .usage_source
+                    .as_ref()
+                    .filter(|s| s.checked)
+                    .and_then(|s| {
+                        Some(PendingUsage {
+                            turn: data.turn_id.clone(),
+                            request: data.request_id.clone(),
+                            key: crate::config::v2_value(&s.provider_id, &s.model_id),
+                            usage: ModelUsage::split(&data.usage)?,
+                        })
+                    });
+                return None;
+            }
+            EventContent::ModelStart(_) | EventContent::BranchEnd(_) => {
+                state.pending = None;
+                return None;
+            }
+            EventContent::ModelEnd(data)
+                if state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.turn == data.turn_id && p.request == data.request_id) => {}
+            EventContent::TurnEnd(data)
+                if state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.turn == data.turn_id) => {}
+            _ => return None,
+        }
+        let PendingUsage { key, usage, .. } = state.pending.take()?;
+        let total = match self.totals.get(&key) {
+            Some(previous) => previous.plus(usage)?,
+            None => usage,
+        };
+        self.totals.insert(key.clone(), total);
+        Some(
+            serde_json::to_value(UsageUpdate {
+                session_id: &notice.session_id,
+                snapshot: UsageSnapshot {
+                    usage,
+                    model_usage: &self.totals,
+                },
+                delta: UsageSnapshot {
+                    usage,
+                    model_usage: &BTreeMap::from([(key, usage)]),
+                },
+                meta: UsageMeta {
+                    lody: UsageScopeMeta {
+                        usage_scope_id: &self.id,
+                    },
+                },
+            })
+            .expect("usage contains only finite numbers and string keys"),
+        )
     }
 }

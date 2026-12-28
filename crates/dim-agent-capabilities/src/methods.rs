@@ -1339,6 +1339,118 @@ impl SessionMethods {
     }
 }
 
+pub type WithdrawnLookup = Arc<dyn Fn(Option<&str>) -> Result<RpcError, RpcError> + Send + Sync>;
+
+pub struct ManagementMethods {
+    table: Arc<MethodTable>,
+    closing: CancellationToken,
+    withdrawn: Option<WithdrawnLookup>,
+}
+
+impl ManagementMethods {
+    pub fn new(
+        table: Arc<MethodTable>,
+        closing: CancellationToken,
+        withdrawn: Option<WithdrawnLookup>,
+    ) -> Self {
+        Self {
+            table,
+            closing,
+            withdrawn,
+        }
+    }
+
+    pub fn register_handler(
+        methods: &Self,
+        ctx: &Ctx,
+        namespace: &str,
+        declarations: Vec<MethodDecl>,
+        handler: Handler,
+    ) -> Result<(), Error> {
+        if methods.closing.is_cancelled() {
+            return Err(MethodRegistrationError::Closed {
+                message: "Management methods are closed".into(),
+            }
+            .into());
+        }
+        methods
+            .table
+            .register(ctx, namespace, declarations, handler)
+            .map_err(Error::from)
+    }
+
+    pub fn call(
+        methods: &Self,
+        method: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+    ) -> Result<Accepted, RpcError> {
+        if methods.closing.is_cancelled() {
+            return Err(RpcError::reloading());
+        }
+        let withdrawn = &methods.withdrawn;
+        methods
+            .table
+            .call_with_withdrawn(method, params, site, entry_stopping, progress, |row| {
+                match withdrawn {
+                    Some(lookup) => lookup(row),
+                    None => Err(RpcError::unknown_method()),
+                }
+            })
+    }
+}
+
+pub fn is_mutating(methods: &ManagementMethods, name: &str) -> bool {
+    methods
+        .table
+        .listed_summary()
+        .into_iter()
+        .any(|decl| decl.name == name && decl.mutating)
+}
+
+#[rutis::service]
+impl ManagementMethods {
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        namespace: String,
+        declarations: Vec<MethodDecl>,
+        call: impl Fn(
+            ForeignMethodCall,
+        )
+            -> BoxFuture<'static, std::result::Result<ForeignMethodReply, ForeignCallError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), MethodRegistrationError> {
+        if self.closing.is_cancelled() {
+            return Err(MethodRegistrationError::Closed {
+                message: "Management methods are closed".into(),
+            });
+        }
+        self.table
+            .register_foreign(ctx, &namespace, declarations, Arc::new(call))
+    }
+
+    pub async fn cancelled(&self, call_id: String) -> bool {
+        self.table.cancelled(&call_id).await
+    }
+
+    pub fn progress(&self, call_id: String, data: Value) {
+        self.table.progress(&call_id, data);
+    }
+
+    pub fn holds(&self, name: &str) -> bool {
+        self.table.holds(name)
+    }
+
+    pub fn listed(&self) -> Vec<MethodListed> {
+        self.table.listed_summary()
+    }
+}
+
 pub struct SessionMethodsPlugin {
     table: Key<SessionMethods>,
     reserved: Option<Key<ReservedMethods>>,

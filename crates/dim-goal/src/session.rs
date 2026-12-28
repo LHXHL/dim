@@ -3,7 +3,7 @@ use crate::text;
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt::guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
@@ -188,7 +188,12 @@ impl Owner {
         let written = serde_json::to_value(&change).expect("a change is data");
         let read = goal_line(&self.identity, &branch, "change", vec![written])
             .await
-            .map_err(RpcError::from)?;
+            .map_err(|failure| match failure {
+                GoalLineFailure::NoGoal(branch) => {
+                    RpcError::app(-32000, "no_goal", format!("No goal on {branch}."))
+                }
+                other => RpcError::from(other.into_agent()),
+            })?;
         let sequence = serde_json::from_value::<u64>(read.unwrap_or_default())
             .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
         reply(json!({ "sequence": sequence }))
@@ -206,11 +211,13 @@ async fn read_goal(
             crate::read::current(tree, &id, cancel).await
         }
         Ok(_) => match goal_line(identity, &id, "read", vec![]).await {
-            Err(AgentError::BranchEnded(_)) => crate::read::current(tree, &id, cancel).await,
-            result => result.and_then(|read| {
-                serde_json::from_value::<dim_agent_types::GoalRead>(read.unwrap_or_default())
-                    .map_err(|error| AgentError::fault("goalLine", error.to_string()))
-            }),
+            Err(GoalLineFailure::BranchEnded(_)) => crate::read::current(tree, &id, cancel).await,
+            result => result
+                .map_err(GoalLineFailure::into_agent)
+                .and_then(|read| {
+                    serde_json::from_value::<dim_agent_types::GoalRead>(read.unwrap_or_default())
+                        .map_err(|error| AgentError::fault("goalLine", error.to_string()))
+                }),
         },
         Err(AgentError::UnknownBranch(_)) => crate::read::current(tree, &id, cancel).await,
         Err(error) => Err(error),
@@ -222,21 +229,24 @@ async fn goal_line(
     branch: &str,
     method: &str,
     args: Vec<Value>,
-) -> Result<Option<Value>, AgentError> {
+) -> Result<Option<Value>, GoalLineFailure> {
     scope
         .line_call(LineCall::new(branch, "goalLine", method, args))
         .await
         .map_err(|error| match error {
             RouteError::NoService { service } if service == "goalLine" => {
-                AgentError::Reloading("Goal".into())
+                GoalLineFailure::Reloading("Goal".into())
             }
             RouteError::Owner {
                 data: Some(data), ..
             } => match serde_json::from_value::<GoalLineFailure>(*data) {
-                Ok(failure) => failure.into_agent(),
-                Err(error) => AgentError::fault("goalLine", error.to_string()),
+                Ok(failure) => failure,
+                Err(error) => GoalLineFailure::Fault {
+                    component: "goalLine".into(),
+                    message: error.to_string(),
+                },
             },
-            error => AgentError::from(error),
+            error => GoalLineFailure::of(AgentError::from(error)),
         })
 }
 

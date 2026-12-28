@@ -22,6 +22,13 @@ struct Read {
 impl Worker {
     fn compaction_projection(&mut self, target: &CompactionTarget) -> Option<&mut Projection> {
         if target.session_id == self.session_id {
+            if target.inherited {
+                return self
+                    .inherited
+                    .as_mut()?
+                    .segment_mut(&target.branch_id)
+                    .map(|segment| &mut segment.projection);
+            }
             if target.branch_id == ROOT_BRANCH_ID {
                 Some(&mut self.projection)
             } else {
@@ -38,6 +45,13 @@ impl Worker {
 
     fn compaction_visible(&self, target: &CompactionTarget) -> bool {
         if target.session_id == self.session_id {
+            if target.inherited {
+                return self.focus == self.default_branch
+                    && self
+                        .inherited
+                        .as_ref()
+                        .is_some_and(|inherited| inherited.segment(&target.branch_id).is_some());
+            }
             target.branch_id == self.focus || self.side.as_ref() == Some(&target.branch_id)
         } else {
             target.branch_id == ROOT_BRANCH_ID
@@ -57,6 +71,19 @@ impl Worker {
         state: CompactionDetailState,
         data: Option<&ContextCompactionData>,
     ) {
+        if target.session_id == self.session_id && target.inherited {
+            let updated = self
+                .inherited
+                .as_mut()
+                .and_then(|inherited| inherited.segment_mut(&target.branch_id))
+                .is_some_and(|segment| {
+                    segment.set_compaction(&target.event_id, target.sequence, state, data)
+                });
+            if updated {
+                self.changed();
+            }
+            return;
+        }
         if self
             .compaction_projection(target)
             .is_some_and(|projection| {
@@ -145,6 +172,11 @@ impl Worker {
                 ),
             }
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn compaction_in_flight(&self) -> bool {
+        self.compaction.request.is_some()
     }
 
     pub(super) fn owns_compaction(&self, id: u64) -> bool {

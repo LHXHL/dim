@@ -1,7 +1,7 @@
 use super::*;
 use axum::{Router, body::Body, http::StatusCode, routing::post};
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
+    defaults::adapters::DefaultPrepareModelPlugin,
     history::HistoryRenderer,
     host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelProtocol,
@@ -13,7 +13,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::Feature;
 use dim_agent_runtime::SessionLines;
 use dim_app_server::{
-    managed_provider::{
+    provider::managed_provider::{
         AccountSnapshot, AccountView, CredentialLease, ExecutionAuthorization, LeaseOwner,
         ManagedCatalog, ManagedError, ManagedFuture, ManagedModel, ManagedProvider,
         ManagedProviderRow, ProviderDescriptor, WebSearchRequest, WebSearchResponse,
@@ -23,7 +23,7 @@ use dim_app_server::{
             Usage,
         },
     },
-    model_catalog::ModelEntry,
+    provider::model_catalog::ModelEntry,
 };
 use rutis::Ctx;
 use rutis::host::BoxFuture;
@@ -41,6 +41,7 @@ enum Limited {
     Stripped,
     Delisted,
     EmptyModalities,
+    ProviderModels(&'static [(&'static str, &'static str)]),
 }
 
 struct Fixture {
@@ -82,12 +83,16 @@ impl ManagedProvider for Provider {
         self.0.bound_writes && provider == "managed-fixture"
     }
     fn providers(&self) -> Vec<ProviderDescriptor> {
-        vec![ProviderDescriptor {
-            provider_id: "managed-fixture".into(),
+        let descriptor = |id: &str| ProviderDescriptor {
+            provider_id: id.into(),
             display_name: "Managed fixture".into(),
             login_methods: vec!["browser".into()],
             default_directory: Some("https://accounts.example".into()),
-        }]
+        };
+        match *self.0.limited.lock().unwrap() {
+            Limited::ProviderModels(rows) => rows.iter().map(|(id, _)| descriptor(id)).collect(),
+            _ => vec![descriptor("managed-fixture")],
+        }
     }
     fn status(&self, provider: &str) -> ManagedFuture<AccountSnapshot> {
         ready(match provider {
@@ -165,7 +170,7 @@ impl ManagedProvider for Provider {
     ) -> ManagedFuture<WebSearchResponse> {
         ready(Err(ManagedError::TokenMissing))
     }
-    fn catalog(&self, _: &str, _: CancellationToken) -> ManagedFuture<ManagedCatalog> {
+    fn catalog(&self, provider: &str, _: CancellationToken) -> ManagedFuture<ManagedCatalog> {
         let entry: ModelEntry = serde_json::from_value(json!({"modelId":"fixture-model",
         "displayName":"Fixture model","status":"active",
         "metadata":{"reasoning":{"supported":true,"effortOptions":["low","high"]},
@@ -210,6 +215,10 @@ impl ManagedProvider for Provider {
         }
         match *self.0.limited.lock().unwrap() {
             Limited::Absent | Limited::Evolved | Limited::Stripped => {}
+            Limited::ProviderModels(rows) => {
+                let (_, id) = rows.iter().find(|(name, _)| *name == provider).unwrap();
+                models[0].entry.model_id = (*id).to_owned();
+            }
             Limited::EmptyModalities => {
                 let empty = |id: &str, vision: bool| -> ManagedModel {
                     let entry: ModelEntry = serde_json::from_value(json!({
@@ -378,6 +387,19 @@ async fn open_local(server: &RunningServer) -> Client {
 
 pub(super) fn approval_provider() -> ManagedProviderRow {
     fixture_row(true).1
+}
+
+pub(super) fn provider_models(rows: &'static [(&'static str, &'static str)]) -> ManagedProviderRow {
+    let (fixture, row) = fixture_row(false);
+    *fixture.limited.lock().unwrap() = Limited::ProviderModels(rows);
+    row
+}
+
+pub(super) fn account_with_logout() -> (ManagedProviderRow, impl FnOnce()) {
+    let (fixture, row) = fixture_row(false);
+    (row, move || {
+        fixture.account.lock().unwrap().account = None;
+    })
 }
 
 fn fixture_row(bound_writes: bool) -> (Arc<Fixture>, ManagedProviderRow) {
@@ -610,7 +632,7 @@ async fn an_injected_managed_provider_serves_accounts_and_recovers_credentials()
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -1201,7 +1223,7 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -3216,7 +3238,7 @@ async fn a_bound_submission_joined_before_a_default_move_is_refused() {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -3330,4 +3352,63 @@ async fn a_bound_submission_joined_before_a_default_move_is_refused() {
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn across_branches_recovers_a_receipt_when_the_selected_model_is_gone() {
+    let directory = private_temp_dir("dm-model-");
+    let home = directory.path().canonicalize().unwrap();
+    let (fixture, row) = fixture_row(true);
+    let (server, agent) = launch_with_agent(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            managed_provider: Some(row),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let provider = json!({"providerId":"managed-fixture"});
+    assert_ok(&client.rpc("provider.refresh", provider.clone()).await);
+    let created = client.rpc("session.create", json!({
+        "cwd":home,"tools":["branch"],"model":{"provider":"managed-fixture","modelId":"fixture-model"}
+    })).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
+    let mut request = json!({
+        "sessionId":id,"branchId":"main","submissionId":uuid::Uuid::new_v4().to_string(),
+        "mode":"queue","text":"original","requireDefault":true,"acrossBranches":true
+    });
+    let original = client.rpc("session.submit", request.clone()).await;
+    assert_ok(&original);
+    session.idle("main").await.unwrap();
+    let child = managed_child(&mut client, id, "next").await;
+    managed_default(&mut client, id, &child).await;
+    session.idle(&child).await.unwrap();
+    let mut bound = bound_client(&server).await;
+    *fixture.limited.lock().unwrap() = Limited::Delisted;
+    let removed = client.rpc("provider.refresh", provider).await;
+    assert_ok(&removed);
+    assert_eq!(removed["result"]["models"], json!([]));
+    request["branchId"] = json!(child);
+    request["authorization"] = json!({"providerId":"managed-fixture","claims":{}});
+    let recovered = bound.rpc("session.submit", request.clone()).await;
+    assert_ok(&recovered);
+    assert_eq!(
+        recovered["result"]["event"]["id"],
+        original["result"]["event"]["id"]
+    );
+    assert_eq!(recovered["result"]["branchId"], "main");
+    assert_eq!(recovered["result"]["inserted"], false);
+    request["submissionId"] = json!(uuid::Uuid::new_v4().to_string());
+    let refused = bound.rpc("session.submit", request).await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "execution_authorization_unavailable",
+        "{refused}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
 }

@@ -1,8 +1,9 @@
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use dim_agent_types::{
     CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource,
-    McpToolIdentity, ROOT_BRANCH_ID, ToolContent, ToolContentBlock, ToolResult, UserInput, markup,
-    temporary_mcp_server,
+    McpToolIdentity, ROOT_BRANCH_ID, ToolContent, ToolContentBlock, ToolResult, UserInput,
+    grant::{GrantKind, GrantMode, SessionGrant},
+    markup, temporary_mcp_server,
 };
 use dim_client::wire::{Event, EventContent, Progress};
 use serde_json::{Value, json};
@@ -99,9 +100,7 @@ fn meta(lody: Option<Value>, turn: Option<&str>) -> Option<acp::Meta> {
     if let Some(turn) = turn {
         lody.insert("turnId".into(), json!(turn));
     }
-    let mut meta = acp::Meta::new();
-    meta.insert("lody".into(), Value::Object(lody));
-    Some(meta)
+    Some(crate::protocol::lody(Value::Object(lody)))
 }
 
 fn text_content(text: &str) -> acp::ToolCallContent {
@@ -222,7 +221,7 @@ fn tool_content(content: &ToolContent) -> Vec<acp::ToolCallContent> {
     }
 }
 
-fn preview(content: &ToolContent) -> String {
+pub(crate) fn preview(content: &ToolContent) -> String {
     let text = match content {
         ToolContent::Text(text) => text.clone(),
         ToolContent::Blocks(blocks) => blocks
@@ -283,7 +282,7 @@ impl ToolFields {
     }
 }
 
-fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
+pub(crate) fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
     input
         .get(field)
         .and_then(Value::as_str)
@@ -524,19 +523,79 @@ pub(crate) fn presentation(
     }
 }
 
+fn grant_kind(kind: GrantKind) -> &'static str {
+    match kind {
+        GrantKind::File => "file",
+        GrantKind::Dir => "dir",
+    }
+}
+
+fn grant_mode(mode: GrantMode) -> &'static str {
+    match mode {
+        GrantMode::Read => "read",
+        GrantMode::Write => "write",
+    }
+}
+
 pub(crate) fn approval_presentation(
     cwd: &Path,
     name: &str,
     input: &Value,
     reason: &str,
     mcp: Option<&McpToolIdentity>,
+    grant: Option<&SessionGrant>,
 ) -> Presentation {
+    if name == "request_resource_access" {
+        let (mode, kind, path): (String, String, String) = match grant {
+            Some(grant) => (
+                grant_mode(grant.mode).to_owned(),
+                grant_kind(grant.kind).to_owned(),
+                grant.path.to_string_lossy().into_owned(),
+            ),
+            None => (
+                argument(input, "mode").unwrap_or_default().to_owned(),
+                argument(input, "kind").unwrap_or_default().to_owned(),
+                argument(input, "path").unwrap_or_default().to_owned(),
+            ),
+        };
+        let mut title = format!("{mode} {kind} {path}: {reason}");
+        if let Some(requested) = argument(input, "path")
+            && requested != path
+        {
+            title.push_str(&format!(" (requested {requested})"));
+        }
+        return Presentation {
+            title,
+            kind: acp::ToolKind::Other,
+            locations: Vec::new(),
+        };
+    }
     let mut presentation = presentation(cwd, name, input, mcp);
     if matches!(name, "exec" | "execute")
         && argument(input, "title").is_none()
         && !reason.trim().is_empty()
     {
         presentation.title = reason.to_owned();
+    }
+    if matches!(name, "read" | "write" | "edit")
+        && let Some(grant) = grant
+    {
+        if let Some(requested) = argument(input, "path")
+            && grant.path.to_string_lossy().as_ref() != requested
+        {
+            presentation
+                .title
+                .push_str(&format!(" (resolves to {})", grant.path.display()));
+        }
+        if presentation.locations.is_empty() {
+            presentation
+                .locations
+                .push(acp::ToolCallLocation::new(grant.path.clone()));
+        } else {
+            for location in &mut presentation.locations {
+                location.path = grant.path.clone();
+            }
+        }
     }
     presentation
 }
@@ -803,18 +862,12 @@ impl Projection {
             EventContent::Text(data) => messages.chunk(
                 acp::SessionUpdate::AgentMessageChunk,
                 &data.request_id,
-                self.texts
-                    .entry(data.request_id.clone())
-                    .or_default()
-                    .committed(&data.delta),
+                self.committed_text(&data.request_id, &data.delta, false),
             ),
             EventContent::Thinking(data) => messages.chunk(
                 acp::SessionUpdate::AgentThoughtChunk,
                 &data.request_id,
-                self.thoughts
-                    .entry(data.request_id.clone())
-                    .or_default()
-                    .committed(&data.delta),
+                self.committed_text(&data.request_id, &data.delta, true),
             ),
             EventContent::ToolUseStart(data) => self.tool(
                 tool_id(&self.branch, &data.request_id, &data.call_id),
@@ -1037,7 +1090,7 @@ impl Projection {
             }
             EventContent::TurnEnd(_) => self.turn = None,
             EventContent::ModelEnd(data) => {
-                self.closed_requests.insert(data.request_id.clone());
+                self.close_output(data.request_id.clone());
             }
             _ => {}
         }
@@ -1045,20 +1098,33 @@ impl Projection {
         messages.updates
     }
 
+    pub(crate) fn committed_text(&mut self, id: &str, delta: &str, thought: bool) -> String {
+        let cursors = if thought {
+            &mut self.thoughts
+        } else {
+            &mut self.texts
+        };
+        cursors.entry(id.to_owned()).or_default().committed(delta)
+    }
+    pub(crate) fn close_output(&mut self, id: String) {
+        self.closed_requests.insert(id);
+    }
+    pub(crate) fn progress_text(&mut self, progress: Progress) -> Option<(String, String)> {
+        let id = progress.request_id?;
+        if self.closed_requests.contains(&id) {
+            return None;
+        }
+        let text = self
+            .texts
+            .entry(id.clone())
+            .or_default()
+            .progress(progress.text_offset, progress.text);
+        Some((id, text))
+    }
     pub(crate) fn progress(&mut self, progress: Progress) -> Vec<acp::SessionUpdate> {
         let mut messages = Messages::new(self.turn.clone());
-        if let Some(id) = progress.request_id {
-            if self.closed_requests.contains(&id) {
-                return messages.updates;
-            }
-            messages.chunk(
-                acp::SessionUpdate::AgentMessageChunk,
-                &id,
-                self.texts
-                    .entry(id.clone())
-                    .or_default()
-                    .progress(progress.text_offset, progress.text),
-            );
+        if let Some((id, text)) = self.progress_text(progress) {
+            messages.chunk(acp::SessionUpdate::AgentMessageChunk, &id, text);
         }
         messages.updates
     }

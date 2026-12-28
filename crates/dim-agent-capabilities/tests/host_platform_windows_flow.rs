@@ -1,5 +1,6 @@
 use base64::Engine;
-use dim_agent_capabilities::execution_settings::{ExecutionSettings, Switches, prompt};
+use dim_agent_capabilities::agent_loop::execution_prompt as prompt;
+use dim_agent_capabilities::host_platform::execution_settings::{ExecutionSettings, Switches};
 use dim_agent_capabilities::host_platform::*;
 use dim_agent_types::{
     PermissionPreset,
@@ -219,6 +220,7 @@ async fn agent_exec_filters_sentinel_and_keeps_windows_essentials() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -324,6 +326,7 @@ async fn run_spawn(
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -631,7 +634,7 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
         &platform,
         "wr-git-init",
         git_exe.clone(),
-        vec!["init".into()],
+        vec!["-c".into(), "safe.directory=*".into(), "init".into()],
         &workspace,
         &workspace,
         roots.clone(),
@@ -645,7 +648,12 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
         &platform,
         "wr-git-status",
         git_exe,
-        vec!["status".into(), "--short".into()],
+        vec![
+            "-c".into(),
+            "safe.directory=*".into(),
+            "status".into(),
+            "--short".into(),
+        ],
         &workspace,
         &workspace,
         roots.clone(),
@@ -669,6 +677,7 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
             cols: 500,
             rows: 50,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -1246,6 +1255,7 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1279,6 +1289,7 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
             cols: 120,
             rows: 30,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
     {
@@ -1388,6 +1399,7 @@ async fn write_restricted_cancellation_terminates_descendant_tree_via_job_object
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1517,6 +1529,7 @@ async fn run_program_with_output_dir(
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1767,6 +1780,7 @@ async fn windows_sandbox_probe_reports_backend_honestly_and_refuses_strict_when_
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1801,6 +1815,7 @@ async fn windows_sandbox_probe_reports_backend_honestly_and_refuses_strict_when_
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1839,6 +1854,7 @@ async fn unsandboxed_persistent_powershell_runs_commands_in_conpty() {
         cols: 200,
         rows: 50,
         confine: SpawnConfine::Unsandboxed,
+        temp_scope: None,
     })
     .await
     .unwrap();
@@ -2535,6 +2551,7 @@ async fn mxc_persistent_shell_runs_powershell_in_conpty_refreshes_grants_and_kil
             cols: 200,
             rows: 50,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -2671,6 +2688,7 @@ async fn mxc_persistent_shell_runs_powershell_in_conpty_refreshes_grants_and_kil
             cols: 200,
             rows: 50,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -2902,6 +2920,7 @@ async fn mxc_persistent_shell_runs_powershell_in_conpty_refreshes_grants_and_kil
             stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
+            temp_scope: None,
         },
         cancelled(&CancellationToken::new()),
     )
@@ -2952,6 +2971,201 @@ async fn mxc_persistent_shell_runs_powershell_in_conpty_refreshes_grants_and_kil
     })
     .await
     .unwrap();
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn write_restricted_shares_session_temp_across_commands_and_isolates_sessions() {
+    let base =
+        std::env::temp_dir().join(format!("dim-win-wr-session-temp-{}", uuid::Uuid::new_v4()));
+    let home = base.join("home");
+    let workspace = base.join("workspace");
+    let output_dir = base.join("output");
+    for dir in [&home, &workspace, &output_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let platform = write_restricted_platform(
+        &home,
+        Switches {
+            sandbox: true,
+            network: true,
+            strict: false,
+            env: Vec::new(),
+        },
+    );
+    let run_scoped = |task_id: String, temp_scope: String, program: String, args: Vec<String>| {
+        let platform = &platform;
+        let workspace = &workspace;
+        let output_dir = &output_dir;
+        async move {
+            platform
+                .spawn(
+                    SpawnRequest {
+                        task_id: task_id.clone(),
+                        command: String::new(),
+                        program: Some(program),
+                        args,
+                        cwd: workspace.to_string_lossy().into_owned(),
+                        workspace: workspace.to_string_lossy().into_owned(),
+                        roots: vec![workspace.to_string_lossy().into_owned()],
+                        grants: Vec::new(),
+                        output_dir: output_dir.to_string_lossy().into_owned(),
+                        timeout_ms: Some(30_000),
+                        confine: SpawnConfine::Settings,
+                        stdin: SpawnStdin::Null,
+                        stdout: StdoutSink::Capture,
+                        stderr: StderrSink::Merge,
+                        env: Default::default(),
+                        remove_env_prefixes: Vec::new(),
+                        temp_scope: Some(temp_scope),
+                    },
+                    cancelled(&CancellationToken::new()),
+                )
+                .await
+                .unwrap();
+            let reply = platform
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: None,
+                    },
+                    cancelled(&CancellationToken::new()),
+                )
+                .await
+                .unwrap();
+            platform.settle(TaskRequest { task_id }).await.unwrap();
+            reply
+        }
+    };
+    let extract_temp = |output: &str| {
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("TEMP="))
+            .unwrap_or_else(|| panic!("missing TEMP= in output: {output}"))
+            .trim()
+            .to_owned()
+    };
+
+    let first = run_scoped(
+        "wr-sess-a-1".into(),
+        "session-a".into(),
+        comspec_exe(),
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            r#"echo TEMP=%TEMP%& echo from-cmd1>"%TEMP%\shared.txt""#.into(),
+        ],
+    )
+    .await;
+    assert_eq!(first.exit_code, Some(0), "{first:?}");
+    let temp_a = extract_temp(first.text.as_deref().unwrap_or_default());
+    assert!(
+        Path::new(&temp_a).is_dir(),
+        "expected session A TEMP: {temp_a}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&temp_a).join("shared.txt"))
+            .unwrap()
+            .trim(),
+        "from-cmd1"
+    );
+
+    let second = run_scoped(
+        "wr-sess-a-2".into(),
+        "session-a".into(),
+        comspec_exe(),
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            r#"echo TEMP=%TEMP%& type "%TEMP%\shared.txt"& echo from-cmd2>"%TEMP%\second.txt""#
+                .into(),
+        ],
+    )
+    .await;
+    assert_eq!(second.exit_code, Some(0), "{second:?}");
+    let second_text = second.text.unwrap_or_default();
+    assert_eq!(extract_temp(&second_text), temp_a);
+    assert!(second_text.contains("from-cmd1"), "{second_text}");
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&temp_a).join("second.txt"))
+            .unwrap()
+            .trim(),
+        "from-cmd2"
+    );
+
+    let escape_file = Path::new(&temp_a).join("escape.txt");
+    let cross_script = format!(
+        "Write-Output ('TEMP=' + $env:TEMP); \
+         try {{ [System.IO.File]::WriteAllText('{}', 'escape'); Write-Output 'CROSS_WRITE=OPEN' }} \
+         catch [System.UnauthorizedAccessException] {{ Write-Output 'CROSS_WRITE=BLOCKED' }}",
+        escape_file.display(),
+    );
+    let other = run_scoped(
+        "wr-sess-b-1".into(),
+        "session-b".into(),
+        powershell_exe(),
+        vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            cross_script,
+        ],
+    )
+    .await;
+    assert_eq!(other.exit_code, Some(0), "{other:?}");
+    let other_text = other.text.unwrap_or_default();
+    let temp_b = extract_temp(&other_text);
+    assert_ne!(temp_b, temp_a);
+    assert!(other_text.contains("CROSS_WRITE=BLOCKED"), "{other_text}");
+    assert!(!escape_file.exists());
+    assert!(
+        Path::new(&temp_b).is_dir(),
+        "expected session B TEMP: {temp_b}"
+    );
+
+    platform
+        .release_temp_scope(TempScopeRequest {
+            temp_scope: "session-a".into(),
+        })
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if !Path::new(&temp_a).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !Path::new(&temp_a).exists(),
+        "releasing session A must delete its TEMP: {temp_a}"
+    );
+    assert!(
+        Path::new(&temp_b).is_dir(),
+        "releasing session A must spare session B TEMP: {temp_b}"
+    );
+
+    platform
+        .release_temp_scope(TempScopeRequest {
+            temp_scope: "session-b".into(),
+        })
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if !Path::new(&temp_b).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !Path::new(&temp_b).exists(),
+        "releasing session B must delete its TEMP: {temp_b}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

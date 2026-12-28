@@ -46,6 +46,7 @@ pub use question::*;
 pub use tool::*;
 pub use tool_mode::*;
 
+pub const PROTOCOL_VERSION: u32 = 4;
 pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 pub const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 

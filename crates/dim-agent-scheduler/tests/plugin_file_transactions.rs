@@ -1,4 +1,7 @@
-use dim_agent_capabilities::defaults;
+use dim_agent_capabilities::{
+    defaults,
+    file_storage::plugin_files::{PluginFiles, WithLock, WithLockChange},
+};
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_app_server::{ServerConfig, serve};
 use rutis::Ctx;
@@ -10,7 +13,7 @@ use std::{
 };
 
 struct Probe {
-    files: Key<dim_app_server::plugin_files::PluginFiles>,
+    files: Key<PluginFiles>,
     observed: Arc<OnceLock<Value>>,
 }
 
@@ -29,12 +32,12 @@ impl DynPlugin for Probe {
                 let created = files
                     .with_lock(
                         &Ctx::root().unwrap(),
-                        dim_app_server::plugin_files::WithLock {
+                        WithLock {
                             name: "scheduler/runs.json".into(),
                         },
                         |current| {
                             Box::pin(async move {
-                                Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                                Ok(Some(WithLockChange {
                                     text: Some("first".to_owned()),
                                     value: serde_json::json!(current),
                                 }))
@@ -45,12 +48,12 @@ impl DynPlugin for Probe {
                 let read = files
                     .with_lock(
                         &Ctx::root().unwrap(),
-                        dim_app_server::plugin_files::WithLock {
+                        WithLock {
                             name: "scheduler/runs.json".into(),
                         },
                         |current| {
                             Box::pin(async move {
-                                Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                                Ok(Some(WithLockChange {
                                     text: None,
                                     value: serde_json::json!(current),
                                 }))
@@ -61,12 +64,12 @@ impl DynPlugin for Probe {
                 let refused = files
                     .with_lock(
                         &Ctx::root().unwrap(),
-                        dim_app_server::plugin_files::WithLock {
+                        WithLock {
                             name: "scheduler/invalid.json".into(),
                         },
                         |_| {
                             Box::pin(async move {
-                                Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                                Ok(Some(WithLockChange {
                                     text: Some("never".to_owned()),
                                     value: serde_json::Value::Null,
                                 }))

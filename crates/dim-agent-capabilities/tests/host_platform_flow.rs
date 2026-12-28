@@ -1,7 +1,7 @@
 use base64::Engine;
-use dim_agent_capabilities::execution_settings::{ExecutionSettings, Switches};
+use dim_agent_capabilities::host_platform::execution_settings::{ExecutionSettings, Switches};
+use dim_agent_capabilities::host_platform::toolchain::{InstalledToolchain, Toolchains};
 use dim_agent_capabilities::host_platform::*;
-use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use rutis::host::CtxHost;
 use std::{
     ffi::OsString,
@@ -429,7 +429,7 @@ async fn unchanged_shell_preferences_reuse_detection_and_edits_recover() {
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root
-        .provide(dim_agent_capabilities::toolchain::ToolchainSourceHost::fixed(vec![]))
+        .provide(dim_agent_capabilities::host_platform::toolchain::Toolchains::fixed(vec![]))
         .unwrap();
     let platform = root.plugin(
         HostPlatformPlugin::new(
@@ -1331,7 +1331,7 @@ fn toolchain_platform(pairs: &[(&str, &str)], toolchains: Vec<InstalledToolchain
     }))
     .unwrap();
     facts.env = env(pairs);
-    facts.toolchain = Some(ToolchainSourceHost::fixed(toolchains));
+    facts.toolchain = Some(Toolchains::fixed(toolchains));
     testing::platform_with(facts)
 }
 
@@ -1462,7 +1462,7 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1583,6 +1583,7 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -1640,7 +1641,7 @@ async fn the_host_platform_service_serves_a_shell() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1765,7 +1766,7 @@ async fn the_host_platform_service_runs_a_command_with_stdin() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1825,7 +1826,7 @@ async fn the_host_platform_service_runs_a_confined_helper() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1884,7 +1885,7 @@ async fn the_host_platform_service_removes_output_and_composes_a_path() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1947,7 +1948,7 @@ async fn a_wait_timeout_leaves_the_command_running() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -1983,6 +1984,7 @@ async fn a_wait_timeout_leaves_the_command_running() {
                     stderr: StderrSink::Merge,
                     env: Default::default(),
                     remove_env_prefixes: Vec::new(),
+                    temp_scope: None,
                 },
                 never_cancelled(),
             )
@@ -2034,7 +2036,7 @@ async fn output_removal_refuses_traversal_and_links() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2119,7 +2121,7 @@ async fn remove_output_directory_accepts_a_symlinked_home() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2157,7 +2159,7 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2183,13 +2185,17 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
             cols: 80,
             rows: 24,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
     let token = format!("BURST-{}", uuid::Uuid::new_v4().simple());
     std::fs::write(dir.join("burst-token"), &token).unwrap();
+    const PRIVATE_EVENT_LIMIT_KIB: u64 = 1024;
+    const PTY_READ_KIB: u64 = 4;
+    let kib_lines = PRIVATE_EVENT_LIMIT_KIB + 3 * PTY_READ_KIB;
     let burst = format!(
-        "printf '%s%s\\n' '__DIM_START_aaaabbbb_' 'ccccdddd__'; seq 1 400000; printf 'OUTPUT-'; cat '{}'; printf '\\n'; printf '%s%s%d\\n' '__DIM_END_eeeefaff_' '00001111__' 0",
+        "printf '%s%s\\n' '__DIM_START_aaaabbbb_' 'ccccdddd__'; printf '%01023d\\n' $(seq 1 {kib_lines}); printf 'OUTPUT-'; cat '{}'; printf '\\n'; printf '%s%s%d\\n' '__DIM_END_eeeefaff_' '00001111__' 0",
         dir.join("burst-token").display()
     ) + "\n";
     platform
@@ -2218,6 +2224,7 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
             .unwrap();
         last = page.text;
         if last.contains(&token) {
+            assert!(page.total_bytes > PRIVATE_EVENT_LIMIT_KIB * 1024);
             seen = true;
             break;
         }
@@ -2270,7 +2277,7 @@ async fn a_shell_command_capture_is_owned_by_the_host() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2296,6 +2303,7 @@ async fn a_shell_command_capture_is_owned_by_the_host() {
             cols: 80,
             rows: 24,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -2501,7 +2509,7 @@ async fn a_job_write_terminalizes_and_reads_its_output() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2527,6 +2535,7 @@ async fn a_job_write_terminalizes_and_reads_its_output() {
             cols: 80,
             rows: 24,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -2628,7 +2637,7 @@ async fn a_job_without_a_pid_stays_running_until_the_shell_sweep() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let plugin = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -2654,6 +2663,7 @@ async fn a_job_without_a_pid_stays_running_until_the_shell_sweep() {
             cols: 80,
             rows: 24,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -2760,6 +2770,7 @@ async fn a_program_with_piped_stdin_answers_read() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -2824,6 +2835,7 @@ async fn stderr_tail_keeps_the_task_output_to_stdout() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -2888,6 +2900,7 @@ async fn closing_a_piped_stdin_ends_the_command() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -2966,6 +2979,7 @@ async fn env_prefix_removal_drops_every_matching_name() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: vec!["GIT_".into()],
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3025,6 +3039,7 @@ async fn confine_none_starts_without_the_sandbox() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3073,6 +3088,7 @@ async fn an_escaped_descendant_holding_stderr_does_not_block_the_terminal() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3149,6 +3165,7 @@ async fn an_explicit_path_keeps_the_managed_runtime_fallback() {
                 )]
                 .into(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3233,6 +3250,7 @@ async fn a_piped_stdout_keeps_reading_past_the_capture_budget() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3285,6 +3303,7 @@ async fn a_piped_stdout_preserves_unicode_and_reports_eof() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3351,6 +3370,7 @@ async fn a_capture_and_a_pipe_reject_each_others_reads() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3413,6 +3433,7 @@ async fn a_capture_and_a_pipe_reject_each_others_reads() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3512,6 +3533,7 @@ async fn a_stderr_tail_is_bounded_and_reports_truncation() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3592,6 +3614,7 @@ async fn a_bad_pipe_or_tail_shape_is_invalid() {
                     stderr,
                     env: Default::default(),
                     remove_env_prefixes: Vec::new(),
+                    temp_scope: None,
                 },
                 never_cancelled(),
             )
@@ -3617,6 +3640,7 @@ async fn a_bad_pipe_or_tail_shape_is_invalid() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3655,6 +3679,7 @@ async fn a_ready_cancellation_starts_no_process() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled,
         )
@@ -3707,6 +3732,7 @@ async fn a_slow_reader_frees_space_and_the_pipe_resumes() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3761,6 +3787,7 @@ async fn a_slow_reader_after_exit_receives_every_byte() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3816,6 +3843,7 @@ async fn an_explicit_cancel_ends_a_pipe_promptly() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -3882,6 +3910,7 @@ async fn a_removed_path_stays_absent() {
                     stderr: StderrSink::Merge,
                     env,
                     remove_env_prefixes: prefixes,
+                    temp_scope: None,
                 },
                 never_cancelled(),
             )
@@ -3935,6 +3964,7 @@ async fn a_capture_reads_a_large_burst() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -4001,6 +4031,7 @@ async fn a_tail_with_a_piped_stdout_does_not_wait_for_a_descendant() {
                 stderr: StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -4058,6 +4089,7 @@ async fn an_exactly_full_first_tail_is_not_truncated() {
                 stderr: StderrSink::Tail { bytes: 8192 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -4133,6 +4165,7 @@ async fn a_removed_path_skips_the_shell_prelude() {
                     stderr: StderrSink::Merge,
                     env,
                     remove_env_prefixes: prefixes,
+                    temp_scope: None,
                 },
                 never_cancelled(),
             )
@@ -4181,7 +4214,7 @@ async fn a_started_process_reads_the_product_home_as_dimcode_home() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let platform = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -4216,6 +4249,7 @@ async fn a_started_process_reads_the_product_home_as_dimcode_home() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -4367,7 +4401,7 @@ async fn agent_exec_filters_host_environment_unless_opted_in_with_sandbox_off() 
         strict: false,
         env: vec!["DIM_OPTIN_VAR".into()],
     })));
-    facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+    facts.toolchain = Some(Toolchains::fixed(vec![InstalledToolchain {
         bin: toolchain_bin.clone(),
         root: toolchain_root.clone(),
     }]));
@@ -4392,6 +4426,7 @@ async fn agent_exec_filters_host_environment_unless_opted_in_with_sandbox_off() 
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -4504,6 +4539,7 @@ async fn agent_persistent_shell_filters_host_environment_with_sandbox_off() {
             cols: 80,
             rows: 24,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -4611,6 +4647,7 @@ async fn non_agent_spawn_confine_none_and_spawn_with_stdin_preserve_host_environ
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -4707,6 +4744,7 @@ fn agent_command(dir: &std::path::Path, task_id: &str, command: &str) -> SpawnRe
         stderr: StderrSink::Merge,
         env: Default::default(),
         remove_env_prefixes: Vec::new(),
+        temp_scope: None,
     }
 }
 
@@ -4800,6 +4838,7 @@ async fn sandbox_temporary_storage_follows_the_tree_and_fails_closed() {
                 cols: 120,
                 rows: 40,
                 confine: SpawnConfine::Settings,
+                temp_scope: None,
             })
             .await
             .unwrap();
@@ -4908,6 +4947,7 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
             cols: 500,
             rows: 50,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -5399,6 +5439,7 @@ async fn model_a_sandbox_blocks_sensitive_reads_allows_grants_and_worktrees_insi
                         stderr: StderrSink::Merge,
                         env: Default::default(),
                         remove_env_prefixes: Vec::new(),
+                        temp_scope: None,
                     },
                     never_cancelled(),
                 )
@@ -5793,7 +5834,7 @@ async fn protected_files_are_denied_in_sandbox_and_grant_checks() {
     let _execution = root
         .provide(ExecutionSettings::fixed(Switches::default()))
         .unwrap();
-    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let _toolchain = root.provide(Toolchains::fixed(vec![])).unwrap();
     let platform = root.plugin(
         HostPlatformPlugin::new(
             &names,
@@ -5840,6 +5881,7 @@ async fn protected_files_are_denied_in_sandbox_and_grant_checks() {
                         stderr: StderrSink::Merge,
                         env: Default::default(),
                         remove_env_prefixes: Vec::new(),
+                        temp_scope: None,
                     },
                     never_cancelled(),
                 )
@@ -6017,6 +6059,7 @@ async fn model_a_sandbox_allows_tmp_and_posix_devices_while_enforcing_boundaries
                         stderr: StderrSink::Merge,
                         env: Default::default(),
                         remove_env_prefixes: Vec::new(),
+                        temp_scope: None,
                     },
                     never_cancelled(),
                 )
@@ -6225,6 +6268,7 @@ print('sock-boundary-ok')\n",
                 cols: 120,
                 rows: 40,
                 confine: SpawnConfine::Settings,
+                temp_scope: None,
             })
             .await
             .unwrap();
@@ -6427,6 +6471,7 @@ async fn macos_model_a_runtime_baseline_and_offline_lookup() {
                         stderr: StderrSink::Merge,
                         env: Default::default(),
                         remove_env_prefixes: Vec::new(),
+                        temp_scope: None,
                     },
                     never_cancelled(),
                 )
@@ -6897,7 +6942,7 @@ async fn macos_model_a_hardening_and_strict_isolation_invariants() {
             "DIMCODE_HOME".into(),
             dimcode_home.as_os_str().to_os_string(),
         ));
-        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+        facts.toolchain = Some(Toolchains::fixed(vec![InstalledToolchain {
             bin: current_exe_dir.clone(),
             root: current_exe_dir.clone(),
         }]));
@@ -6944,6 +6989,7 @@ async fn macos_model_a_hardening_and_strict_isolation_invariants() {
                         stderr: StderrSink::Merge,
                         env: extra_env,
                         remove_env_prefixes: Vec::new(),
+                        temp_scope: None,
                     },
                     never_cancelled(),
                 )
@@ -7223,6 +7269,7 @@ async fn missing_bwrap_degrades_visibly_and_refuses_under_strict() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -7273,6 +7320,7 @@ async fn missing_bwrap_degrades_visibly_and_refuses_under_strict() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -7305,6 +7353,7 @@ async fn missing_bwrap_degrades_visibly_and_refuses_under_strict() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             never_cancelled(),
         )
@@ -7367,6 +7416,7 @@ async fn failing_or_timed_out_bwrap_refuses_launch_and_reaps_probe_child() {
                         stderr: StderrSink::Merge,
                         env: Default::default(),
                         remove_env_prefixes: Vec::new(),
+                        temp_scope: None,
                     },
                     never_cancelled(),
                 )
@@ -7616,15 +7666,15 @@ async fn confined_helper_honors_sandbox_backend_when_bwrap_fails_or_rejects_unsh
 #[cfg(all(unix, not(target_os = "macos")))]
 #[tokio::test]
 async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execution_state() {
-    use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
+    use dim_agent_capabilities::agent_loop::execution_prompt::{SNAPSHOT_SOURCE, register_parts};
+    use dim_agent_capabilities::defaults::adapters::{DefaultPrepareModelPlugin, EchoModel};
     use dim_agent_capabilities::defaults::{self, NoTools};
-    use dim_agent_capabilities::execution_settings::prompt::{SNAPSHOT_SOURCE, register_parts};
     use dim_agent_capabilities::history::HistoryRenderer;
     use dim_agent_capabilities::host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost, PrepareContextHost,
         ToolHost,
     };
-    use dim_agent_capabilities::shell_session::{
+    use dim_agent_capabilities::shell::session::{
         CallContext, ShellCommandRequest, ShellSession, ShellSessionPlugin,
     };
     use dim_agent_capabilities::workspace_tools::background::BackgroundExecPlugin;
@@ -7922,9 +7972,10 @@ async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execut
     let refused = run_shell("after-bwrap-break", "printf nope".into())
         .await
         .expect_err("broken bwrap must refuse shell reuse and launch");
+    let refused_message = refused.to_string();
     assert!(
-        refused.reason.contains("isolation is unavailable")
-            || refused.reason.contains("readiness probe failed"),
+        refused_message.contains("isolation is unavailable")
+            || refused_message.contains("readiness probe failed"),
         "{refused:?}"
     );
 
@@ -7933,4 +7984,793 @@ async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execut
 
     host.close().await.unwrap();
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_tmpdir_persists_files_sockets_and_shells_with_cross_session_isolation() {
+    let Some(bash_exe) = bash() else {
+        return;
+    };
+    let base = tokio::fs::canonicalize(std::env::temp_dir())
+        .await
+        .unwrap()
+        .join(unique("dim-session-tmp"));
+    let home = base.join("home");
+    let work = base.join("work");
+    let out = base.join("out");
+    for dir in [&home, &work, &out] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let build_platform = |strict_boundary: bool| {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+            executable_path: path_string(&bash_exe),
+            edition: ShellEdition::Bash,
+            source: ShellSource::Login,
+            output_encoding: OutputEncoding::Utf8,
+        }))
+        .unwrap();
+        facts.home = home.clone();
+        facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
+        let platform = testing::platform_with(facts);
+        if strict_boundary {
+            testing::with_strict_boundary(platform)
+        } else {
+            platform
+        }
+    };
+
+    let platform = build_platform(false);
+    if !matches!(platform.sandbox_backend(), SandboxBackend::Available) {
+        std::fs::remove_dir_all(&base).unwrap();
+        return;
+    }
+
+    assert!(matches!(
+        platform
+            .release_temp_scope(TempScopeRequest {
+                temp_scope: String::new(),
+            })
+            .await,
+        Err(HostPlatformError::Invalid(_))
+    ));
+
+    let run_scoped = |target: &HostPlatform, scope: &str, name: &str, command: String| {
+        let target = target.clone();
+        let scope = scope.to_owned();
+        let task_id = unique(name);
+        let work = work.clone();
+        let out = out.clone();
+        async move {
+            target
+                .spawn(
+                    SpawnRequest {
+                        task_id: task_id.clone(),
+                        command,
+                        cwd: path_string(&work),
+                        workspace: path_string(&work),
+                        roots: vec![path_string(&work)],
+                        grants: Vec::new(),
+                        output_dir: path_string(&out),
+                        timeout_ms: Some(15_000),
+                        confine: SpawnConfine::Settings,
+                        program: None,
+                        args: Vec::new(),
+                        stdin: SpawnStdin::Null,
+                        stdout: StdoutSink::Capture,
+                        stderr: StderrSink::Merge,
+                        env: Default::default(),
+                        remove_env_prefixes: Vec::new(),
+                        temp_scope: Some(scope),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let reply = target
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: Some(15_000),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let _ = target.settle(TaskRequest { task_id }).await;
+            reply
+        }
+    };
+
+    let scope_a = unique("session-a");
+    let scope_b = unique("session-b");
+
+    let first = run_scoped(
+        &platform,
+        &scope_a,
+        "sess-a-cmd1",
+        "set -e; printf 'alpha-secret' > \"$TMPDIR/shared.txt\"; printf 'ephemeral' > /tmp/dim-per-cmd-only.txt; printf 'TMPDIR=%s\\n' \"$TMPDIR\"".into(),
+    )
+    .await;
+    assert_eq!(first.exit_code, Some(0), "{first:?}");
+    let tmpdir_a = first
+        .text
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("TMPDIR="))
+        .expect("TMPDIR printed")
+        .trim()
+        .to_owned();
+
+    let server_task = unique("sess-a-sock-srv");
+    let sock_server_script = r#"python3 -c '
+import os, socket
+sock_path = os.path.join(os.environ["TMPDIR"], "svc.sock")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(2)
+with open(os.path.join(os.environ["TMPDIR"], "sock.ready"), "w") as f:
+    f.write("ready")
+conn, _ = s.accept()
+conn.sendall(b"pong-from-session-a")
+conn.close()
+s.close()
+'"#;
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: server_task.clone(),
+                command: sock_server_script.into(),
+                cwd: path_string(&work),
+                workspace: path_string(&work),
+                roots: vec![path_string(&work)],
+                grants: Vec::new(),
+                output_dir: path_string(&out),
+                timeout_ms: Some(15_000),
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+                temp_scope: Some(scope_a.clone()),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+
+    let wait_ready = run_scoped(
+        &platform,
+        &scope_a,
+        "sess-a-wait-sock",
+        "for _ in $(seq 1 100); do [ -f \"$TMPDIR/sock.ready\" ] && exit 0; sleep 0.05; done; exit 1".into(),
+    )
+    .await;
+    assert_eq!(wait_ready.exit_code, Some(0), "{wait_ready:?}");
+
+    let probe_b = run_scoped(
+        &platform,
+        &scope_b,
+        "sess-b-iso",
+        format!(
+            "printf 'TMPDIR=%s\\n' \"$TMPDIR\"; \
+             cat '{0}/shared.txt' >/dev/null 2>&1 && echo read=open || echo read=blocked; \
+             printf 'pwn' > '{0}/evil.txt' 2>/dev/null && echo write=open || echo write=blocked; \
+             ls '{1}' >/dev/null 2>&1 && echo list=open || echo list=blocked; \
+             python3 -c \"import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); \
+             \ntry:\n s.connect('{0}/svc.sock')\n print('sock=open')\nexcept OSError:\n print('sock=blocked')\nfinally:\n s.close()\"",
+            tmpdir_a,
+            PathBuf::from(&tmpdir_a).parent().unwrap().display()
+        ),
+    )
+    .await;
+    assert_eq!(probe_b.exit_code, Some(0), "{probe_b:?}");
+    let probe_b_text = probe_b.text.as_deref().unwrap_or_default();
+    let tmpdir_b = probe_b_text
+        .lines()
+        .find_map(|line| line.strip_prefix("TMPDIR="))
+        .expect("session B TMPDIR printed")
+        .trim()
+        .to_owned();
+    assert_ne!(tmpdir_a, tmpdir_b, "sessions must have distinct TMPDIR");
+    assert!(probe_b_text.contains("read=blocked"), "{probe_b_text}");
+    assert!(probe_b_text.contains("write=blocked"), "{probe_b_text}");
+    #[cfg(target_os = "macos")]
+    assert!(probe_b_text.contains("list=blocked"), "{probe_b_text}");
+    assert!(probe_b_text.contains("sock=blocked"), "{probe_b_text}");
+
+    let second = run_scoped(
+        &platform,
+        &scope_a,
+        "sess-a-cmd2",
+        r#"set -e;
+printf 'TMPDIR=%s\n' "$TMPDIR";
+printf 'FILE=%s\n' "$(cat "$TMPDIR/shared.txt")";
+python3 -c '
+import os, socket
+c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+c.connect(os.path.join(os.environ["TMPDIR"], "svc.sock"))
+print("SOCK=" + c.recv(64).decode())
+c.close()
+'
+if [ -f /tmp/dim-per-cmd-only.txt ]; then echo PER_CMD_TMP=present; else echo PER_CMD_TMP=gone; fi"#
+            .into(),
+    )
+    .await;
+    assert_eq!(second.exit_code, Some(0), "{second:?}");
+    let second_text = second.text.as_deref().unwrap_or_default();
+    assert!(
+        second_text.contains(&format!("TMPDIR={tmpdir_a}")),
+        "{second_text}"
+    );
+    assert!(second_text.contains("FILE=alpha-secret"), "{second_text}");
+    assert!(
+        second_text.contains("SOCK=pong-from-session-a"),
+        "{second_text}"
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        second_text.contains("PER_CMD_TMP=gone"),
+        "Linux /tmp scratch must stay per-command: {second_text}"
+    );
+    let _ = platform
+        .wait(
+            WaitRequest {
+                task_id: server_task.clone(),
+                timeout_ms: Some(5_000),
+            },
+            never_cancelled(),
+        )
+        .await;
+    let _ = platform
+        .settle(TaskRequest {
+            task_id: server_task,
+        })
+        .await;
+    #[cfg(target_os = "macos")]
+    let _ = std::fs::remove_file("/tmp/dim-per-cmd-only.txt");
+
+    let shell_task = unique("sess-a-shell");
+    platform
+        .shell(ShellRequest {
+            task_id: shell_task.clone(),
+            cwd: path_string(&work),
+            workspace: path_string(&work),
+            roots: vec![path_string(&work)],
+            grants: Vec::new(),
+            output_dir: path_string(&out),
+            cols: 120,
+            rows: 40,
+            confine: SpawnConfine::Settings,
+            temp_scope: Some(scope_a.clone()),
+        })
+        .await
+        .unwrap();
+    let shell_marker = work.join("shell-checked.txt");
+    platform
+        .write(ShellWrite {
+            task_id: shell_task.clone(),
+            data: base64::engine::general_purpose::STANDARD.encode(format!(
+                "test \"$TMPDIR\" = '{tmpdir_a}' && test \"$(cat \"$TMPDIR/shared.txt\")\" = 'alpha-secret' && printf 'from-shell' > \"$TMPDIR/shell.txt\" && printf ok > '{}' && exit\n",
+                shell_marker.display()
+            )),
+            command: None,
+            job: None,
+        })
+        .await
+        .unwrap();
+    let shell_reply = platform
+        .wait(
+            WaitRequest {
+                task_id: shell_task.clone(),
+                timeout_ms: Some(15_000),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let _ = platform
+        .settle(TaskRequest {
+            task_id: shell_task,
+        })
+        .await;
+    assert_eq!(
+        std::fs::read_to_string(&shell_marker).ok().as_deref(),
+        Some("ok"),
+        "{shell_reply:?}"
+    );
+
+    let after_shell = run_scoped(
+        &platform,
+        &scope_a,
+        "sess-a-after-shell",
+        "set -e; printf 'TMPDIR=%s\\nSHARED=%s\\nSHELL=%s\\n' \"$TMPDIR\" \"$(cat \"$TMPDIR/shared.txt\")\" \"$(cat \"$TMPDIR/shell.txt\")\"".into(),
+    )
+    .await;
+    assert_eq!(after_shell.exit_code, Some(0), "{after_shell:?}");
+    let after_shell_text = after_shell.text.as_deref().unwrap_or_default();
+    assert!(
+        after_shell_text.contains(&format!("TMPDIR={tmpdir_a}")),
+        "{after_shell_text}"
+    );
+    assert!(
+        after_shell_text.contains("SHARED=alpha-secret"),
+        "{after_shell_text}"
+    );
+    assert!(
+        after_shell_text.contains("SHELL=from-shell"),
+        "{after_shell_text}"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(PathBuf::from(&tmpdir_a).is_dir());
+        assert!(PathBuf::from(&tmpdir_b).is_dir());
+    }
+    platform
+        .release_temp_scope(TempScopeRequest {
+            temp_scope: scope_a.clone(),
+        })
+        .await
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            !PathBuf::from(&tmpdir_a).exists(),
+            "releasing session A must remove its TMPDIR"
+        );
+        assert!(
+            PathBuf::from(&tmpdir_b).is_dir(),
+            "releasing session A must spare session B's TMPDIR"
+        );
+    }
+    platform
+        .release_temp_scope(TempScopeRequest {
+            temp_scope: scope_b.clone(),
+        })
+        .await
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    assert!(
+        !PathBuf::from(&tmpdir_b).exists(),
+        "releasing session B must remove its TMPDIR"
+    );
+
+    let strict_platform = build_platform(true);
+    let strict_a = unique("strict-a");
+    let strict_b = unique("strict-b");
+    let sa1 = run_scoped(
+        &strict_platform,
+        &strict_a,
+        "strict-a-1",
+        "set -e; printf 'strict-ok' > \"$TMPDIR/s.txt\"; printf 'TMPDIR=%s\\n' \"$TMPDIR\"".into(),
+    )
+    .await;
+    assert_eq!(sa1.exit_code, Some(0), "{sa1:?}");
+    let strict_dir_a = sa1
+        .text
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("TMPDIR="))
+        .expect("strict TMPDIR printed")
+        .trim()
+        .to_owned();
+    let sa2 = run_scoped(
+        &strict_platform,
+        &strict_a,
+        "strict-a-2",
+        "set -e; printf 'TMPDIR=%s\\nVAL=%s\\n' \"$TMPDIR\" \"$(cat \"$TMPDIR/s.txt\")\"".into(),
+    )
+    .await;
+    assert_eq!(sa2.exit_code, Some(0), "{sa2:?}");
+    let sa2_text = sa2.text.as_deref().unwrap_or_default();
+    assert!(
+        sa2_text.contains(&format!("TMPDIR={strict_dir_a}")),
+        "{sa2_text}"
+    );
+    assert!(sa2_text.contains("VAL=strict-ok"), "{sa2_text}");
+    let sb = run_scoped(
+        &strict_platform,
+        &strict_b,
+        "strict-b-iso",
+        format!(
+            "cat '{strict_dir_a}/s.txt' >/dev/null 2>&1 && echo read=open || echo read=blocked"
+        ),
+    )
+    .await;
+    assert_eq!(sb.exit_code, Some(0), "{sb:?}");
+    assert!(
+        sb.text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("read=blocked"),
+        "{sb:?}"
+    );
+    strict_platform
+        .release_temp_scope(TempScopeRequest {
+            temp_scope: strict_a,
+        })
+        .await
+        .unwrap();
+    strict_platform
+        .release_temp_scope(TempScopeRequest {
+            temp_scope: strict_b,
+        })
+        .await
+        .unwrap();
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_close_cleans_up_session_tmpdir_across_exec_and_persistent_shell() {
+    use dim_agent_capabilities::defaults;
+    use dim_agent_capabilities::defaults::adapters::{DefaultPrepareModelPlugin, EchoModel};
+    use dim_agent_capabilities::history::HistoryRenderer;
+    use dim_agent_capabilities::host::{
+        CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost, PrepareContextHost,
+        ToolExecutionContext,
+    };
+    use dim_agent_capabilities::shell::session::{
+        CallContext, ShellCommandRequest, ShellSession, ShellSessionPlugin,
+    };
+    use dim_agent_capabilities::tool_registry::{RunCall, ToolRegistry};
+    use dim_agent_capabilities::workspace_tools::{self, WorkspaceToolsConfig};
+    use dim_agent_runtime::testing::MinimalHost;
+    use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, SessionConfig, wait_active};
+    use dim_agent_types::{PermissionPolicy, PermissionPreset, ToolCall, ToolContent};
+
+    let Some(bash_exe) = bash() else {
+        return;
+    };
+    let base = tokio::fs::canonicalize(std::env::temp_dir())
+        .await
+        .unwrap()
+        .join(unique("dim-session-lifecycle-tmp"));
+    let home = base.join("home");
+    let work = base.join("work");
+    let exec_out = base.join("exec-out");
+    for dir in [&home, &work, &exec_out] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+        executable_path: path_string(&bash_exe),
+        edition: ShellEdition::Bash,
+        source: ShellSource::Login,
+        output_encoding: OutputEncoding::Utf8,
+    }))
+    .unwrap();
+    facts.home = home.clone();
+    let execution = Arc::new(ExecutionSettings::fixed(Switches::default()));
+    facts.execution = Some(execution.clone());
+    let platform = Arc::new(testing::platform_with(facts));
+    if !matches!(platform.sandbox_backend(), SandboxBackend::Available) {
+        std::fs::remove_dir_all(&base).unwrap();
+        return;
+    }
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    workspace_tools::install(
+        &mut builder,
+        WorkspaceToolsConfig {
+            output_root: exec_out.clone(),
+            boundary: None,
+        },
+    );
+    builder.require_feature(
+        Feature::new("ShellSession").branch("ShellSession", |names| {
+            Ok(Box::new(ShellSessionPlugin::session(names)?))
+        }),
+    );
+
+    let provide_platform = platform.clone();
+    let provide_execution = execution.clone();
+    let host = MinimalHost::start_with(&builder, move |root, _| {
+        root.provide_as::<HostPlatform>(provide_platform)?;
+        root.provide_as::<ExecutionSettings>(provide_execution)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let process: Vec<_> = host
+        .loader()
+        .entries()
+        .into_iter()
+        .filter(|row| row.instance.is_none())
+        .filter_map(|row| row.view)
+        .collect();
+    wait_active(
+        host.root(),
+        &process,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let session_cfg = || SessionConfig {
+        cwd: path_string(&work),
+        tools: Some(vec!["exec".into()]),
+        permission_policy: PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let session_a = host
+        .create_session(session_cfg(), Default::default())
+        .await
+        .unwrap();
+    let session_b = host
+        .create_session(session_cfg(), Default::default())
+        .await
+        .unwrap();
+
+    let text_of = |result: &dim_agent_types::ToolResult| match &result.content {
+        ToolContent::Text(text) => text.clone(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(dim_agent_types::ToolContentBlock::text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+
+    let registry_a = session_a.session_service::<ToolRegistry>().unwrap();
+    let declarations_a = registry_a.declarations();
+    let adoption_a = registry_a
+        .adopt(host.root(), declarations_a.tools, declarations_a.sources)
+        .unwrap()
+        .adoption;
+    let exec_result = registry_a
+        .run(
+            RunCall {
+                adoption: adoption_a,
+                call: ToolCall {
+                    id: "call-exec-1".into(),
+                    name: "exec".into(),
+                    input: serde_json::json!({
+                        "command": "printf 'from-exec' > \"$TMPDIR/bridge.txt\" && printf 'TMPDIR=%s\\n' \"$TMPDIR\""
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                },
+                caller: ToolExecutionContext {
+                    branch_id: "main".into(),
+                    turn_id: "turn-1".into(),
+                    request_id: "req-1".into(),
+                    env_cwd: None,
+                },
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let exec_text = text_of(&exec_result);
+    let tmpdir_a = exec_text
+        .lines()
+        .find_map(|line| line.strip_prefix("TMPDIR="))
+        .unwrap_or_else(|| panic!("missing TMPDIR= in exec output: {exec_text}"))
+        .trim()
+        .to_owned();
+
+    let shell_a = session_a
+        .line("main")
+        .unwrap()
+        .service::<ShellSession>()
+        .unwrap();
+    let shell_a_result = shell_a
+        .run_command(ShellCommandRequest {
+            command: "printf 'TMPDIR=%s\\nVAL=%s\\n' \"$TMPDIR\" \"$(cat \"$TMPDIR/bridge.txt\")\""
+                .into(),
+            title: Some("check-shell-a".into()),
+            context: CallContext {
+                turn_id: "turn-2".into(),
+                request_id: "req-2".into(),
+                call_id: "call-2".into(),
+            },
+            timeout_ms: 15_000,
+            run_in_background: false,
+            env: None,
+            expected_cwd: None,
+        })
+        .await
+        .unwrap();
+    let shell_a_text = text_of(&shell_a_result);
+    assert!(
+        shell_a_text.contains(&format!("TMPDIR={tmpdir_a}")),
+        "persistent shell must share Session exec TMPDIR: {shell_a_text}"
+    );
+    assert!(shell_a_text.contains("VAL=from-exec"), "{shell_a_text}");
+
+    let shell_b = session_b
+        .line("main")
+        .unwrap()
+        .service::<ShellSession>()
+        .unwrap();
+    let shell_b_result = shell_b
+        .run_command(ShellCommandRequest {
+            command: format!(
+                "echo \"TMPDIR=$TMPDIR\"; cat '{tmpdir_a}/bridge.txt' >/dev/null 2>&1 && echo read=open || echo read=blocked"
+            ),
+            title: Some("check-shell-b".into()),
+            context: CallContext {
+                turn_id: "turn-b".into(),
+                request_id: "req-b".into(),
+                call_id: "call-b".into(),
+            },
+            timeout_ms: 15_000,
+            run_in_background: false,
+            env: None,
+            expected_cwd: None,
+        })
+        .await
+        .unwrap();
+    let shell_b_text = text_of(&shell_b_result);
+    let tmpdir_b = shell_b_text
+        .lines()
+        .find_map(|line| line.strip_prefix("TMPDIR="))
+        .unwrap_or_else(|| panic!("missing TMPDIR= in shell B output: {shell_b_text}"))
+        .trim()
+        .to_owned();
+    assert_ne!(tmpdir_a, tmpdir_b);
+    assert!(shell_b_text.contains("read=blocked"), "{shell_b_text}");
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            PathBuf::from(&tmpdir_a).is_dir(),
+            "tmpdir_a={tmpdir_a:?} exec_text={exec_text:?}"
+        );
+        assert!(
+            PathBuf::from(&tmpdir_b).is_dir(),
+            "tmpdir_b={tmpdir_b:?} shell_b_text={shell_b_text:?}"
+        );
+    }
+
+    session_a.close().await.unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            !PathBuf::from(&tmpdir_a).exists(),
+            "closing Session A must delete its TMPDIR"
+        );
+        assert!(
+            PathBuf::from(&tmpdir_b).is_dir(),
+            "closing Session A must spare Session B's TMPDIR"
+        );
+    }
+
+    session_b.close().await.unwrap();
+    #[cfg(target_os = "macos")]
+    assert!(
+        !PathBuf::from(&tmpdir_b).exists(),
+        "closing Session B must delete its TMPDIR"
+    );
+
+    host.close().await.unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_platform_startup_sweeps_crashed_session_tmpdir_while_sparing_live_instance() {
+    const CHILD: &str = "DIM_TEST_SESSION_TMP_SWEEP_HOME";
+    let Some(workspace) = std::env::var_os(CHILD) else {
+        let name = unique("dim-sweep-plugin");
+        let workspace = std::env::temp_dir().join(&name);
+        let temporary = std::env::temp_dir().join(format!("{name}-host"));
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&temporary).unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host_platform_flow::host_platform_startup_sweeps_crashed_session_tmpdir_while_sparing_live_instance",
+                "--nocapture",
+            ])
+            .env(CHILD, workspace.canonicalize().unwrap())
+            .env("TMPDIR", temporary.canonicalize().unwrap())
+            .output()
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&temporary);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let parent = tokio::fs::canonicalize(std::env::temp_dir()).await.unwrap();
+    // SAFETY: geteuid is a thread-safe syscall with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let root = parent.join(format!("dim-s-{euid}"));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+
+    let dead_lock = root.join("dead0001.lock");
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&dead_lock)
+        .unwrap();
+    let dead_dir = root.join("dead0001").join("sess0001");
+    std::fs::create_dir_all(&dead_dir).unwrap();
+    std::fs::write(dead_dir.join("crashed.txt"), "stale").unwrap();
+
+    let live_lock_path = root.join("live0001.lock");
+    let live_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&live_lock_path)
+        .unwrap();
+    live_lock.try_lock().unwrap();
+    let live_dir = root.join("live0001").join("sess0002");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    std::fs::write(live_dir.join("active.txt"), "alive").unwrap();
+
+    let root_ctx = rutis::Ctx::root_with(tokio::runtime::Handle::current());
+    let catalog = dim_agent_capabilities::catalog();
+    let build = Default::default();
+    let names = dim_agent_runtime::Names::copy(&catalog, &build);
+    let _execution = root_ctx
+        .provide(ExecutionSettings::fixed(Switches::default()))
+        .unwrap();
+    let _toolchain = root_ctx.provide(Toolchains::fixed(Vec::new())).unwrap();
+    let plugin = root_ctx.plugin(
+        HostPlatformPlugin::new(
+            &names,
+            HostPlatformConfig {
+                execution: names.key().unwrap(),
+                toolchain: names.key().unwrap(),
+                exec_shell_file: None,
+                home: Some(PathBuf::from(workspace)),
+            },
+        )
+        .unwrap(),
+    );
+    (&plugin).await.unwrap();
+
+    assert!(
+        !dead_dir.exists(),
+        "dead session dir must be swept on startup"
+    );
+    assert!(
+        !dead_lock.exists(),
+        "dead lock file must be swept on startup"
+    );
+    assert!(live_dir.is_dir(), "live locked session dir must be spared");
+    assert!(live_lock_path.is_file(), "live lock file must be spared");
+
+    drop(plugin);
+    drop(live_lock);
 }

@@ -3,9 +3,9 @@ use super::session_typescript::{
     ControlledGate, fixture, new_session, session_copies, setup, submit, when_served,
 };
 use super::*;
-use dim_agent_capabilities::prompt_guide::GuideEntries;
+use dim_agent_capabilities::prompt::guide::GuideEntries;
 use dim_agent_runtime::names::name_of;
-use dim_app_server::session_typescript::SessionTypeScriptConfig;
+use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
 use rutis_bridge::session::{HostDispatch, host_key_in};
 use std::path::{Path, PathBuf};
 

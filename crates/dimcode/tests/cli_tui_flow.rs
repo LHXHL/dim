@@ -1788,7 +1788,6 @@ fn home_after_new_drops_the_previous_sessions_effort() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_resizing_during_thinking_preserves_multiline_history() {
     let home = Home::new();
     fs::write(
@@ -2693,7 +2692,6 @@ fn tui_pasted_images_and_long_text_submit_as_user_content() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_at_mentions_pick_files_from_the_working_directory() {
     let home = Home::new();
     let project = home.0.join("project");
@@ -2916,7 +2914,6 @@ fn a_daemon_without_skill_catalog_keeps_a_working_command_palette() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_palette_tab_only_completes_and_enter_still_runs() {
     for fullscreen in [false, true] {
         let home = Home::new();
@@ -5127,10 +5124,10 @@ fn tui_export_dialog_matches_the_subcommand_and_cancel_sends_nothing() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
     for fullscreen in [false, true] {
         let home = Home::new();
+        let (submitted, received) = std::sync::mpsc::channel();
         let daemon = home.daemon(move |wire| {
             wire.hello(&[]);
             let attach = wire.read("session.attach");
@@ -5162,11 +5159,13 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
             let stop = wire.read("session.stop");
             wire.reply(&stop, json!({"sequence":13}));
             wire.notice("session.state", json!({"sessionId":"session","branchId":"main","running":false}));
+            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"stopped","sequence":14,"create_at":1,"type":"turn","name":"end","data":{"turn_id":"turn","status":"cancelled","reason":"User interrupted the run."}}}));
             wire.no_context();
             let submit = wire.read("session.submit");
             assert_eq!(submit["params"]["text"], "next input");
             wire.reply(&submit, json!({"event":{}}));
-            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"consumed","sequence":14,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"steer this"}}}));
+            submitted.send(()).unwrap();
+            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"consumed","sequence":15,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"steer this"}}}));
             wire.hold();
         });
         let mut command = home.command();
@@ -5185,38 +5184,64 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
         terminal.write(b"x");
         terminal.until("steer this");
         terminal.write(b"\r");
-        terminal.until("already left the queue");
-        terminal.until("No queued messages.");
+        terminal.wait_for("already left the queue and No queued messages.", |tail| {
+            let left = tail.find("already left the queue")?;
+            let empty = tail.find("No queued messages.")?;
+            Some((left + "already left the queue".len()).max(empty + "No queued messages.".len()))
+        });
         terminal.until("\x1b[?2026l");
+        let transcript_so_far = strip_ansi(&terminal.transcript);
+        assert!(
+            transcript_so_far.contains("┃ steer this"),
+            "the applied input never entered the transcript: {transcript_so_far}"
+        );
+        terminal.consumed = terminal.transcript.len();
         let applied_start = terminal.transcript.len();
-        terminal.write(b"\x1b");
-        terminal.until("steer this");
+        terminal.write(b"\x1b[27u");
+        terminal.until("Command");
         terminal.until("\x1b[?2026l");
         let applied = strip_ansi(&terminal.transcript[applied_start..]);
+        assert!(applied.contains("Command"), "{applied}");
         assert!(
             !applied.contains("Queue (") && !applied.contains("Incorporating"),
             "{applied}"
         );
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.consumed = terminal.transcript.len();
         let stopped_start = terminal.transcript.len();
-        terminal.write(b"\x1b");
+        terminal.write(b"\x1b[27u");
+        terminal.until("stopped");
         terminal.until("\x1b[?2026l");
         let stopped = strip_ansi(&terminal.transcript[stopped_start..]);
+        assert!(stopped.contains("stopped"), "{stopped}");
         assert!(
             !stopped.contains("Unread") && !stopped.contains("Queue ("),
             "{stopped}"
         );
+        terminal.consumed = terminal.transcript.len();
         let panel_start = terminal.transcript.len();
         terminal.write(b"/queue\r");
         terminal.until("No queued messages.");
         terminal.until("\x1b[?2026l");
         let panel = strip_ansi(&terminal.transcript[panel_start..]);
+        assert!(panel.contains("No queued messages."), "{panel}");
         assert!(
             !panel.contains("Enter steer") && !panel.contains("delete held"),
             "{panel}"
         );
-        terminal.write(b"x\r\x1b");
+        terminal.write(b"x\r");
+        terminal.write(b"\x1b[27u");
         terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.consumed = terminal.transcript.len();
         terminal.write(b"next input\r/queue\r");
+        received.recv_timeout(PATIENCE).unwrap();
         terminal.until("No queued messages.");
         let shown = strip_ansi(&terminal.transcript);
         assert!(
@@ -6695,9 +6720,11 @@ fn tui_compaction_row_runs_then_shows_the_summary_it_recorded() {
                                         {"part":"pinnedInputs","tokens":1100.0}]}}}}}));
         wire.no_context();
         wait_fail.recv().unwrap();
+        let reason = "Context recovery failed. Largest estimated parts: messages 6400 tokens, systemPrompt 1100 tokens";
+        let error = "Context recovery could not fit the request. Largest estimated parts: messages 6400 tokens, systemPrompt 1100 tokens";
         wire.event(18, "model-output-end", json!({"turn_id":"turn","request_id":"recovery",
-            "status":"failed","error":"Context recovery could not fit the request.","budget":budget}));
-        wire.end(json!({"turn_id":"turn","status":"failed","error":"Context recovery could not fit the request."}));
+            "status":"failed","error":error,"failure":{"kind":"context_too_long","reason":reason,"attempts":0,"waitedMs":0}}));
+        wire.end(json!({"turn_id":"turn","status":"failed","error":error}));
         wire.no_context();
         let mut line = String::new();
         while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
@@ -6729,12 +6756,26 @@ fn tui_compaction_row_runs_then_shows_the_summary_it_recorded() {
     terminal.until("The cache lock moved into a RwLock.");
     terminal.until("insufficient space: summary 3.2K, pinned inputs 1.1K");
     fail.send(()).unwrap();
-    terminal.until("turn failed: Context recovery could not fit the request.");
+    terminal.until("1100 tokens");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
+    assert_eq!(
+        terminal
+            .transcript
+            .matches("Context recovery failed")
+            .count(),
+        1,
+        "{}",
+        terminal.transcript
+    );
     assert!(
-        !terminal.transcript.contains("model failed:"),
+        terminal.transcript.contains("messages 6400"),
+        "{}",
+        terminal.transcript
+    );
+    assert!(
+        !terminal.transcript.contains("turn failed:"),
         "{}",
         terminal.transcript
     );
@@ -7048,7 +7089,6 @@ fn tui_rebuilds_compaction_rows_from_history_on_resume() {
 }
 
 #[test]
-#[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_draws_a_prompt_hooks_context_as_a_status_row() {
     let home = Home::new();
     let operator = "why does the parser stall?";
@@ -10558,5 +10598,251 @@ fn tui_member_approval_shows_target_environment_and_only_allow_once_or_reject() 
     terminal.until("member env allowed");
     home.kill(&terminal);
     terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn tui_approval_shows_resolved_grant_path_only_when_it_differs() {
+    for fullscreen in [false, true] {
+        let home = Home::new();
+        let workspace = home.0.join("work");
+        fs::create_dir(&workspace).unwrap();
+        let target = home.0.join("real-secret.txt");
+        fs::write(&target, "secret").unwrap();
+        std::os::unix::fs::symlink(&target, workspace.join("data")).unwrap();
+        let expected = format!(
+            "Resolves to: {}",
+            fs::canonicalize(&target).unwrap().display()
+        );
+        let resolved =
+            dim_agent_capabilities::permission::session_grants::resolve_grant_path_with_home(
+                &workspace,
+                Some(&home.0),
+                "./data",
+            )
+            .unwrap();
+        let daemon = home.daemon(move |wire| {
+            wire.hello(&[]);
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, attach_record(&attach));
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":0,"nextAfter":0,"done":true}),
+            );
+            wire.no_context();
+            let providers = wire.read("account.providers");
+            wire.reply(&providers, json!([]));
+
+            wire.notice(
+                "approval.request",
+                json!({
+                    "sessionId": "session",
+                    "branchId": "main",
+                    "requestId": "req-symlink",
+                    "call": {"name": "write", "input": {"path": "./data", "content": "hi"}},
+                    "reason": "PreToolUse hook asked for review",
+                    "env": "local",
+                    "grant": {"path": resolved, "kind": "file", "mode": "write"}
+                }),
+            );
+            let answer = wire.read("approval.respond");
+            assert_eq!(answer["params"]["requestId"], "req-symlink");
+            wire.reply(&answer, json!({}));
+
+            wire.notice(
+                "approval.request",
+                json!({
+                    "sessionId": "session",
+                    "branchId": "main",
+                    "requestId": "req-same",
+                    "call": {"name": "write", "input": {"path": "/outside/same.txt", "content": "hi"}},
+                    "reason": "Same-path review",
+                    "env": "local",
+                    "grant": {"path": "/outside/same.txt", "kind": "file", "mode": "write"}
+                }),
+            );
+            let answer = wire.read("approval.respond");
+            assert_eq!(answer["params"]["requestId"], "req-same");
+            wire.reply(&answer, json!({}));
+
+            wire.notice(
+                "approval.request",
+                json!({
+                    "sessionId": "session",
+                    "branchId": "main",
+                    "requestId": "req-remote",
+                    "call": {"name": "write", "input": {"path": "./remote-data", "content": "hi"}},
+                    "reason": "Remote review",
+                    "env": "e2b-1"
+                }),
+            );
+            let answer = wire.read("approval.respond");
+            assert_eq!(answer["params"]["requestId"], "req-remote");
+            wire.reply(&answer, json!({}));
+
+            wire.notice(
+                "session.event",
+                json!({"sessionId":"session","branchId":"main","event":{"id":"done","sequence":1,"create_at":1,"type":"step","name":"text","data":{"turn_id":"turn","request_id":"model","delta":"all approvals checked"}}}),
+            );
+            let mut line = String::new();
+            while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+                line.clear();
+            }
+        });
+        let mut command = home.command();
+        command.arg(if fullscreen {
+            "--fullscreen"
+        } else {
+            "--scrollback"
+        });
+        let mut terminal = Terminal::resume_tui(command);
+        terminal.resize(120, 24);
+        terminal.until(&expected);
+        assert!(
+            terminal
+                .transcript
+                .contains("PreToolUse hook asked for review"),
+            "{}",
+            terminal.transcript
+        );
+        terminal.write(b"n");
+
+        let before_same = terminal.transcript.len();
+        terminal.until("Same-path review");
+        let same_slice = &terminal.transcript[before_same..];
+        assert!(
+            !same_slice.contains("Resolves to:"),
+            "matching grant path must not show resolved line: {same_slice}"
+        );
+        terminal.write(b"n");
+
+        let before_remote = terminal.transcript.len();
+        terminal.until("Remote review");
+        let remote_slice = &terminal.transcript[before_remote..];
+        assert!(
+            !remote_slice.contains("Resolves to:"),
+            "approval without grant must not show resolved line: {remote_slice}"
+        );
+        terminal.write(b"n");
+
+        terminal.until_visible("all approvals checked");
+        home.kill(&terminal);
+        terminal.wait();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn line_mode_approval_shows_resolved_grant_path_only_when_it_differs() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.start(false);
+        let submit = wire.read("session.submit");
+        wire.reply(&submit, json!({"event":{}}));
+        let idle = wire.read("session.idle");
+
+        wire.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-symlink",
+                "call": {"name": "read", "input": {"path": "./data"}},
+                "reason": "[medium risk] Reads file via symlink",
+                "env": "local",
+                "grant": {"path": "/outside/real-secret.txt", "kind": "file", "mode": "read"}
+            }),
+        );
+        let answer = wire.read("approval.respond");
+        assert_eq!(answer["params"]["requestId"], "req-symlink");
+        wire.reply(&answer, json!({}));
+
+        wire.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-same",
+                "call": {"name": "read", "input": {"path": "/outside/same.txt"}},
+                "reason": "Same-path read",
+                "env": "local",
+                "grant": {"path": "/outside/same.txt", "kind": "file", "mode": "read"}
+            }),
+        );
+        let answer = wire.read("approval.respond");
+        assert_eq!(answer["params"]["requestId"], "req-same");
+        wire.reply(&answer, json!({}));
+
+        wire.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-remote",
+                "call": {"name": "read", "input": {"path": "./remote-data"}},
+                "reason": "Remote read",
+                "env": "e2b-1"
+            }),
+        );
+        let answer = wire.read("approval.respond");
+        assert_eq!(answer["params"]["requestId"], "req-remote");
+        wire.reply(&answer, json!({}));
+
+        wire.end(json!({"turn_id":"turn","status":"completed","reason":"denied"}));
+        wire.reply(&idle, json!({"sequence":30}));
+        wire.detach();
+    });
+
+    let mut terminal = Terminal::launch(home.command());
+    terminal.until("\n> ");
+    terminal.write(b"check symlink\n");
+
+    terminal.until("Allow once? [y/N] ");
+    assert!(
+        terminal.transcript.contains("  path: ./data"),
+        "{}",
+        terminal.transcript
+    );
+    assert!(
+        terminal
+            .transcript
+            .contains("  resolves to: /outside/real-secret.txt"),
+        "{}",
+        terminal.transcript
+    );
+    let after_symlink = terminal.transcript.len();
+    terminal.write(b"n\n");
+
+    terminal.until("Same-path read");
+    terminal.until("Allow once? [y/N] ");
+    let same_slice = &terminal.transcript[after_symlink..];
+    assert!(
+        same_slice.contains("  path: /outside/same.txt"),
+        "{same_slice}"
+    );
+    assert!(
+        !same_slice.contains("resolves to:"),
+        "matching grant path must not print resolves to: {same_slice}"
+    );
+    let after_same = terminal.transcript.len();
+    terminal.write(b"n\n");
+
+    terminal.until("Remote read");
+    terminal.until("Allow once? [y/N] ");
+    let remote_slice = &terminal.transcript[after_same..];
+    assert!(
+        remote_slice.contains("  path: ./remote-data"),
+        "{remote_slice}"
+    );
+    assert!(
+        !remote_slice.contains("resolves to:"),
+        "approval without grant must not print resolves to: {remote_slice}"
+    );
+    terminal.write(b"n\n");
+
+    terminal.until("\n> ");
+    terminal.write(&[4]);
+    assert!(terminal.wait().success());
     daemon.join().unwrap();
 }

@@ -1,181 +1,5 @@
 {
-  "allow": [
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/worktrees.rs",
-      "item": "WorktreeFace"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/storage/sqlite.rs",
-      "item": "SqliteFace"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "SessionFiles::0"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/catalog.rs",
-      "item": "SessionStore::catalog_updated_at"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/catalog.rs",
-      "item": "SessionStore::workspace_summaries"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::agent_owner"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::agents"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::delete"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::delete_launch_key"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::launch_flights"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::launch_key"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::led_members"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::member_sessions"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::members"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::owned_agents"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::owners"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::reclaim_launch_key"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::release_launch_key"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::reserve_launch_key"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::save"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::set_launch_published"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/storage/postgres/agents.rs",
-      "item": "SessionStore::unfinished_owned"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/timeline.rs",
-      "item": "SessionStore::file_writer_generation"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/timeline.rs",
-      "item": "SessionStore::new"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/timeline.rs",
-      "item": "SessionStore::owned_paths"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/timeline.rs",
-      "item": "SessionStore::owns"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/timeline.rs",
-      "item": "SessionStore::register"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/timeline.rs",
-      "item": "SessionStore::set_session_tool_mode"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/timeline.rs",
-      "item": "SessionStore::timeline_diagnostics"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/storage/timeline.rs",
-      "item": "SessionStore::timeline_store"
-    },
-    {
-      "kind": "wide-error-code",
-      "file": "npm/branch-services.d.ts",
-      "item": "ShellCommandErrorThrown"
-    },
-    {
-      "kind": "plugin-captured-service",
-      "file": "crates/dim-app-server/src/mcp/temporary.rs",
-      "item": "BindingPlugin::files"
-    },
-    {
-      "kind": "cross-scope-plugin-state",
-      "file": "crates/dim-app-server/src/mcp/temporary.rs",
-      "item": "BindingPlugin::changed"
-    },
-    {
-      "kind": "cross-scope-plugin-state",
-      "file": "crates/dim-app-server/src/mcp/temporary.rs",
-      "item": "BindingPlugin::owner"
-    },
-    {
-      "kind": "cross-scope-plugin-state",
-      "file": "crates/dim-app-server/src/mcp/temporary.rs",
-      "item": "BindingPlugin::ready"
-    }
-  ],
+  "allow": [],
   "removed": [
     "agentConfig",
     "auxiliaryModel",
@@ -185,8 +9,11 @@
     "collaborationDirectory",
     "commandRules",
     "configureControl",
+    "credentialVariablesHost",
     "eventSubscriptions",
+    "execShellSettingsHost",
     "executionSettingsHost",
+    "fsHost",
     "initialPromptConfiguration",
     "localId",
     "loopState",
@@ -205,9 +32,11 @@
     "settingsService",
     "skillsConfig",
     "skillsInstructionsSettingsHost",
+    "sqliteStorage",
     "submitChecksFace",
     "summaryPromptSettingsHost",
     "timelineIdentity",
+    "toolchainSourceHost",
     "wakeups"
   ]
 }

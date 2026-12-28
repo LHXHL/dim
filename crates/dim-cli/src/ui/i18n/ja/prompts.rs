@@ -182,6 +182,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "main から作成される新しいメンバーはこの権限を継承し、既存のメンバーは現在の権限を保ちます。"
         }
         "Subagent tool approval" => "サブエージェントのツール承認",
+        "Resolves to: {path}" => "実際のパス: {path}",
         _ => return None,
     })
 }

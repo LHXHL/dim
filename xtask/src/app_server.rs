@@ -1,20 +1,20 @@
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin,
-    context_model::ProductContextModel,
+    context::model::ProductContextModel,
+    context::summary_strategy::ProductSummaryStrategyConfig,
     defaults,
+    defaults::adapters::DefaultPrepareModelPlugin,
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
     model_provider::ModelProviderPlugin,
-    prompt_sources::PromptSourcesConfig,
-    summary_strategy::ProductSummaryStrategyConfig,
+    prompt::sources::PromptSourcesConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, SessionConfig, SessionLines};
 use dim_agent_types::{ModelSelection, ROOT_BRANCH_ID};
 use dim_app_server::{
-    RunningServer, ServerConfig, serve, session_typescript::SessionTypeScriptConfig,
+    RunningServer, ServerConfig, plugin_manager::session_typescript::SessionTypeScriptConfig, serve,
 };
-use rutis::host::{InstanceId, PluginId, diagnostics::RuntimeDiagnostics};
+use rutis::host::{FiberState, InstanceId, PluginId, diagnostics::RuntimeDiagnostics};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,7 +50,7 @@ pub struct RunSettings {
     pub defaults: Option<PathBuf>,
     pub node: Option<PathBuf>,
     pub js_runtime: Option<PathBuf>,
-    pub boundary: Option<dim_agent_capabilities::workspace_tools::FileToolBoundary>,
+    pub boundary: Option<dim_agent_capabilities::host_platform::FileToolBoundary>,
     pub plugin_tools: bool,
     pub stall_cleanup: bool,
     pub cleanup_budget_ms: Option<u64>,
@@ -199,7 +199,9 @@ pub async fn serve_home(
             ..Default::default()
         },
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::plugin_manager::hooks_settings::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))));
@@ -229,7 +231,7 @@ pub async fn serve_home(
     }
     dim_modality::install(&mut builder);
     dim_image_understanding::install(&mut builder);
-    dim_agent_capabilities::prompt_suggestion::install(&mut builder);
+    dim_agent_capabilities::agent_loop::prompt_suggestion::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     let mut scheduler = dim_agent_scheduler::SchedulerTexts::default();
@@ -273,9 +275,103 @@ struct LiveAssembly {
     branch: RuntimeDiagnostics,
 }
 
+const DIAGNOSTICS_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DIAGNOSTICS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn snapshot_states(diagnostics: &RuntimeDiagnostics) -> BTreeMap<PluginId, FiberState> {
+    diagnostics
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.id, plugin.state))
+        .collect()
+}
+
+fn describe_inactive(label: &str, diagnostics: &RuntimeDiagnostics) -> String {
+    let inactive: Vec<String> = diagnostics
+        .plugins
+        .iter()
+        .filter(|plugin| plugin.state != FiberState::Active)
+        .map(|plugin| match &plugin.error {
+            Some(error) => {
+                format!(
+                    "{}#{} ({:?}: {error})",
+                    plugin.name, plugin.id.0, plugin.state
+                )
+            }
+            None => format!("{}#{} ({:?})", plugin.name, plugin.id.0, plugin.state),
+        })
+        .collect();
+    format!("{label} has inactive plugins: {}", inactive.join(", "))
+}
+
+async fn wait_for_settled<F>(label: &str, mut capture: F) -> Result<Vec<RuntimeDiagnostics>>
+where
+    F: FnMut() -> Result<Vec<(&'static str, RuntimeDiagnostics)>>,
+{
+    let deadline = tokio::time::Instant::now() + DIAGNOSTICS_SETTLE_TIMEOUT;
+    let mut previous: Option<Vec<BTreeMap<PluginId, FiberState>>> = None;
+    loop {
+        let snapshots = capture()?;
+        if let Some((scope, diagnostics)) = snapshots.iter().find(|(_, diagnostics)| {
+            diagnostics
+                .plugins
+                .iter()
+                .any(|plugin| plugin.state == FiberState::Failed)
+        }) {
+            return Err(describe_inactive(&format!("{label} ({scope})"), diagnostics).into());
+        }
+        let all_active = snapshots.iter().all(|(_, diagnostics)| {
+            diagnostics
+                .plugins
+                .iter()
+                .all(|plugin| plugin.state == FiberState::Active)
+        });
+        if all_active {
+            let current: Vec<BTreeMap<PluginId, FiberState>> = snapshots
+                .iter()
+                .map(|(_, diagnostics)| snapshot_states(diagnostics))
+                .collect();
+            if previous.as_ref() == Some(&current) {
+                return Ok(snapshots
+                    .into_iter()
+                    .map(|(_, diagnostics)| diagnostics)
+                    .collect());
+            }
+            previous = Some(current);
+        } else {
+            previous = None;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let details: Vec<String> = snapshots
+                .iter()
+                .filter(|(_, diagnostics)| {
+                    diagnostics
+                        .plugins
+                        .iter()
+                        .any(|plugin| plugin.state != FiberState::Active)
+                })
+                .map(|(scope, diagnostics)| {
+                    describe_inactive(&format!("{label} ({scope})"), diagnostics)
+                })
+                .collect();
+            let reason = if details.is_empty() {
+                format!("{label} diagnostics did not stabilize before timeout")
+            } else {
+                details.join("; ")
+            };
+            return Err(reason.into());
+        }
+        tokio::time::sleep(DIAGNOSTICS_POLL_INTERVAL).await;
+    }
+}
+
 async fn capture_live(dir: &Path) -> Result<LiveAssembly> {
     let server = serve_product(dir, |_| {}).await?;
     let assembly = async {
+        wait_for_settled("before create_session", || {
+            Ok(vec![("server", server.diagnostics())])
+        })
+        .await?;
         let agent = server
             .agent()
             .ok_or("the product profile has no default Agent")?;
@@ -289,10 +385,18 @@ async fn capture_live(dir: &Path) -> Result<LiveAssembly> {
                 Default::default(),
             )
             .await?;
-        let full = server.diagnostics();
+        let mut settled = wait_for_settled("after create_session", || {
+            Ok(vec![
+                ("server", server.diagnostics()),
+                ("session", session.diagnostics()?),
+                ("branch", session.branch_diagnostics(ROOT_BRANCH_ID)?),
+            ])
+        })
+        .await?;
+        let branch_diagnostics = settled.pop().expect("branch diagnostics");
+        let session_diagnostics = settled.pop().expect("session diagnostics");
+        let full = settled.pop().expect("server diagnostics");
         let process = process_layer(full.clone());
-        let session_diagnostics = session.diagnostics()?;
-        let branch_diagnostics = session.branch_diagnostics(ROOT_BRANCH_ID)?;
         session.close().await?;
         Ok::<_, Box<dyn std::error::Error>>(LiveAssembly {
             full,
@@ -342,11 +446,16 @@ fn build_three_layer_graph(
 
     let mut plugin_meta: BTreeMap<PluginId, (Option<PluginId>, String)> = BTreeMap::new();
     let mut provided_services: BTreeMap<PluginId, BTreeSet<String>> = BTreeMap::new();
+    let mut resolved_services: BTreeMap<PluginId, BTreeSet<String>> = BTreeMap::new();
     for snapshot in [full, &process, &session, &branch] {
         for plugin in &snapshot.plugins {
             plugin_meta
                 .entry(plugin.id)
                 .or_insert_with(|| (plugin.parent, plugin.name.clone()));
+            let entry = resolved_services.entry(plugin.id).or_default();
+            for dep in &plugin.resolved_dependencies {
+                entry.insert(crate::describe_key(&dep.key, &scopes));
+            }
         }
         for binding in &snapshot.bindings {
             provided_services
@@ -372,21 +481,42 @@ fn build_three_layer_graph(
             }
         }
         chain.reverse();
-        let services: Vec<String> = provided_services
+        let provided: Vec<String> = provided_services
             .get(&id)
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default();
-        (chain, services)
+        let resolved: Vec<String> = resolved_services
+            .get(&id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        (chain, provided, resolved)
+    };
+
+    let order_bucket = |label: &str, ids: BTreeSet<PluginId>| -> Result<Vec<PluginId>> {
+        let mut keyed: Vec<_> = ids.into_iter().map(|id| (structural_key(id), id)).collect();
+        keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for pair in keyed.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(format!(
+                    "ambiguous structural key in {label} layer between plugin {} and plugin {}: {:?}",
+                    pair[0].1.0, pair[1].1.0, pair[0].0
+                )
+                .into());
+            }
+        }
+        Ok(keyed.into_iter().map(|(_, id)| id).collect())
     };
 
     let mut id_map: BTreeMap<PluginId, PluginId> = BTreeMap::new();
     let mut next_id: u64 = 1;
-    for snapshot in [&process, &session, &branch] {
-        let mut layer_ids: Vec<PluginId> =
+    for (layer, snapshot) in [
+        ("process", &process),
+        ("session", &session),
+        ("branch", &branch),
+    ] {
+        let layer_ids: BTreeSet<PluginId> =
             snapshot.plugins.iter().map(|plugin| plugin.id).collect();
-        layer_ids.sort_by_key(|&id| (structural_key(id), id));
-        layer_ids.dedup();
-        for id in layer_ids {
+        for id in order_bucket(layer, layer_ids)? {
             id_map.entry(id).or_insert_with(|| {
                 let assigned = PluginId(next_id);
                 next_id += 1;
@@ -414,12 +544,11 @@ fn build_three_layer_graph(
             referenced.insert(binding.provider);
         }
     }
-    let mut external_ids: Vec<PluginId> = referenced
+    let external_ids: BTreeSet<PluginId> = referenced
         .into_iter()
         .filter(|id| !id_map.contains_key(id))
         .collect();
-    external_ids.sort_by_key(|&id| (structural_key(id), id));
-    for id in external_ids {
+    for id in order_bucket("external", external_ids)? {
         id_map.insert(id, PluginId(next_id));
         next_id += 1;
     }
@@ -503,6 +632,27 @@ pub fn write(out: &Path, graphs: &BTreeMap<&'static str, Value>) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn plugin_label(value: &Value) -> Option<String> {
+        let name = value.get("name")?.as_str()?;
+        match value.get("id").and_then(Value::as_u64) {
+            Some(id) => Some(format!("{name}#{id}")),
+            None => Some(name.to_owned()),
+        }
+    }
+
+    fn array_index_segment(path: &str, index: usize, left: &Value, right: &Value) -> String {
+        if path.ends_with(".plugins") {
+            match (plugin_label(left), plugin_label(right)) {
+                (Some(left), Some(right)) if left == right => format!("[{index} {left}]"),
+                (Some(left), Some(right)) => format!("[{index} {left} vs {right}]"),
+                (Some(label), None) | (None, Some(label)) => format!("[{index} {label}]"),
+                (None, None) => format!("[{index}]"),
+            }
+        } else {
+            format!("[{index}]")
+        }
+    }
+
     fn first_json_difference(left: &Value, right: &Value, path: &str) -> Option<String> {
         match (left, right) {
             (Value::Object(left), Value::Object(right)) => {
@@ -528,16 +678,19 @@ mod tests {
             (Value::Array(left), Value::Array(right)) => {
                 if left.len() != right.len() {
                     return Some(format!(
-                        "{path}: {} entries vs {} entries",
+                        "{path}: {} entries vs {} entries ({} vs {})",
                         left.len(),
-                        right.len()
+                        right.len(),
+                        Value::Array(left.clone()),
+                        Value::Array(right.clone()),
                     ));
                 }
                 left.iter()
                     .zip(right)
                     .enumerate()
                     .find_map(|(index, (left, right))| {
-                        first_json_difference(left, right, &format!("{path}[{index}]"))
+                        let segment = array_index_segment(path, index, left, right);
+                        first_json_difference(left, right, &format!("{path}{segment}"))
                     })
             }
             (left, right) if left != right => Some(format!("{path}: {left} vs {right}")),
@@ -641,6 +794,13 @@ mod tests {
                     mermaid_a.contains(&format!("    p{id}[\"{}\"]\n", name.replace('"', "'"))),
                     "mermaid must declare node p{id} ({name})"
                 );
+                for read in plugin["reads"].as_array().unwrap() {
+                    assert_ne!(
+                        read["provider"].as_u64(),
+                        Some(id),
+                        "plugin {name}#{id} in {layer} must not record self-reads in graph output: {read}"
+                    );
+                }
             }
         }
 

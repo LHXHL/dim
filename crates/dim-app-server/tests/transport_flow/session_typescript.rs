@@ -1,7 +1,7 @@
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel},
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel},
     history::HistoryRenderer,
     host::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelChunk, ModelConnection,
@@ -14,7 +14,7 @@ use dim_agent_runtime::SESSION_GROUP;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 use dim_agent_types::{MessageContent, MessagePart, ModelRequest, Role};
-use dim_app_server::session_typescript::SessionTypeScriptConfig;
+use dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig;
 use rutis::host::{CtxHost, InstanceId};
 use std::path::PathBuf;
 
@@ -322,15 +322,15 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
             let identity = ctx.require_at(&self.identity)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let emitter = ctx.clone();
-            let channel = dim_agent_capabilities::session_broadcast::session_channel(
+            let channel = dim_agent_capabilities::host::session_broadcast::session_channel(
                 &identity.identity().session_id,
             );
             let drained = Arc::new(tokio::sync::Notify::new());
             let fence = drained.clone();
-            ctx.listen::<dim_agent_capabilities::session_broadcast::SessionBroadcast>()
+            ctx.listen::<dim_agent_capabilities::host::session_broadcast::SessionBroadcast>()
                 .name(channel.clone())
                 .on(move |event, _| {
-                    if matches!(&event.record, dim_agent_capabilities::session_broadcast::SessionBroadcastEvent::Fence { recipient, .. } if recipient == "test.loading")
+                    if matches!(&event.record, dim_agent_capabilities::host::session_broadcast::SessionBroadcastEvent::Fence { recipient, .. } if recipient == "test.loading")
                     {
                         fence.notify_one();
                     }
@@ -350,7 +350,8 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
                         let result: std::result::Result<(), dim_agent_runtime::AgentError> =
                             async move {
                                 if lifecycle.phase() == dim_agent_runtime::SessionPhase::Loading {
-                                    use dim_agent_capabilities::session_broadcast as broadcast;
+                                    use dim_agent_capabilities::host::session_broadcast
+                                        as broadcast;
                                     let fence = broadcast::SessionBroadcastEvent::Fence {
                                         recipient: "test.loading".into(),
                                         token: 0,
@@ -2768,6 +2769,43 @@ async fn node_session_typescript_tool_result_carries_declared_effects() {
     server.join().await.unwrap();
 }
 
+async fn assert_caller_disconnect(
+    server: &RunningServer,
+    creator: &mut Client,
+    session: &str,
+    client: Client,
+    reply: &Value,
+) {
+    let connection_id = reply["result"]["connectionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing caller connection: {reply}"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    tokio::time::timeout_at(deadline, server.wait_for_close_registration(connection_id))
+        .await
+        .expect("the plugin registered its close wait for the caller");
+    let open = tokio::time::timeout_at(
+        deadline,
+        creator.rpc(
+            "session.typescript.channel_state",
+            json!({"sessionId": session}),
+        ),
+    )
+    .await
+    .expect("the plugin reports the open caller");
+    assert_eq!(open["result"]["closed"], 0, "{open}");
+    drop(client);
+    let state = tokio::time::timeout_at(
+        deadline,
+        creator.rpc(
+            "session.typescript.channel_state",
+            json!({"sessionId": session, "waitForClose": true}),
+        ),
+    )
+    .await
+    .expect("disconnect completes the plugin's close wait");
+    assert_eq!(state["result"]["closed"], 1, "{state}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_sends_connection_bound_notifications() {
@@ -2792,28 +2830,10 @@ async fn node_session_typescript_sends_connection_bound_notifications() {
     let reply = client.read("the method reply").await;
     assert_eq!(reply["id"], id, "{reply}");
     assert_eq!(reply["result"]["code"], "undeclared", "{reply}");
-    assert!(reply["result"]["connectionId"].is_string(), "{reply}");
     let note = client.read("the connection-bound notification").await;
     assert_eq!(note["method"], "session.typescript.changed", "{note}");
     assert_eq!(note["params"], json!({"ok": true}));
-    drop(client);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let state = creator
-            .rpc(
-                "session.typescript.channel_state",
-                json!({"sessionId": session}),
-            )
-            .await;
-        if state["result"]["closed"] == 1 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the caller's closed is recorded: {state}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert_caller_disconnect(&server, &mut creator, &session, client, &reply).await;
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -3067,39 +3087,14 @@ async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_n
         json!({"sessionId": session}),
     )
     .await;
-    assert_ok(
-        &client
-            .rpc(
-                "session.typescript.channel_remember",
-                json!({"sessionId": session}),
-            )
-            .await,
-    );
-    let open = creator
+    let reply = client
         .rpc(
-            "session.typescript.channel_state",
+            "session.typescript.channel_remember",
             json!({"sessionId": session}),
         )
         .await;
-    assert_eq!(open["result"]["closed"], 0, "{open}");
-    drop(client);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let state = creator
-            .rpc(
-                "session.typescript.channel_state",
-                json!({"sessionId": session}),
-            )
-            .await;
-        if state["result"]["closed"] == 1 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the caller's closed is recorded: {state}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert_ok(&reply);
+    assert_caller_disconnect(&server, &mut creator, &session, client, &reply).await;
     let codes = creator
         .rpc(
             "session.typescript.channel_after_close_codes",
@@ -3161,9 +3156,9 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
-    dim_agent_capabilities::prompt_sources::install_fixed(
+    dim_agent_capabilities::prompt::sources::install_fixed(
         &mut builder,
-        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         None,
     );
     builder
@@ -3266,13 +3261,125 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn a_session_typescript_part_reads_hook_sources_and_session_grants() {
+    struct StaticHooks;
+    impl dim_agent_capabilities::hooks::ReadHookSources for StaticHooks {
+        fn sources(
+            &self,
+            _: &std::path::Path,
+            _: CancellationToken,
+        ) -> dim_agent_capabilities::host::HostFuture<
+            '_,
+            dim_agent_capabilities::hooks::HookSourcesSnapshot,
+        > {
+            Box::pin(async {
+                Ok(dim_agent_capabilities::hooks::HookSourcesSnapshot {
+                    sources: vec![dim_agent_capabilities::hooks::HookSourceSnapshot {
+                        id: dim_agent_capabilities::hooks::HookSourceId::User,
+                        path: None,
+                        enabled: true,
+                        state: dim_agent_capabilities::hooks::HookSourceState::Ok,
+                        document: None,
+                    }],
+                })
+            })
+        }
+        fn home(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+    struct StaticGrants;
+    impl dim_agent_capabilities::permission::session_grants::ReadSessionGrants for StaticGrants {
+        fn grants(
+            &self,
+            _: CancellationToken,
+        ) -> dim_agent_capabilities::host::HostFuture<'_, Vec<dim_agent_types::grant::SessionGrant>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn revision(&self) -> u64 {
+            7
+        }
+    }
+    let home =
+        PathBuf::from("/tmp").join(format!("dim-session-port-reads-{}", uuid::Uuid::new_v4()));
+    let mut parts = fixture();
+    parts.rows = vec![json!({
+        "id": "session-port-reads",
+        "name": parts.anchor.parent().unwrap().join("fixtures/session-port-reads.ts"),
+        "provides": {},
+        "config": {}
+    })];
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_with_prompt_capability(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+    );
+    dim_agent_capabilities::prompt::sources::install_fixed(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
+        None,
+    );
+    builder
+        .session_value(Arc::new(dim_agent_capabilities::hooks::HookSources::new(
+            Arc::new(StaticHooks),
+        )))
+        .session_value(Arc::new(
+            dim_agent_capabilities::permission::session_grants::SessionGrants::new(Arc::new(
+                StaticGrants,
+            )),
+        ))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            unix_path: Some(home.join("server.sock")),
+            session_typescript: Some(parts.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    plugin_active(&server, &parts.rows[0]).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    process_typescript::select_model(&mut client).await;
+    let session = new_session(&mut client, json!([])).await;
+    let reply = when_served(
+        &mut client,
+        "session.ports.read",
+        json!({"sessionId": session}),
+    )
+    .await;
+    assert_eq!(reply["result"]["sessionId"], session);
+    assert_eq!(reply["result"]["hooks"]["sources"][0]["id"], "user");
+    assert_eq!(reply["result"]["grants"]["revision"], 7);
+    assert_eq!(reply["result"]["grants"]["grants"], json!([]));
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_withdrawal() {
     use axum::{
         Router,
         extract::{Path, State},
         routing::get,
     };
-    use dim_agent_capabilities::{permission::PermissionRules, prompt_sources::PromptSources};
+    use dim_agent_capabilities::{permission::PermissionRules, prompt::sources::PromptSources};
     use dim_agent_runtime::PromptSourceTarget;
     use dim_agent_types::PromptScope;
     type Probe = (InstanceId, rutis::Ctx, Arc<PromptSources>);
@@ -3352,7 +3459,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
                 }))
             },
         ));
-    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
     let server = serve(
         builder,
         ServerConfig {
@@ -3801,7 +3908,7 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_wait_and_tool_host_faces_cross_the_bridge() {
-    use dim_agent_capabilities::wait::{self, Wait};
+    use dim_agent_capabilities::agent_loop::wait::{self, Wait};
 
     let home = std::env::temp_dir().join(format!(
         "dm-wait-host-{}",

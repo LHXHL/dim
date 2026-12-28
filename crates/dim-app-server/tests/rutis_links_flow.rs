@@ -5,17 +5,18 @@ use std::time::Duration;
 
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    adapters::EchoModel,
     defaults,
-    environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM},
+    defaults::adapters::EchoModel,
+    environment::{MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM},
     file_storage::ReadReply,
     history::HistoryRenderer,
     host::{
         HostError, HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
         ModelStream,
     },
+    host_platform::FileToolBoundary,
     model_provider::ModelProviderPlugin,
-    workspace_tools::{FileToolBoundary, WorkspaceToolsConfig},
+    workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, CollaborationRole, Session as RuntimeSession, testing::chain_events,
@@ -24,16 +25,14 @@ use dim_agent_types::{
     AgentEvent, CollaborationOutcome, EventKind, MessageContent, MessagePart, ModelRequest, Role,
     ToolContent, ToolMode,
 };
-use dim_app_server::endpoint::{
-    EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links,
-};
-use dim_app_server::environment::{EnvironmentError, ExecutionEnvironments};
-use dim_app_server::links::{
+use dim_app_server::connection::links::{
     LinkRow, archive_filename_for_current_host, lookup_official_plugin, read_links_file,
 };
+use dim_app_server::environment::{EnvironmentError, ExecutionEnvironments};
 use dim_app_server::{
     CollaborationMembers, MemberCall, MemberError, MemberReply, RunningServer, ServerConfig, serve,
 };
+use dim_endpoint::{EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, FiberView, Key, TypeKey};
 use rutis_bridge::channel::PeerId;
@@ -243,9 +242,9 @@ async fn start_server_with_model(
         Default::default(),
     );
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     let mut config = ServerConfig {
         unix_path: Some(base.join("server.sock")),
         websocket_address: None,
@@ -358,7 +357,7 @@ async fn remote_app_server_expose_env_mounts_without_colliding_local() {
     let snap_b = envs_a
         .wait_target(
             &target_b,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -382,7 +381,7 @@ async fn remote_app_server_expose_env_mounts_without_colliding_local() {
     let read_a_local: ReadReply = envs_a
         .call(
             &MountTarget::Local,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": a_work.join("marker.txt").to_string_lossy() }),),
         )
@@ -396,7 +395,7 @@ async fn remote_app_server_expose_env_mounts_without_colliding_local() {
     let read_a_remote: ReadReply = envs_a
         .call(
             &target_b,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": b_work.join("marker.txt").to_string_lossy() }),),
         )
@@ -410,7 +409,7 @@ async fn remote_app_server_expose_env_mounts_without_colliding_local() {
     let read_b_local: ReadReply = envs_b
         .call(
             &MountTarget::Local,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": b_work.join("marker.txt").to_string_lossy() }),),
         )
@@ -428,7 +427,7 @@ async fn remote_app_server_expose_env_mounts_without_colliding_local() {
     let staged_read: Value = envs_a
         .call(
             &target_b,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "workspaceRead",
             (json!({
                 "cwd": b_work_canonical.to_string_lossy(),
@@ -517,14 +516,14 @@ async fn disconnect_preserves_remote_process_and_reconnect_can_stop_it_while_shu
     let target_b = MountTarget::remote("worker-b").unwrap();
     envs.wait_target(
         &target_a,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
     .unwrap();
     envs.wait_target(
         &target_b,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -577,7 +576,7 @@ async fn disconnect_preserves_remote_process_and_reconnect_can_stop_it_while_shu
     let read_b: ReadReply = envs
         .call(
             &target_b,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": ep_b_dir.join("marker.txt").to_string_lossy() }),),
         )
@@ -599,7 +598,7 @@ async fn disconnect_preserves_remote_process_and_reconnect_can_stop_it_while_shu
     wait_fiber_active(&ep_a_session2).await;
     envs.wait_target(
         &target_a,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -1030,7 +1029,7 @@ async fn real_rutis_network_link_websocket_connects_endpoint_and_remote_app_serv
     envs_a
         .wait_target(
             &target_ep,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -1038,7 +1037,7 @@ async fn real_rutis_network_link_websocket_connects_endpoint_and_remote_app_serv
     envs_a
         .wait_target(
             &target_b,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -1071,7 +1070,7 @@ async fn real_rutis_network_link_websocket_connects_endpoint_and_remote_app_serv
         let read: ReadReply = envs_a
             .call(
                 target,
-                SERVICE_FS_HOST,
+                SERVICE_FILE_STORAGE,
                 "read",
                 (json!({ "path": file.to_string_lossy() }),),
             )
@@ -1145,7 +1144,7 @@ async fn real_rutis_network_link_websocket_connects_endpoint_and_remote_app_serv
     if let Err(error) = envs_a
         .wait_target(
             &target_ep,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -1522,7 +1521,7 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
 
     let server_b = start_server(&b_base, &b_work, |_| {}).await;
     let b_unix = server_b.unix_path.clone().unwrap();
-    let b_env_sock = dim_app_server::shared_env::env_bridge_endpoint(&b_unix);
+    let b_env_sock = dim_app_server::environment::shared::env_bridge_endpoint(&b_unix);
     let mut client_b = Client::connect(&server_b).await;
 
     let initial_status = client_b
@@ -1635,7 +1634,7 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
     let read_remote: ReadReply = envs_a
         .call(
             &target_b,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": b_work.join("marker.txt").to_string_lossy() }),),
         )
@@ -1649,7 +1648,7 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
     let read_local: ReadReply = envs_a
         .call(
             &MountTarget::Local,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": a_work.join("marker.txt").to_string_lossy() }),),
         )
@@ -1717,7 +1716,8 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
         "disconnecting alias must leave primary mount intact"
     );
 
-    let exposure_file = dim_app_server::shared_env::default_exposure_file(&b_base.join("native"));
+    let exposure_file =
+        dim_app_server::environment::shared::default_exposure_file(&b_base.join("native"));
     std::fs::remove_file(&exposure_file).unwrap();
     std::fs::create_dir_all(&exposure_file).unwrap();
     let disable_persist_err = client_b
@@ -1773,8 +1773,10 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
     assert_eq!(persisted_status["result"]["enabled"], true);
     assert_eq!(persisted_status["result"]["target"], "workstation-b");
     assert!(
-        dim_app_server::shared_env::env_bridge_endpoint(restarted_b.unix_path.as_ref().unwrap())
-            .exists(),
+        dim_app_server::environment::shared::env_bridge_endpoint(
+            restarted_b.unix_path.as_ref().unwrap()
+        )
+        .exists(),
         "restarted server must re-bind env-bridge socket from persisted exposure config"
     );
 

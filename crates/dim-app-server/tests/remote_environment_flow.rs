@@ -3,18 +3,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
-    EnvManifestPlugin, EnvironmentManifest, MountTarget, MountTargetError, SERVICE_FS_HOST,
+    EnvManifestPlugin, EnvironmentManifest, MountTarget, MountTargetError, SERVICE_FILE_STORAGE,
     SERVICE_HOST_PLATFORM,
 };
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin, ReadReply};
 use dim_agent_capabilities::host_platform::{HostPlatformPlugin, Os};
-use dim_app_server::endpoint::{
-    EndpointConfig, EndpointError, mount_endpoint_plugins, run_cli, serve_channel,
-};
 use dim_app_server::environment::{
     EnvironmentError, ExecutionEnvironments, ExecutionEnvironmentsPlugin,
 };
 use dim_app_server::{ServerConfig, serve};
+use dim_endpoint::{EndpointConfig, EndpointError, mount_endpoint_plugins, run_cli, serve_channel};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, FiberView};
 use rutis_bridge::channel::PeerId;
@@ -110,7 +108,7 @@ async fn local_and_multiple_remote_environments_coexist_on_single_host_root() {
             arch: std::env::consts::ARCH.to_owned(),
             home: local_dir.to_string_lossy().into_owned(),
             roots: vec![local_dir.to_string_lossy().into_owned()],
-            services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            services: vec![SERVICE_FILE_STORAGE.into(), SERVICE_HOST_PLATFORM.into()],
         },
     ));
     wait_fiber_active(&local_manifest).await;
@@ -129,7 +127,7 @@ async fn local_and_multiple_remote_environments_coexist_on_single_host_root() {
     let snap_a = envs
         .wait_target(
             &target_a,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -137,7 +135,7 @@ async fn local_and_multiple_remote_environments_coexist_on_single_host_root() {
     let snap_b = envs
         .wait_target(
             &target_b,
-            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
             WAIT_TIMEOUT,
         )
         .await
@@ -158,7 +156,12 @@ async fn local_and_multiple_remote_environments_coexist_on_single_host_root() {
         (&target_b, &worker_b_dir, "from-worker-b"),
     ] {
         let root_reply: Value = envs
-            .call(target, SERVICE_FS_HOST, "rootPath", (json!({ "root": 0 }),))
+            .call(
+                target,
+                SERVICE_FILE_STORAGE,
+                "rootPath",
+                (json!({ "root": 0 }),),
+            )
             .await
             .expect("rootPath call");
         assert_eq!(
@@ -170,7 +173,7 @@ async fn local_and_multiple_remote_environments_coexist_on_single_host_root() {
         let read_reply: ReadReply = envs
             .call(
                 target,
-                SERVICE_FS_HOST,
+                SERVICE_FILE_STORAGE,
                 "read",
                 (json!({ "path": file_path.to_string_lossy() }),),
             )
@@ -189,7 +192,7 @@ async fn local_and_multiple_remote_environments_coexist_on_single_host_root() {
     let created_dir = worker_a_dir.join("nested");
     envs.call::<Value>(
         &target_a,
-        SERVICE_FS_HOST,
+        SERVICE_FILE_STORAGE,
         "createDirectory",
         (json!({ "path": created_dir.to_string_lossy() }),),
     )
@@ -198,7 +201,7 @@ async fn local_and_multiple_remote_environments_coexist_on_single_host_root() {
     let child_dir = created_dir.join("sub");
     envs.call::<Value>(
         &target_a,
-        SERVICE_FS_HOST,
+        SERVICE_FILE_STORAGE,
         "createDirectory",
         (json!({ "path": child_dir.to_string_lossy() }),),
     )
@@ -207,7 +210,7 @@ async fn local_and_multiple_remote_environments_coexist_on_single_host_root() {
     let listing: Value = envs
         .call(
             &target_a,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "list",
             (json!({ "path": created_dir.to_string_lossy() }),),
         )
@@ -359,7 +362,7 @@ async fn running_app_server_lists_local_and_mounted_remote_environments() {
 
     envs.wait_target(
         &MountTarget::Local,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -369,7 +372,7 @@ async fn running_app_server_lists_local_and_mounted_remote_environments() {
     let remote_target = MountTarget::remote("remote-box").unwrap();
     envs.wait_target(
         &remote_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -385,7 +388,7 @@ async fn running_app_server_lists_local_and_mounted_remote_environments() {
         local_entry
             .services
             .iter()
-            .any(|service| service == SERVICE_FS_HOST)
+            .any(|service| service == SERVICE_FILE_STORAGE)
     );
     assert!(
         local_entry
@@ -440,7 +443,10 @@ async fn disabling_local_execution_keeps_internal_storage_without_implicit_local
         .service::<ExecutionEnvironments>()
         .expect("ExecutionEnvironments registered");
     assert!(!envs.has_target(&MountTarget::Local));
-    assert!(envs.resolve(&MountTarget::Local, SERVICE_FS_HOST).is_none());
+    assert!(
+        envs.resolve(&MountTarget::Local, SERVICE_FILE_STORAGE)
+            .is_none()
+    );
     assert!(
         envs.resolve(&MountTarget::Local, SERVICE_HOST_PLATFORM)
             .is_none()
@@ -458,7 +464,7 @@ async fn disabling_local_execution_keeps_internal_storage_without_implicit_local
     let remote_target = MountTarget::remote("remote-only").unwrap();
     envs.wait_target(
         &remote_target,
-        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
         WAIT_TIMEOUT,
     )
     .await
@@ -507,7 +513,7 @@ async fn remote_manifest_matches_host_platform_info_for_explicit_and_default_hom
         let snapshot = envs
             .wait_target(
                 &target,
-                &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+                &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
                 WAIT_TIMEOUT,
             )
             .await
@@ -593,7 +599,7 @@ async fn stalled_manifest_respects_wait_deadline_and_does_not_block_list() {
             arch: "x64".to_owned(),
             home: "/home/fast".to_owned(),
             roots: vec!["/home/fast".to_owned()],
-            services: vec![SERVICE_FS_HOST.into()],
+            services: vec![SERVICE_FILE_STORAGE.into()],
         },
     ));
     wait_fiber_active(&fast_view).await;
@@ -682,7 +688,7 @@ async fn endpoint_config_and_mount_validate_target_names_and_isolate_unqualified
 
     assert!(
         root.get_at::<dyn rutis_bridge::session::HostDispatch>(&rutis_bridge::session::host_key(
-            SERVICE_FS_HOST
+            SERVICE_FILE_STORAGE
         ))
         .is_none()
     );
@@ -694,7 +700,7 @@ async fn endpoint_config_and_mount_validate_target_names_and_isolate_unqualified
     );
     assert!(
         root.get_at::<dyn rutis_bridge::session::HostDispatch>(&rutis_bridge::session::host_key(
-            "fsHost@ep-check"
+            "fileStorage@ep-check"
         ))
         .is_some()
     );
@@ -824,7 +830,7 @@ async fn real_unix_stdio_endpoint_isolates_protocol_fds_and_cleans_up_on_eof_and
         let snap = envs
             .wait_target(
                 &target,
-                &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+                &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
                 WAIT_TIMEOUT,
             )
             .await
@@ -840,7 +846,7 @@ async fn real_unix_stdio_endpoint_isolates_protocol_fds_and_cleans_up_on_eof_and
         let root0: Value = envs
             .call(
                 &target,
-                SERVICE_FS_HOST,
+                SERVICE_FILE_STORAGE,
                 "rootPath",
                 (json!({ "root": 0 }),),
             )
@@ -849,7 +855,7 @@ async fn real_unix_stdio_endpoint_isolates_protocol_fds_and_cleans_up_on_eof_and
         let root1: Value = envs
             .call(
                 &target,
-                SERVICE_FS_HOST,
+                SERVICE_FILE_STORAGE,
                 "rootPath",
                 (json!({ "root": 1 }),),
             )
@@ -860,7 +866,7 @@ async fn real_unix_stdio_endpoint_isolates_protocol_fds_and_cleans_up_on_eof_and
         assert!(
             envs.call::<Value>(
                 &target,
-                SERVICE_FS_HOST,
+                SERVICE_FILE_STORAGE,
                 "rootPath",
                 (json!({ "root": 2 }),)
             )
@@ -1051,4 +1057,153 @@ async fn real_unix_stdio_endpoint_isolates_protocol_fds_and_cleans_up_on_eof_and
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
     }
+}
+
+#[tokio::test]
+async fn files_only_target_becomes_ready_and_tracks_scale_to_zero_transitions() {
+    let work_dir = scratch_dir("files-only");
+    std::fs::write(work_dir.join("hello.txt"), "files-only-content").unwrap();
+
+    let kernel = kernel_root("files-only-kernel");
+    let envs_view = kernel.plugin(ExecutionEnvironmentsPlugin::standalone());
+    wait_fiber_active(&envs_view).await;
+    let envs = kernel
+        .get::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments registered");
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sub = kernel
+        .on::<dim_app_server::environment::EnvironmentAvailabilityChanged>(move |event, _| {
+            let _ = events_tx.send((*event).clone());
+            async { Ok(None) }
+        })
+        .expect("subscribe availability");
+
+    let target = MountTarget::remote("files-box").unwrap();
+    let files_view = kernel.plugin(FileStoragePlugin::for_target(
+        vec![work_dir.clone()],
+        target.clone(),
+    ));
+    wait_fiber_active(&files_view).await;
+    let manifest_view = kernel.plugin(EnvManifestPlugin::new(
+        target.clone(),
+        EnvironmentManifest {
+            target: target.as_str().to_owned(),
+            os: Os::CURRENT,
+            arch: std::env::consts::ARCH.to_owned(),
+            home: work_dir.to_string_lossy().into_owned(),
+            roots: vec![work_dir.to_string_lossy().into_owned()],
+            services: vec![SERVICE_FILE_STORAGE.into()],
+        },
+    ));
+    wait_fiber_active(&manifest_view).await;
+
+    let snap = envs
+        .wait_target(&target, &[SERVICE_FILE_STORAGE], WAIT_TIMEOUT)
+        .await
+        .expect("files-only target becomes ready without hostPlatform");
+    assert!(snap.online);
+    assert_eq!(snap.services, vec![SERVICE_FILE_STORAGE.to_owned()]);
+    assert!(envs.is_online(&target));
+    assert_eq!(
+        envs.available_services(&target),
+        vec![SERVICE_FILE_STORAGE.to_owned()]
+    );
+
+    let first_event = tokio::time::timeout(WAIT_TIMEOUT, events_rx.recv())
+        .await
+        .expect("availability event timeout")
+        .expect("availability event");
+    assert_eq!(first_event.target, target);
+    assert!(first_event.online);
+    assert_eq!(first_event.services, vec![SERVICE_FILE_STORAGE.to_owned()]);
+
+    let read_reply: ReadReply = envs
+        .call(
+            &target,
+            SERVICE_FILE_STORAGE,
+            "read",
+            (json!({ "path": work_dir.join("hello.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("fileStorage read succeeds on files-only target");
+    assert_eq!(
+        String::from_utf8(read_reply.data.unwrap().decode().unwrap()).unwrap(),
+        "files-only-content"
+    );
+
+    let platform_err = envs
+        .call::<Value>(&target, SERVICE_HOST_PLATFORM, "info", ())
+        .await
+        .expect_err("hostPlatform call fails cleanly on files-only target");
+    assert!(matches!(
+        platform_err,
+        EnvironmentError::ServiceUnavailable { ref service, .. } if service == SERVICE_HOST_PLATFORM
+    ));
+
+    let platform_view = kernel.plugin(HostPlatformPlugin::standalone(
+        target.clone(),
+        Some(work_dir.clone()),
+    ));
+    wait_fiber_active(&platform_view).await;
+
+    let full_snap = envs
+        .wait_target(
+            &target,
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+        .expect("hostPlatform attaches to live files-only target");
+    assert_eq!(
+        full_snap.services,
+        vec![
+            SERVICE_FILE_STORAGE.to_owned(),
+            SERVICE_HOST_PLATFORM.to_owned()
+        ]
+    );
+    let wake_event = tokio::time::timeout(WAIT_TIMEOUT, events_rx.recv())
+        .await
+        .expect("wake availability event timeout")
+        .expect("wake availability event");
+    assert_eq!(wake_event.target, target);
+    assert!(wake_event.online);
+    assert_eq!(
+        wake_event.services,
+        vec![
+            SERVICE_FILE_STORAGE.to_owned(),
+            SERVICE_HOST_PLATFORM.to_owned()
+        ]
+    );
+
+    platform_view.dispose().await.unwrap();
+    let scaled_down = tokio::time::timeout(WAIT_TIMEOUT, events_rx.recv())
+        .await
+        .expect("scale-down availability event timeout")
+        .expect("scale-down availability event");
+    assert_eq!(scaled_down.target, target);
+    assert!(scaled_down.online);
+    assert_eq!(scaled_down.services, vec![SERVICE_FILE_STORAGE.to_owned()]);
+    assert!(envs.is_online(&target));
+
+    let read_after_scale_down: ReadReply = envs
+        .call(
+            &target,
+            SERVICE_FILE_STORAGE,
+            "read",
+            (json!({ "path": work_dir.join("hello.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("fileStorage read still succeeds after hostPlatform scales down");
+    assert_eq!(
+        String::from_utf8(read_after_scale_down.data.unwrap().decode().unwrap()).unwrap(),
+        "files-only-content"
+    );
+
+    drop(sub);
+    manifest_view.dispose().await.unwrap();
+    files_view.dispose().await.unwrap();
+    envs_view.dispose().await.unwrap();
+    let _ = kernel.dispose_self();
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

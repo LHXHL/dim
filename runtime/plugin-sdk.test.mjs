@@ -76,7 +76,7 @@ test('packed plugin service types compile the fixtures and enforce the public ca
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, ToolSourcesView, ToolSourcesState, ToolSourcesObserveErrorThrown, ToolErrorThrown, ToolMode, Declarations, GuideEntries, GuideEntryErrorThrown, GuideObserveErrorThrown, SubmitChecks, SubmitCheckAnswer, SubmitCheckErrorThrown, SubmitCheckRegistrationErrorThrown, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubError, EventHubErrorThrown, EventHubFailedCode, EventHubGoneCode, EventHubPublishReply, EventHubSourcesReply, EventHubSubscribeReply, EventHubSubscriptionsReply, ScheduleDelivery, ScheduleJobDeleteReply, ScheduleJobHistoryReply, ScheduleJobListReply, ScheduleJobReply, ScheduleJobs, SchedulerError, SchedulerErrorThrown, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, ToolSourcesView, ToolSourcesState, ToolSourcesObserveErrorThrown, ToolErrorThrown, ToolMode, Declarations, GuideEntries, GuideEntryErrorThrown, GuideObserveErrorThrown, SubmitChecks, SubmitCheckAnswer, SubmitCheckErrorThrown, SubmitCheckRegistrationErrorThrown, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, ProcessServices, SessionServices, BranchServices, ProcessContext, SessionContext, BranchContext, ProcessPluginSpec, SessionPluginSpec, BranchPluginSpec, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubError, EventHubErrorThrown, EventHubFailedCode, EventHubGoneCode, EventHubPublishReply, EventHubSourcesReply, EventHubSubscribeReply, EventHubSubscriptionsReply, ScheduleDelivery, ScheduleJobDeleteReply, ScheduleJobHistoryReply, ScheduleJobListReply, ScheduleJobReply, ScheduleJobs, SchedulerError, SchedulerErrorThrown, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount, GoalLine, GoalRead, WorkflowRuns, SessionScope } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown, CodeModeLine, RunProgram, CodeModeErrorThrown, CodeModeSlots, CodeModeSlotsErrorThrown } from 'dimcode/plugin';
@@ -417,23 +417,157 @@ declare const schedulerError: SchedulerErrorThrown;
 const schedulerCode: 'schedule_invalid' | 'schedule_not_found' | 'schedule_conflict' | 'invalid_data' | 'invalid_params' | 'loop_invalid' | 'loop_limit' | 'loop_not_found' | 'session_closed' | 'service_reloading' | 'service_unavailable' | 'io' | 'unsynced' | 'storage' | 'cancelled' = schedulerError.code;
 const schedulerErrorData: SchedulerError = schedulerError.data;
 void [schedulerCode, schedulerErrorData];
-const stored: Promise<{ revision: number | bigint; title?: { text: string; source: 'auto' | 'manual' } | null }> = store.metadata(at.sessionId);
+const stored: Promise<{ revision: number | bigint; title?: { text: string; source: 'auto' | 'manual' } | null }> = store.metadata({ sessionId: at.sessionId });
 void stored;
-const created: Promise<{ worktree: WorktreeReply; result: unknown }> =
-  managed.create({ source: '/tmp/source' }, async worktree => ({ result: { worktree } }));
+const created: Promise<{ worktree: WorktreeReply; result: BridgeJsonValue }> =
+  managed.create({ source: '/tmp/source' }, async worktree => ({ worktree }), async () => {});
 void created;
 void managed.list({});
 void managed.remove({ taskId: 'abc123', force: false });
-void store.associateWorktree(at.sessionId, { repository: '/repo/.git', root: '/worktrees/abc123/repo' }, '/worktrees/abc123/repo');
-const titled: Promise<number | bigint> = store.setTitle(at.sessionId, 0, { text: 'Notebook', source: 'manual' });
+// @ts-expect-error store does not expose host-only mutation methods.
+void store.associateWorktree;
+// @ts-expect-error store does not expose host-only deletion methods.
+void store.deleteSession;
+const titled: Promise<number | bigint> = store.setTitle({ sessionId: at.sessionId, expectedRevision: 0, title: { text: 'Notebook', source: 'manual' } });
 void titled;
-void store.setTitle(at.sessionId, 1, null);
-const listed = await store.catalog({ cwd: '/work' }, null, 3, [], [], () => new Promise<void>(() => {}));
+void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null });
+const storageReport: Promise<{ databaseBytes: number | bigint; walBytes: number | bigint; reclaimableBytes: number | bigint }> = store.storageReport({});
+void storageReport;
+const listed = await store.catalog({ request: { cwd: '/work' }, agent: null, version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
 const rows: [string, string][] = listed.sessions.map(row => [row.sessionId, row.cwd]);
 void rows;
-void store.catalog({ cwd: ['/work', '/other'], limit: 10 }, 'agent', 3, [], [], () => new Promise<void>(() => {}));
+void store.catalog({ request: { cwd: ['/work', '/other'], limit: 10 }, agent: 'agent', version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
 // @ts-expect-error catalog's optional fields are omitted, not null.
-void store.catalog({ limit: null }, null, 3, [], [], () => new Promise<void>(() => {}));
+void store.catalog({ request: { limit: null }, agent: null, version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
+// @ts-expect-error store.metadata takes a single request object.
+void store.metadata(at.sessionId);
+// @ts-expect-error store.storageReport takes an empty request object.
+void store.storageReport();
+// @ts-expect-error store.storageReport rejects non-object empty request.
+void store.storageReport(7);
+// @ts-expect-error store.storageReport rejects unexpected properties.
+void store.storageReport({ extra: 1 });
+const _processSpec: ProcessPluginSpec = {
+  name: 'ProcessCheck',
+  inject: ['settings', 'partRegistry'],
+  apply(ctx: ProcessContext) {
+    const _settings: Settings = ctx.use('settings');
+    // @ts-expect-error toolRegistry belongs to session scope, not process scope.
+    void ctx.use('toolRegistry');
+    void _settings;
+  },
+};
+const _sessionSpec: SessionPluginSpec = {
+  name: 'SessionCheck',
+  inject: ['toolRegistry', 'sessionMethods', 'settings'],
+  apply(ctx: SessionContext) {
+    const _tools: ToolRegistry = ctx.use('toolRegistry');
+    const _settings: Settings = ctx.use('settings');
+    // @ts-expect-error prompt belongs to branch scope, not session scope.
+    void ctx.use('prompt');
+    void [_tools, _settings];
+  },
+};
+const _branchSpec: BranchPluginSpec = {
+  name: 'BranchCheck',
+  inject: ['prompt', 'inputQueue', 'codeModeSlots', 'toolRegistry'],
+  apply(ctx: BranchContext) {
+    const _prompt: Prompt = ctx.use('prompt');
+    const _slots = ctx.use('codeModeSlots');
+    const _tools: ToolRegistry = ctx.use('toolRegistry');
+    void [_prompt, _slots, _tools];
+  },
+};
+const _branchBadInject: ProcessPluginSpec = {
+  name: 'ProcessBadInject',
+  // @ts-expect-error prompt belongs to branch scope, not process scope.
+  inject: ['prompt'],
+  apply() {},
+};
+void _branchBadInject;
+const _extraProcessSpec: ProcessPluginSpec<unknown, { testOracle: { verify(): Promise<boolean> } }> = {
+  name: 'ExtraProcessCheck',
+  inject: ['partRegistry', 'testOracle'],
+  optional: ['uiExtensions'],
+  provides: { testOracle: { verify: 'async' } },
+  apply(ctx) {
+    const withdraw = ctx.provide('testOracle', { verify: async () => true });
+    const oracle = ctx.use('testOracle');
+    const maybeOracle = ctx.get('testOracle');
+    const unlisten = ctx.on('session/abc', (event: SessionBroadcast) => {
+      void event.kind;
+    });
+    const unlistenCustom = ctx.on('custom/event', (payload: string) => {
+      void payload;
+    });
+    ctx.emit('custom/event', 'ready');
+    ctx.effect(() => { withdraw(); unlisten(); unlistenCustom(); });
+    // @ts-expect-error prompt belongs to branch scope, not process scope.
+    void ctx.use('prompt');
+    void [oracle, maybeOracle];
+  },
+};
+const _createValid: import('dimcode/client-protocol').CreateParams = {
+  worktree: { base: 'main', branch: 'experiment' },
+  modelPreferences: { reasoningEffort: { action: 'clear' }, serviceTier: 'flex' },
+};
+const _createInvalidWorktree: import('dimcode/client-protocol').CreateParams = {
+  // @ts-expect-error CreateWorktree accepts only base and branch.
+  worktree: { name: 'experiment' },
+};
+const _createInvalidPrefs: import('dimcode/client-protocol').CreateParams = {
+  // @ts-expect-error ModelPreferenceUpdate rejects unknown preference keys.
+  modelPreferences: { unknownKey: 'high' },
+};
+const _checkWire = (notice: import('dimcode/client-protocol').WireNotification) => {
+  if (notice.method === 'session.display') {
+    const tokens: number | undefined = notice.params.item.data.insufficientSpace?.parts[0]?.tokens;
+    return tokens;
+  }
+  if (notice.method === 'session.model.progress' && notice.params.retry) {
+    const reason: string | null = notice.params.retry.reason;
+    return reason;
+  }
+  return undefined;
+};
+const _wireRetryNull: import('dimcode/client-protocol').WireNotification = {
+  method: 'session.model.progress',
+  params: {
+    sessionId: 's1',
+    branchId: 'main',
+    turnId: 't1',
+    requestId: 'r1',
+    text: '',
+    textOffset: 0,
+    thinking: '',
+    thinkingOffset: 0,
+    tools: [],
+    retry: { attempt: 2, maxAttempts: 3, retryAtMs: 100, kind: 'rate_limited', reason: null },
+  },
+};
+const _adviceCheck = (req: import('dimcode/plugin').AdviceRequest): import('dimcode/plugin').AdviceReply => {
+  void req;
+  return { advice: 'none' };
+};
+const _queryCheck = (
+  q: import('dimcode/plugin').TimelineQuery,
+  s: import('dimcode/plugin').QuerySpec,
+  r: import('dimcode/plugin').QueryResult,
+): [import('dimcode/plugin').TimelineQueryScope, import('dimcode/plugin').QueryFilter | null | undefined, import('dimcode/plugin').QueryOperand | undefined, import('dimcode/plugin').QuerySelect, import('dimcode/plugin').QueryPage | null | undefined, import('dimcode/plugin').QueryOutput] => [
+  q.scope,
+  s.filter,
+  undefined,
+  s.select,
+  q.page,
+  r.result,
+];
+const _validCancel: import('dimcode/plugin').CancelSignal = () => new Promise<void>(() => {});
+// @ts-expect-error CancelSignal requires a Promise<void>, never a synchronous () => {}.
+const _invalidCancel: import('dimcode/plugin').CancelSignal = () => {};
+void [_extraProcessSpec, _createValid, _createInvalidWorktree, _createInvalidPrefs, _checkWire, _wireRetryNull, _adviceCheck, _queryCheck, _validCancel, _invalidCancel];
+type _ScopedOverlap = keyof ProcessServices & keyof SessionServices & keyof BranchServices;
+const _emptyOverlap: _ScopedOverlap[] = [];
+void [_processSpec, _sessionSpec, _branchSpec, _emptyOverlap];
 declare const modality: ModalityTasks;
 void modality.list();
 void modality.list({ state: 'running', limit: 5 });
@@ -496,7 +630,7 @@ void provider.invoke({ request: { messages: [] }, mode: 'once' }, neverCancel);
 // @ts-expect-error the binding accepts one call object, not positional arguments.
 void provider.invoke({ providerId: 'provider', modelId: 'title' }, { });
 // @ts-expect-error a title's source is auto or manual.
-void store.setTitle(at.sessionId, 1, { text: 'x', source: 'user' });
+void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: { text: 'x', source: 'user' } });
 const page: { data?: string | null; size: number | bigint; eof: boolean } =
   await files.read({ name: 'notebook/state.json', offset: 0, length: 64 });
 const transaction: Promise<unknown> = files.withLock(

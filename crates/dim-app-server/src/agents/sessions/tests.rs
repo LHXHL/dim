@@ -13,7 +13,7 @@ async fn exists_answers_loaded_unloaded_closed_and_deleted() {
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
     dim_agent_capabilities::defaults::tool_host(
         &mut builder,
-        Arc::new(dim_agent_capabilities::adapters::MockTools),
+        Arc::new(dim_agent_capabilities::defaults::adapters::MockTools),
     );
     let server = crate::serve(
         builder,
@@ -289,7 +289,7 @@ async fn a_launch_without_a_starter_is_read_only_unless_it_requests_a_policy() {
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
     dim_agent_capabilities::defaults::tool_host(
         &mut builder,
-        Arc::new(dim_agent_capabilities::adapters::MockTools),
+        Arc::new(dim_agent_capabilities::defaults::adapters::MockTools),
     );
     let defaults = SessionConfig {
         permission_policy: PermissionPolicy {
@@ -365,7 +365,7 @@ async fn launch_id_reclaims_a_stale_reservation() {
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
     dim_agent_capabilities::defaults::tool_host(
         &mut builder,
-        Arc::new(dim_agent_capabilities::adapters::MockTools),
+        Arc::new(dim_agent_capabilities::defaults::adapters::MockTools),
     );
     let server = crate::serve(
         builder,
@@ -458,7 +458,7 @@ async fn a_failed_resolution_does_not_consume_the_launch_id() {
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
     dim_agent_capabilities::defaults::tool_host(
         &mut builder,
-        Arc::new(dim_agent_capabilities::adapters::MockTools),
+        Arc::new(dim_agent_capabilities::defaults::adapters::MockTools),
     );
     let server = crate::serve(
         builder,
@@ -518,7 +518,7 @@ async fn sessions_face_matches_its_typed_rust_binding() {
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
     dim_agent_capabilities::defaults::tool_host(
         &mut builder,
-        Arc::new(dim_agent_capabilities::adapters::MockTools),
+        Arc::new(dim_agent_capabilities::defaults::adapters::MockTools),
     );
     let server = crate::serve(
         builder,
@@ -531,7 +531,9 @@ async fn sessions_face_matches_its_typed_rust_binding() {
     .await
     .unwrap();
     let sessions = server.root.get::<Sessions>().unwrap();
-    let binding_defaults = sessions.permission_defaults(Empty {}).await;
+    let binding_defaults = sessions
+        .permission_defaults(dim_agent_capabilities::Empty {})
+        .await;
     let wire_defaults: Value =
         call_service(&server.root, "sessions", "permissionDefaults", (json!({}),))
             .await

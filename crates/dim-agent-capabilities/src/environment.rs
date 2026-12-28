@@ -22,8 +22,8 @@ use crate::file_storage::{
 use crate::host_platform::command::OutputTail;
 use crate::host_platform::{
     ExecShellRuntime, HostPlatformError, Os, OutputFileRequest, OutputPageReply, OutputPathReply,
-    OutputRequest, ShellRequest, ShellWrite, SpawnReply, SpawnRequest, TaskRequest, WaitReply,
-    WaitRequest,
+    OutputRequest, ReadOutputReply, ReadOutputRequest, ShellRequest, ShellWrite, SpawnReply,
+    SpawnRequest, StderrTailReply, StderrTailRequest, TaskRequest, WaitReply, WaitRequest,
 };
 use crate::workspace_tools::files::{WorkspaceReadReply, WorkspaceWriteReply};
 
@@ -32,12 +32,79 @@ pub const LOCAL_TARGET: &str = "local";
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub const SERVICE_FS_HOST: &str = "fsHost";
+pub const SERVICE_FILE_STORAGE: &str = "fileStorage";
 pub const SERVICE_HOST_PLATFORM: &str = "hostPlatform";
+pub const SERVICE_ENVIRONMENT_WAKE: &str = "environmentWake";
 pub const ENV_MANIFEST_PREFIX: &str = "env@";
+pub const DEFAULT_WAKE_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_WAKE_TIMEOUT_MS: u64 = 3_600_000;
 const MAX_TARGET_LEN: usize = 64;
 pub(crate) const REMOTE_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const STAGE_CHUNK_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum EnvService {
+    #[serde(rename = "fileStorage")]
+    FileStorage,
+    #[serde(rename = "hostPlatform")]
+    HostPlatform,
+}
+
+impl EnvService {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileStorage => SERVICE_FILE_STORAGE,
+            Self::HostPlatform => SERVICE_HOST_PLATFORM,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            SERVICE_FILE_STORAGE => Some(Self::FileStorage),
+            SERVICE_HOST_PLATFORM => Some(Self::HostPlatform),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EnvService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentWakeRequest {
+    pub target: String,
+    pub service: EnvService,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum EnvironmentWakeReply {
+    Ready,
+    NotRegistered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EnvironmentWakeError {
+    #[error("invalid environment wake request: {message}")]
+    Invalid { message: String },
+    #[error("wake of {service} on environment `{target}` timed out")]
+    Timeout { target: String, service: EnvService },
+    #[error("wake of {service} on environment `{target}` was cancelled")]
+    Cancelled { target: String, service: EnvService },
+    #[error("failed to wake {service} on environment `{target}`: {message}")]
+    Failed {
+        target: String,
+        service: EnvService,
+        message: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MountTargetError {
@@ -737,7 +804,7 @@ pub enum RemoteEnvError {
 }
 
 impl RemoteEnvError {
-    pub(crate) fn is_disconnected(&self) -> bool {
+    pub fn is_disconnected(&self) -> bool {
         matches!(self, Self::Offline { .. })
             || matches!(self, Self::CallFailed { code: Some(c), .. } if c == code::PEER_GONE)
     }
@@ -747,8 +814,8 @@ impl RemoteEnvError {
 pub enum EnvMountIdentity {
     Local,
     Remote {
-        fs_host: Arc<dyn HostDispatch>,
-        host_platform: Arc<dyn HostDispatch>,
+        service: EnvService,
+        dispatch: Arc<dyn HostDispatch>,
         manifest: Arc<dyn HostDispatch>,
     },
 }
@@ -759,18 +826,18 @@ impl EnvMountIdentity {
             (Self::Local, Self::Local) => true,
             (
                 Self::Remote {
-                    fs_host,
-                    host_platform,
+                    service,
+                    dispatch,
                     manifest,
                 },
                 Self::Remote {
-                    fs_host: other_fs,
-                    host_platform: other_platform,
+                    service: other_service,
+                    dispatch: other_dispatch,
                     manifest: other_manifest,
                 },
             ) => {
-                Arc::ptr_eq(fs_host, other_fs)
-                    && Arc::ptr_eq(host_platform, other_platform)
+                service == other_service
+                    && Arc::ptr_eq(dispatch, other_dispatch)
                     && Arc::ptr_eq(manifest, other_manifest)
             }
             _ => false,
@@ -782,26 +849,20 @@ impl EnvMountIdentity {
             (Self::Local, MountTarget::Local) => true,
             (
                 Self::Remote {
-                    fs_host,
-                    host_platform,
+                    service,
+                    dispatch,
                     manifest,
                 },
                 MountTarget::Remote(_),
             ) => {
                 let root = root.root_ctx();
-                let cur_fs = root
-                    .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)));
-                let cur_platform = root.get_at::<dyn HostDispatch>(&host_key(
-                    &target.service_name(SERVICE_HOST_PLATFORM),
-                ));
+                let cur_dispatch = root
+                    .get_at::<dyn HostDispatch>(&host_key(&target.service_name(service.as_str())));
                 let cur_manifest =
                     root.get_at::<dyn HostDispatch>(&host_key(&target.manifest_name()));
                 matches!(
-                    (cur_fs, cur_platform, cur_manifest),
-                    (Some(a), Some(b), Some(c))
-                        if Arc::ptr_eq(fs_host, &a)
-                            && Arc::ptr_eq(host_platform, &b)
-                            && Arc::ptr_eq(manifest, &c)
+                    (cur_dispatch, cur_manifest),
+                    (Some(a), Some(b)) if Arc::ptr_eq(dispatch, &a) && Arc::ptr_eq(manifest, &b)
                 )
             }
             _ => false,
@@ -809,35 +870,112 @@ impl EnvMountIdentity {
     }
 }
 
-pub fn env_mount_identity(root: &Ctx, target: &MountTarget) -> Option<EnvMountIdentity> {
+pub fn env_service_mount_identity(
+    root: &Ctx,
+    target: &MountTarget,
+    service: EnvService,
+) -> Option<EnvMountIdentity> {
     if target.is_local() {
         return Some(EnvMountIdentity::Local);
     }
     let root = root.root_ctx();
-    let fs_host =
-        root.get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)))?;
-    let host_platform =
-        root.get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_HOST_PLATFORM)))?;
+    let dispatch =
+        root.get_at::<dyn HostDispatch>(&host_key(&target.service_name(service.as_str())))?;
     let manifest = root.get_at::<dyn HostDispatch>(&host_key(&target.manifest_name()))?;
     Some(EnvMountIdentity::Remote {
-        fs_host,
-        host_platform,
+        service,
+        dispatch,
         manifest,
     })
 }
 
-pub fn env_online(root: &Ctx, target: &MountTarget) -> bool {
+pub fn env_service_online(root: &Ctx, target: &MountTarget, service: EnvService) -> bool {
     if target.is_local() {
-        let root = root.root_ctx();
-        let has_fs = root
-            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)))
+        return root
+            .root_ctx()
+            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(service.as_str())))
             .is_some();
-        let has_platform = root
-            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_HOST_PLATFORM)))
-            .is_some();
-        return has_fs && has_platform;
     }
-    env_mount_identity(root, target).is_some()
+    env_service_mount_identity(root, target, service).is_some()
+}
+
+pub fn env_online(root: &Ctx, target: &MountTarget) -> bool {
+    env_service_online(root, target, EnvService::FileStorage)
+        || env_service_online(root, target, EnvService::HostPlatform)
+}
+
+pub async fn wake_env_service(
+    ctx: &Ctx,
+    request: &EnvironmentWakeRequest,
+    cancel: &CancellationToken,
+) -> Result<EnvironmentWakeReply, EnvironmentWakeError> {
+    if cancel.is_cancelled() {
+        return Err(EnvironmentWakeError::Cancelled {
+            target: request.target.clone(),
+            service: request.service,
+        });
+    }
+    let root = ctx.root_ctx();
+    let Some(dispatch) = root.get_at::<dyn HostDispatch>(&host_key(SERVICE_ENVIRONMENT_WAKE))
+    else {
+        return Ok(EnvironmentWakeReply::NotRegistered);
+    };
+    let arg = serde_json::to_value(request).map_err(|error| EnvironmentWakeError::Invalid {
+        message: error.to_string(),
+    })?;
+    let reply = dispatch
+        .invoke(
+            "wake",
+            SessionValue::List(vec![arg.into(), cancel_callback(cancel.clone())]),
+        )
+        .map_err(|error| map_wake_session_error(request, error))?;
+    let settled = settle(reply)
+        .await
+        .map_err(|error| map_wake_session_error(request, error))?;
+    let json = settled
+        .json()
+        .map_err(|error| map_wake_session_error(request, error))?;
+    serde_json::from_value(json).map_err(|error| EnvironmentWakeError::Failed {
+        target: request.target.clone(),
+        service: request.service,
+        message: error.to_string(),
+    })
+}
+
+fn map_wake_session_error(
+    request: &EnvironmentWakeRequest,
+    error: SessionError,
+) -> EnvironmentWakeError {
+    if let Some(data) = error.data()
+        && let Ok(parsed) = serde_json::from_value::<EnvironmentWakeError>(data.clone())
+    {
+        return parsed;
+    }
+    let message = error
+        .data()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| error.to_string());
+    match error.code() {
+        Some("cancelled") => EnvironmentWakeError::Cancelled {
+            target: request.target.clone(),
+            service: request.service,
+        },
+        Some("timeout") => EnvironmentWakeError::Timeout {
+            target: request.target.clone(),
+            service: request.service,
+        },
+        Some("invalid") => EnvironmentWakeError::Invalid { message },
+        _ => EnvironmentWakeError::Failed {
+            target: request.target.clone(),
+            service: request.service,
+            message,
+        },
+    }
 }
 
 pub async fn describe_env(root: &Ctx, target: &MountTarget) -> Option<EnvironmentManifest> {
@@ -997,7 +1135,7 @@ impl RemoteFsClient {
     pub fn resolve(ctx: &Ctx, target: &MountTarget) -> Result<Self, RemoteEnvError> {
         let root = ctx.root_ctx();
         let dispatch = root
-            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)))
+            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FILE_STORAGE)))
             .ok_or_else(|| RemoteEnvError::Offline {
                 target: target.clone(),
             })?;
@@ -1026,7 +1164,7 @@ impl RemoteFsClient {
         }
         let value = serde_json::to_value(request).map_err(|error| RemoteEnvError::CallFailed {
             target: self.target.clone(),
-            service: SERVICE_FS_HOST,
+            service: SERVICE_FILE_STORAGE,
             method,
             message: error.to_string(),
             code: None,
@@ -1034,7 +1172,9 @@ impl RemoteFsClient {
         let reply = self
             .dispatch
             .invoke(method, SessionValue::List(vec![value.into()]))
-            .map_err(|error| map_session_error(&self.target, SERVICE_FS_HOST, method, error))?;
+            .map_err(|error| {
+                map_session_error(&self.target, SERVICE_FILE_STORAGE, method, error)
+            })?;
         let settled = match cancel {
             Some(token) => tokio::select! {
                 settled = settle(reply) => settled,
@@ -1042,13 +1182,13 @@ impl RemoteFsClient {
             },
             None => settle(reply).await,
         }
-        .map_err(|error| map_session_error(&self.target, SERVICE_FS_HOST, method, error))?;
-        let json = settled
-            .json()
-            .map_err(|error| map_session_error(&self.target, SERVICE_FS_HOST, method, error))?;
+        .map_err(|error| map_session_error(&self.target, SERVICE_FILE_STORAGE, method, error))?;
+        let json = settled.json().map_err(|error| {
+            map_session_error(&self.target, SERVICE_FILE_STORAGE, method, error)
+        })?;
         serde_json::from_value(json).map_err(|error| RemoteEnvError::CallFailed {
             target: self.target.clone(),
-            service: SERVICE_FS_HOST,
+            service: SERVICE_FILE_STORAGE,
             method,
             message: error.to_string(),
             code: None,
@@ -1139,7 +1279,7 @@ impl RemoteFsClient {
         }
         let value = serde_json::to_value(request).map_err(|error| RemoteEnvError::CallFailed {
             target: self.target.clone(),
-            service: SERVICE_FS_HOST,
+            service: SERVICE_FILE_STORAGE,
             method: "stageSessionFile",
             message: error.to_string(),
             code: None,
@@ -1178,21 +1318,36 @@ impl RemoteFsClient {
                 SessionValue::List(vec![value.into(), source]),
             )
             .map_err(|error| {
-                map_session_error(&self.target, SERVICE_FS_HOST, "stageSessionFile", error)
+                map_session_error(
+                    &self.target,
+                    SERVICE_FILE_STORAGE,
+                    "stageSessionFile",
+                    error,
+                )
             })?;
         let settled = tokio::select! {
             settled = settle(reply) => settled,
             _ = cancel.cancelled() => return Err(RemoteEnvError::Cancelled),
         }
         .map_err(|error| {
-            map_session_error(&self.target, SERVICE_FS_HOST, "stageSessionFile", error)
+            map_session_error(
+                &self.target,
+                SERVICE_FILE_STORAGE,
+                "stageSessionFile",
+                error,
+            )
         })?;
         let json = settled.json().map_err(|error| {
-            map_session_error(&self.target, SERVICE_FS_HOST, "stageSessionFile", error)
+            map_session_error(
+                &self.target,
+                SERVICE_FILE_STORAGE,
+                "stageSessionFile",
+                error,
+            )
         })?;
         serde_json::from_value(json).map_err(|error| RemoteEnvError::CallFailed {
             target: self.target.clone(),
-            service: SERVICE_FS_HOST,
+            service: SERVICE_FILE_STORAGE,
             method: "stageSessionFile",
             message: error.to_string(),
             code: None,
@@ -1207,8 +1362,7 @@ pub struct RemotePlatformClient {
 }
 
 impl RemotePlatformClient {
-    #[cfg(feature = "testing")]
-    pub(crate) fn from_dispatch(target: MountTarget, dispatch: Arc<dyn HostDispatch>) -> Self {
+    pub fn from_dispatch(target: MountTarget, dispatch: Arc<dyn HostDispatch>) -> Self {
         Self { target, dispatch }
     }
 
@@ -1298,11 +1452,67 @@ impl RemotePlatformClient {
     }
 
     pub async fn spawn(&self, request: &SpawnRequest) -> Result<SpawnReply, RemoteEnvError> {
+        self.spawn_cancellable(request, None).await
+    }
+
+    pub async fn spawn_cancellable(
+        &self,
+        request: &SpawnRequest,
+        cancel: Option<CancellationToken>,
+    ) -> Result<SpawnReply, RemoteEnvError> {
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(RemoteEnvError::Cancelled);
+        }
         let arg = self.serialize_arg("spawn", request)?;
-        let value = self
-            .call_raw("spawn", vec![arg, never_cancel_callback()])
-            .await?;
+        let cb = match cancel.clone() {
+            Some(token) => cancel_callback(token),
+            None => never_cancel_callback(),
+        };
+        let value = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(RemoteEnvError::Cancelled),
+                result = self.call_raw("spawn", vec![arg, cb]) => result?,
+            },
+            None => self.call_raw("spawn", vec![arg, cb]).await?,
+        };
         self.deserialize_reply("spawn", value)
+    }
+
+    pub async fn close_stdin(&self, task_id: String) -> Result<(), RemoteEnvError> {
+        let arg = self.serialize_arg("closeStdin", &TaskRequest { task_id })?;
+        let _ = self.call_raw("closeStdin", vec![arg]).await?;
+        Ok(())
+    }
+
+    pub async fn read_output(
+        &self,
+        request: &ReadOutputRequest,
+        cancel: Option<CancellationToken>,
+    ) -> Result<ReadOutputReply, RemoteEnvError> {
+        let arg = self.serialize_arg("readOutput", request)?;
+        let cb = match cancel.clone() {
+            Some(token) => cancel_callback(token),
+            None => never_cancel_callback(),
+        };
+        let value = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(RemoteEnvError::Cancelled),
+                result = self.call_raw("readOutput", vec![arg, cb]) => result?,
+            },
+            None => self.call_raw("readOutput", vec![arg, cb]).await?,
+        };
+        self.deserialize_reply("readOutput", value)
+    }
+
+    pub async fn stderr_tail(
+        &self,
+        request: &StderrTailRequest,
+    ) -> Result<StderrTailReply, RemoteEnvError> {
+        let arg = self.serialize_arg("stderrTail", request)?;
+        let value = self.call_raw("stderrTail", vec![arg]).await?;
+        self.deserialize_reply("stderrTail", value)
     }
 
     pub async fn wait(

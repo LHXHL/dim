@@ -1,20 +1,30 @@
-use crate::session_tree::{default_line, ended_head};
+pub(crate) mod agent_records;
+pub mod compaction_settings;
+pub(crate) mod external_agents;
+pub(crate) mod portable;
+pub(crate) mod prompt_settings;
+pub(crate) mod prompt_suggestion_settings;
+pub(crate) mod session_language;
+pub(crate) mod session_tool_mode;
+pub(crate) mod session_tree;
+pub(crate) mod threads;
+use crate::agents::session_tree::{default_line, ended_head};
 use crate::{
     ProcessActivity, ServerConfig,
-    agent_records::AgentDeleteOutcome,
+    agents::agent_records::AgentDeleteOutcome,
+    environment::worktrees::{
+        CreateError as WorktreeCreateError, CreatedWorktreeReply, ManagedWorktrees, WorktreeError,
+    },
     protocol::{AgentDetail, AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::Settings,
     storage::{LaunchKeyInput, LaunchKeyLookup, LaunchKeyRecord, PreparedWorktree, SessionStore},
-    worktrees::{
-        CreateError as WorktreeCreateError, CreatedWorktreeReply, ManagedWorktrees, WorktreeError,
-    },
 };
 use dim_agent_capabilities::{
-    approval::Approval,
     host_config::{InheritanceSeed, SessionInstructionInheritance},
     methods::RpcError,
-    prompt_sources::{self, PromptSources},
-    provider_service::ProviderService,
+    model_provider::service::ProviderService,
+    permission::approval::Approval,
+    prompt::sources::{self as prompt_sources, PromptSources},
 };
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
@@ -59,6 +69,8 @@ pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 mod sessions;
 #[cfg(feature = "testing")]
 pub use sessions::SessionsTestBackend;
+#[cfg(feature = "testing")]
+pub use sessions::sessions_from_test_backend;
 pub use sessions::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionRef, SessionRequest,
@@ -123,7 +135,7 @@ impl StartedSession {
 
 pub(crate) enum PendingSession {
     Session(StartedSession),
-    Worktree(Box<crate::worktrees::Creation<StartedSession>>),
+    Worktree(Box<crate::environment::worktrees::Creation<StartedSession>>),
 }
 
 impl PendingSession {
@@ -173,7 +185,7 @@ impl SessionCleanup {
     }
 }
 
-impl crate::worktrees::CreationOutcome for StartedSession {
+impl crate::environment::worktrees::CreationOutcome for StartedSession {
     fn discard(self) -> BoxFuture<'static, ()> {
         self.cleanup.discard()
     }
@@ -220,7 +232,7 @@ pub(crate) fn local_project_cwd(config: &SessionConfig) -> Option<String> {
 
 fn effective_attach_cwd<'a>(
     config: &'a SessionConfig,
-    inherited: Option<&'a Result<crate::session_environments::InheritedEnvironments, String>>,
+    inherited: Option<&'a Result<crate::environment::session::InheritedEnvironments, String>>,
 ) -> Result<&'a str, &'a str> {
     match inherited {
         Some(Ok(inherited)) => Ok(inherited.cwd()),
@@ -284,7 +296,7 @@ pub struct AgentHost {
     pub default: bool,
     profile: Arc<std::sync::RwLock<AgentProfile>>,
     pub owner: Option<String>,
-    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
     pub driver_generation: Option<u64>,
     pub(crate) ctx: Ctx,
 }
@@ -342,16 +354,7 @@ impl Event for UnloadedSessionDeleted {
     const NAME: &'static str = "agent/unloaded-session-deleted";
     type Value = ();
 }
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionDeleted {
-    pub agent_id: String,
-    pub session_id: String,
-}
-impl Event for SessionDeleted {
-    const NAME: &'static str = "agent/session-deleted";
-    type Value = ();
-}
+pub use dim_agent_capabilities::SessionDeleted;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentOpError {
@@ -371,6 +374,34 @@ pub enum AgentOpError {
     Settle(AgentError),
     #[error("agent unload failed: {0}")]
     Unload(Arc<ErrorKind>),
+}
+impl From<AgentOpError> for RpcError {
+    fn from(error: AgentOpError) -> Self {
+        match error {
+            AgentOpError::Unknown(_) => crate::protocol::agent_unknown(),
+            AgentOpError::Default => Self::app(
+                -32000,
+                "agent_default",
+                "The default Agent cannot be modified or deleted",
+            ),
+            AgentOpError::DriverManaged => Self::app(
+                -32000,
+                "agent_driver_managed",
+                "External driver agents are managed by their plugin",
+            ),
+            AgentOpError::InUse(_) => Self::app(
+                -32000,
+                "agent_in_use",
+                "Agent is still referenced by one or more sessions",
+            ),
+            AgentOpError::InvalidProfile(message) => Self::invalid(message),
+            AgentOpError::Build(_) => {
+                Self::app(-32000, "agent_build_failed", "Agent initialization failed")
+            }
+            AgentOpError::Unload(_) => Self::wire(-32000, "Agent unload failed"),
+            AgentOpError::Settle(_) => Self::wire(-32000, "Agent settlement failed"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1001,10 +1032,12 @@ impl Plugin for AgentDirectoryPlugin {
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         let (attention_changes, _) = tokio::sync::broadcast::channel(ATTENTION_CHANGE_CAPACITY);
         let changes = attention_changes.clone();
-        ctx.on::<dim_agent_capabilities::session_broadcast::AttentionChanged>(move |event, _| {
-            let _ = changes.send(event.session_id.clone());
-            async { Ok(None) }
-        })?;
+        ctx.on::<dim_agent_capabilities::host::session_broadcast::AttentionChanged>(
+            move |event, _| {
+                let _ = changes.send(event.session_id.clone());
+                async { Ok(None) }
+            },
+        )?;
         let family_environments =
             dim_agent_capabilities::environment::SessionEnvironmentResolver::new();
         ctx.provide_as::<dim_agent_capabilities::environment::SessionEnvironmentResolver>(
@@ -1026,8 +1059,10 @@ impl Plugin for AgentDirectoryPlugin {
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
         }))?;
-        ctx.provide_as::<Sessions>(Arc::new(Sessions::new(ctx.clone())))?;
-        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions::new(ctx.clone())))?;
+        ctx.provide_as::<Sessions>(Arc::new(sessions::make_sessions_service(ctx.clone())))?;
+        ctx.provide_as::<SessionPermissions>(Arc::new(sessions::make_permissions_service(
+            ctx.clone(),
+        )))?;
         Ok(())
     }
 }
@@ -1044,6 +1079,7 @@ pub struct AgentIndex {
     records: Option<Arc<SessionStore>>,
     session_store: Option<Arc<SessionStore>>,
     settings: Option<Arc<Settings>>,
+    host_platform: Option<Arc<dim_agent_capabilities::host_platform::HostPlatform>>,
     agent_ops: tokio::sync::Mutex<()>,
     stopping: CancellationToken,
     #[cfg(feature = "testing")]
@@ -1452,6 +1488,15 @@ impl AgentIndex {
         inner.versions.remove(session_id);
         inner.sessions.remove(session_id);
     }
+    async fn release_session_temp(&self, id: &str) {
+        if let Some(platform) = &self.host_platform {
+            let _ = platform
+                .release_temp_scope(dim_agent_capabilities::host_platform::TempScopeRequest {
+                    temp_scope: id.to_owned(),
+                })
+                .await;
+        }
+    }
     pub(crate) async fn close_session(&self, id: &str) -> dim_agent_runtime::Result<()> {
         #[cfg(feature = "testing")]
         let close_hold = self.close_hold.lock().expect("close hold").take();
@@ -1473,6 +1518,7 @@ impl AgentIndex {
                 None => Ok(()),
             },
         };
+        self.release_session_temp(id).await;
         #[cfg(feature = "testing")]
         if let Some(hold) = close_hold {
             hold.wait().await;
@@ -1589,7 +1635,9 @@ impl AgentIndex {
         else {
             return Ok(None);
         };
-        if record.owner.is_some() || crate::external_agents::is_external_agent_id(&record.id) {
+        if record.owner.is_some()
+            || crate::agents::external_agents::is_external_agent_id(&record.id)
+        {
             return Ok(None);
         }
         let profile = record.profile.map_err(AgentError::Storage)?;
@@ -1656,7 +1704,7 @@ impl AgentIndex {
         if record.default {
             return Err(AgentOpError::Default);
         }
-        if crate::external_agents::is_external_agent_id(&record.id) {
+        if crate::agents::external_agents::is_external_agent_id(&record.id) {
             return Err(AgentOpError::DriverManaged);
         }
         if !crate::storage::postgres::agents::update_agent_profile(records, agent_id, &profile)
@@ -1715,7 +1763,7 @@ impl AgentIndex {
             if record.default {
                 return Err(AgentOpError::Default);
             }
-            if crate::external_agents::is_external_agent_id(&record.id) {
+            if crate::agents::external_agents::is_external_agent_id(&record.id) {
                 return Err(AgentOpError::DriverManaged);
             }
             if self
@@ -1816,7 +1864,7 @@ impl AgentIndex {
         } else {
             for record in stored.into_iter().filter(|record| {
                 !self.running(&record.id)
-                    && !crate::external_agents::is_external_agent_id(&record.id)
+                    && !crate::agents::external_agents::is_external_agent_id(&record.id)
             }) {
                 let profile = record
                     .profile
@@ -2186,7 +2234,7 @@ impl AgentIndex {
             Some(session) => {
                 let member = self.member_environment(id, session.config()).await?;
                 let inherited = member.as_ref().map(|member| {
-                    crate::session_environments::inherited_from_state(
+                    crate::environment::session::inherited_from_state(
                         session.config(),
                         &member.state,
                     )
@@ -2220,7 +2268,7 @@ impl AgentIndex {
                     self.seed_member_instructions(id, &member.leader).await?;
                 }
                 let inherited = member.as_ref().map(|member| {
-                    crate::session_environments::inherited_from_state(&config, &member.state)
+                    crate::environment::session::inherited_from_state(&config, &member.state)
                 });
                 if let Some(expected) = expected_cwd {
                     check_expected_cwd(effective_attach_cwd(&config, inherited.as_ref()), expected)
@@ -2456,7 +2504,7 @@ impl AgentIndex {
                 continue;
             };
             summary.attention = Some(SessionAttention::read(&session));
-            if let Ok(directory) = crate::session_tree::directory(&session) {
+            if let Ok(directory) = crate::agents::session_tree::directory(&session) {
                 summary.branches = Some(crate::protocol::BranchSummary::from_directory(&directory));
             }
             match default_line(&session).and_then(|default| {
@@ -2486,7 +2534,7 @@ impl AgentIndex {
                         summary.source_cwd = sources.get(&summary.session.session_id).cloned();
                     }
                 }
-                Err(crate::worktrees::WorktreeError::Interrupted(reason)) => {
+                Err(crate::environment::worktrees::WorktreeError::Interrupted(reason)) => {
                     return Err(AgentError::Cancelled(reason));
                 }
                 Err(error) => {
@@ -2545,19 +2593,28 @@ impl AgentIndex {
             .await
     }
 
+    pub(crate) async fn session_title(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::protocol::TitleFields> {
+        self.session_store
+            .as_ref()?
+            .metadata(session_id)
+            .await
+            .ok()
+            .map(Into::into)
+    }
+
     pub(crate) async fn session_record(
         &self,
         host: &AgentHost,
         session: &Session,
         version: u32,
     ) -> dim_agent_runtime::Result<crate::protocol::SessionRecord> {
-        let title = match (&self.session_store, version >= 3) {
-            (_, false) => None,
-            (Some(store), true) => Some(match store.metadata(session.id()).await {
-                Ok(metadata) => metadata.into(),
-                Err(_) => crate::storage::TitleFields::default(),
-            }),
-            (None, true) => Some(crate::storage::TitleFields::default()),
+        let title = if version >= 3 {
+            Some(self.session_title(session.id()).await.unwrap_or_default())
+        } else {
+            None
         };
         let (origin, parent_session_id) = match (&self.session_store, version >= 3) {
             (Some(store), true) => match store.creation_record(session.id()).await {
@@ -3492,6 +3549,7 @@ impl AgentIndex {
                     );
                 }
             }
+            self.release_session_temp(id).await;
             self.directory.settle(id, None);
             self.directory.forget_member(id);
             if let Some(store) = &self.session_store {
@@ -3543,6 +3601,7 @@ impl AgentIndex {
                 tracing::error!(%error, session_id = id, "Session cleanup failed before its delete");
             }
         }
+        self.release_session_temp(id).await;
         self.directory.settle(id, None);
         let unloaded = !had_loaded && !slot.closed.load(Ordering::Acquire);
         let recorded_owner = match &self.session_store {
@@ -4029,19 +4088,19 @@ impl AgentIndex {
 
     pub(crate) async fn register_external(
         &self,
-        binding: crate::external_agents::ExternalDriverBinding,
-        driver: dim_agent_capabilities::external_agent::DescribeReply,
+        binding: crate::agents::external_agents::ExternalDriverBinding,
+        driver: dim_agent_capabilities::agent_loop::external_agent::DescribeReply,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
-        let agent_id = crate::external_agents::external_agent_id(&binding.driver_id);
+        let agent_id = crate::agents::external_agents::external_agent_id(&binding.driver_id);
         let generation = binding.generation;
         let mut builder = self.builder.clone();
         builder
             .exclude_part("Loop")
             .exclude_part("ModelProvider")
             .exclude_part("ToolExecutor")
-            .require_part(crate::external_agents::EXTERNAL_PROXY_BRANCH_PART)
+            .require_part(crate::agents::external_agents::EXTERNAL_PROXY_BRANCH_PART)
             .session_private_value(
-                crate::external_agents::EXTERNAL_DRIVER_BINDING_KEY,
+                crate::agents::external_agents::EXTERNAL_DRIVER_BINDING_KEY,
                 Arc::new(binding),
             );
         let profile = AgentProfile {
@@ -4149,7 +4208,7 @@ impl AgentIndex {
         default: bool,
         profile: AgentProfile,
         owner: Option<String>,
-        driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+        driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
         driver_generation: Option<u64>,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
         let (loader, root) = self
@@ -4376,6 +4435,7 @@ pub(crate) struct AgentsPlugin {
     root: Ctx,
     stored: Option<StoredKeys>,
     settings: Option<Key<Settings>>,
+    host_platform: Option<Key<dim_agent_capabilities::host_platform::HostPlatform>>,
     loader: Key<Loader>,
     directory: Key<AgentDirectory>,
     activity: Key<ProcessActivity>,
@@ -4399,6 +4459,10 @@ impl AgentsPlugin {
             settings: config
                 .local_execution()
                 .then(|| names.key::<Settings>())
+                .transpose()?,
+            host_platform: config
+                .local_execution()
+                .then(|| names.key::<dim_agent_capabilities::host_platform::HostPlatform>())
                 .transpose()?,
             loader: names.key()?,
             directory: Key::of(),
@@ -4424,6 +4488,9 @@ impl DynPlugin for AgentsPlugin {
         if let Some(settings) = &self.settings {
             injects.push(settings.erase());
         }
+        if let Some(host_platform) = &self.host_platform {
+            injects.push(host_platform.erase());
+        }
         injects.push(self.loader.erase());
         injects.push(self.directory.erase());
         injects.push(self.activity.erase());
@@ -4438,6 +4505,10 @@ impl DynPlugin for AgentsPlugin {
             };
             let settings = match &self.settings {
                 Some(settings) => Some(ctx.require_at(settings)?),
+                None => None,
+            };
+            let host_platform = match &self.host_platform {
+                Some(host_platform) => Some(ctx.require_at(host_platform)?),
                 None => None,
             };
             let loader = ctx.require_at(&self.loader)?;
@@ -4462,7 +4533,7 @@ impl DynPlugin for AgentsPlugin {
                 "SessionLanguage",
                 move |mount| {
                     Ok(Some(
-                        Box::new(crate::session_language::SessionLanguagePlugin::new(
+                        Box::new(crate::agents::session_language::SessionLanguagePlugin::new(
                             mount.names,
                             with_store,
                         )?) as Box<dyn DynPlugin>,
@@ -4474,12 +4545,12 @@ impl DynPlugin for AgentsPlugin {
                 dim_agent_runtime::PartScope::Session,
                 "SessionToolMode",
                 move |mount| {
-                    Ok(Some(
-                        Box::new(crate::session_tool_mode::SessionToolModePlugin::new(
+                    Ok(Some(Box::new(
+                        crate::agents::session_tool_mode::SessionToolModePlugin::new(
                             mount.names,
                             with_store,
-                        )?) as Box<dyn DynPlugin>,
-                    ))
+                        )?,
+                    ) as Box<dyn DynPlugin>))
                 },
             )?;
             parts.register(
@@ -4488,7 +4559,7 @@ impl DynPlugin for AgentsPlugin {
                 "SessionEnvironments",
                 move |mount| {
                     Ok(Some(
-                        Box::new(crate::session_environments::SessionEnvironmentsPlugin::new(
+                        Box::new(crate::environment::session::SessionEnvironmentsPlugin::new(
                             mount.names,
                             with_store,
                         )?) as Box<dyn DynPlugin>,
@@ -4496,7 +4567,7 @@ impl DynPlugin for AgentsPlugin {
                 },
             )?;
             let mut builder = self.builder.clone();
-            builder.exclude_part(crate::external_agents::EXTERNAL_PROXY_BRANCH_PART);
+            builder.exclude_part(crate::agents::external_agents::EXTERNAL_PROXY_BRANCH_PART);
             let (records, session_store) = match stored {
                 Some(store) => {
                     builder.timeline_store(store.timeline_store());
@@ -4531,6 +4602,7 @@ impl DynPlugin for AgentsPlugin {
                 records,
                 session_store,
                 settings,
+                host_platform,
                 agent_ops: tokio::sync::Mutex::new(()),
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),
@@ -4637,7 +4709,7 @@ struct AgentSpec {
     default: bool,
     profile: Arc<std::sync::RwLock<AgentProfile>>,
     owner: Option<String>,
-    driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
     driver_generation: Option<u64>,
 }
 

@@ -8,9 +8,9 @@ use super::{
 use crate::{
     host_platform::HostPlatform,
     settings::{SettingsChanged, settings_changes},
-    skill_settings::{
+    skills::settings::{
         SOURCE, SettingsVersion, SkillInstallSource, SkillInstallation, SkillSettings,
-        SkillSettingsError, SkillSettingsHost, SkillSettingsSnapshot,
+        SkillSettingsError, SkillSettingsSnapshot,
     },
 };
 use dim_agent_runtime::{Names, PartRegistry};
@@ -79,7 +79,7 @@ enum ProjectRoot {
 pub struct SkillsCatalog {
     user_root: PathBuf,
     settings: Arc<dyn SkillSettings>,
-    instructions: Option<Key<crate::prompt_settings::PromptSettings>>,
+    instructions: Option<Key<crate::prompt::settings::PromptSettings>>,
     state: Arc<tokio::sync::Mutex<CatalogState>>,
     runtime_disposers: Arc<Mutex<HashSet<InstanceId>>>,
     reloading: tokio::sync::Mutex<()>,
@@ -230,10 +230,16 @@ impl SkillsCatalog {
                         SkillStatus::Active
                     }
                 };
+                let enabled = match &source {
+                    SkillSource::Project => settings.enabled_project.contains(&skill.id),
+                    SkillSource::User | SkillSource::Plugin(_) => {
+                        !settings.disabled.contains(&skill.id)
+                    }
+                };
                 entries.push(CatalogEntry {
                     definition: skill.clone(),
                     source: source.clone(),
-                    enabled: !settings.disabled.contains(&skill.id),
+                    enabled,
                     status,
                 });
             }
@@ -290,12 +296,14 @@ impl SkillsCatalog {
         let changed = state.settings.as_ref().map(|settings| {
             (
                 &settings.disabled,
+                &settings.enabled_project,
                 &settings.plugins,
                 &settings.installations,
             )
         }) != snapshot.as_ref().map(|settings| {
             (
                 &settings.disabled,
+                &settings.enabled_project,
                 &settings.plugins,
                 &settings.installations,
             )
@@ -951,20 +959,30 @@ fn validate_selection(selection: &[SelectedSkill]) -> Result<Vec<SelectedSkill>,
 
 pub struct SkillsCatalogPlugin {
     platform: Key<HostPlatform>,
-    settings: Key<SkillSettingsHost>,
     parts: Key<PartRegistry>,
-    instructions: Option<Key<crate::prompt_settings::PromptSettings>>,
+    settings: Option<Arc<dyn SkillSettings>>,
+    instructions: Option<Key<crate::prompt::settings::PromptSettings>>,
 }
 impl SkillsCatalogPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             platform: names.key()?,
-            settings: names.key()?,
             parts: names.key()?,
+            settings: None,
             instructions: names
-                .registered::<crate::prompt_settings::PromptSettings>()
-                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
+                .registered::<crate::prompt::settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt::settings::PromptSettings>())
                 .transpose()?,
+        })
+    }
+
+    pub fn with_settings(
+        names: &Names<'_>,
+        settings: Arc<dyn SkillSettings>,
+    ) -> rutis::Result<Self> {
+        Ok(Self {
+            settings: Some(settings),
+            ..Self::new(names)?
         })
     }
 }
@@ -973,17 +991,16 @@ impl DynPlugin for SkillsCatalogPlugin {
         "SkillsCatalog"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![
-            self.platform.erase(),
-            self.settings.erase(),
-            self.parts.erase(),
-        ]
+        vec![self.platform.erase(), self.parts.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let platform = ctx.require_at(&self.platform)?;
-            let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
+            let settings = self
+                .settings
+                .clone()
+                .unwrap_or_else(|| Arc::new(MemorySkillSettings::default()));
             let catalog = Self::mount(ctx, platform, settings, self.instructions.clone()).await?;
             ctx.provide_at(
                 management_key(),
@@ -999,10 +1016,9 @@ impl SkillsCatalogPlugin {
     pub async fn mount(
         ctx: &Ctx,
         platform: Arc<HostPlatform>,
-        settings: Arc<SkillSettingsHost>,
-        instructions: Option<Key<crate::prompt_settings::PromptSettings>>,
+        settings: Arc<dyn SkillSettings>,
+        instructions: Option<Key<crate::prompt::settings::PromptSettings>>,
     ) -> Result<Arc<SkillsCatalog>, Error> {
-        let settings = settings.0.clone();
         let lifecycle = ctx.cancellation_token();
         let (wake, mut changes) = watch::channel(());
         ctx.listen::<SettingsChanged>()
@@ -1070,6 +1086,7 @@ impl Default for MemorySkillSettings {
             state: Mutex::new(SkillSettingsSnapshot {
                 version: "0".into(),
                 disabled: BTreeSet::new(),
+                enabled_project: BTreeSet::new(),
                 plugins: BTreeMap::new(),
                 installations: BTreeMap::new(),
             }),
@@ -1096,7 +1113,14 @@ impl SkillSettings for MemorySkillSettings {
             if state.version != expected {
                 return Err(SkillSettingsError::Conflict);
             }
-            if enabled {
+            if id.starts_with("workspace:") {
+                state.disabled.remove(&id);
+                if enabled {
+                    state.enabled_project.insert(id);
+                } else {
+                    state.enabled_project.remove(&id);
+                }
+            } else if enabled {
                 state.disabled.remove(&id);
             } else {
                 state.disabled.insert(id);

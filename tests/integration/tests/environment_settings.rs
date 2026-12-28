@@ -1,8 +1,8 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    execution_settings::{ExecutionSettings, Switches},
     host::HostError,
+    host_platform::execution_settings::{ExecutionSettings, Switches},
     settings::{SettingsChanged, SettingsScope, settings_changes},
 };
 use dim_agent_runtime::BranchOptions;
@@ -112,7 +112,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "New local commands run in a sandbox. Writable: the workspace, its active worktrees, /tmp, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off by user setting; retrying does not help. /tmp and $TMPDIR are private to each command or persistent shell"
+            "New local commands run in a sandbox. Writable: the workspace, its active worktrees, /tmp, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off by user setting; retrying does not help. /tmp is private to each command or persistent shell and deleted when it ends; $TMPDIR is private to this session, shared across commands and persistent shells, and deleted when the session ends."
         ),
         "{text}"
     );

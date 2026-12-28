@@ -1,9 +1,9 @@
 use super::*;
-use dim_agent_capabilities::adapters::EchoModel;
+use dim_agent_capabilities::defaults::adapters::EchoModel;
 use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
-    skill_settings::{SkillSettings, SkillSettingsHost},
+    skills::settings::SkillSettings,
     skills::{self, MemorySkillSettings, SkillsCatalog, SkillsManagement},
 };
 use dim_agent_runtime::PartRegistry;
@@ -38,7 +38,7 @@ impl DynPlugin for CatalogHost {
             let catalog = skills::SkillsCatalogPlugin::mount(
                 ctx,
                 self.platform.clone(),
-                Arc::new(SkillSettingsHost(self.settings.clone())),
+                self.settings.clone(),
                 None,
             )
             .await?;
@@ -147,7 +147,7 @@ fn build(
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
-    dim_agent_capabilities::prompt_sources::install(&mut builder);
+    dim_agent_capabilities::prompt::sources::install(&mut builder);
     skills::install(&mut builder);
     let platform = Arc::new(
         dim_agent_capabilities::host_platform::testing::platform_with(
@@ -213,6 +213,15 @@ async fn prepare_catalog(
                         issues.is_empty(),
                         "the project Skill catalog has issues: {issues:?}"
                     );
+                    let view = catalog.query(Some(&project)).await.unwrap();
+                    for entry in view.entries {
+                        if entry.source == skills::SkillSource::Project {
+                            catalog
+                                .set_enabled(&entry.definition.id, true, Some(&project))
+                                .await
+                                .unwrap();
+                        }
+                    }
                     return;
                 }
                 Err(error @ skills::SkillsError::RootUnreadable { .. }) => {
@@ -707,16 +716,46 @@ async fn steering_a_queued_reference_keeps_one_block() {
     let model = Arc::new(Recording::default());
     let (server, _) = launch(&home, model.clone()).await;
     let (mut client, id, session) = session(&server, &project, json!([])).await;
-    let submitted = client
+
+    let (release, held) = tokio::sync::oneshot::channel();
+    *model.1.lock().unwrap() = Some(held);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": id, "branchId": "main", "text": "first"}),
+            )
+            .await,
+    );
+    settled("the running request is held", async {
+        while model.requests() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let queued = client
         .rpc(
             "session.submit",
-            json!({"sessionId": id, "branchId": "main", "text": "$skill: checkin again"}),
+            json!({"sessionId": id, "branchId": "main",
+                "text": "$skill: checkin again", "mode": "queue"}),
         )
         .await;
-    assert_ok(&submitted);
-    let recorded = operator_inputs(&session).await.pop().expect("the input");
-    let user = recorded.user.clone().expect("operator input");
-    assert_eq!(texts(&recorded).len(), 2, "the submit carries the block");
+    assert_ok(&queued);
+    let queued_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let queued_sequence = queued["result"]["event"]["sequence"].as_u64().unwrap();
+    let dispatched = session.dispatch_watch("main").unwrap();
+    settled("the queued input was dispatched", async {
+        while dispatched.borrow().sequence < queued_sequence {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let recorded = operator_inputs(&session)
+        .await
+        .into_iter()
+        .find(|input| texts(input)[0] == "$skill: checkin again")
+        .expect("the queued input");
+    assert_eq!(texts(&recorded).len(), 2, "the queue carries the block");
     assert!(
         !texts(&recorded)
             .iter()
@@ -728,15 +767,24 @@ async fn steering_a_queued_reference_keeps_one_block() {
     let withdrawn = client
         .rpc(
             "session.input.withdraw",
-            json!({"sessionId": id, "branchId": "main", "inputId": "unknown",
-                "steer": serde_json::to_value(&user).unwrap()}),
+            json!({"sessionId": id, "branchId": "main", "inputId": queued_id,
+                "steerSequence": queued_sequence}),
         )
         .await;
     assert_ok(&withdrawn);
-    let steer = operator_inputs(&session)
-        .await
-        .pop()
-        .expect("the steer input");
+    assert_eq!(withdrawn["result"]["status"], "deleted", "{withdrawn}");
+    let steer_id = withdrawn["result"]["steer"]["inputId"]
+        .as_str()
+        .expect("the promoted steer input")
+        .to_owned();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let steer = events
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == steer_id => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the promoted steer event");
     let sent = texts(&steer);
     assert_eq!(
         sent.len(),
@@ -747,6 +795,25 @@ async fn steering_a_queued_reference_keeps_one_block() {
     assert!(
         !sent.iter().any(|text| text.contains("SECOND-BODY")),
         "a steer follows no reference in a loaded block: {sent:?}"
+    );
+    let queued_after = events
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == queued_id => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the original queued event");
+    assert_eq!(
+        texts(&queued_after),
+        texts(&recorded),
+        "the original queued event was rewritten"
+    );
+
+    release.send(()).unwrap();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId": id, "branchId": "main"}))
+            .await,
     );
     server.shutdown();
     server.join().await.unwrap();

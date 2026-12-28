@@ -74,7 +74,7 @@ pub struct InstructionSources {
     pub user_instructions: InstructionMode,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfig {
     #[serde(flatten)]

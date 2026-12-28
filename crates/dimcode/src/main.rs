@@ -80,7 +80,7 @@ fn main() {
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sharing-account-owner"))
     {
-        if let Err(error) = dim_oauth::remote_host::run(
+        if let Err(error) = dim_app_server::provider::managed_provider::dim_oauth::remote_host::run(
             std::env::args_os().nth(2),
             CLIENT_IDS.is_some(),
             option_env!("DIM_REMOTE_ACCESS_PROFILES"),
@@ -114,7 +114,7 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("endpoint") {
-        if let Err(error) = dim_app_server::endpoint::run_cli(std::env::args().skip(2)) {
+        if let Err(error) = dim_endpoint::run_cli(std::env::args().skip(2)) {
             eprintln!("Error: {error}");
             std::process::exit(1);
         }
@@ -122,10 +122,12 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("app-server") {
         let provider = CLIENT_IDS.map(|(cn, global)| {
-            dim_oauth::row(dim_oauth::ClientIds {
-                cn: cn.into(),
-                global: global.into(),
-            })
+            dim_app_server::provider::managed_provider::dim_oauth::row(
+                dim_app_server::provider::managed_provider::dim_oauth::ClientIds {
+                    cn: cn.into(),
+                    global: global.into(),
+                },
+            )
         });
         if let Err(error) = dim_app_server::cli::process_entry(
             std::env::args().skip(2),
@@ -138,5 +140,76 @@ fn main() {
         }
         return;
     }
-    std::process::exit(dim_cli::run_cli());
+    let code = match dim_cli::prepare() {
+        Ok(dim_cli::CliEntry::Done) => 0,
+        Ok(dim_cli::CliEntry::Run(prepared)) => dim_cli::run_prepared(prepared),
+        Ok(dim_cli::CliEntry::Migration(invocation)) => run_migration(invocation),
+        Ok(dim_cli::CliEntry::Import(invocation)) => run_import(invocation),
+        Err(error) => {
+            eprintln!("Error: {}", dim_cli::sanitize(&error.to_string()));
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run_cli_async(
+    future: impl std::future::Future<Output = dim_migration::cli::CliResult<i32>>,
+) -> i32 {
+    let result = dim_cli::hold_client_installation()
+        .map_err(|error| -> dim_migration::cli::CliError { error.into() })
+        .and_then(|()| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(Into::into)
+        })
+        .and_then(|runtime| runtime.block_on(future));
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("Error: {}", dim_cli::sanitize(&error.to_string()));
+            1
+        }
+    }
+}
+
+fn run_migration(invocation: dim_cli::MigrationInvocation) -> i32 {
+    let operation = match &invocation.operation {
+        dim_cli::MigrationOperation::Inspect => dim_migration::cli::Operation::Inspect,
+        dim_cli::MigrationOperation::Run => dim_migration::cli::Operation::Run,
+        dim_cli::MigrationOperation::Retry(id) => dim_migration::cli::Operation::Retry(id.clone()),
+        dim_cli::MigrationOperation::List => dim_migration::cli::Operation::List,
+        dim_cli::MigrationOperation::Show(id) => dim_migration::cli::Operation::Show(id.clone()),
+        dim_cli::MigrationOperation::Cancel(id) => {
+            dim_migration::cli::Operation::Cancel(id.clone())
+        }
+    };
+    let command = dim_migration::cli::MigrationCommand {
+        home: invocation.home.clone(),
+        home_explicit: invocation.home_explicit,
+        json: invocation.json,
+        channel: invocation.channel,
+        themes: invocation.themes.clone(),
+        operation,
+        source: invocation.source.clone(),
+        source_stopped: invocation.source_stopped,
+    };
+    run_cli_async(dim_migration::cli::run_migration(
+        command,
+        async |root, home| invocation.stop_local_daemon(root, home).await,
+        dim_cli::sanitize,
+    ))
+}
+
+fn run_import(invocation: dim_cli::ImportInvocation) -> i32 {
+    run_cli_async(dim_migration::cli::run_import(
+        dim_migration::cli::ImportCommand {
+            home: invocation.home,
+            themes: invocation.themes,
+            export: invocation.export,
+            cwd: invocation.cwd,
+        },
+        dim_cli::sanitize_line,
+    ))
 }

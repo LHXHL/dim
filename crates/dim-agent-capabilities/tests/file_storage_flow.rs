@@ -5,8 +5,9 @@ use dim_agent_capabilities::file_storage::{
     WorkspaceResolveRequest, WorkspaceResolveRootInput, WorkspaceToolRequest,
     WorkspaceWriteRequest, WriteRequest,
 };
+use dim_agent_capabilities::host_platform::FileToolBoundary;
 use dim_agent_capabilities::workspace_tools::file_reads::TextFileBinding;
-use dim_agent_capabilities::workspace_tools::files::{FileToolBoundary, WriteBindingInput};
+use dim_agent_capabilities::workspace_tools::files::WriteBindingInput;
 use rutis::host::{BoxFuture, CtxHost, FiberState, FiberView};
 use rutis::{Ctx, Plugin};
 use serde_json::json;
@@ -974,10 +975,12 @@ async fn host_platform(ctx: &Ctx) {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     ctx.provide(
-        dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(Default::default()),
+        dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        ),
     )
     .unwrap();
-    ctx.provide(dim_agent_capabilities::toolchain::ToolchainSourceHost::fixed(vec![]))
+    ctx.provide(dim_agent_capabilities::host_platform::toolchain::Toolchains::fixed(vec![]))
         .unwrap();
     let plugin = ctx.plugin(
         dim_agent_capabilities::host_platform::HostPlatformPlugin::new(

@@ -1,13 +1,22 @@
 use super::{
-    McpConnection, McpError, McpServerEntry, McpSource,
-    server::{APP_MEDIA_TYPE, McpServerError, McpServerState, McpTool, ToolScope, ViewFailure},
+    ConnectionRetirement, McpConnection, McpError, McpServerEntry, McpSource,
+    config::McpServerSettings,
+    server::{
+        APP_MEDIA_TYPE, McpServerError, McpServerState, McpStdioPolicy, McpTool,
+        ResolvedStdioTarget, SessionEnvLookup, ToolScope, ViewFailure, resolve_stdio_target,
+    },
 };
+use crate::environment::EnvironmentAvailabilityChanged;
 use dim_agent_capabilities::{
-    host::{HostError, HostFuture, ToolExecutionContext},
+    environment::{
+        LOCAL_TARGET, SERVICE_HOST_PLATFORM, SessionEnvironments, parse_env_service_name,
+        wait_for_version_change,
+    },
+    host::{HostError, HostFuture, ToolConcurrency, ToolExecutionContext},
     methods::SessionMethods,
     tool_registry::{
-        McpBindingOwner, McpToolProvenance, ToolConcurrency, ToolContribution, ToolHandler,
-        ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
+        McpBindingOwner, McpToolProvenance, ToolContribution, ToolHandler, ToolProvider,
+        ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{
@@ -18,8 +27,10 @@ use dim_agent_types::{
     McpToolOrigin, McpToolSource, ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult,
     ToolSource,
 };
+use rutis::host::diagnostics::ServiceChanged;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error, Event};
+use rutis_bridge::session::host_key;
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -174,7 +185,7 @@ fn usable(state: McpServerState) -> bool {
 
 pub struct McpSession {
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
-    image_decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
+    image_decode_budget: Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>,
     session_id: String,
     connections: super::McpOwner,
     elicitation: Arc<super::McpElicitation>,
@@ -248,7 +259,10 @@ impl McpSession {
                     if let Some(origin) = published_tool(&tool.definition) {
                         names.insert(tool.definition.name.clone(), origin.clone());
                         names.insert(
-                            dim_agent_capabilities::mcp_names::legacy(&origin.server, &origin.name),
+                            dim_agent_capabilities::tool_registry::mcp_names::legacy(
+                                &origin.server,
+                                &origin.name,
+                            ),
                             origin,
                         );
                     }
@@ -274,6 +288,12 @@ impl McpSession {
         });
         drop(entries);
         self.tools_changed();
+    }
+    fn clear_published(&self, id: &str) {
+        let removed = self.entries.lock().unwrap().remove(id).is_some();
+        if removed {
+            self.tools_changed();
+        }
     }
     fn tools_changed(&self) {
         if let Err(error) = self.ctx.emit(ToolProviderChanged {
@@ -419,6 +439,7 @@ pub struct McpSessionPlugin {
     mcp: Key<McpSession>,
     directory: Key<super::McpOperations>,
     config: Key<SessionScope>,
+    environments: Option<Key<SessionEnvironments>>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
@@ -434,6 +455,10 @@ impl McpSessionPlugin {
             mcp: names.key()?,
             directory: super::management_key(),
             config: names.key()?,
+            environments: names
+                .registered::<SessionEnvironments>()
+                .then(|| names.key::<SessionEnvironments>())
+                .transpose()?,
             loader: names.key()?,
             lifecycle: names.key()?,
             tools: names.key()?,
@@ -480,14 +505,15 @@ impl DynPlugin for McpSessionPlugin {
                 config.interactive && config.collaboration_role == CollaborationRole::Leader,
                 ctx.get_at(&self.responders),
             );
-            let project = directory.project_root(Path::new(&config.cwd));
+            let environments =
+                SessionEnvLookup::new(ctx.clone(), self.environments.clone(), &config);
             let settings = super::config::settings_changes(ctx)?;
             let applied = directory.applied();
             let stopped = ctx.cancellation_token();
             let owner = Arc::new(McpSession {
                 files: ctx.get_at(&self.files),
                 image_decode_budget: ctx
-                    .get::<dim_agent_capabilities::images::ImageDecodeBudget>()
+                    .get::<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>()
                     .unwrap_or_default(),
                 session_id,
                 connections: super::McpOwner::in_session(
@@ -495,6 +521,7 @@ impl DynPlugin for McpSessionPlugin {
                     loader,
                     self.session,
                     identity,
+                    environments.clone(),
                     elicitation.is_enabled().then(|| elicitation.clone()),
                 ),
                 elicitation: elicitation.clone(),
@@ -529,9 +556,11 @@ impl DynPlugin for McpSessionPlugin {
             elicitation.register_methods(&methods, ctx)?;
             let watcher = elicitation.clone();
             let clients_disposer = ctx
-                .listen::<dim_agent_capabilities::environment_clients::ClientsChanged>()
+                .listen::<dim_agent_capabilities::agent_loop::environment_clients::ClientsChanged>()
                 .name(
-                    dim_agent_capabilities::environment_clients::clients_changes(&owner.session_id),
+                    dim_agent_capabilities::agent_loop::environment_clients::clients_changes(
+                        &owner.session_id,
+                    ),
                 )
                 .on(move |_, _| {
                     watcher.cancel_unanswered();
@@ -549,12 +578,42 @@ impl DynPlugin for McpSessionPlugin {
                     _ = owner.stopped.cancelled() => return,
                     published = session.activated() => if !published { return },
                 }
+                let (env_tx, env_rx) = watch::channel(0u64);
+                let root = owner.ctx.root_ctx();
+                let service_tx = env_tx.clone();
+                let service_sub = root
+                    .on::<ServiceChanged>(move |event: Arc<ServiceChanged>, _| {
+                        if event.scope.is_none()
+                            && let Some(name) = event.key.name()
+                            && event.key.instance_id().is_none()
+                            && host_key(name).erase() == event.key
+                            && parse_env_service_name(name)
+                                .is_some_and(|(service, _)| service == SERVICE_HOST_PLATFORM)
+                        {
+                            service_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+                        }
+                        async { Ok(None) }
+                    })
+                    .ok();
+                let availability_sub = root
+                    .on::<EnvironmentAvailabilityChanged>(move |_, _| {
+                        env_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+                        async { Ok(None) }
+                    })
+                    .ok();
                 let changes = Changes {
                     settings,
                     applied,
                     refresh,
+                    environments: env_rx,
                 };
-                reconcile(directory, owner, project, &session, changes, workers).await
+                reconcile(directory, owner, environments, &session, changes, workers).await;
+                if let Some(sub) = service_sub {
+                    let _ = sub.dispose().await;
+                }
+                if let Some(sub) = availability_sub {
+                    let _ = sub.dispose().await;
+                }
             });
             Ok(Effect::Done)
         })
@@ -565,10 +624,44 @@ struct Changes {
     settings: watch::Receiver<()>,
     applied: watch::Receiver<BTreeMap<super::McpSource, super::McpApplication>>,
     refresh: watch::Receiver<()>,
+    environments: watch::Receiver<u64>,
+}
+
+#[derive(PartialEq, Eq)]
+enum StdioTargetState {
+    Remote,
+    Resolved(ResolvedStdioTarget),
+    LocalStdioDisabled,
+    TargetNotAllowed(String),
+    TargetOffline(String),
+    Configuration(&'static str),
+    Other(String),
+}
+
+fn stdio_target_state(
+    ctx: &Ctx,
+    policy: McpStdioPolicy,
+    environments: &SessionEnvLookup,
+    configuration: &McpServerSettings,
+) -> StdioTargetState {
+    let Some(target) = configuration.stdio_target() else {
+        return StdioTargetState::Remote;
+    };
+    match resolve_stdio_target(ctx, policy, Some(environments), target) {
+        Ok(resolved) => StdioTargetState::Resolved(resolved),
+        Err(McpServerError::LocalStdioDisabled) => StdioTargetState::LocalStdioDisabled,
+        Err(McpServerError::TargetNotAllowed { target }) => {
+            StdioTargetState::TargetNotAllowed(target)
+        }
+        Err(McpServerError::TargetOffline { target }) => StdioTargetState::TargetOffline(target),
+        Err(McpServerError::Configuration(message)) => StdioTargetState::Configuration(message),
+        Err(error) => StdioTargetState::Other(error.to_string()),
+    }
 }
 
 struct Active {
     entry: McpServerEntry,
+    target_state: StdioTargetState,
     cancel: CancellationToken,
     lease: Arc<Lease>,
 }
@@ -611,19 +704,30 @@ fn start_discovery(
 async fn reconcile(
     directory: Arc<super::McpOperations>,
     owner: Arc<McpSession>,
-    project: Option<usize>,
+    environments: SessionEnvLookup,
     session: &SessionLifecycle,
     mut changes: Changes,
     tasks: TaskTracker,
 ) {
     let mut active: BTreeMap<String, Active> = BTreeMap::new();
     let mut force = false;
+    let policy = directory.policy();
+    let session_envs = environments.get();
     let closing = session.closing();
     tokio::pin!(closing);
     loop {
         if owner.stopped.is_cancelled() {
             break;
         }
+        let env_state = session_envs.get();
+        let env_version = env_state.version;
+        let project = env_state
+            .envs
+            .get(LOCAL_TARGET)
+            .map(|entry| entry.cwd.trim())
+            .filter(|cwd| !cwd.is_empty())
+            .and_then(|cwd| directory.project_root(Path::new(cwd)));
+        let _ = changes.environments.borrow_and_update();
         let catalog = tokio::select! {
             biased;
             _ = &mut closing => break,
@@ -633,20 +737,34 @@ async fn reconcile(
             Ok(catalog) => {
                 owner.update_state(|state| state.catalog_error = None);
                 let entries = catalog.servers;
+                let mut retired_any = false;
                 active.retain(|id, active| {
                     let keep = !active.cancel.is_cancelled()
                         && entries.get(id).is_some_and(|next| {
                             next.source == active.entry.source
                                 && next.configuration == active.entry.configuration
+                                && stdio_target_state(
+                                    &owner.ctx,
+                                    policy,
+                                    &environments,
+                                    &next.configuration,
+                                ) == active.target_state
                         });
                     if !keep {
+                        retired_any = true;
                         active.cancel.cancel();
+                        active.lease.release();
                         if !entries.get(id).is_some_and(McpServerEntry::enabled) {
                             owner.remove(id);
+                        } else {
+                            owner.clear_published(id);
                         }
                     }
                     keep
                 });
+                if retired_any {
+                    directory.refresh();
+                }
                 if force {
                     for (id, active) in active.iter_mut() {
                         active.cancel.cancel();
@@ -668,6 +786,8 @@ async fn reconcile(
                     if active.contains_key(&id) {
                         continue;
                     }
+                    let target_state =
+                        stdio_target_state(&owner.ctx, policy, &environments, &entry.configuration);
                     let cancel = owner.stopped.child_token();
                     let lease = Arc::new(Lease::default());
                     if entry.enabled() {
@@ -679,6 +799,7 @@ async fn reconcile(
                         id,
                         Active {
                             entry,
+                            target_state,
                             cancel,
                             lease,
                         },
@@ -689,6 +810,10 @@ async fn reconcile(
                 owner.update_state(|state| state.catalog_error = Some(error.to_string()));
             }
         }
+        if session_envs.get().version != env_version {
+            force = false;
+            continue;
+        }
         force = tokio::select! {
             biased;
             _ = &mut closing => break,
@@ -696,10 +821,13 @@ async fn reconcile(
             result = changes.refresh.changed() => { if result.is_err() { break; } true },
             result = changes.settings.changed() => { if result.is_err() { break; } false },
             result = changes.applied.changed() => { if result.is_err() { break; } false },
+            result = changes.environments.changed() => { if result.is_err() { break; } false },
+            _ = wait_for_version_change(&session_envs, env_version) => false,
         };
     }
     for (_, active) in active {
         active.cancel.cancel();
+        active.lease.release();
     }
 }
 
@@ -746,7 +874,14 @@ async fn discover(
                                 return Err(McpError::Unavailable);
                             }
                             if matches!(error, McpServerError::Cancelled) {
-                                return Ok(());
+                                return if cancel.is_cancelled() {
+                                    Ok(())
+                                } else {
+                                    Err(McpError::Unavailable)
+                                };
+                            }
+                            if connection.retirement().is_some() {
+                                return Err(McpError::Unavailable);
                             }
                             let message = connection.failure().unwrap_or_else(|| error.to_string());
                             let set = published.clone().map(|set| (set, connection.clone()));
@@ -789,7 +924,9 @@ async fn discover(
                             }
                         }
                     };
-                    if matches!(connection.state(), McpServerState::Closed) {
+                    if matches!(connection.state(), McpServerState::Closed)
+                        || connection.retirement().is_some()
+                    {
                         return Err(McpError::Unavailable);
                     }
                     let current = connection.generation();
@@ -836,6 +973,9 @@ async fn discover(
                         generation = current;
                     }
                     loop {
+                        if connection.retirement().is_some() {
+                            return Err(McpError::Unavailable);
+                        }
                         let current = *state.borrow_and_update();
                         match current {
                             McpServerState::Closed => return Err(McpError::Unavailable),
@@ -918,17 +1058,25 @@ async fn discover(
         }
     }
     .await;
-    let withdrawn = held.take().is_some_and(|held| held.withdrawn());
+    let retirement = held.take().and_then(|held| held.retirement());
     if result.is_err() && !cancel.is_cancelled() {
         lease.release();
     }
-    match result {
-        Ok(()) => {}
-        Err(error) if withdrawn || matches!(error, McpError::Disabled) => {
+    match (result, retirement) {
+        (Ok(()), _) => {}
+        (Err(_), Some(ConnectionRetirement::Withdrawn)) | (Err(McpError::Disabled), _) => {
             owner.publish(&id, None, McpSourceState::Disabled, &cancel);
             cancel.cancel();
         }
-        Err(error) => owner.publish(
+        (Err(_), Some(ConnectionRetirement::TargetChanged)) => {
+            owner.publish(&id, None, McpSourceState::Connecting, &cancel);
+            cancel.cancel();
+        }
+        (Err(_), Some(ConnectionRetirement::TargetUnavailable(message))) => {
+            owner.publish(&id, None, McpSourceState::Failed { message }, &cancel);
+            cancel.cancel();
+        }
+        (Err(error), None) => owner.publish(
             &id,
             None,
             McpSourceState::Failed {
@@ -1011,7 +1159,8 @@ fn tool_source(source: McpSource) -> McpToolSource {
 
 pub(super) struct McpToolStorage {
     pub(super) files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
-    pub(super) image_decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
+    pub(super) image_decode_budget:
+        Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>,
     pub(super) session_id: String,
 }
 
@@ -1023,7 +1172,11 @@ pub(super) fn contribution(
     storage: McpToolStorage,
     provenance: McpToolProvenance,
 ) -> Arc<ToolContribution> {
-    let name = dim_agent_capabilities::mcp_names::mint(&provenance.origin.server, id, &tool.name);
+    let name = dim_agent_capabilities::tool_registry::mcp_names::mint(
+        &provenance.origin.server,
+        id,
+        &tool.name,
+    );
     Arc::new(ToolContribution {
         definition: ToolDefinition {
             name,
@@ -1054,7 +1207,7 @@ pub(super) fn contribution(
 
 struct McpToolHandler {
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
-    image_decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
+    image_decode_budget: Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>,
     session_id: String,
     server: String,
     connection: Arc<McpConnection>,
@@ -1132,7 +1285,7 @@ impl ToolHandler for McpToolHandler {
                 Err(other) => Err(HostError::failed(other.to_string())),
                 Ok(mut result) => {
                     if let Some(files) = &self.files {
-                        dim_agent_capabilities::session_files::store_result(
+                        dim_agent_capabilities::file_storage::session_files::store_result(
                             files,
                             &self.session_id,
                             &mut result,

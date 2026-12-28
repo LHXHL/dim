@@ -1,12 +1,12 @@
 use super::*;
-use dim_agent_capabilities::approval::{AdmitRequest, Approval, DecideRequest};
+use dim_agent_capabilities::permission::approval::{AdmitRequest, Approval, DecideRequest};
 use dim_agent_capabilities::permission::{PermissionRules, ReadCommandRules};
 
 fn never_cancelled() -> dim_agent_capabilities::host::CancelledFn {
     std::sync::Arc::new(|| Box::pin(std::future::pending()))
 }
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-use dim_agent_capabilities::tool_executor::ToolExecutor;
+use dim_agent_capabilities::workspace_tools::tool_executor::ToolExecutor;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 use dim_agent_runtime::{Dispatcher, Session, Timeline, TimelineKey, TimelineStore};
@@ -205,9 +205,9 @@ async fn setup_store(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     builder.session_value(rules.clone());
-    dim_agent_capabilities::prompt_sources::install_fixed(
+    dim_agent_capabilities::prompt::sources::install_fixed(
         &mut builder,
-        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         None,
     );
     defaults::install_with_prompt_capability(
@@ -288,9 +288,9 @@ async fn setup_store_tools(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     builder.session_value(Arc::new(PermissionRules::new(probe.clone())));
-    dim_agent_capabilities::prompt_sources::install_fixed(
+    dim_agent_capabilities::prompt::sources::install_fixed(
         &mut builder,
-        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
         None,
     );
     defaults::install_with_prompt_capability(
@@ -824,7 +824,7 @@ async fn a_policy_change_ends_pending_questions_for_every_attached_client() {
                     ApprovalDecision::Allow
                 ))
                 .await,
-            Err(dim_agent_capabilities::approval::DecideError::Unknown)
+            Err(dim_agent_capabilities::permission::approval::DecideError::Unknown)
         );
         let mut attached = Client::new_version(&server, ws, 3).await;
         assert_ok(
@@ -1377,8 +1377,9 @@ async fn stopped_denial_never_publishes_rejected_reason_on_both_transports() {
             .id
             .clone();
         let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
-        let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
-            .answer("later-turn", &recall_args);
+        let recall =
+            dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&history)
+                .answer("later-turn", &recall_args);
         let dim_agent_types::ToolContent::Text(recall_text) = recall.content else {
             panic!("expected text recall content");
         };
@@ -1417,8 +1418,9 @@ async fn stopped_denial_never_publishes_rejected_reason_on_both_transports() {
             .id
             .clone();
         let recall_args = serde_json::from_value(json!({"open": accepted_turn})).unwrap();
-        let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
-            .answer("later-turn", &recall_args);
+        let recall =
+            dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&history)
+                .answer("later-turn", &recall_args);
         let dim_agent_types::ToolContent::Text(recall_text) = recall.content else {
             panic!("expected text recall content");
         };
@@ -1602,7 +1604,7 @@ async fn stopped_denial_and_accepted_denial_portable_export_on_both_transports()
             full_archive.events.iter().cloned().map(Arc::new).collect();
         let turn1_recall_args = serde_json::from_value(json!({"open": full_turns[0]})).unwrap();
         let dim_agent_types::ToolContent::Text(turn1_recall) =
-            dim_agent_capabilities::narrative::testing::Narrative::new(&full_arc)
+            dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&full_arc)
                 .answer("later-turn", &turn1_recall_args)
                 .content
         else {
@@ -1611,7 +1613,7 @@ async fn stopped_denial_and_accepted_denial_portable_export_on_both_transports()
         assert!(!turn1_recall.contains("rejected after stop"));
         let turn2_recall_args = serde_json::from_value(json!({"open": full_turns[1]})).unwrap();
         let dim_agent_types::ToolContent::Text(turn2_recall) =
-            dim_agent_capabilities::narrative::testing::Narrative::new(&full_arc)
+            dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&full_arc)
                 .answer("later-turn", &turn2_recall_args)
                 .content
         else {
@@ -1696,7 +1698,7 @@ async fn caller_cancelled_denial_never_publishes_rejected_reason_on_both_transpo
         assert!(
             matches!(
                 admit_result,
-                Err(dim_agent_capabilities::approval::AdmitError::Cancelled { .. })
+                Err(dim_agent_capabilities::permission::approval::AdmitError::Cancelled { .. })
             ),
             "{admit_result:?}"
         );
@@ -1746,8 +1748,9 @@ async fn caller_cancelled_denial_never_publishes_rejected_reason_on_both_transpo
             .id
             .clone();
         let recall_args = serde_json::from_value(json!({"open": accepted_turn})).unwrap();
-        let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
-            .answer("later-turn", &recall_args);
+        let recall =
+            dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(&history)
+                .answer("later-turn", &recall_args);
         let dim_agent_types::ToolContent::Text(recall_text) = recall.content else {
             panic!("expected text recall content");
         };
@@ -1860,9 +1863,9 @@ async fn recovered_stopped_denial_snapshot_omits_rejected_reason_on_both_transpo
             restored_store.clone(),
         ));
         restored_builder.session_value(Arc::new(PermissionRules::new(restored_probe)));
-        dim_agent_capabilities::prompt_sources::install_fixed(
+        dim_agent_capabilities::prompt::sources::install_fixed(
             &mut restored_builder,
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+            Arc::new(dim_agent_capabilities::host::EmptyPrompt),
             None,
         );
         defaults::install_with_prompt_capability(
@@ -1919,8 +1922,10 @@ async fn recovered_stopped_denial_snapshot_omits_rejected_reason_on_both_transpo
             .id
             .clone();
         let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
-        let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&restored_history)
-            .answer("later-turn", &recall_args);
+        let recall = dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(
+            &restored_history,
+        )
+        .answer("later-turn", &recall_args);
         let dim_agent_types::ToolContent::Text(recall_text) = recall.content else {
             panic!("expected text recall content");
         };
@@ -1943,9 +1948,9 @@ async fn recovered_stopped_denial_snapshot_omits_rejected_reason_on_both_transpo
             reopened_store.clone(),
         ));
         reopened_builder.session_value(Arc::new(PermissionRules::new(reopened_probe)));
-        dim_agent_capabilities::prompt_sources::install_fixed(
+        dim_agent_capabilities::prompt::sources::install_fixed(
             &mut reopened_builder,
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+            Arc::new(dim_agent_capabilities::host::EmptyPrompt),
             None,
         );
         defaults::install_with_prompt_capability(
@@ -1999,8 +2004,10 @@ async fn recovered_stopped_denial_snapshot_omits_rejected_reason_on_both_transpo
             .clone();
         let accepted_recall_args = serde_json::from_value(json!({"open": accepted_turn})).unwrap();
         let accepted_recall =
-            dim_agent_capabilities::narrative::testing::Narrative::new(&reopened_history)
-                .answer("later-turn", &accepted_recall_args);
+            dim_agent_capabilities::agent_loop::narrative::testing::Narrative::new(
+                &reopened_history,
+            )
+            .answer("later-turn", &accepted_recall_args);
         let dim_agent_types::ToolContent::Text(accepted_recall_text) = accepted_recall.content
         else {
             panic!("expected text recall content");
@@ -2596,6 +2603,85 @@ struct StrictApproval {
     reason: String,
 }
 
+struct PathApprovalTool;
+impl dim_agent_capabilities::host::ToolDriver for PathApprovalTool {
+    fn definitions(&self) -> Vec<dim_agent_types::ToolDefinition> {
+        vec![
+            dim_agent_capabilities::tool_registry::definition(
+                "write",
+                "Approval path test",
+                json!({"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}),
+            ),
+            dim_agent_capabilities::tool_registry::definition(
+                "exec",
+                "Approval exec test",
+                json!({"type":"object"}),
+            ),
+            dim_agent_capabilities::tool_registry::definition(
+                "request_resource_access",
+                "Approval resource test",
+                json!({"type":"object"}),
+            ),
+        ]
+    }
+    fn execute(
+        &self,
+        _call: dim_agent_types::ToolCall,
+        _context: dim_agent_capabilities::host::ToolExecutionContext,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, dim_agent_types::ToolResult> {
+        Box::pin(async { Ok(dim_agent_types::ToolResult::text("path tool")) })
+    }
+}
+
+async fn setup_store_path_tools(
+    probe: Arc<Probe>,
+    offered: &[&str],
+) -> (RunningServer, Session, Client) {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.session_value(Arc::new(PermissionRules::new(probe.clone())));
+    dim_agent_capabilities::prompt::sources::install_fixed(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::host::EmptyPrompt),
+        None,
+    );
+    defaults::install_with_prompt_capability(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+    );
+    defaults::mock_model_hosts(&mut builder);
+    probe
+        .tools
+        .install(&mut builder, Arc::new(PathApprovalTool));
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(
+                std::path::PathBuf::from("/tmp")
+                    .join(format!("dim-approval-path-{}/s", uuid::Uuid::new_v4())),
+            ),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let agent = server.agent().unwrap();
+    let mut client = Client::new_version_offering(&server, false, 4, offered).await;
+    let mut params = create(json!(["write", "exec", "request_resource_access"]));
+    params["permissionPolicy"] = json!({"preset":"workspace-write"});
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let session = agent
+        .get_session(created["result"]["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    (server, session, client)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_negotiated_approval_carries_the_tool_identity_and_replays_it() {
     const APPROVAL_TOOL: &str = "session.approval.tool";
@@ -2679,6 +2765,179 @@ async fn a_negotiated_approval_carries_the_tool_identity_and_replays_it() {
     );
     session.idle("main").await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrepresentable_bound_grant_keeps_the_approval_without_a_grant() {
+    use std::os::unix::ffi::OsStrExt;
+    let outside = tempfile::tempdir().unwrap();
+    let mut target = outside
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"grant-\xff"));
+    let fallback = if let Err(error) = std::fs::create_dir(&target) {
+        if cfg!(target_os = "macos") {
+            target = outside.path().join("grant");
+            std::fs::create_dir(&target).unwrap();
+            true
+        } else {
+            panic!("could not create a non-UTF-8 directory: {error}");
+        }
+    } else {
+        false
+    };
+    let link = outside.path().join("current");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let (server, session, mut client) = setup_store_path_tools(
+        Arc::new(Probe::default()),
+        &[dim_agent_types::APPROVAL_GRANT_FEATURE],
+    )
+    .await;
+    session
+        .submit(
+            format!(
+                "tool:request_resource_access {{\"path\":\"{}\",\"kind\":\"dir\",\"mode\":\"read\",\"reason\":\"Read\"}}",
+                link.display()
+            ),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    let live = client.notice("approval.request").await;
+    let grant =
+        fallback.then(|| json!({"path":target.canonicalize().unwrap(),"kind":"dir","mode":"read"}));
+    if let Some(grant) = &grant {
+        assert_eq!(live["params"]["grant"], grant.clone(), "{live}");
+    } else {
+        assert!(live["params"].get("grant").is_none(), "{live}");
+    }
+    let mut replay = Client::new_version_offering(
+        &server,
+        false,
+        4,
+        &[dim_agent_types::APPROVAL_GRANT_FEATURE],
+    )
+    .await;
+    assert_ok(
+        &replay
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let replayed = replay.notice("approval.request").await;
+    if let Some(grant) = &grant {
+        assert_eq!(replayed["params"]["grant"], grant.clone(), "{replayed}");
+    } else {
+        assert!(replayed["params"].get("grant").is_none(), "{replayed}");
+    }
+    assert_eq!(replayed["params"]["requestId"], live["params"]["requestId"]);
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({"sessionId":session.id(),"branchId":"main","requestId":live["params"]["requestId"],"decision":"deny"}),
+            )
+            .await,
+    );
+    session.idle("main").await.unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_negotiated_approval_carries_the_bound_grant_and_replays_it() {
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("grant.txt");
+    let other = outside.path().join("other.txt");
+    std::fs::write(&file, "grant").unwrap();
+    std::fs::write(&other, "other").unwrap();
+    let link = outside.path().join("current");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let (server, session, mut client) = setup_store_path_tools(
+        Arc::new(Probe::default()),
+        &[dim_agent_types::APPROVAL_GRANT_FEATURE],
+    )
+    .await;
+    assert!(
+        client.features.as_array().is_some_and(
+            |features| features.contains(&json!(dim_agent_types::APPROVAL_GRANT_FEATURE))
+        ),
+        "the daemon must advertise the approval grant feature: {}",
+        client.features
+    );
+    let mut plain = Client::new_version_without_features(&server, false, 4).await;
+    assert_ok(
+        &plain
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    session
+        .submit(
+            format!("tool:write {{\"path\":\"{}\"}}", link.display()),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    let live = client.notice("approval.request").await;
+    let grant = json!({"path":file.canonicalize().unwrap(),"kind":"file","mode":"write"});
+    assert_eq!(live["params"]["grant"], grant, "{live}");
+    let unnegotiated = plain.notice("approval.request").await;
+    assert!(
+        unnegotiated["params"].get("grant").is_none(),
+        "{unnegotiated}"
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let mut reconnect = Client::new_version_offering(
+        &server,
+        false,
+        4,
+        &[dim_agent_types::APPROVAL_GRANT_FEATURE],
+    )
+    .await;
+    assert_ok(
+        &reconnect
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let replayed = reconnect.notice("approval.request").await;
+    assert_eq!(replayed["params"]["requestId"], live["params"]["requestId"]);
+    assert_eq!(replayed["params"]["grant"], grant, "{replayed}");
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({"sessionId":session.id(),"branchId":"main","requestId":live["params"]["requestId"],"decision":"deny"}),
+            )
+            .await,
+    );
+    session.idle("main").await.unwrap();
+    session
+        .submit("tool:exec {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let exec = client.notice("approval.request").await;
+    assert!(exec["params"].get("grant").is_none(), "{exec}");
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({"sessionId":session.id(),"branchId":"main","requestId":exec["params"]["requestId"],"decision":"deny"}),
+            )
+            .await,
+    );
+    session.idle("main").await.unwrap();
     session.close().await.unwrap();
     server.shutdown();
     server.join().await.unwrap();

@@ -4,8 +4,8 @@ use super::*;
 use dim_agent_runtime::testing::chain_events;
 use dim_app_server::{
     plugin_manager::Defaults,
-    runtime_manager::{Environment, Kind, Runtimes},
-    session_typescript::SessionTypeScriptConfig,
+    plugin_manager::runtime_manager::{Environment, Kind, Runtimes},
+    plugin_manager::session_typescript::SessionTypeScriptConfig,
 };
 use std::path::{Path, PathBuf};
 
@@ -2450,13 +2450,15 @@ async fn python_plugin_installs_and_reloads_through_its_link() {
     std::fs::create_dir_all(&python).unwrap();
     let mut parts = fixture();
     parts.rows.clear();
-    parts.python = Some(dim_app_server::session_typescript::PythonConfig {
-        interpreter: std::env::var_os("DIM_TEST_PYTHON")
-            .expect("DIM_TEST_PYTHON")
-            .into(),
-        project: python.canonicalize().unwrap(),
-        packages: None,
-    });
+    parts.python = Some(
+        dim_app_server::plugin_manager::session_typescript::PythonConfig {
+            interpreter: std::env::var_os("DIM_TEST_PYTHON")
+                .expect("DIM_TEST_PYTHON")
+                .into(),
+            project: python.canonicalize().unwrap(),
+            packages: None,
+        },
+    );
     config.session_typescript = Some(parts);
     let (server, _requests, _) = start(config).await;
     let mut client = Client::new_version(&server, false, 3).await;
@@ -2512,7 +2514,7 @@ pub(super) fn product_builder() -> AgentBuilder {
         },
         dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     builder
 }
@@ -2926,7 +2928,7 @@ async fn plugin_content_follows_the_record_over_restarts() {
 
 fn hooks_builder(_home: &Path) -> AgentBuilder {
     let mut builder = product_builder();
-    dim_app_server::hooks_settings::install(&mut builder);
+    dim_app_server::plugin_manager::hooks_settings::install(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     builder
 }
@@ -3128,6 +3130,209 @@ async fn plugin_hooks_run_with_their_plugin_root_and_follow_the_record() {
     turn(&mut client, &session).await;
     wait_lines(&barrier, 9).await;
     assert_eq!(lines(&runs), written, "a removed plugin's handler ran");
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+fn block_settings_write(home: &Path, source: &str) {
+    let db = rusqlite::Connection::open(home.join("rust/dimcode.sqlite")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER block_settings_write \
+         BEFORE UPDATE ON settings_documents \
+         WHEN NEW.source = 'user/{source}' \
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END;"
+    ))
+    .unwrap();
+}
+
+fn unblock_settings_write(home: &Path) {
+    let db = rusqlite::Connection::open(home.join("rust/dimcode.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER block_settings_write;")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plugin_disable_reports_failed_withdrawal_and_retries_without_restart() {
+    let home = home();
+    let mut config = config(&home);
+    config.unix_path = Some(home.join("ipc/server.sock"));
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let runs = home.join("hook-runs");
+    let barrier = home.join("hook-points");
+    std::fs::write(
+        home.join("hooks.json"),
+        json!({"hooks": {"Stop": [{"hooks": [{
+            "type": "command",
+            "command": format!("printf 'point\\n' >> {}", barrier.display()),
+        }]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = serve(hooks_builder(&home), config).await.unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    select_fixture_model(&mut client).await;
+
+    let source = home.join("src/kit");
+    write_hook_plugin(&source, "kit", &runs, "kit");
+    std::fs::write(
+        source.join("mcp.json"),
+        json!({"mcpServers": {"docs": {"command": "dim-test-absent-mcp-server"}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("dim-plugin.json"),
+        json!({
+            "name": "kit",
+            "skills": "skills",
+            "mcp": "mcp.json",
+            "hooks": "hooks.json",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source":{"path":source}}),
+    )
+    .await;
+    assert_eq!(installed["result"]["enabled"], true, "{installed}");
+    assert!(installed["result"].get("refused").is_none(), "{installed}");
+    assert_eq!(
+        new_session_content(&mut client, &work).await,
+        (vec!["review".into()], vec!["kit:docs".into()])
+    );
+    let session = session_in(&mut client, &work).await;
+    turn(&mut client, &session).await;
+    wait_lines(&runs, 1).await;
+    wait_lines(&barrier, 1).await;
+
+    block_settings_write(&home, "hooks-plugins");
+    let failed = call(&mut client, "plugin.disable", json!({"name":"kit"})).await;
+    assert_eq!(app_error(&failed), "withdraw_failed", "{failed}");
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], false, "{list}");
+    assert_eq!(item(&list, "kit")["use"], "kit", "{list}");
+    assert_ne!(item(&list, "kit")["status"], "off", "{list}");
+    let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert_eq!(
+        catalog["result"]["sources"][1]["source"], "plugin:kit",
+        "{catalog}"
+    );
+    turn(&mut client, &session).await;
+    let written = wait_lines(&runs, 2).await;
+    wait_lines(&barrier, 2).await;
+
+    unblock_settings_write(&home);
+    assert_ok(&call(&mut client, "plugin.disable", json!({"name":"kit"})).await);
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], true, "{list}");
+    assert_eq!(item(&list, "kit")["status"], "off", "{list}");
+    let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert_eq!(
+        catalog["result"]["sources"].as_array().unwrap().len(),
+        1,
+        "{catalog}"
+    );
+    turn(&mut client, &session).await;
+    turn(&mut client, &session).await;
+    wait_lines(&barrier, 4).await;
+    assert_eq!(
+        lines(&runs),
+        written,
+        "a disabled plugin's hook ran after retry"
+    );
+    assert_eq!(
+        new_session_content(&mut client, &work).await,
+        (vec![], vec![])
+    );
+
+    assert_ok(&call(&mut client, "plugin.enable", json!({"name":"kit"})).await);
+    assert_eq!(plugin_skill_ids(&mut client).await, ["plugin:kit:review"]);
+    block_settings_write(&home, "skills");
+    let failed = call(&mut client, "plugin.disable", json!({"name":"kit"})).await;
+    assert_eq!(app_error(&failed), "withdraw_failed", "{failed}");
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], false, "{list}");
+    assert_eq!(item(&list, "kit")["use"], "kit", "{list}");
+    assert_ne!(item(&list, "kit")["status"], "off", "{list}");
+    assert_eq!(plugin_skill_ids(&mut client).await, ["plugin:kit:review"]);
+    assert_eq!(
+        new_session_content(&mut client, &work).await.0,
+        vec!["review".to_owned()]
+    );
+
+    unblock_settings_write(&home);
+    assert_ok(&call(&mut client, "plugin.disable", json!({"name":"kit"})).await);
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], true, "{list}");
+    assert_eq!(item(&list, "kit")["status"], "off", "{list}");
+    assert!(plugin_skill_ids(&mut client).await.is_empty());
+    assert_eq!(
+        new_session_content(&mut client, &work).await,
+        (vec![], vec![])
+    );
+
+    assert_ok(&call(&mut client, "plugin.enable", json!({"name":"kit"})).await);
+    assert_eq!(mcp_ids(&mut client).await, ["kit:docs"]);
+    block_settings_write(&home, "mcp-plugins");
+    let failed = call(&mut client, "plugin.disable", json!({"name":"kit"})).await;
+    assert_eq!(app_error(&failed), "withdraw_failed", "{failed}");
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], false, "{list}");
+    assert_eq!(item(&list, "kit")["use"], "kit", "{list}");
+    assert_ne!(item(&list, "kit")["status"], "off", "{list}");
+    assert_eq!(mcp_ids(&mut client).await, ["kit:docs"]);
+    assert_eq!(
+        new_session_content(&mut client, &work).await.1,
+        vec!["kit:docs".to_owned()]
+    );
+
+    unblock_settings_write(&home);
+    assert_ok(&call(&mut client, "plugin.disable", json!({"name":"kit"})).await);
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], true, "{list}");
+    assert_eq!(item(&list, "kit")["status"], "off", "{list}");
+    assert!(mcp_ids(&mut client).await.is_empty());
+    assert_eq!(
+        new_session_content(&mut client, &work).await,
+        (vec![], vec![])
+    );
+
+    assert_ok(&call(&mut client, "plugin.enable", json!({"name":"kit"})).await);
+    block_settings_write(&home, "hooks-plugins");
+    let failed = call(&mut client, "plugin.remove", json!({"id":"kit"})).await;
+    assert_eq!(app_error(&failed), "withdraw_failed", "{failed}");
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&list, "kit")["off"], false, "{list}");
+    assert_eq!(item(&list, "kit")["use"], "kit", "{list}");
+    let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert_eq!(
+        catalog["result"]["sources"][1]["source"], "plugin:kit",
+        "{catalog}"
+    );
+    unblock_settings_write(&home);
+    assert_ok(&call(&mut client, "plugin.remove", json!({"id":"kit"})).await);
+    let list = call(&mut client, "plugin.list", json!({})).await;
+    assert!(
+        list["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["name"] != "kit"),
+        "{list}"
+    );
+    let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert_eq!(
+        catalog["result"]["sources"].as_array().unwrap().len(),
+        1,
+        "{catalog}"
+    );
+
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -4523,12 +4728,12 @@ async fn a_failed_prompt_hook_proceeds_and_the_reply_names_it() {
 async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose() {
     use dim_agent_capabilities::{
         Empty,
+        host_platform::toolchain::{RegisterToolchainRequest, Toolchains},
         skills::{PluginRoot, SetSkillEnabled, SkillRoot, SkillsCatalog},
-        toolchain::{RegisterToolchainRequest, ToolchainSourceHost},
     };
     use dim_app_server::{
-        hooks_settings::{HooksService, RegisterHooksPlugin},
         mcp::{McpService, RegisterMcpPlugin},
+        plugin_manager::hooks_settings::{HooksService, RegisterHooksPlugin},
     };
     use rutis::Plugin;
 
@@ -4555,13 +4760,13 @@ async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose(
     let skills = server.service::<SkillsCatalog>().unwrap();
     let mcp = server.service::<McpService>().unwrap();
     let hooks = server.service::<HooksService>().unwrap();
-    let toolchains = server.service::<ToolchainSourceHost>().unwrap();
+    let toolchains = server.service::<Toolchains>().unwrap();
 
     struct RuntimeContributor {
         skills: Arc<SkillsCatalog>,
         mcp: Arc<McpService>,
         hooks: Arc<HooksService>,
-        toolchains: Arc<ToolchainSourceHost>,
+        toolchains: Arc<Toolchains>,
         bundle: PathBuf,
     }
     impl Plugin for RuntimeContributor {
@@ -4758,7 +4963,7 @@ async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_isolated_plugin_crash_recovery_and_compat_plugins_flow() {
-    use dim_agent_capabilities::{Empty, toolchain::ToolchainSourceHost};
+    use dim_agent_capabilities::{Empty, host_platform::toolchain::Toolchains};
 
     let home = home();
     let platform_home = home.join("user-home");
@@ -4867,7 +5072,7 @@ export default Object.freeze({
             "code": {
                 "entry": "index.mts",
                 "isolated": true,
-                "inject": ["managementMethods", "skillsCatalog", "toolchainSourceHost"]
+                "inject": ["managementMethods", "skillsCatalog", "toolchains"]
             }
         })
         .to_string(),
@@ -4883,7 +5088,7 @@ export default Object.freeze({
 export default Object.freeze({{
   name: 'IsoProbe',
   provides: {{}},
-  inject: ['managementMethods', 'skillsCatalog', 'toolchainSourceHost'],
+  inject: ['managementMethods', 'skillsCatalog', 'toolchains'],
   optional: [],
   announces: true,
   api: 3,
@@ -4891,7 +5096,7 @@ export default Object.freeze({{
   [Symbol.for('rutis.plugin-file')]: import.meta.url,
   async apply(ctx) {{
     await ctx.use('skillsCatalog').registerRuntime({{ plugin: 'iso-probe-rt', root: {skills:?} }})
-    await ctx.use('toolchainSourceHost').registerRuntime({{ plugin: 'iso-probe-rt', bin: {bin:?}, root: {root:?} }})
+    await ctx.use('toolchains').registerRuntime({{ plugin: 'iso-probe-rt', bin: {bin:?}, root: {root:?} }})
     await ctx.use('managementMethods').register(
       'iso_probe',
       [{{ name: 'iso_probe.pid', mutating: false, interruption: 'report', progress: false }}],
@@ -4963,7 +5168,7 @@ export default Object.freeze({{
         "discovered shared bundles must remain inactive until explicitly enabled: {shared_entry}"
     );
 
-    let toolchains = server.service::<ToolchainSourceHost>().unwrap();
+    let toolchains = server.service::<Toolchains>().unwrap();
     let shared_bin_real = std::fs::canonicalize(shared_kit.join("bin"))
         .unwrap()
         .to_string_lossy()

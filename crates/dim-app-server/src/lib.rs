@@ -1,106 +1,57 @@
-pub mod account;
-mod agent_records;
-mod agents;
-mod approval;
-pub mod auto_review;
+pub mod agents;
 pub mod cli;
-mod close;
-pub mod codex_oauth;
 pub mod collaboration;
-mod collaboration_model_policy;
-pub mod compaction_settings;
-mod connection;
+pub mod connection;
 #[cfg(test)]
 #[path = "../tests/fixtures/content_encoding.rs"]
 mod content_encoding_fixture;
-mod control;
-pub mod e2b_environment;
-pub mod endpoint;
 pub mod environment;
-mod exec_shell_settings;
-mod execution_settings;
-pub mod external_agents;
-pub mod grok_oauth;
-pub mod hooks_settings;
-pub mod links;
-mod managed_oauth;
-pub mod managed_provider;
 pub mod mcp;
-mod mcp_identity;
 pub mod methods;
-pub mod model_catalog;
-pub mod model_log;
-mod outbound;
-pub mod permission_rules;
-#[cfg(windows)]
-mod pipe_client;
-pub mod plugin_files;
+pub mod permissions;
 pub mod plugin_manager;
-pub mod portable;
 #[cfg(test)]
 #[path = "../tests/fixtures/postgres_request.rs"]
 mod postgres_request_fixture;
-pub mod prompt_settings;
-pub mod prompt_suggestion_settings;
 pub mod protocol;
 pub mod provider;
-pub mod provider_settings;
-pub mod runtime_manager;
-pub mod sandbox_settings;
-pub mod session_environments;
-pub mod session_grants;
-pub mod session_language;
-mod session_tool_mode;
-mod session_tree;
-pub mod session_typescript;
 pub mod settings;
-pub mod settings_methods;
-pub mod shared_env;
-mod skills_management;
 pub mod storage;
-mod storage_methods;
-mod threads;
 mod transport;
-mod tree_protocol;
-pub mod ui_extensions;
-mod ui_host;
-mod ui_leaf;
-pub mod web;
-mod web_entry;
-mod workspace_files;
-mod worktrees;
+pub mod ui;
+pub(crate) mod web;
 
-#[cfg(feature = "testing")]
-pub use agents::SessionsTestBackend;
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
     SessionRequest, Sessions, SessionsError, SessionsErrorKind,
 };
+#[cfg(feature = "testing")]
+pub use agents::{SessionsTestBackend, sessions_from_test_backend};
 use collaboration::CollaborationPlugin;
 pub use collaboration::{CollaborationMembers, MemberCall, MemberError, MemberReply};
-pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
-use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
-pub use control::AssemblyProbe;
+pub use connection::control::AssemblyProbe;
 #[cfg(feature = "testing")]
-pub use control::PublicationHold;
-use control::ServerControlPlugin;
-pub use control::{
+pub use connection::control::PublicationHold;
+use connection::control::ServerControlPlugin;
+pub use connection::control::{
     ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication, ShutdownError,
     ShutdownReply, ShutdownRequest,
 };
+pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
+use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 use dim_agent_capabilities::methods::RpcError;
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
     wait_active,
 };
+use plugin_manager::session_typescript::{RuntimeState, RuntimeStatus};
 use rutis::Ctx;
 use rutis::host::{CtxHost, FiberView, Key};
 use rutis_loader::runtime::SessionRows;
 use serde_json::Value;
-use session_typescript::{RuntimeState, RuntimeStatus};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -121,24 +72,26 @@ pub struct ServerConfig {
     pub database_path: Option<PathBuf>,
     pub offline_migration: storage::OfflineMigration,
     pub session_postgres_url_file: Option<PathBuf>,
+    pub blob_store: storage::BlobStoreConfig,
     pub output_root: Option<PathBuf>,
     pub target_home: Option<PathBuf>,
     pub product_home: Option<PathBuf>,
     pub platform_home: Option<PathBuf>,
     pub secrets_store: Option<PathBuf>,
     pub secrets_key_file: Option<PathBuf>,
-    pub managed_provider: Option<managed_provider::ManagedProviderRow>,
-    pub session_typescript: Option<session_typescript::SessionTypeScriptConfig>,
+    pub managed_provider: Option<provider::managed_provider::ManagedProviderRow>,
+    pub session_typescript: Option<plugin_manager::session_typescript::SessionTypeScriptConfig>,
     pub daemon_profile: protocol::DaemonProfile,
     pub session_execution: bool,
     pub tool_modes: Vec<dim_agent_types::ToolMode>,
     pub model_catalog: Option<Arc<dim_agent_aimux::AimuxModels>>,
-    pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
+    pub compaction_settings:
+        dim_agent_capabilities::context::compaction_settings::CompactionSettingsBinding,
     pub provider_routes: provider::ProviderRouteCell,
     pub provider_adoption: provider::CatalogAdoption,
     pub user_agent: Option<String>,
     pub file_roots: Vec<PathBuf>,
-    pub workspace_boundary: Option<dim_agent_capabilities::workspace_tools::FileToolBoundary>,
+    pub workspace_boundary: Option<dim_agent_capabilities::host_platform::FileToolBoundary>,
     pub session_defaults: SessionConfig,
     pub hello_timeout: Duration,
     pub write_timeout: Duration,
@@ -149,11 +102,15 @@ pub struct ServerConfig {
     pub plugin_configs: BTreeMap<String, Value>,
     pub plugin_files: Option<PathBuf>,
     pub plugin_tools: bool,
+    pub mcp_disable_local_stdio: bool,
+    pub code_mode: Option<dim_codemode::CodeModeConfig>,
     pub peer_id: Option<String>,
     pub expose_env: Option<String>,
     pub go_plugin_dirs: Vec<PathBuf>,
     pub links_file: Option<PathBuf>,
-    pub link_rows: Vec<links::LinkRow>,
+    pub link_rows: Vec<connection::links::LinkRow>,
+    pub bridge_file: Option<PathBuf>,
+    pub bridge: Option<connection::links::bridge::BridgeConfig>,
     pub sharing_helper: Option<PathBuf>,
     #[cfg(feature = "testing")]
     pub publication_hold: Option<Arc<PublicationHold>>,
@@ -166,7 +123,8 @@ pub struct ServerConfig {
     #[cfg(feature = "testing")]
     pub testing_startup_clock: Option<dim_agent_runtime::TestStartupClock>,
     #[cfg(feature = "testing")]
-    pub image_decode_budget: Option<Arc<dim_agent_capabilities::images::ImageDecodeBudget>>,
+    pub image_decode_budget:
+        Option<Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -177,6 +135,7 @@ impl Default for ServerConfig {
             database_path: None,
             offline_migration: storage::OfflineMigration::default(),
             session_postgres_url_file: None,
+            blob_store: storage::BlobStoreConfig::default(),
             output_root: None,
             target_home: None,
             product_home: None,
@@ -205,11 +164,15 @@ impl Default for ServerConfig {
             plugin_configs: BTreeMap::new(),
             plugin_files: None,
             plugin_tools: true,
+            mcp_disable_local_stdio: false,
+            code_mode: None,
             peer_id: None,
             expose_env: None,
             go_plugin_dirs: Vec::new(),
             links_file: None,
             link_rows: Vec::new(),
+            bridge_file: None,
+            bridge: None,
             sharing_helper: None,
             #[cfg(feature = "testing")]
             publication_hold: None,
@@ -324,6 +287,13 @@ pub struct AttachCheckHold {
 
 #[cfg(feature = "testing")]
 #[derive(Default)]
+pub struct AttachRegistrationHold {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+
+#[cfg(feature = "testing")]
+#[derive(Default)]
 pub struct AttachPublishHold {
     pub(crate) after_reply: bool,
     pub entered: tokio::sync::Notify,
@@ -395,10 +365,10 @@ pub struct RunningServer {
 }
 impl RunningServer {
     pub fn shutdown(&self) {
-        crate::control::request_shutdown(&self.control, false);
+        crate::connection::control::request_shutdown(&self.control, false);
     }
     pub fn shutdown_signal(&self) -> CancellationToken {
-        crate::control::closing_token(&self.control)
+        crate::connection::control::closing_token(&self.control)
     }
     pub async fn restart(&self, plugin: &str) -> Result<()> {
         #[cfg(windows)]
@@ -444,17 +414,22 @@ impl RunningServer {
     pub fn root(&self) -> &Ctx {
         &self.root
     }
+    pub fn bridge_address(&self) -> Option<SocketAddr> {
+        self.root
+            .get::<connection::links::bridge::BridgeMux>()
+            .and_then(|mux| mux.listen_address())
+    }
     pub async fn export_session(
         &self,
         params: protocol::SessionExport,
     ) -> std::result::Result<protocol::SessionExportResult, RpcError> {
-        portable::export_session(self, params).await
+        agents::portable::export_session(self, params).await
     }
     pub async fn import_session(
         &self,
         params: protocol::SessionImport,
     ) -> std::result::Result<protocol::SessionImportResult, RpcError> {
-        portable::import_session(self, params).await
+        agents::portable::import_session(self, params).await
     }
     pub fn host_dispatch(
         &self,
@@ -471,20 +446,20 @@ impl RunningServer {
     pub fn notify(
         &self,
         session_id: &str,
-        notice: dim_agent_capabilities::session_broadcast::SessionNotice,
+        notice: dim_agent_capabilities::host::session_broadcast::SessionNotice,
     ) {
-        dim_agent_capabilities::session_broadcast::notify(&self.root, session_id, notice);
+        dim_agent_capabilities::host::session_broadcast::notify(&self.root, session_id, notice);
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_unregistered_removal(&self) -> Option<Arc<UnregisteredRemovalHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_unregistered_removal())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_external_driver_unload(&self) -> Option<Arc<UnregisteredRemovalHold>> {
         self.root
-            .get::<external_agents::ExternalTurnRegistry>()
+            .get::<agents::external_agents::ExternalTurnRegistry>()
             .map(|registry| registry.hold_next_driver_unload())
     }
     #[cfg(feature = "testing")]
@@ -496,19 +471,19 @@ impl RunningServer {
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_recorded_removal())
     }
 
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_handoff(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_handoff())
     }
     #[cfg(feature = "testing")]
     pub fn prefer_next_worktree_task_id(&self, task_id: &str) -> bool {
-        match self.root.get::<worktrees::ManagedWorktrees>() {
+        match self.root.get::<environment::worktrees::ManagedWorktrees>() {
             Some(managed) => {
                 managed.prefer_next_task_id(task_id);
                 true
@@ -519,37 +494,37 @@ impl RunningServer {
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_creation(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_creation())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_creation_check(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_creation_check())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_rollback(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_rollback())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_source(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
-            .get::<worktrees::ManagedWorktrees>()
+            .get::<environment::worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_source())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_thread_lookup(&self) -> Option<Arc<ThreadTestHold>> {
         self.root
-            .get::<threads::Threads>()
+            .get::<agents::threads::Threads>()
             .map(|threads| threads.hold_next_lookup())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_thread_read(&self) -> Option<Arc<ThreadTestHold>> {
         self.root
-            .get::<threads::Threads>()
+            .get::<agents::threads::Threads>()
             .map(|threads| threads.hold_next_read())
     }
     #[cfg(feature = "testing")]
@@ -557,7 +532,7 @@ impl RunningServer {
         &self,
     ) -> Option<Arc<std::sync::Mutex<storage::ThreadLookupReadTrace>>> {
         self.root
-            .get::<threads::Threads>()
+            .get::<agents::threads::Threads>()
             .map(|threads| threads.record_next_lookup_reads())
     }
     #[cfg(feature = "testing")]
@@ -577,6 +552,12 @@ impl RunningServer {
         self.root
             .get::<ConnectionHub>()
             .map(|hub| hub.hold_next_attach_check())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_attach_registration(&self) -> Option<Arc<AttachRegistrationHold>> {
+        self.root
+            .get::<ConnectionHub>()
+            .map(|hub| hub.hold_next_attach_registration())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_attach_publish(&self) -> Option<Arc<AttachPublishHold>> {
@@ -646,7 +627,7 @@ impl RunningServer {
 }
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        crate::control::request_shutdown(&self.control, false);
+        crate::connection::control::request_shutdown(&self.control, false);
     }
 }
 
@@ -821,7 +802,7 @@ struct Startup {
 impl Drop for Startup {
     fn drop(&mut self) {
         if self.armed {
-            crate::control::request_shutdown(&self.control, false);
+            crate::connection::control::request_shutdown(&self.control, false);
             let shutdown = self.root.shutdown();
             self.root.handle().spawn(async move {
                 if let Err(error) = shutdown.await {
@@ -855,7 +836,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         config.daemon_profile = protocol::DaemonProfile::Product;
     }
     builder.require_part("AgentsSession");
-    builder.require_part(dim_agent_capabilities::environment_clients::BRANCH_PART);
+    builder.require_part(dim_agent_capabilities::agent_loop::environment_clients::BRANCH_PART);
     #[cfg(not(unix))]
     if config.unix_path.is_some() {
         return Err(ServerError::Configuration(
@@ -881,6 +862,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             "the idle unload grace period must be positive".into(),
         ));
     }
+    if let Some(code_mode) = &config.code_mode {
+        code_mode
+            .validate()
+            .map_err(|error| ServerError::Configuration(error.to_string()))?;
+    }
     let expose_target = config
         .expose_env
         .as_deref()
@@ -900,6 +886,25 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let peer = rutis_bridge::PeerId::new(peer_name).map_err(|error| {
         ServerError::Configuration(format!("invalid peer id {peer_name:?}: {error}"))
     })?;
+    if config.bridge.is_some() && config.bridge_file.is_some() {
+        return Err(ServerError::Configuration(
+            "bridge and bridge_file are mutually exclusive".into(),
+        ));
+    }
+    let bridge_storage_path = config.bridge_file.clone();
+    let bridge_config = match (&config.bridge, &config.bridge_file) {
+        (Some(cfg), None) => Some(cfg.clone()),
+        (None, Some(path)) => Some(
+            connection::links::bridge::read_bridge_config(path)
+                .map_err(|error| ServerError::Configuration(error.to_string()))?,
+        ),
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!(),
+    };
+    if let Some(cfg) = &bridge_config {
+        cfg.validate(Some(&peer))
+            .map_err(|error| ServerError::Configuration(error.to_string()))?;
+    }
     if config.file_roots.is_empty() {
         config
             .file_roots
@@ -922,6 +927,19 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             "PostgreSQL Session storage requires a local database or target home".into(),
         ));
     }
+    let configured_blob_store: Option<Arc<dyn storage::BlobStore>> = match &config.blob_store {
+        storage::BlobStoreConfig::LocalFs => None,
+        storage::BlobStoreConfig::S3(s3_config) => {
+            if config.database_path.is_none() {
+                return Err(ServerError::Configuration(
+                    "S3 blob storage requires a local database or target home".into(),
+                ));
+            }
+            Some(Arc::new(
+                storage::S3BlobStore::from_config(s3_config).map_err(ServerError::Configuration)?,
+            ))
+        }
+    };
     let mut file_roots = Vec::new();
     for root in &config.file_roots {
         let root = std::fs::canonicalize(root)?;
@@ -1040,11 +1058,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .clone()
         .or_else(|| plugin_home.as_ref().map(|home| home.join("links.json")));
     let mut initial_link_rows = match &links_storage_path {
-        Some(path) => links::read_links_file(path).map_err(ServerError::Configuration)?,
+        Some(path) => {
+            connection::links::read_links_file(path).map_err(ServerError::Configuration)?
+        }
         None => Vec::new(),
     };
     if !config.link_rows.is_empty() {
-        links::validate_link_rows(&config.link_rows).map_err(ServerError::Configuration)?;
+        connection::links::validate_link_rows(&config.link_rows)
+            .map_err(ServerError::Configuration)?;
         for row in &config.link_rows {
             match initial_link_rows
                 .iter_mut()
@@ -1115,7 +1136,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let (Some(store), Some(boundary)) = (&secret_store, &config.workspace_boundary) {
         for protected in store.protected_paths() {
             let canonical_protected =
-                dim_agent_capabilities::workspace_tools::files::canonical_prefix(protected.clone())
+                dim_agent_capabilities::host_platform::canonical_prefix(protected.clone())
                     .unwrap_or(protected);
             if boundary
                 .write_space()
@@ -1155,7 +1176,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .as_ref()
         .map(|models| models.api_key_envs())
         .unwrap_or_default();
-    root.provide(dim_agent_capabilities::host::CredentialVariablesHost::new(
+    root.provide(dim_agent_capabilities::host::CredentialVariables::new(
         Arc::new(move || credential_variables.clone()),
     ))
     .map_err(|error| ServerError::Runtime(error.into()))?;
@@ -1163,9 +1184,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let image_decode_budget = config.image_decode_budget.clone().unwrap_or_default();
     #[cfg(not(feature = "testing"))]
     let image_decode_budget =
-        Arc::new(dim_agent_capabilities::images::ImageDecodeBudget::default());
-    root.provide_as::<dim_agent_capabilities::images::ImageDecodeBudget>(image_decode_budget)
-        .map_err(|error| ServerError::Runtime(error.into()))?;
+        Arc::new(dim_agent_capabilities::file_storage::images::ImageDecodeBudget::default());
+    root.provide_as::<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>(
+        image_decode_budget,
+    )
+    .map_err(|error| ServerError::Runtime(error.into()))?;
     let control = {
         #[cfg(feature = "testing")]
         match &config.publication_hold {
@@ -1181,27 +1204,30 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         control: handle.clone(),
         armed: true,
     };
-    root.provide(rutis_bridge::LocalId(peer))
+    root.provide(rutis_bridge::LocalId(peer.clone()))
         .map_err(|error| ServerError::Runtime(error.into()))?;
     let sessions_service_view = root.plugin(rutis_bridge::Session::service());
     root.provide(methods::reserved_for_sessions())
         .map_err(|error| ServerError::Runtime(error.into()))?;
     let mut builtins = Modules::new();
+    if let Some(code_mode) = config.code_mode.clone() {
+        dim_codemode::install_with_config(&mut builder, code_mode);
+    }
     dim_agent_capabilities::register_names(&mut builder);
     register_names(builder.catalog_mut());
-    crate::session_typescript::share_names(builder.catalog_mut());
+    crate::plugin_manager::session_typescript::share_names(builder.catalog_mut());
     register_faces(&mut builder);
     builder
         .catalog_mut()
         .register_shared(dim_agent_runtime::names::name_of::<
             dim_agent_capabilities::methods::ReservedMethods,
         >());
-    let go_resolver = links::go_resolver(&go_dirs, builder.catalog());
+    let go_resolver = connection::links::go_resolver(&go_dirs, builder.catalog());
     let go_runtimes =
         rutis_loader::runtime::binary::BinaryRuntimes::<rutis_loader::runtime::go::Go>::new(
             go_resolver.clone(),
             go_project_dir,
-            links::go_spawner(),
+            connection::links::go_spawner(),
         );
     let go_runtimes_handle = go_runtimes.handle();
     let mut rows = vec![register_part(
@@ -1240,9 +1266,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         move |_| Ok(Box::new(files.clone())),
     )?);
     let identity = dim_agent_aimux::ModelIdentity::new(config.user_agent.clone());
+    let model_recording = dim_agent_aimux::ModelRequestRecording::default();
     if config.model_catalog.is_some() || product_root.is_some() {
         let has_files = config.database_path.is_some();
         let plugin_identity = identity.clone();
+        let plugin_recording = model_recording.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1252,7 +1280,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 } else {
                     dim_agent_aimux::AimuxPlugin::default()
                 };
-                Ok(Box::new(plugin.with_identity(plugin_identity.clone())))
+                Ok(Box::new(
+                    plugin
+                        .with_identity(plugin_identity.clone())
+                        .with_recording(plugin_recording.clone()),
+                ))
             },
         )?);
     }
@@ -1310,21 +1342,25 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(storage_methods::StorageMethodsPlugin::new(names)?))
+            Ok(Box::new(methods::storage::StorageMethodsPlugin::new(
+                names,
+            )?))
         })?);
+        let blob_store = configured_blob_store.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
                 let mut plugin = storage::SessionStorePlugin::new(names, files_root)?;
                 plugin.postgres = postgres.clone();
+                plugin.blob_store = blob_store.clone();
                 Ok(Box::new(plugin))
             },
         )?);
         if config.session_execution {
-            builder.require_part(threads::SESSION_PART);
+            builder.require_part(agents::threads::SESSION_PART);
             rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-                Ok(Box::new(threads::ThreadsPlugin::new(names)?))
+                Ok(Box::new(agents::threads::ThreadsPlugin::new(names)?))
             })?);
         }
     }
@@ -1339,7 +1375,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             &mut builtins,
             builder.catalog(),
             move |names| {
-                let plugin = worktrees::ManagedWorktreesPlugin::new(names, home.clone())?;
+                let plugin =
+                    environment::worktrees::ManagedWorktreesPlugin::new(names, home.clone())?;
                 #[cfg(feature = "testing")]
                 let plugin = plugin.with_probe(probe.clone());
                 Ok(Box::new(plugin))
@@ -1359,16 +1396,22 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let go_plugin_dirs = go_dirs.clone();
         let initial_rows = initial_link_rows.clone();
         let go_runtimes = Some(go_runtimes_handle.clone());
+        let local_peer = peer.clone();
+        let bridge_config = bridge_config.clone();
+        let bridge_storage_path = bridge_storage_path.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(links::LinksPlugin::new(
+                Ok(Box::new(connection::links::LinksPlugin::new(
                     names,
                     storage_path.clone(),
                     go_plugin_dirs.clone(),
                     initial_rows.clone(),
                     go_runtimes.clone(),
+                    local_peer.clone(),
+                    bridge_config.clone(),
+                    bridge_storage_path.clone(),
                 )?))
             },
         )?);
@@ -1386,7 +1429,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             .or_else(|| config.pipe_name.as_ref().map(PathBuf::from));
         let exposure_storage_path = plugin_home
             .as_ref()
-            .map(|home| shared_env::default_exposure_file(home));
+            .map(|home| environment::shared::default_exposure_file(home));
         let sharing_home = config.target_home.clone().or_else(|| plugin_home.clone());
         let sharing_helper = config.sharing_helper.clone();
         let cli_override = expose_target.clone();
@@ -1394,16 +1437,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(shared_env::SharedEnvironmentsPlugin::new(
-                    names,
-                    can_expose,
-                    exposed_roots.clone(),
-                    server_endpoint.clone(),
-                    exposure_storage_path.clone(),
-                    sharing_home.clone(),
-                    sharing_helper.clone(),
-                    cli_override.clone(),
-                )?))
+                Ok(Box::new(
+                    environment::shared::SharedEnvironmentsPlugin::new(
+                        names,
+                        can_expose,
+                        exposed_roots.clone(),
+                        server_endpoint.clone(),
+                        exposure_storage_path.clone(),
+                        sharing_home.clone(),
+                        sharing_helper.clone(),
+                        cli_override.clone(),
+                    )?,
+                ))
             },
         )?);
     }
@@ -1416,7 +1461,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             builder.catalog(),
             move |names| {
                 Ok(Box::new(
-                    workspace_files::WorkspaceFilesPlugin::new(names, projects)?
+                    environment::workspace_files::WorkspaceFilesPlugin::new(names, projects)?
                         .with_platform_home(workspace_platform_home.clone())
                         .with_workspace_boundary(workspace_boundary.clone()),
                 ))
@@ -1436,7 +1481,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             } else {
                 None
             };
-            let owner = managed_provider::ManagedProvidersPlugin::new(account);
+            let owner = provider::managed_provider::ManagedProvidersPlugin::new(account);
             let owner = match product_root {
                 Some(root) => owner.with_native_accounts(names.key()?, root),
                 None => owner,
@@ -1449,9 +1494,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(plugin_files::PluginFilesPlugin::new(
-                    names, home_root,
-                )?))
+                Ok(Box::new(
+                    dim_agent_capabilities::file_storage::plugin_files::PluginFilesPlugin::new(
+                        names, home_root,
+                    )?,
+                ))
             },
         )?);
     }
@@ -1459,23 +1506,23 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         if let Some(provider) = &config.managed_provider {
             rows.push((provider.0)(&mut builtins, home_root));
             rows.push(register_part(&mut builtins, builder.catalog(), |_| {
-                Ok(Box::new(managed_provider::ManagedProviderBinding))
+                Ok(Box::new(provider::managed_provider::ManagedProviderBinding))
             })?);
         }
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(codex_oauth::OpenAICodexOAuthPlugin::new(
-                    names, home_root,
-                )?))
+                Ok(Box::new(
+                    provider::codex_oauth::OpenAICodexOAuthPlugin::new(names, home_root)?,
+                ))
             },
         )?);
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(grok_oauth::GrokOAuthPlugin::new(
+                Ok(Box::new(provider::grok_oauth::GrokOAuthPlugin::new(
                     names, home_root,
                 )?))
             },
@@ -1524,21 +1571,21 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             move |_| Ok(Box::new(settings.clone())),
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(settings_methods::SettingsMethodsPlugin::new(
+            Ok(Box::new(methods::settings::SettingsMethodsPlugin::new(
                 names,
             )?))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(sandbox_settings::SandboxSettingsPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                environment::sandbox_settings::SandboxSettingsPlugin::new(names)?,
+            ))
         })?);
         let endpoint_cache = config.file_roots[home_root].join("cache").join("endpoints");
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(e2b_environment::E2bEnvironmentsPlugin::new(
+                Ok(Box::new(environment::e2b::E2bEnvironmentsPlugin::new(
                     names,
                     endpoint_cache.clone(),
                 )?))
@@ -1553,16 +1600,22 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 &mut builtins,
                 builder.catalog(),
                 move |names| {
-                    Ok(Box::new(provider_settings::ProviderSettingsPlugin::new(
+                    Ok(Box::new(provider::settings::ProviderSettingsPlugin::new(
                         names,
                         settings_identity.clone(),
                     )?))
                 },
             )?);
+            let log_recording = model_recording.clone();
             rows.push(register_part(
                 &mut builtins,
                 builder.catalog(),
-                move |names| Ok(Box::new(model_log::ModelLogPlugin::new(names, home_root)?)),
+                move |names| {
+                    Ok(Box::new(
+                        provider::model_log::ModelLogPlugin::new(names, home_root)?
+                            .with_recording(log_recording.clone()),
+                    ))
+                },
             )?);
         }
     }
@@ -1570,13 +1623,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let platform_home = config.platform_home.clone();
         let product_home = config.product_home.clone();
         mcp::install(&mut builder);
-        builder.require_part(dim_agent_capabilities::execution_settings::prompt::BRANCH_PART);
+        builder.require_part(dim_agent_capabilities::agent_loop::execution_prompt::BRANCH_PART);
         if native_home.is_some() {
             dim_agent_attachments::install(&mut builder);
         }
-        rows.push(mcp::McpPublication::register(
+        rows.push(mcp::McpPublication::register_with_policy(
             &mut builtins,
             builder.catalog(),
+            mcp::McpStdioPolicy {
+                disable_local_stdio: config.mcp_disable_local_stdio,
+            },
         )?);
         let mcp_platform_home = platform_home.clone();
         rows.push(register_part(
@@ -1590,26 +1646,26 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(execution_settings::ExecutionSettingsPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                environment::execution_settings::ExecutionSettingsPlugin::new(names)?,
+            ))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(runtime_manager::ToolchainSourcePlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                plugin_manager::runtime_manager::ToolchainSourcePlugin::new(names)?,
+            ))
         })?);
         dim_agent_runtime::names::register::<
-            dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
+            dim_agent_capabilities::agent_loop::prompt_suggestion::PromptSuggestionSettings,
         >(builder.catalog_mut(), None);
         builder
             .catalog_mut()
             .register_shared(dim_agent_runtime::names::name_of::<
-                dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
+                dim_agent_capabilities::agent_loop::prompt_suggestion::PromptSuggestionSettings,
             >());
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
-                prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
+                agents::prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
             ))
         })?);
         {
@@ -1619,13 +1675,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 builder.catalog(),
                 move |names| {
                     Ok(Box::new(
-                        compaction_settings::CompactionSettingsPlugin::new(names, cell.clone())?,
+                        agents::compaction_settings::CompactionSettingsPlugin::new(
+                            names,
+                            cell.clone(),
+                        )?,
                     ))
                 },
             )?);
         }
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
+            Ok(Box::new(
+                agents::prompt_settings::PromptSettingsPlugin::new(names)?,
+            ))
         })?);
         let strict_boundary = config.workspace_boundary.is_some();
         let child_home = config.workspace_boundary.as_ref().map(|boundary| {
@@ -1669,19 +1730,19 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(exec_shell_settings::ExecShellSettingsPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                environment::exec_shell_settings::ExecShellSettingsPlugin::new(names)?,
+            ))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(execution_settings::ExecutionBackendPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                environment::execution_settings::ExecutionBackendPlugin::new(names)?,
+            ))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(skills_management::SkillsCatalogPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                plugin_manager::skills_management::SkillsCatalogPlugin::new(names)?,
+            ))
         })?);
         let has_store = config.database_path.is_some();
         rows.push(register_part(
@@ -1689,29 +1750,33 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             builder.catalog(),
             move |names| {
                 Ok(Box::new(
-                    permission_rules::PermissionRulesPlugin::with_workspace_grants(
+                    permissions::rules::PermissionRulesPlugin::with_workspace_grants(
                         names, has_store,
                     )?,
                 ))
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(auto_review::AutoReviewPlugin::new(names)?))
+            Ok(Box::new(permissions::auto_review::AutoReviewPlugin::new(
+                names,
+            )?))
         })?);
         let product_home = config.product_home.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(hooks_settings::HooksSettingsPlugin::new(
-                    names,
-                    product_home.clone(),
-                )?))
+                Ok(Box::new(
+                    plugin_manager::hooks_settings::HooksSettingsPlugin::new(
+                        names,
+                        product_home.clone(),
+                    )?,
+                ))
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
-                collaboration_model_policy::CollaborationModelPolicyPlugin::new(names)?,
+                collaboration::model_policy::CollaborationModelPolicyPlugin::new(names)?,
             ))
         })?);
     }
@@ -1734,12 +1799,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         None => None,
     };
     if let Some(home) = plugin_home {
-        let configuration = ui_extensions::Configuration::new(home.join("ui-cache"));
+        let configuration = ui::extensions::Configuration::new(home.join("ui-cache"));
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(ui_extensions::UiExtensionsPlugin::new(
+                Ok(Box::new(ui::extensions::UiExtensionsPlugin::new(
                     names,
                     configuration.clone(),
                 )?))
@@ -1759,7 +1824,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let session_parts = config
         .session_typescript
         .as_ref()
-        .map(|parts| session_typescript::Parts::new(parts, &mut builder))
+        .map(|parts| plugin_manager::session_typescript::Parts::new(parts, &mut builder))
         .transpose()?;
     if let Some(state) = &plugins {
         let state = state.clone();
@@ -1799,12 +1864,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 &mut builtins,
                 builder.catalog(),
                 move |names| {
-                    Ok(Box::new(runtime_manager::RuntimeManagerPlugin::new(
-                        names,
-                        runtimes.clone(),
-                        node.clone(),
-                        python.clone(),
-                    )?))
+                    Ok(Box::new(
+                        plugin_manager::runtime_manager::RuntimeManagerPlugin::new(
+                            names,
+                            runtimes.clone(),
+                            node.clone(),
+                            python.clone(),
+                        )?,
+                    ))
                 },
             )?);
         }
@@ -1830,14 +1897,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     rows.push(register_part(&mut builtins, builder.catalog(), |_| {
         Ok(Box::new(collaboration::CollaborationDirectoryPlugin))
     })?);
-    builder.exclude_part(external_agents::EXTERNAL_PROXY_BRANCH_PART);
+    builder.exclude_part(agents::external_agents::EXTERNAL_PROXY_BRANCH_PART);
     rows.push(register_part(
         &mut builtins,
         builder.catalog(),
         move |names| {
-            Ok(Box::new(external_agents::ExternalTurnSinkPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(
+                agents::external_agents::ExternalTurnSinkPlugin::new(names)?,
+            ))
         },
     )?);
     {
@@ -1862,7 +1929,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             builder.catalog(),
             move |names| {
                 Ok(Box::new(
-                    external_agents::ExternalAgentsSupervisorPlugin::new(names, root.clone())?,
+                    agents::external_agents::ExternalAgentsSupervisorPlugin::new(
+                        names,
+                        root.clone(),
+                    )?,
                 ))
             },
         )?);
@@ -1881,7 +1951,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         ))
     })?);
     rows.push(register_part(&mut builtins, builder.catalog(), |_| {
-        Ok(Box::new(ui_leaf::UiHostPlugin))
+        Ok(Box::new(ui::leaf::UiHostPlugin))
     })?);
     {
         let config = config.clone();
@@ -1926,7 +1996,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         Err(error) => {
             startup.armed = false;
-            crate::control::request_shutdown(&handle, false);
+            crate::connection::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -1943,7 +2013,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Ok(row) => row,
         Err(error) => {
             startup.armed = false;
-            crate::control::request_shutdown(&handle, false);
+            crate::connection::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -2013,7 +2083,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .with_shared(go_resolver);
     if let Some((_, snapshots, _)) = &sessions {
         resolver = resolver
-            .with(session_typescript::IsolatedNodeResolver)
+            .with(plugin_manager::session_typescript::IsolatedNodeResolver)
             .with_shared(snapshots.clone());
     }
     let plugin = rutis_loader::LoaderPlugin::new(
@@ -2067,7 +2137,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 }
                 let layers = std::iter::once(assembly.clone())
                     .chain(plugin_layer.clone())
-                    .chain(std::iter::once(links::links_layer(&initial_link_rows)))
+                    .chain(std::iter::once(connection::links::links_layer(
+                        &initial_link_rows,
+                    )))
                     .collect();
                 let report = processes
                     .loader
@@ -2120,7 +2192,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             }
         }
         startup.armed = false;
-        crate::control::request_shutdown(&handle, false);
+        crate::connection::control::request_shutdown(&handle, false);
         let cleanup = root.shutdown().await;
         return Err(match cleanup {
             Ok(()) => error,
@@ -2149,7 +2221,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let Some(assembly_progress) = &assembly_progress {
         assembly_progress.finish();
     }
-    crate::control::open(&handle);
+    crate::connection::control::open(&handle);
     let task = tokio::spawn(coordinate(root.clone(), handle.clone()));
     startup.armed = false;
     Ok(RunningServer {
@@ -2166,53 +2238,49 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     use dim_agent_runtime::{SESSION_GROUP, names::register};
-    register::<ProcessActivity>(catalog, None);
     register::<storage::SqliteStorage>(catalog, None);
-    catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
     catalog.register_shared("store");
-    register::<worktrees::ManagedWorktrees>(catalog, None);
+    register::<environment::worktrees::ManagedWorktrees>(catalog, None);
     catalog.register_shared("managedWorktrees");
     register::<AgentIndex>(catalog, None);
-    register::<Sessions>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
     register::<ConnectionHub>(catalog, None);
     register::<mcp::ElicitationResponders>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<ListenAddresses>());
-    register::<ui_host::UiHost>(catalog, None);
-    register::<ui_extensions::UiExtensions>(catalog, None);
+    register::<ui::host::UiHost>(catalog, None);
+    register::<ui::extensions::UiExtensions>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<
-        ui_extensions::UiExtensions,
+        ui::extensions::UiExtensions,
     >());
-    register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
-    register::<settings::Settings>(catalog, None);
-    register::<dyn managed_provider::ManagedProvider>(catalog, None);
-    register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
-    register::<grok_oauth::GrokOAuthService>(catalog, None);
-    register::<account::DimAccount>(catalog, None);
+    register::<ui::extensions::UiResources>(catalog, Some(SESSION_GROUP));
+    register::<dyn provider::managed_provider::ManagedProvider>(catalog, None);
+    register::<provider::codex_oauth::OpenAICodexOAuthService>(catalog, None);
+    register::<provider::grok_oauth::GrokOAuthService>(catalog, None);
+    register::<provider::account::DimAccount>(catalog, None);
     catalog.register_shared("dimAccount");
     register::<provider::ProviderSecretHost>(catalog, None);
     register::<mcp::McpService>(catalog, None);
     catalog.register_shared("mcpService");
-    register::<hooks_settings::HooksService>(catalog, None);
+    register::<plugin_manager::hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
-    register::<methods::ManagementMethods>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<
-        methods::ManagementMethods,
-    >());
     register::<environment::ExecutionEnvironments>(catalog, None);
-    register::<external_agents::ExternalTurnRegistry>(catalog, None);
-    register::<external_agents::ExternalTurnSink>(catalog, None);
-    catalog.register_shared(dim_agent_capabilities::external_agent::SERVICE_EXTERNAL_TURN_SINK);
-    register::<sandbox_settings::SandboxSettings>(catalog, None);
-    register::<e2b_environment::E2bEnvironments>(catalog, None);
-    register::<runtime_manager::RuntimeService>(catalog, None);
+    register::<environment::EnvironmentWake>(catalog, None);
+    catalog.register_shared(dim_agent_capabilities::environment::SERVICE_ENVIRONMENT_WAKE);
+    register::<agents::external_agents::ExternalTurnRegistry>(catalog, None);
+    register::<agents::external_agents::ExternalTurnSink>(catalog, None);
+    catalog.register_shared(
+        dim_agent_capabilities::agent_loop::external_agent::SERVICE_EXTERNAL_TURN_SINK,
+    );
+    register::<environment::sandbox_settings::SandboxSettings>(catalog, None);
+    register::<environment::e2b::E2bEnvironments>(catalog, None);
+    register::<plugin_manager::runtime_manager::RuntimeService>(catalog, None);
     register::<collaboration::CollaborationMembers>(catalog, None);
     catalog.register_shared(collaboration::SERVICE_COLLABORATION_MEMBERS);
     register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
-    register::<plugin_files::PluginFiles>(catalog, None);
+    register::<dim_agent_capabilities::file_storage::plugin_files::PluginFiles>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<CallChannel>());
     for name in [
         "pluginFiles",
@@ -2221,7 +2289,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "sessionFiles",
         "settings",
         "ocrHelper",
-        links::RUTIS_SESSIONS_SERVICE,
+        connection::links::RUTIS_SESSIONS_SERVICE,
     ] {
         catalog.register_shared(name);
     }
@@ -2251,6 +2319,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
         ("sandboxSettings", "secret"),
+        ("sessionGrantStore", "owner-api"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
@@ -2259,6 +2328,10 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     ] {
         builder.internal_name(name, reason);
     }
+    builder.internal_name(
+        &dim_agent_runtime::names::name_of::<storage::SqliteStorage>(),
+        "owner-api",
+    );
 }
 
 pub fn catalog() -> dim_agent_runtime::names::ServiceCatalog {
@@ -2279,7 +2352,7 @@ pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
 }
 
 async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<ShutdownReason> {
-    crate::control::shutdown_requested(&control).await;
+    crate::connection::control::shutdown_requested(&control).await;
     let hub = root.get::<ConnectionHub>();
     let rpc = hub.as_ref().and_then(|hub| hub.take_rpc());
     let replies = hub.as_ref().map(|hub| hub.replies.clone());
@@ -2287,19 +2360,20 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
         hub.shutdown_requests.close();
         hub.shutdown_requests.wait().await;
     }
-    if crate::control::forced(&control) {
+    if crate::connection::control::forced(&control) {
         if let Some(hub) = hub {
             hub.close().await;
         }
-        crate::control::settle_shutdown(&control, false);
+        crate::connection::control::settle_shutdown(&control, false);
         if let Some(replies) = replies {
             replies.close();
             replies.wait().await;
         }
         return Ok(ShutdownReason::Forced);
     }
+    let environments = root.get::<environment::ExecutionEnvironments>();
     let mut errors = vec![];
-    if let Some(providers) = root.get_at(&managed_provider::owner_key()) {
+    if let Some(providers) = root.get_at(&provider::managed_provider::owner_key()) {
         providers.quiesce().await;
     }
     if let Some(index) = root.get::<AgentIndex>() {
@@ -2318,8 +2392,20 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
     if let Err(error) = root.shutdown().await {
         errors.push(error.into());
     }
+    if let Some(environments) = environments {
+        let unresolved = environments.unresolved_rollbacks();
+        if !unresolved.is_empty() {
+            errors.push(AgentError::fault(
+                "execution_environments.shutdown",
+                format!(
+                    "unresolved execution environment rollbacks remaining at shutdown: {}",
+                    unresolved.join(", ")
+                ),
+            ));
+        }
+    }
     let cleanup = AgentError::aggregate(errors);
-    let result = if let Some(fault) = crate::control::take_fault(&control) {
+    let result = if let Some(fault) = crate::connection::control::take_fault(&control) {
         let fault = match fault.code.as_str() {
             "io" => ServerError::Io(std::io::Error::other(fault.message)),
             _ => ServerError::Runtime(AgentError::Build(fault.message)),
@@ -2336,7 +2422,7 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
             .map(|()| ShutdownReason::Graceful)
             .map_err(ServerError::from)
     };
-    crate::control::settle_shutdown(&control, result.is_ok());
+    crate::connection::control::settle_shutdown(&control, result.is_ok());
     if let Some(replies) = replies {
         replies.close();
         replies.wait().await;

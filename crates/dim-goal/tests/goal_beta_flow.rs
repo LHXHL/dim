@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dim_agent_capabilities::adapters::EchoModel;
+use dim_agent_capabilities::defaults::adapters::EchoModel;
 use dim_agent_capabilities::host::{
     HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream,
 };
@@ -62,13 +62,13 @@ fn select_last(request: &ModelRequest) -> Option<&Message> {
             message.role != Role::User
                 || !match &message.content {
                     MessageContent::Text(text) => {
-                        dim_agent_capabilities::context_block::is_state_or_rule(text)
+                        dim_agent_capabilities::context::block::is_state_or_rule(text)
                             || goal_input_is_append(text)
                     }
                     MessageContent::Parts(parts) => matches!(
                         parts.as_slice(),
                         [dim_agent_types::MessagePart::Text { text, .. }]
-                            if dim_agent_capabilities::context_block::is_state_or_rule(text)
+                            if dim_agent_capabilities::context::block::is_state_or_rule(text)
                                 || goal_input_is_append(text)
                     ),
                 }

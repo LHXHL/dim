@@ -109,6 +109,13 @@ pub fn app_error(error: &crate::Error) -> Option<&str> {
         .as_str()
 }
 
+pub fn is_verified_local_approval(env: Option<&str>, environments_supported: bool) -> bool {
+    match env {
+        Some(target) => target == "local",
+        None => !environments_supported,
+    }
+}
+
 fn invalid_params(error: &crate::Error) -> bool {
     error
         .downcast_ref::<RpcError>()
@@ -476,6 +483,7 @@ impl Client {
             let mut declared = vec![
                 dim_agent_types::MCP_IDENTITY_FEATURE,
                 dim_agent_types::APPROVAL_TOOL_FEATURE,
+                dim_agent_types::APPROVAL_GRANT_FEATURE,
             ];
             declared.extend_from_slice(extra);
             json!({

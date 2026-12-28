@@ -1,7 +1,7 @@
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    model_provider::ModelProviderPlugin, shell_input::testing::hold_start,
+    model_provider::ModelProviderPlugin, shell::input::testing::hold_start,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::BranchLifecycle;
@@ -1088,7 +1088,9 @@ impl Shell {
     async fn launch_unloading(
         session: Value,
         grace: Duration,
-        session_typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
+        session_typescript: Option<
+            dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig,
+        >,
     ) -> Self {
         let home = PathBuf::from("/tmp").join(format!("dsh-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new()
@@ -1126,7 +1128,7 @@ impl Shell {
             },
             dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
         );
-        dim_app_server::permission_rules::install(&mut builder);
+        dim_app_server::permissions::rules::install(&mut builder);
         defaults::mock_model_hosts(&mut builder);
         let probe = Probe::default();
         let slot = probe.clone();
@@ -1203,7 +1205,9 @@ impl Shell {
     async fn launch_unloading_with_model(
         session: Value,
         grace: Duration,
-        session_typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
+        session_typescript: Option<
+            dim_app_server::plugin_manager::session_typescript::SessionTypeScriptConfig,
+        >,
         driver: Arc<dyn dim_agent_capabilities::host::ModelDriver>,
     ) -> Self {
         let home = PathBuf::from("/tmp").join(format!("dsh-{}", uuid::Uuid::new_v4()));
@@ -1242,7 +1246,7 @@ impl Shell {
             },
             dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
         );
-        dim_app_server::permission_rules::install(&mut builder);
+        dim_app_server::permissions::rules::install(&mut builder);
         defaults::mock_model_hosts_with_model(
             &mut builder,
             dim_agent_capabilities::history::HistoryRenderer::default(),
@@ -2619,7 +2623,7 @@ impl dim_agent_capabilities::host::ModelDriver for BatchExecModel {
     ) -> dim_agent_capabilities::host::HostFuture<'_, dim_agent_capabilities::host::ModelStream>
     {
         use dim_agent_capabilities::host::{ModelChunk, ModelStopReason, ModelStream};
-        let count = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
+        let count = dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request)
             .filter(|message| message.role == dim_agent_types::Role::User)
             .and_then(|message| {
                 Self::text(message)
@@ -2629,7 +2633,7 @@ impl dim_agent_capabilities::host::ModelDriver for BatchExecModel {
             .and_then(|count| count.parse::<usize>().ok());
         let Some(count) = count else {
             return dim_agent_capabilities::host::ModelDriver::invoke(
-                &dim_agent_capabilities::adapters::EchoModel,
+                &dim_agent_capabilities::defaults::adapters::EchoModel,
                 request,
                 connection,
                 cancel,

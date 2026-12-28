@@ -1,7 +1,7 @@
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoop,
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     history::{
         HistoryEntry, HistoryRenderer, project_context_history, project_history, summary_message,
     },
@@ -663,7 +663,9 @@ async fn compressor_cursor_cannot_split_an_assistant_tool_use_from_its_result() 
                 .unwrap()
                 .kind,
             EventKind::TurnEnd(TurnEndData { outcome: TurnOutcome::Failed { error }, .. })
-                if error == "Compaction cut separates a tool call from its results or context."
+                if error.starts_with("Compaction cut separates a tool call from its results or context.")
+                    && error.contains("Largest estimated parts:")
+                    && error.contains("messages ")
         ));
         agent.close().await.unwrap();
     })
@@ -722,7 +724,7 @@ impl DynPlugin for RewriteBaseline {
 async fn compaction_restores_counts_and_uses_the_committed_context_baseline() {
     let context_input = || InputMessageData {
         user: InputMessageData::text("x".repeat(1_200), None).user,
-        blocks: vec![dim_agent_capabilities::context_block::raw(
+        blocks: vec![dim_agent_capabilities::context::block::raw(
             "<dim-state source=\"host/selection\">selected text</dim-state>".into(),
             Some("selection".into()),
         )],
@@ -891,6 +893,8 @@ fn declared(
     })
 }
 
+#[path = "context_flow/appended_messages.rs"]
+mod appended_messages;
 #[path = "context_flow/checkpoint_projection.rs"]
 pub(crate) mod checkpoint_projection;
 #[path = "context_flow/compacted_bindings.rs"]
@@ -905,6 +909,8 @@ mod digest;
 mod evidence_visibility;
 #[path = "context_flow/manual_compaction.rs"]
 mod manual_compaction;
+#[path = "context_flow/overflow.rs"]
+mod overflow;
 #[path = "context_flow/provider_output.rs"]
 mod provider_output;
 
@@ -1111,7 +1117,7 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
     let usage = session
         .line("main")
         .and_then(|line| {
-            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            line.service::<dim_agent_capabilities::context::preparation::ContextPreparation>()
         })
         .unwrap()
         .usage()
@@ -1151,7 +1157,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             .await
             .unwrap();
         session.idle("main").await.unwrap();
-        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
+        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>())
             .unwrap()
             .usage()
             .await
@@ -1163,7 +1169,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             .await
             .unwrap();
         session.idle("main").await.unwrap();
-        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
+        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>())
             .unwrap()
             .usage()
             .await
@@ -1235,7 +1241,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             budgets[1].estimated_input_tokens,
             123. + budgets[1].delta_tokens.unwrap()
         );
-        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
+        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>())
             .unwrap()
             .usage()
             .await
@@ -1275,7 +1281,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         changed.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
         let agent = MinimalHost::start(&changed).await.unwrap();
         let session = agent.restore_session(id, Default::default()).await.unwrap();
-        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
+        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context::preparation::ContextPreparation>())
             .unwrap()
             .usage()
             .await

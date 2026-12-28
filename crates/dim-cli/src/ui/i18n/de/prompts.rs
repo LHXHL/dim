@@ -192,6 +192,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Neue Mitglieder von main erben diese Richtlinie; bestehende behalten ihre."
         }
         "Subagent tool approval" => "Subagent-Toolfreigabe",
+        "Resolves to: {path}" => "Verweist auf: {path}",
         _ => return None,
     })
 }

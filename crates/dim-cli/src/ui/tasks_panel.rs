@@ -16,7 +16,7 @@ use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::fg;
 use crate::ui::transcript::block::{opens_group, project_row};
 use crate::ui::transcript::tool_group::Detail as ToolDetail;
-use crate::usage::format_tokens;
+use crate::wire::usage::format_tokens;
 use crate::wire::{ActivityState, ReportState, WorkflowState};
 use dim_agent_types::ROOT_BRANCH_ID;
 use std::cell::Cell;
@@ -506,6 +506,7 @@ impl TasksPanel {
                     branch_id: ROOT_BRANCH_ID.into(),
                     event_id: detail.event_id.clone(),
                     sequence: detail.sequence,
+                    inherited: false,
                 })
             })
             .collect()

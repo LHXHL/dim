@@ -328,7 +328,7 @@ async fn atomic_mutations_preserve_native_security() {
                 workspace.tools = FileTools::with_boundary(
                     workspace.root.clone(),
                     home.join("outputs"),
-                    dim_agent_capabilities::workspace_tools::files::FileToolBoundary {
+                    dim_agent_capabilities::host_platform::FileToolBoundary {
                         workspace: workspace.root.clone(),
                         home,
                         write_roots: Vec::new(),
@@ -2531,7 +2531,7 @@ async fn file_tools_declare_the_file_they_published() {
 }
 
 use base64::Engine as _;
-use dim_agent_capabilities::images;
+use dim_agent_capabilities::file_storage::images;
 use dim_agent_types::{ImageSource, ImageSourceType, ToolContentBlock};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
@@ -3539,7 +3539,7 @@ async fn windows_search_reports_missing_and_locked_paths_separately() {
 #[cfg(target_os = "windows")]
 #[tokio::test]
 async fn bounded_windows_path_spellings_resolve_in_every_file_tool() {
-    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    use dim_agent_capabilities::host_platform::FileToolBoundary;
     let base = std::env::temp_dir().join(format!(
         "dim-windows-bounded-spellings-{}",
         uuid::Uuid::new_v4()
@@ -3745,7 +3745,7 @@ async fn bounded_windows_path_spellings_resolve_in_every_file_tool() {
 #[cfg(target_os = "windows")]
 #[tokio::test]
 async fn bounded_windows_refuses_outside_and_escaping_junctions_uniformly() {
-    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    use dim_agent_capabilities::host_platform::FileToolBoundary;
     use std::os::windows::fs::OpenOptionsExt;
 
     let base = std::env::temp_dir().join(format!(
@@ -4106,7 +4106,7 @@ async fn unbounded_search_outcomes_follow_the_resolution_table() {
 #[cfg(unix)]
 #[tokio::test]
 async fn bounded_search_and_outside_refusal_follow_the_resolution_table() {
-    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    use dim_agent_capabilities::host_platform::FileToolBoundary;
     use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("dim-bounded-table-{}", uuid::Uuid::new_v4()));
     for dir in [
@@ -4374,7 +4374,7 @@ async fn bounded_search_and_outside_refusal_follow_the_resolution_table() {
 #[cfg(unix)]
 mod boundary {
     use super::*;
-    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    use dim_agent_capabilities::host_platform::FileToolBoundary;
 
     fn boundary_reads() -> FileReads {
         FileReads::new(Arc::new(Timeline::new(
@@ -5069,10 +5069,10 @@ mod toolhost {
     use dim_agent_capabilities::{
         defaults,
         host_platform::{
-            ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
-            ShellStatus, testing,
+            ExecShellRuntime, FileToolBoundary, HostFacts, HostPlatform, OutputEncoding,
+            ShellEdition, ShellSource, ShellStatus, testing,
         },
-        workspace_tools::{self, FileToolBoundary, WorkspaceToolsConfig},
+        workspace_tools::{self, WorkspaceToolsConfig},
     };
     use dim_agent_runtime::testing::{MinimalHost, chain_events};
     use dim_agent_runtime::*;
@@ -5093,9 +5093,10 @@ mod toolhost {
         }))
         .unwrap();
         facts.home = workspace.clone();
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            Default::default(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                Default::default(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -5187,9 +5188,10 @@ mod toolhost {
         }))
         .unwrap();
         facts.home = workspace.clone();
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            Default::default(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                Default::default(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -5268,9 +5270,10 @@ mod toolhost {
         }))
         .unwrap();
         facts.home = kernel_home.clone();
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            Default::default(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                Default::default(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -5293,14 +5296,12 @@ mod toolhost {
                         storage_root.clone(),
                         storage_home.clone(),
                     ])
-                    .workspace_boundary(
-                        dim_agent_capabilities::workspace_tools::files::FileToolBoundary {
-                            workspace: storage_workspace.clone(),
-                            home: storage_home.clone(),
-                            write_roots: vec![storage_home.clone()],
-                            read_only_roots: Vec::new(),
-                        },
-                    )
+                    .workspace_boundary(dim_agent_capabilities::host_platform::FileToolBoundary {
+                        workspace: storage_workspace.clone(),
+                        home: storage_home.clone(),
+                        write_roots: vec![storage_home.clone()],
+                        read_only_roots: Vec::new(),
+                    })
                     .resolution_home(storage_home.clone()),
                 ) as Box<dyn rutis::host::DynPlugin>)
             });
@@ -5439,13 +5440,14 @@ mod toolhost {
         }))
         .unwrap();
         facts.home = kernel_home.clone();
-        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            Default::default(),
-        );
+        let execution =
+            dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+                Default::default(),
+            );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         struct EmptyGrants;
-        impl dim_agent_capabilities::session_grants::ReadSessionGrants for EmptyGrants {
+        impl dim_agent_capabilities::permission::session_grants::ReadSessionGrants for EmptyGrants {
             fn grants(
                 &self,
                 _: CancellationToken,
@@ -5538,13 +5540,15 @@ mod toolhost {
         defaults::mock_model_hosts(&mut builder);
         builder
             .session_value(Arc::new(
-                dim_agent_capabilities::session_grants::SessionGrantsHost(Arc::new(EmptyGrants)),
+                dim_agent_capabilities::permission::session_grants::SessionGrants::new(Arc::new(
+                    EmptyGrants,
+                )),
             ))
-            .process_value(Arc::new(dim_agent_capabilities::host::SessionFiles(
+            .process_value(Arc::new(dim_agent_capabilities::host::SessionFiles::new(
                 Arc::new(NoFiles),
             )));
         defaults::install(&mut builder);
-        dim_agent_capabilities::file_access::install(&mut builder);
+        dim_agent_capabilities::permission::file_access::install(&mut builder);
         workspace_tools::install(
             &mut builder,
             WorkspaceToolsConfig {
@@ -5561,14 +5565,12 @@ mod toolhost {
                     dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![
                         storage_root.clone(),
                     ])
-                    .workspace_boundary(
-                        dim_agent_capabilities::workspace_tools::files::FileToolBoundary {
-                            workspace: storage_workspace.clone(),
-                            home: storage_home.clone(),
-                            write_roots: vec![storage_home.clone()],
-                            read_only_roots: Vec::new(),
-                        },
-                    )
+                    .workspace_boundary(dim_agent_capabilities::host_platform::FileToolBoundary {
+                        workspace: storage_workspace.clone(),
+                        home: storage_home.clone(),
+                        write_roots: vec![storage_home.clone()],
+                        read_only_roots: Vec::new(),
+                    })
                     .resolution_home(storage_home.clone()),
                 ) as Box<dyn rutis::host::DynPlugin>)
             });
@@ -5760,7 +5762,7 @@ async fn exec_describes_background_execution_and_command_titles() {
 }
 
 #[cfg(target_os = "windows")]
-use dim_agent_capabilities::approval::{Approval, DecideRequest};
+use dim_agent_capabilities::permission::approval::{Approval, DecideRequest};
 use dim_agent_capabilities::{
     defaults,
     file_storage::FileStoragePlugin,
@@ -5769,11 +5771,11 @@ use dim_agent_capabilities::{
         StoredSessionFile,
     },
     host_platform::{
-        ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
-        ShellStatus, testing,
+        ExecShellRuntime, FileToolBoundary, HostFacts, HostPlatform, OutputEncoding, ShellEdition,
+        ShellSource, ShellStatus, testing,
     },
-    session_grants::{ReadSessionGrants, SessionGrantsHost},
-    workspace_tools::{self, FileToolBoundary, WorkspaceToolsConfig},
+    permission::session_grants::{ReadSessionGrants, SessionGrants},
+    workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, Session, SessionConfig, SessionLines,
@@ -5866,7 +5868,9 @@ fn facts(workspace: &Path) -> HostFacts {
     .unwrap();
     facts.home = workspace.to_owned();
     let execution =
-        dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(Default::default());
+        dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        );
     facts.execution = Some(Arc::new(execution));
     facts
 }
@@ -5919,10 +5923,10 @@ async fn agent(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::mock_model_hosts(&mut builder);
     builder
-        .session_value(Arc::new(SessionGrantsHost(Arc::new(EmptyGrants))))
-        .process_value(Arc::new(SessionFiles(Arc::new(NoFiles))));
+        .session_value(Arc::new(SessionGrants::new(Arc::new(EmptyGrants))))
+        .process_value(Arc::new(SessionFiles::new(Arc::new(NoFiles))));
     defaults::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     workspace_tools::install(
         &mut builder,
         WorkspaceToolsConfig {
@@ -6530,7 +6534,7 @@ async fn bounded_windows_session_resolves_the_same_target_for_approval_and_execu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_file_tools_reject_children_of_in_root_files_without_outside_refusal() {
-    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    use dim_agent_capabilities::host_platform::FileToolBoundary;
 
     let root = std::env::temp_dir().join(format!("dim-bounded-not-dir-{}", uuid::Uuid::new_v4()));
     for dir in ["workspace", "home", "read-only", "outside"] {
@@ -6759,7 +6763,7 @@ async fn bounded_file_tools_reject_children_of_in_root_files_without_outside_ref
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_file_tools_allow_case_variant_in_root_paths_and_refuse_outside_ones() {
-    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    use dim_agent_capabilities::host_platform::FileToolBoundary;
 
     fn flip_ascii_case(path: &Path) -> PathBuf {
         let text = path.to_string_lossy();

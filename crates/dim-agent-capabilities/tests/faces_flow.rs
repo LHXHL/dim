@@ -1,18 +1,18 @@
 use dim_agent_capabilities::{
-    adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    agent_loop::input_queue::{InputQueue, InputUpdateRequest, PendingRequest},
+    agent_loop::wait::{Wait, WaitCallError, WaitCallRequest, WaitResult},
     agent_loop::{AgentLoop, LoopOperationError},
-    approval::{AdmitRequest, Approval},
-    context_preparation::{ContextPreparation, ContextUsage, ContextUsageError},
+    context::preparation::{ContextPreparation, ContextUsage, ContextUsageError},
     defaults,
+    defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     host::*,
-    input_queue::{InputQueue, InputUpdateRequest, PendingRequest},
     model_provider::{ModelProgress, ModelProvider},
+    permission::approval::{AdmitRequest, Approval},
     permission::{
         AdmitDecisionRequest, AdviceReply, Decision, DecisionReply, DecisionRequest, Permission,
     },
+    prompt::state::PromptSnapshot,
     prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
-    prompt_state::PromptSnapshot,
-    wait::{Wait, WaitCallError, WaitCallRequest, WaitResult},
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::*;
@@ -134,7 +134,7 @@ async fn fixture_with_config(tools: Arc<dyn ToolDriver>, config: SessionConfig) 
     defaults::install(&mut builder);
     builder.require_feature(Feature::new("Wait").branch("WaitBranch", |names| {
         Ok(Box::new(
-            dim_agent_capabilities::wait::WaitBranchPlugin::new(names)?,
+            dim_agent_capabilities::agent_loop::wait::WaitBranchPlugin::new(names)?,
         ))
     }));
     let host = MinimalHost::start(&builder).await.unwrap();
@@ -519,10 +519,12 @@ async fn approval_admit_matches_the_typed_service() {
     }
     assert_eq!(pending.len(), 1);
     approval
-        .decide(dim_agent_capabilities::approval::DecideRequest::new(
-            pending[0].approval_id.clone(),
-            ApprovalDecision::Allow,
-        ))
+        .decide(
+            dim_agent_capabilities::permission::approval::DecideRequest::new(
+                pending[0].approval_id.clone(),
+                ApprovalDecision::Allow,
+            ),
+        )
         .await
         .unwrap();
     let settled = wire_admit.await.unwrap().unwrap();
@@ -551,10 +553,12 @@ async fn approval_admit_matches_the_typed_service() {
     }
     assert_eq!(pending.len(), 1);
     approval
-        .decide(dim_agent_capabilities::approval::DecideRequest::new(
-            pending[0].approval_id.clone(),
-            ApprovalDecision::Deny,
-        ))
+        .decide(
+            dim_agent_capabilities::permission::approval::DecideRequest::new(
+                pending[0].approval_id.clone(),
+                ApprovalDecision::Deny,
+            ),
+        )
         .await
         .unwrap();
     let denied = wire_deny.await.unwrap().unwrap_err();
@@ -626,7 +630,7 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
         let accepted = queue.withdraw(command.clone()).await.unwrap();
         assert!(matches!(
             accepted.withdrawal,
-            dim_agent_capabilities::input_queue::Withdrawal::NotHeld
+            dim_agent_capabilities::agent_loop::input_queue::Withdrawal::NotHeld
         ));
         let dispatch = branch_ctx
             .get_at::<dyn HostDispatch>(&host_key("inputQueue").instance(branch_instance))
@@ -758,7 +762,7 @@ async fn wait_returns_the_typed_result() {
     let dispatch = branch_ctx
         .get_at::<dyn HostDispatch>(&host_key("wait").instance(branch_instance))
         .expect("wait is a face in the branch instance");
-    let mut subscribed = dim_agent_capabilities::wait::subscribe(&wait);
+    let mut subscribed = dim_agent_capabilities::agent_loop::wait::subscribe(&wait);
     let mut wire_pending = Box::pin(settle(
         dispatch
             .invoke(
@@ -917,14 +921,11 @@ async fn tool_host_executes_as_the_typed_port_does() {
                 Ok(call)
             })
         }
-        fn concurrency(
-            &self,
-            call: &ToolCall,
-        ) -> dim_agent_capabilities::tool_registry::ToolConcurrency {
+        fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
             if call.name == "echo" {
-                dim_agent_capabilities::tool_registry::ToolConcurrency::Concurrent
+                ToolConcurrency::Concurrent
             } else {
-                dim_agent_capabilities::tool_registry::ToolConcurrency::Exclusive
+                ToolConcurrency::Exclusive
             }
         }
         fn execute(
@@ -2302,11 +2303,11 @@ async fn prompt_and_context_preparation_faces_match_typed_methods_and_report_wir
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_faces_match_binding_and_wire_contracts() {
     use dim_agent_capabilities::{
-        input_queue::{
+        agent_loop::input_queue::{
             SubmitCheckError, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
         },
-        prompt_guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
-        tool_registry::{ResolveWrite, RunCall, ToolConcurrency, ToolRegistry, ToolSourcesView},
+        prompt::guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
+        tool_registry::{ResolveWrite, RunCall, ToolRegistry, ToolSourcesView},
     };
 
     let Fixture {
@@ -2635,7 +2636,7 @@ async fn registration_faces_match_binding_and_wire_contracts() {
                 text: "late".into(),
             },
         ),
-        Err(dim_agent_capabilities::prompt_guide::GuideEntryError::Closed { .. })
+        Err(dim_agent_capabilities::prompt::guide::GuideEntryError::Closed { .. })
     ));
     assert!(matches!(
         registry.set_mode(ToolMode::Codemode),

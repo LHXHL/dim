@@ -1,10 +1,10 @@
 #[cfg(feature = "testing")]
 use crate::prompt::testing::{Stage, member_order_blocked};
 use crate::{
+    prompt::sources::{self as prompt_sources, BASE, SESSION, sha256_version},
+    prompt::state::PromptSnapshot,
     prompt::{Prompt, PromptConfigure, PromptSourceAdoption},
-    prompt_sources::{self, BASE, SESSION, sha256_version},
-    prompt_state::PromptSnapshot,
-    skills::INSTRUCTIONS_SOURCE,
+    skills::{INSTRUCTIONS_SOURCE, LIST},
     tool_registry::{Adoption, Declarations, ToolError, ToolRegistry},
 };
 use dim_agent_runtime::{
@@ -87,6 +87,7 @@ pub struct Patch {
     pub append_system_prompt: Option<String>,
     pub project_instructions: Option<InstructionMode>,
     pub user_instructions: Option<InstructionMode>,
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,23 +99,24 @@ pub(crate) struct InstructionGate {
     pub tokens: InstructionTokens,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TurnPin {
     pub modes: [InstructionMode; 2],
     pub reenable: [bool; 2],
     pub generations: [u64; 2],
+    pub skills: Option<Arc<[String]>>,
 }
 
 impl TurnPin {
-    pub(crate) fn mode(self, source: InstructionSource) -> InstructionMode {
+    pub(crate) fn mode(&self, source: InstructionSource) -> InstructionMode {
         self.modes[source.index()]
     }
 
-    pub(crate) fn reenabled(self, source: InstructionSource) -> bool {
+    pub(crate) fn reenabled(&self, source: InstructionSource) -> bool {
         self.reenable[source.index()]
     }
 
-    pub(crate) fn generation(self, source: InstructionSource) -> u64 {
+    pub(crate) fn generation(&self, source: InstructionSource) -> u64 {
         self.generations[source.index()]
     }
 }
@@ -275,6 +277,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_instructions: Option<InstructionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_instructions: Option<InstructionMode>,
@@ -323,6 +327,7 @@ impl Snapshot {
                 append_system_prompt: append,
                 base_prompt: None,
                 skills_instructions: None,
+                skills: None,
                 project_instructions: None,
                 user_instructions: None,
                 project_generation: 0,
@@ -382,6 +387,10 @@ impl Snapshot {
         self.settings.append_system_prompt = Some(append.into());
         self.creation = Some(creation);
         Ok(())
+    }
+
+    pub fn effective_skills<'a>(&'a self, config: &'a SessionConfig) -> Option<&'a [String]> {
+        self.settings.skills.as_deref().or(config.skills.as_deref())
     }
 
     pub(super) fn effective_tools(&self, config: &SessionConfig) -> Option<Vec<String>> {
@@ -445,7 +454,12 @@ impl Snapshot {
         if let Some(text) = &self.settings.base_prompt {
             change(BASE, base_prompt_entry(text, scope.clone()));
         }
-        if let Some(text) = &self.settings.skills_instructions {
+        if self
+            .effective_skills(config)
+            .is_some_and(<[String]>::is_empty)
+        {
+            crate::prompt::push_revoke_all(&before.entries, &mut changes, INSTRUCTIONS_SOURCE);
+        } else if let Some(text) = &self.settings.skills_instructions {
             change(
                 INSTRUCTIONS_SOURCE,
                 skills_instructions_entry(text, scope.clone()),
@@ -920,19 +934,26 @@ pub(crate) fn branch_adopted(
     snapshot: &Snapshot,
     prompts: impl FnOnce() -> PromptSnapshot,
 ) -> bool {
+    let skills = snapshot.effective_skills(&registry.config);
     if snapshot.version != previous.version
         || previous.tools != snapshot.effective_tools(&registry.config)
+        || previous.effective_skills(&registry.config) != skills
     {
         return false;
     }
     let prompts = prompts();
-    adopted_body(&prompts, BASE, snapshot.settings.base_prompt.as_ref())
-        && (registry.config.skills.as_ref().is_some_and(Vec::is_empty)
-            || adopted_body(
-                &prompts,
-                INSTRUCTIONS_SOURCE,
-                snapshot.settings.skills_instructions.as_ref(),
-            ))
+    if !adopted_body(&prompts, BASE, snapshot.settings.base_prompt.as_ref()) {
+        return false;
+    }
+    if skills.is_some_and(<[String]>::is_empty) {
+        return crate::prompt::branch_entry(&prompts, INSTRUCTIONS_SOURCE).is_none()
+            && crate::prompt::branch_entry(&prompts, LIST).is_none();
+    }
+    adopted_body(
+        &prompts,
+        INSTRUCTIONS_SOURCE,
+        snapshot.settings.skills_instructions.as_ref(),
+    )
 }
 
 #[allow(
@@ -992,6 +1013,11 @@ pub(crate) fn at_turn_start<T>(
             own_generations[0].wrapping_add(inherited.generations[0]),
             own_generations[1].wrapping_add(inherited.generations[1]),
         ],
+        skills: match snapshot.as_ref() {
+            Some(snapshot) => snapshot.effective_skills(&registry.config),
+            None => registry.config.skills.as_deref(),
+        }
+        .map(Arc::from),
     };
     let revoke = InstructionSource::ALL.iter().any(|source| {
         let index = source.index();
@@ -1021,13 +1047,14 @@ pub(crate) fn at_turn_start<T>(
             mount: Arc::new(Mount {
                 version: snapshot.version,
                 tools: snapshot.effective_tools(&registry.config),
+                skills: snapshot.settings.skills.clone(),
                 separated: previous.separated || snapshot.creation.is_some(),
             }),
             split_creation: !previous.separated
                 && snapshot
                     .creation
                     .is_some_and(|creation| creation.append_bytes.is_some()),
-            pin: turn_pin,
+            pin: turn_pin.clone(),
             snapshot,
             config: registry.config.clone(),
             apply,
@@ -1047,9 +1074,18 @@ pub(crate) struct Mount {
     pub separated: bool,
     pub version: u64,
     pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
 }
 
 impl Mount {
+    pub(crate) fn effective_skills<'a>(
+        &'a self,
+        config: &'a SessionConfig,
+    ) -> Option<&'a [String]> {
+        self.skills.as_deref().or(config.skills.as_deref())
+    }
+
     pub(crate) async fn activate(&self, registry: &ToolRegistry) {
         if self.version == 0 {
             return;
@@ -1107,6 +1143,7 @@ async fn rebuild(registry: &ToolRegistry, timeline: &Timeline, through: u64) -> 
         version: 0,
         separated: false,
         tools: registry.config.tools.clone(),
+        skills: registry.config.skills.clone(),
     };
     if through != 0 || !timeline.ancestors().is_empty() {
         let reply = timeline
@@ -1344,6 +1381,27 @@ pub fn get(session: &Session) -> Result<Snapshot> {
     Ok(get_view(session)?.0)
 }
 
+pub(crate) fn committed_skills(registry: &ToolRegistry) -> Result<Option<Arc<[String]>>> {
+    let state = registry.host_config.lock().unwrap();
+    state.active_generation()?;
+    Ok(match state.current() {
+        Some(snapshot) => snapshot.effective_skills(&registry.config).map(Arc::from),
+        None => registry.config.skills.clone().map(Arc::from),
+    })
+}
+
+fn skills_instructions(session: &Session) -> Result<Option<String>> {
+    let root = session.line(ROOT_BRANCH_ID)?;
+    if let Some(prompt) = root.get::<PromptSnapshot>()
+        && let Some(entry) = crate::prompt::branch_entry(&prompt, INSTRUCTIONS_SOURCE)
+        && !entry.body.trim().is_empty()
+    {
+        return Ok(Some(entry.body.clone()));
+    }
+    let prompt = root.service::<crate::prompt::Prompt>()?;
+    Ok(crate::prompt::skill_instructions_text(&prompt)?.filter(|text| !text.trim().is_empty()))
+}
+
 pub fn instruction_seed(session: &Session) -> Result<InheritanceSeed> {
     let registry = session.session_service::<ToolRegistry>()?;
     let state = registry.host_config.lock().unwrap();
@@ -1406,6 +1464,19 @@ pub async fn update_view(
             }
         }
     }
+    let skills_only = patch.tools.is_none()
+        && patch.append_system_prompt.is_none()
+        && patch.project_instructions.is_none()
+        && patch.user_instructions.is_none();
+    let stored_instructions = (patch.skills.is_some()
+        && current.settings.skills_instructions.is_none()
+        && current
+            .effective_skills(&registry.config)
+            .is_some_and(<[String]>::is_empty)
+            != patch.skills.as_deref().is_some_and(<[String]>::is_empty))
+    .then(|| skills_instructions(session))
+    .transpose()?
+    .flatten();
     if patch.append_system_prompt.is_some() && current.creation.is_none() {
         return Err(AgentError::InvalidInput(
             "cannot verify the original appended prompt, update tools separately".into(),
@@ -1426,12 +1497,17 @@ pub async fn update_view(
                 });
             }
             let mut next = current.clone();
-            let patch = patch.clone();
-            if let Some(names) = patch.tools {
-                next.settings.tools = Some(names);
+            if let Some(names) = &patch.tools {
+                next.settings.tools = Some(names.clone());
             }
-            if let Some(text) = patch.append_system_prompt {
-                next.settings.append_system_prompt = Some(text);
+            if let Some(names) = &patch.skills {
+                next.settings.skills = Some(names.clone());
+            }
+            if let Some(text) = &stored_instructions {
+                next.settings.skills_instructions = Some(text.clone());
+            }
+            if let Some(text) = &patch.append_system_prompt {
+                next.settings.append_system_prompt = Some(text.clone());
             }
             let inherited = inherited_modes(state, session.id());
             let own = current.effective_instructions(&registry.config);
@@ -1457,7 +1533,11 @@ pub async fn update_view(
             if next.settings == current.settings {
                 return Ok(None);
             }
-            next.settings.origin = Origin::Update;
+            next.settings.origin = if skills_only && current.settings.origin != Origin::Update {
+                Origin::Text
+            } else {
+                Origin::Update
+            };
             Ok(Some(next))
         },
     )
@@ -1681,7 +1761,9 @@ async fn stable_prompt_inputs(
         |_, _| Ok(None),
     )
     .await?;
-    let no_skills = session.config().skills.as_ref().is_some_and(Vec::is_empty);
+    let no_skills = settings
+        .effective_skills(session.config())
+        .is_some_and(<[String]>::is_empty);
     if settings.settings.base_prompt.is_some()
         && (settings.settings.skills_instructions.is_some() || no_skills)
     {
@@ -1732,13 +1814,17 @@ fn base_prompt_state(
     resolved: &prompt_sources::ResolvedBasePrompts,
     base: &BranchAdoptions,
     skills: &BranchAdoptions,
+    no_skills: bool,
 ) -> BasePromptState {
     BasePromptState {
         base: prompt_text(&resolved.base, settings.settings.base_prompt.as_ref(), base),
-        skills: resolved
-            .skills
-            .as_ref()
-            .map(|text| prompt_text(text, settings.settings.skills_instructions.as_ref(), skills)),
+        skills: if no_skills {
+            None
+        } else {
+            resolved.skills.as_ref().map(|text| {
+                prompt_text(text, settings.settings.skills_instructions.as_ref(), skills)
+            })
+        },
     }
 }
 
@@ -1760,8 +1846,11 @@ pub async fn base_prompt_get(
     };
     let base = branch_adoptions(&branches, BASE);
     let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
+    let no_skills = settings
+        .effective_skills(session.config())
+        .is_some_and(<[String]>::is_empty);
     Ok(Some(base_prompt_state(
-        &settings, &resolved, &base, &skills,
+        &settings, &resolved, &base, &skills, no_skills,
     )))
 }
 
@@ -1776,37 +1865,54 @@ pub async fn base_prompt_refresh(
         .base_prompt_refresh
         .clone();
     let _refresh = refresh.lock().await;
-    let Some((resolved, _, branches, root, generation)) =
-        stable_prompt_inputs(session, &registry).await?
-    else {
-        return Ok(None);
-    };
-    let base = branch_adoptions(&branches, BASE);
-    let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
-    let (committed, _, written) =
-        commit(session, &root, &registry, generation, None, |latest, _| {
-            let state = base_prompt_state(latest, &resolved, &base, &skills);
-            let changed = !state.base.current()
-                || state
-                    .skills
-                    .as_ref()
-                    .is_some_and(|skills| !skills.current());
-            if !changed {
-                return Ok(None);
-            }
-            let mut next = latest.clone();
-            next.settings.origin = if latest.settings.origin == Origin::Update {
-                Origin::Update
-            } else {
-                Origin::Text
-            };
-            next.settings.base_prompt = Some(resolved.base.clone());
-            if resolved.skills.is_some() {
-                next.settings.skills_instructions = resolved.skills.clone();
-            }
-            Ok(Some(next))
-        })
-        .await?;
-    let state = base_prompt_state(&committed, &resolved, &base, &skills);
-    Ok(Some((written, state)))
+    loop {
+        let Some((resolved, settings, branches, root, generation)) =
+            stable_prompt_inputs(session, &registry).await?
+        else {
+            return Ok(None);
+        };
+        let sampled_empty = settings
+            .effective_skills(session.config())
+            .is_some_and(<[String]>::is_empty);
+        let base = branch_adoptions(&branches, BASE);
+        let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
+        let (committed, _, written) =
+            commit(session, &root, &registry, generation, None, |latest, _| {
+                let latest_empty = latest
+                    .effective_skills(session.config())
+                    .is_some_and(<[String]>::is_empty);
+                if latest_empty != sampled_empty {
+                    return Ok(None);
+                }
+                let state = base_prompt_state(latest, &resolved, &base, &skills, latest_empty);
+                let changed = !state.base.current()
+                    || state
+                        .skills
+                        .as_ref()
+                        .is_some_and(|skills| !skills.current());
+                if !changed {
+                    return Ok(None);
+                }
+                let mut next = latest.clone();
+                next.settings.origin = if latest.settings.origin == Origin::Update {
+                    Origin::Update
+                } else {
+                    Origin::Text
+                };
+                next.settings.base_prompt = Some(resolved.base.clone());
+                if resolved.skills.is_some() && !latest_empty {
+                    next.settings.skills_instructions = resolved.skills.clone();
+                }
+                Ok(Some(next))
+            })
+            .await?;
+        let committed_empty = committed
+            .effective_skills(session.config())
+            .is_some_and(<[String]>::is_empty);
+        if !written && committed_empty != sampled_empty {
+            continue;
+        }
+        let state = base_prompt_state(&committed, &resolved, &base, &skills, committed_empty);
+        return Ok(Some((written, state)));
+    }
 }

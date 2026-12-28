@@ -66,7 +66,7 @@ async fn launch_server(home: &Path, web_assets: Option<PathBuf>) -> RunningServe
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(builder, config).await.unwrap();
     hold_temp_dir(socket_dir);
@@ -125,6 +125,7 @@ async fn spawn_child_home(
                 stderr: dim_agent_capabilities::host_platform::StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             dim_agent_capabilities::host::cancelled_on(&cancel),
         )
@@ -624,9 +625,9 @@ async fn configured_platform_home_unifies_tilde_resolution_in_app_server() {
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(builder, cfg).await.unwrap();
     hold_temp_dir(socket_dir);
@@ -724,7 +725,7 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
     )
     .unwrap();
 
-    let boundary = dim_agent_capabilities::workspace_tools::FileToolBoundary {
+    let boundary = dim_agent_capabilities::host_platform::FileToolBoundary {
         workspace: boundary_home.clone(),
         home: boundary_home.clone(),
         write_roots: Vec::new(),
@@ -756,9 +757,9 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(builder, cfg).await.unwrap();
     hold_temp_dir(socket_dir);
@@ -940,7 +941,7 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_protection() {
-    use dim_agent_capabilities::workspace_tools::FileToolBoundary;
+    use dim_agent_capabilities::host_platform::FileToolBoundary;
     use std::process::Stdio;
 
     let temp = private_temp_dir("dim-platform-home-");
@@ -1252,9 +1253,9 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
                 },
                 BranchToolConfig::default(),
             );
-            dim_app_server::permission_rules::install(&mut builder);
-            dim_app_server::session_grants::install(&mut builder);
-            dim_agent_capabilities::file_access::install(&mut builder);
+            dim_app_server::permissions::rules::install(&mut builder);
+            dim_app_server::permissions::session_grants::install(&mut builder);
+            dim_agent_capabilities::permission::file_access::install(&mut builder);
             defaults::mock_model_hosts(&mut builder);
             let server = serve(builder, cfg).await.unwrap();
             hold_temp_dir(socket_dir);

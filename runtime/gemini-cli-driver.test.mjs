@@ -662,8 +662,8 @@ test('protocol helpers validate inputs, map presets/models/permissions/usage, an
     }),
     {
       promptTokens: 120,
-      completionTokens: 30,
-      totalTokens: 150,
+      completionTokens: 45,
+      totalTokens: 165,
       cacheReadTokens: 40,
       reasoningTokens: 15,
     },
@@ -681,6 +681,26 @@ test('protocol helpers validate inputs, map presets/models/permissions/usage, an
   assert.equal(facts[2].result.structuredContent.status, 'declined')
   assert.equal(facts[2].result.structuredContent.denialReason, 'never delete files')
   assert.match(facts[2].result.content, /never delete files/)
+})
+
+test('turn usage preserves zero details and omits unreported counts', () => {
+  assert.equal(mapTurnUsage(undefined), null)
+  assert.equal(mapTurnUsage({}), null)
+  assert.equal(mapTurnUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 }), null)
+  assert.equal(mapTurnUsage({ thoughtTokens: 0 }), null)
+  assert.deepEqual(mapTurnUsage({ inputTokens: 0, outputTokens: 0, thoughtTokens: 5 }), {
+    promptTokens: 0,
+    completionTokens: 5,
+    totalTokens: 5,
+    reasoningTokens: 5,
+  })
+  const totals = { inputTokens: 120, outputTokens: 30 }
+  const expected = { promptTokens: 120, completionTokens: 30, totalTokens: 150 }
+  assert.deepEqual(mapTurnUsage(totals), expected)
+  assert.deepEqual(
+    mapTurnUsage({ ...totals, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0 }),
+    { ...expected, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 },
+  )
 })
 
 test('probe reports not_installed, misconfigured, auth_required, offline, and ready states', async () => {
@@ -778,8 +798,8 @@ test('multi-turn continuation, model switching, cold resume, and usage accountin
       assert.equal(usageFacts1.length, 1)
       assert.deepEqual(usageFacts1[0].usage, {
         promptTokens: 100,
-        completionTokens: 25,
-        totalTokens: 125,
+        completionTokens: 35,
+        totalTokens: 135,
         reasoningTokens: 10,
       })
       assert.ok(progress.some(p => p.kind === 'thinking' && p.delta.includes('thinking turn 1')))

@@ -1,7 +1,7 @@
 use crate::support;
 
 use axum::{Router, routing::post};
-use dim_agent_capabilities::{adapters::MockTools, defaults};
+use dim_agent_capabilities::{defaults, defaults::adapters::MockTools};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_client::Client;
@@ -22,7 +22,7 @@ fn builder(_home: &std::path::Path) -> AgentBuilder {
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
-    dim_app_server::hooks_settings::install(&mut builder);
+    dim_app_server::plugin_manager::hooks_settings::install(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     builder
 }

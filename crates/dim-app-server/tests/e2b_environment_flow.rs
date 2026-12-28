@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,17 +14,19 @@ use axum::routing::{delete, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
-use dim_agent_capabilities::environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM};
+use dim_agent_capabilities::environment::{
+    MountTarget, SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM,
+};
 use dim_agent_capabilities::file_storage::ReadReply;
 use dim_agent_capabilities::host::cancelled_on;
-use dim_app_server::e2b_environment::{E2bConnectRequest, E2bEnvironmentError, E2bEnvironments};
-use dim_app_server::endpoint::{EndpointConfig, serve_channel};
 use dim_app_server::environment::ExecutionEnvironments;
-use dim_app_server::sandbox_settings::{
+use dim_app_server::environment::e2b::{E2bConnectRequest, E2bEnvironmentError, E2bEnvironments};
+use dim_app_server::environment::sandbox_settings::{
     SOURCE as SANDBOX_SOURCE, SandboxSettings, SandboxSettingsError,
 };
 use dim_app_server::settings::{ReadUser, ReplaceUser, Settings, SettingsScope};
 use dim_app_server::{ServerConfig, serve};
+use dim_endpoint::{EndpointConfig, serve_channel};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use rutis_bridge::channel::{Close, Closer};
@@ -64,11 +66,22 @@ fn json_response(status: StatusCode, value: Value) -> impl IntoResponse {
 
 type StartedCmds = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MockKillMode {
+    Normal,
+    Always503,
+    First204Then503,
+    First404,
+}
+
 #[derive(Clone)]
 struct MockE2bState {
     remote_dir: PathBuf,
     created: Arc<AtomicUsize>,
     killed: Arc<AtomicUsize>,
+    kill_attempts: Arc<AtomicUsize>,
+    live_sandboxes: Arc<Mutex<HashSet<String>>>,
+    kill_mode: Arc<Mutex<MockKillMode>>,
     renewals: Arc<Mutex<Vec<u64>>>,
     uploads: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     started_cmds: StartedCmds,
@@ -151,6 +164,9 @@ async fn start_mock_e2b(remote_dir: PathBuf) -> (String, String, MockE2bState) {
         remote_dir,
         created: Arc::new(AtomicUsize::new(0)),
         killed: Arc::new(AtomicUsize::new(0)),
+        kill_attempts: Arc::new(AtomicUsize::new(0)),
+        live_sandboxes: Arc::new(Mutex::new(HashSet::new())),
+        kill_mode: Arc::new(Mutex::new(MockKillMode::Normal)),
         renewals: Arc::new(Mutex::new(Vec::new())),
         uploads: Arc::new(Mutex::new(HashMap::new())),
         started_cmds: Arc::new(Mutex::new(Vec::new())),
@@ -196,10 +212,16 @@ async fn mock_create(State(state): State<MockE2bState>, headers: HeaderMap) -> i
         .into_response();
     }
     let idx = state.created.fetch_add(1, Ordering::SeqCst) + 1;
+    let sandbox_id = format!("mock-sbx-{idx}");
+    state
+        .live_sandboxes
+        .lock()
+        .unwrap()
+        .insert(sandbox_id.clone());
     json_response(
         StatusCode::CREATED,
         json!({
-            "sandboxID": format!("mock-sbx-{idx}"),
+            "sandboxID": sandbox_id,
             "templateID": "base",
             "envdVersion": "0.6.0",
             "envdAccessToken": TEST_ENVD_TOKEN
@@ -221,16 +243,44 @@ async fn mock_timeout(
     StatusCode::NO_CONTENT
 }
 
-async fn mock_kill(
-    State(state): State<MockE2bState>,
-    Path(_id): Path<String>,
-) -> impl IntoResponse {
+async fn mock_kill(State(state): State<MockE2bState>, Path(id): Path<String>) -> impl IntoResponse {
+    state.kill_attempts.fetch_add(1, Ordering::SeqCst);
     if state.pause_next_kill.swap(false, Ordering::SeqCst) {
         state.kill_paused.notify_one();
         state.resume_kill.notified().await;
     }
-    state.killed.fetch_add(1, Ordering::SeqCst);
-    StatusCode::NO_CONTENT
+    let mode = {
+        let mut guard = state.kill_mode.lock().unwrap();
+        let current = *guard;
+        if matches!(
+            current,
+            MockKillMode::First204Then503 | MockKillMode::First404
+        ) {
+            *guard = MockKillMode::Always503;
+        }
+        current
+    };
+    match mode {
+        MockKillMode::Always503 => StatusCode::SERVICE_UNAVAILABLE,
+        MockKillMode::First204Then503 => {
+            if state.live_sandboxes.lock().unwrap().remove(&id) {
+                state.killed.fetch_add(1, Ordering::SeqCst);
+            }
+            StatusCode::NO_CONTENT
+        }
+        MockKillMode::First404 => {
+            state.live_sandboxes.lock().unwrap().remove(&id);
+            StatusCode::NOT_FOUND
+        }
+        MockKillMode::Normal => {
+            if state.live_sandboxes.lock().unwrap().remove(&id) {
+                state.killed.fetch_add(1, Ordering::SeqCst);
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        }
+    }
 }
 
 async fn mock_upload(
@@ -543,12 +593,12 @@ async fn sandbox_settings_redacts_api_key_and_mounts_e2b_remote_environment() {
     let read_reply: ReadReply = envs
         .call(
             &target,
-            SERVICE_FS_HOST,
+            SERVICE_FILE_STORAGE,
             "read",
             (json!({ "path": remote_dir.join("hello.txt").to_string_lossy() }),),
         )
         .await
-        .expect("read remote file via fsHost@e2b-box");
+        .expect("read remote file via fileStorage@e2b-box");
     assert_eq!(
         String::from_utf8(read_reply.data.unwrap().decode().unwrap()).unwrap(),
         "hello-from-mock-e2b"
@@ -1792,6 +1842,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
     let cache_path = home
         .join("cache")
         .join("endpoints")
+        .join(dim_app_server::environment::sandbox_settings::ENDPOINT_CONTRACT)
         .join(version)
         .join("linux-x64")
         .join(source_a_hash)
@@ -1799,6 +1850,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
     let cache_path_b = home
         .join("cache")
         .join("endpoints")
+        .join(dim_app_server::environment::sandbox_settings::ENDPOINT_CONTRACT)
         .join(version)
         .join("linux-x64")
         .join(source_b_hash)
@@ -2326,7 +2378,7 @@ async fn live_e2b_sandbox_full_dim_remote_execution_environment() {
         let _: Value = envs
             .call(
                 &target,
-                SERVICE_FS_HOST,
+                SERVICE_FILE_STORAGE,
                 "createDirectory",
                 (json!({ "path": work_dir }),),
             )
@@ -2499,9 +2551,9 @@ async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
         Default::default(),
     );
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
     let server = serve(
         builder,
         ServerConfig {
@@ -3126,6 +3178,345 @@ async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2b_session_create_rollback_surfaces_rejected_delete_and_clears_confirmed_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn rpc(
+        stream: &mut BufReader<UnixStream>,
+        id: &mut u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        *id += 1;
+        let current = *id;
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": current,
+            "method": method,
+            "params": params
+        }))
+        .unwrap();
+        stream.get_mut().write_all(line.as_bytes()).await.unwrap();
+        stream.get_mut().write_all(b"\n").await.unwrap();
+        loop {
+            let mut reply = String::new();
+            let read = stream.read_line(&mut reply).await.unwrap();
+            assert!(read > 0, "server closed stream while awaiting {method}");
+            let value: Value = serde_json::from_str(&reply).unwrap();
+            if value.get("id").and_then(Value::as_u64) == Some(current) {
+                return value;
+            }
+        }
+    }
+
+    for (mode, target_name) in [
+        (MockKillMode::First204Then503, "e2b-rollback-204"),
+        (MockKillMode::First404, "e2b-rollback-404"),
+        (MockKillMode::Always503, "e2b-rollback-503"),
+    ] {
+        let home = PathBuf::from("/tmp").join(format!("dim-e2b-rb-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&home).unwrap();
+        let home = std::fs::canonicalize(&home).unwrap();
+        let local_dir = home.join("local");
+        let remote_dir = home.join("remote");
+        let rust_home = home.join("rust");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        std::fs::create_dir_all(&rust_home).unwrap();
+        std::fs::set_permissions(&rust_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+        let sock = rust_home.join("server.sock");
+        let models = dim_agent_aimux::AimuxModels::from_config(
+            serde_json::from_value::<dim_agent_aimux::config::ModelConfigFile>(json!({
+                "defaultModel": {"providerId": "local", "modelId": "scripted"},
+                "providers": [{
+                    "id": "local",
+                    "kind": "openai-compatible",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "models": [{
+                        "id": "scripted",
+                        "contextWindow": 128000,
+                        "maxOutputTokens": 4096,
+                        "config": {"maxTokens": 64}
+                    }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let config = ServerConfig {
+            unix_path: Some(sock.clone()),
+            websocket_address: None,
+            target_home: Some(rust_home),
+            platform_home: Some(home.clone()),
+            file_roots: vec![local_dir.clone()],
+            model_catalog: Some(Arc::new(models)),
+            startup_timeout: Duration::from_secs(30),
+            ..ServerConfig::default()
+        };
+        let builder =
+            dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+        let server = serve(builder, config).await.expect("start app server");
+
+        let settings = server.service::<Settings>().unwrap();
+        let sandbox_settings = server.service::<SandboxSettings>().unwrap();
+        let envs = server.service::<ExecutionEnvironments>().unwrap();
+        let e2b = server.service::<E2bEnvironments>().unwrap();
+
+        apply_sandbox_settings(
+            &settings,
+            &sandbox_settings,
+            json!({
+                "e2b": {
+                    "apiUrl": api_url,
+                    "sandboxUrl": sandbox_url,
+                    "apiKey": TEST_API_KEY,
+                    "template": "base",
+                    "timeoutSeconds": 60,
+                    "renewIntervalSeconds": 0,
+                    "renewTimeoutSeconds": 600,
+                    "endpointBinary": "preinstalled",
+                    "remoteRoot": remote_dir.to_string_lossy()
+                }
+            }),
+            true,
+        )
+        .await;
+
+        e2b.connect(E2bConnectRequest {
+            name: "already-busy".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+            owner_session: None,
+        })
+        .await
+        .expect("connect standalone busy target");
+
+        let mut stream = BufReader::new(UnixStream::connect(&sock).await.unwrap());
+        let mut id = 0;
+        let hello = rpc(
+            &mut stream,
+            &mut id,
+            "hello",
+            json!({"protocolVersion": 4, "clientKind": "other"}),
+        )
+        .await;
+        assert!(hello.get("error").is_none(), "{hello}");
+
+        *mock.kill_mode.lock().unwrap() = mode;
+        let attempts_before = mock.kill_attempts.load(Ordering::SeqCst);
+        let killed_before = mock.killed.load(Ordering::SeqCst);
+        let failed = rpc(
+            &mut stream,
+            &mut id,
+            "session.create",
+            json!({
+                "cwd": local_dir,
+                "envs": [
+                    {"target": target_name, "provision": "e2b"},
+                    {"target": "already-busy", "provision": "e2b"}
+                ],
+                "defaultEnv": target_name
+            }),
+        )
+        .await;
+        assert_eq!(
+            failed["error"]["data"]["appError"], "e2b_already_connected",
+            "{failed}"
+        );
+
+        assert_eq!(
+            mock.kill_attempts.load(Ordering::SeqCst),
+            attempts_before + 1,
+            "E2B rollback for {target_name} must issue exactly one DELETE request"
+        );
+        let unresolved = envs.unresolved_rollbacks();
+        match mode {
+            MockKillMode::Always503 => {
+                assert_eq!(mock.killed.load(Ordering::SeqCst), killed_before);
+                assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+                assert!(
+                    unresolved[0].contains("e2b@e2b-rollback-503") && unresolved[0].contains("503"),
+                    "rejected E2B DELETE must stay unresolved with target and status: {unresolved:?}"
+                );
+                assert!(
+                    mock.live_sandboxes.lock().unwrap().contains("mock-sbx-2"),
+                    "sandbox whose DELETE returned 503 remains live"
+                );
+            }
+            MockKillMode::First204Then503 => {
+                assert_eq!(mock.killed.load(Ordering::SeqCst), killed_before + 1);
+                assert!(
+                    unresolved.is_empty(),
+                    "first confirmed 204 DELETE must clear unresolved_rollbacks even if follow-up DELETE would 503: {unresolved:?}"
+                );
+                *mock.kill_mode.lock().unwrap() = MockKillMode::First204Then503;
+                let teardown_attempts_before = mock.kill_attempts.load(Ordering::SeqCst);
+                let teardown_killed_before = mock.killed.load(Ordering::SeqCst);
+                let busy_target = MountTarget::remote("already-busy").unwrap();
+                let torn_down = envs
+                    .teardown_target(&busy_target)
+                    .await
+                    .expect("teardown must trust first 204 DELETE without redundant second DELETE");
+                assert!(torn_down);
+                assert_eq!(
+                    mock.kill_attempts.load(Ordering::SeqCst),
+                    teardown_attempts_before + 1,
+                    "teardown must issue exactly one DELETE request"
+                );
+                assert_eq!(
+                    mock.killed.load(Ordering::SeqCst),
+                    teardown_killed_before + 1
+                );
+            }
+            MockKillMode::First404 => {
+                assert!(
+                    unresolved.is_empty(),
+                    "first confirmed 404 DELETE must clear unresolved_rollbacks without redundant second DELETE: {unresolved:?}"
+                );
+                *mock.kill_mode.lock().unwrap() = MockKillMode::Normal;
+            }
+            MockKillMode::Normal => unreachable!(),
+        }
+
+        server.shutdown();
+        let join_result = server.join().await;
+        if mode == MockKillMode::Always503 {
+            let err = join_result.expect_err(
+                "server.join must surface rejected E2B rollback DELETE instead of graceful exit",
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("e2b@e2b-rollback-503") && message.contains("503"),
+                "shutdown error must name failed E2B rollback target and HTTP 503: {message}"
+            );
+        } else {
+            join_result.expect("confirmed E2B rollback must shut down gracefully");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[tokio::test]
+async fn e2b_connect_cleans_up_allocated_sandbox_when_envd_url_resolution_fails() {
+    let home = scratch_dir("missing-domain-home");
+    let remote_dir = scratch_dir("missing-domain-remote");
+    let (api_url, _sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+
+    let settings = server.service::<Settings>().unwrap();
+    let sandbox_settings = server.service::<SandboxSettings>().unwrap();
+    let e2b = server.service::<E2bEnvironments>().unwrap();
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "apiKey": TEST_API_KEY,
+                "template": "base",
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "renewTimeoutSeconds": 600,
+                "endpointBinary": "preinstalled",
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    *mock.kill_mode.lock().unwrap() = MockKillMode::First204Then503;
+    let err = e2b
+        .connect(E2bConnectRequest {
+            name: "missing-domain-ok".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+            owner_session: None,
+        })
+        .await
+        .expect_err("missing sandboxUrl and provider domain must fail connect");
+    let message = err.to_string();
+    assert!(
+        message.contains("neither sandbox_url nor sandbox domain was provided"),
+        "expected envd URL resolution error, got: {message}"
+    );
+    assert!(
+        !message.contains("503"),
+        "confirmed 204 DELETE must not be followed by a second DELETE: {message}"
+    );
+    assert_eq!(mock.created.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mock.kill_attempts.load(Ordering::SeqCst),
+        1,
+        "allocated sandbox must be deleted exactly once when envd URL resolution fails"
+    );
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 1);
+    assert!(
+        mock.live_sandboxes.lock().unwrap().is_empty(),
+        "no live sandbox may remain after failed envd URL resolution"
+    );
+    assert!(e2b.status().await.is_empty());
+
+    *mock.kill_mode.lock().unwrap() = MockKillMode::Always503;
+    let err_503 = e2b
+        .connect(E2bConnectRequest {
+            name: "missing-domain-503".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+            owner_session: None,
+        })
+        .await
+        .expect_err("missing domain with failing cleanup DELETE must fail connect");
+    let message_503 = err_503.to_string();
+    assert!(
+        message_503.contains("neither sandbox_url nor sandbox domain was provided")
+            && message_503.contains("503"),
+        "failed cleanup DELETE must be surfaced alongside envd URL resolution error: {message_503}"
+    );
+    assert_eq!(mock.created.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.kill_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 1);
+    assert!(
+        mock.live_sandboxes.lock().unwrap().contains("mock-sbx-2"),
+        "sandbox whose cleanup DELETE returned 503 remains live"
+    );
+    assert!(e2b.status().await.is_empty());
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
 pub(super) async fn prepare_mock_e2b(server: &dim_app_server::RunningServer, remote_dir: PathBuf) {
     let fake_binary = remote_dir.join("fake-dim-endpoint");
     std::fs::write(&fake_binary, b"fake-endpoint-binary").unwrap();
@@ -3179,4 +3570,135 @@ pub(super) async fn prepare_mock_e2b(server: &dim_app_server::RunningServer, rem
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn default_endpoint_release_and_elf_contract_are_enforced() {
+    use dim_app_server::environment::sandbox_settings::{
+        ENDPOINT_CONTRACT, default_endpoint_release_version,
+    };
+    assert_eq!(
+        default_endpoint_release_version("0.1.0-alpha.42"),
+        "0.1.0-alpha.43"
+    );
+    assert_eq!(
+        default_endpoint_release_version("0.1.0-alpha.43"),
+        "0.1.0-alpha.43"
+    );
+    assert_eq!(
+        default_endpoint_release_version("0.6.0-beta.0"),
+        "0.6.0-beta.1"
+    );
+    assert_eq!(
+        default_endpoint_release_version("0.6.0-beta.1"),
+        "0.6.0-beta.1"
+    );
+
+    for bad_tag in ["v0.1.0-alpha.42", "v0.6.0-beta.0"] {
+        let bad_url = format!("https://github.com/arcships/dim/releases/download/{bad_tag}");
+        let doc: dim_app_server::environment::sandbox_settings::SandboxDocument =
+            serde_json::from_value(json!({
+                "e2b": {
+                    "apiUrl": "https://api.example.test",
+                    "sandboxUrl": "https://sandbox.example.test",
+                    "apiKey": TEST_API_KEY,
+                    "endpointBinary": "preinstalled",
+                    "endpointReleaseUrl": bad_url,
+                }
+            }))
+            .unwrap();
+        assert!(
+            dim_app_server::environment::sandbox_settings::SandboxSettings::new(doc)
+                .resolve_e2b()
+                .is_ok(),
+            "unused endpointReleaseUrl for {bad_tag} must not reject preinstalled endpointBinary"
+        );
+    }
+
+    let home = std::env::temp_dir().join(format!("dim-e2b-contract-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let legacy_elf = home.join("legacy-dim-endpoint");
+    let mut legacy = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+    legacy.resize(20, 0);
+    legacy[18..20].copy_from_slice(&62u16.to_le_bytes());
+    legacy.extend_from_slice(b"fsHost");
+    std::fs::write(&legacy_elf, legacy).unwrap();
+
+    let remote_dir = home.join("remote");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+    let settings = server.service::<Settings>().expect("Settings");
+    let sandbox_settings = server
+        .service::<SandboxSettings>()
+        .expect("SandboxSettings");
+    let e2b = server
+        .service::<E2bEnvironments>()
+        .expect("E2bEnvironments");
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointBinary": "auto",
+                "endpointReleaseUrl": "https://github.com/arcships/dim/releases/download/v0.1.0-alpha.42",
+                "remoteRoot": remote_dir.to_string_lossy(),
+            }
+        }),
+        true,
+    )
+    .await;
+    let auto_error = e2b
+        .connect(E2bConnectRequest {
+            name: "old-auto-tag".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+            owner_session: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        auto_error.to_string().contains(ENDPOINT_CONTRACT),
+        "expected incompatible auto release rejection, got {auto_error}"
+    );
+    let error = e2b
+        .connect(E2bConnectRequest {
+            name: "legacy-elf".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: Some(legacy_elf.to_string_lossy().into_owned()),
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+            owner_session: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(ENDPOINT_CONTRACT)
+            && !error.to_string().contains("v0.1.0-alpha.43+"),
+        "expected legacy ELF rejection rather than release tag error, got {error}"
+    );
+    assert_eq!(mock.created.load(Ordering::SeqCst), 0);
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
 }

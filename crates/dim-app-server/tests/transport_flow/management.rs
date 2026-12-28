@@ -306,7 +306,7 @@ async fn secrets_methods_are_local_only_and_absent_without_secrets_store() {
 
     let workspace = home.join("bounded-workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let boundary = dim_agent_capabilities::workspace_tools::FileToolBoundary {
+    let boundary = dim_agent_capabilities::host_platform::FileToolBoundary {
         workspace: workspace.clone(),
         home: workspace.clone(),
         write_roots: Vec::new(),

@@ -16,7 +16,7 @@ impl Directory {
     pub fn new(service: std::sync::Arc<McpOperations>, root: &Ctx, loader: Loader) -> Self {
         Self {
             service,
-            owner: McpOwner::new(root.clone(), loader),
+            owner: McpOwner::new(root.clone(), loader, Duration::from_secs(5)),
         }
     }
     pub async fn server(
@@ -38,7 +38,7 @@ impl std::ops::Deref for Directory {
 }
 
 pub fn provide_credentials(root: &Ctx) {
-    root.provide(dim_agent_capabilities::host::CredentialVariablesHost::new(
+    root.provide(dim_agent_capabilities::host::CredentialVariables::new(
         std::sync::Arc::new(std::collections::BTreeSet::<String>::new),
     ))
     .unwrap();

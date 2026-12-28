@@ -1,5 +1,5 @@
 use crate::{config::Config, rpc::Rpc};
-use agent_client_protocol::{Error, schema::v1 as acp};
+use agent_client_protocol::{Error, v1::schema as acp};
 use dim_agent_types::{GoalRead, GoalViewStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,12 +13,39 @@ pub(crate) fn parse(prompt: &[acp::ContentBlock]) -> Option<(&str, &str)> {
     let [acp::ContentBlock::Text(text)] = prompt else {
         return None;
     };
-    let text = text.text.trim();
+    parse_text(&text.text)
+}
+
+pub(crate) fn parse_text(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim();
     let (name, words) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     matches!(name, "/compact" | "/usage" | "/goal" | "/loop").then(|| (&name[1..], words.trim()))
 }
 
 pub(crate) fn available(config: &Config) -> Vec<acp::AvailableCommand> {
+    commands(config, |name, description, hint| {
+        let mut command = acp::AvailableCommand::new(name, description);
+        if let Some(hint) = hint {
+            command = command.input(acp::AvailableCommandInput::Unstructured(
+                acp::UnstructuredCommandInput::new(hint),
+            ));
+        }
+        command
+    })
+}
+
+pub(crate) fn v2_commands(
+    config: &Config,
+) -> Vec<agent_client_protocol::v2::schema::AvailableCommand> {
+    use agent_client_protocol::v2::schema as v2;
+    commands(config, |name, description, hint| {
+        v2::AvailableCommand::Command(v2::Command::new(name, description).input(
+            hint.map(|hint| v2::AvailableCommandInput::Text(v2::TextCommandInput::new(hint))),
+        ))
+    })
+}
+
+fn commands<T>(config: &Config, command: impl Fn(&str, &str, Option<&str>) -> T) -> Vec<T> {
     let mut commands = Vec::new();
     for (name, description, hint, methods) in [
         (
@@ -55,13 +82,7 @@ pub(crate) fn available(config: &Config) -> Vec<acp::AvailableCommand> {
             .iter()
             .all(|method| config.methods.contains(*method))
         {
-            let mut command = acp::AvailableCommand::new(name, description);
-            if let Some(hint) = hint {
-                command = command.input(acp::AvailableCommandInput::Unstructured(
-                    acp::UnstructuredCommandInput::new(hint),
-                ));
-            }
-            commands.push(command);
+            commands.push(command(name, description, hint));
         }
     }
     if config
@@ -69,9 +90,10 @@ pub(crate) fn available(config: &Config) -> Vec<acp::AvailableCommand> {
         .as_ref()
         .is_some_and(|model| config.usage_providers.contains(&model.provider_id))
     {
-        commands.push(acp::AvailableCommand::new(
+        commands.push(command(
             "usage",
             "Show subscription quotas and reset windows for the selected provider",
+            None,
         ));
     }
     commands
@@ -166,8 +188,21 @@ async fn goal(
         if cancelled.is_cancelled() {
             return Err(Error::request_cancelled());
         }
-        rpc.call(method, params).await?;
-        read = rpc.typed("session.goal.get", query).await?;
+        match rpc.call(method, params).await {
+            Ok(_) => {
+                read = rpc.typed("session.goal.get", query).await?;
+            }
+            Err(error)
+                if method == "session.goal.resume"
+                    && error
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["nativeAppError"] == "no_goal") =>
+            {
+                read.goal = None;
+            }
+            Err(error) => return Err(error),
+        }
     }
     let Some(goal) = read.goal else {
         return Ok(format!("No goal on {}.\n{GOAL_USAGE}", read.branch_id));
@@ -334,11 +369,11 @@ async fn loops(
 }
 
 #[derive(Deserialize)]
-struct Usage {
+pub(crate) struct Usage {
     plan: Option<Plan>,
     credits: Option<Credits>,
     #[serde(default)]
-    windows: Vec<Window>,
+    pub(crate) windows: Vec<Window>,
     #[serde(default)]
     features: Vec<Feature>,
 }
@@ -358,11 +393,11 @@ struct Credits {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Window {
-    duration_hours: u64,
-    token_used: u64,
-    token_cap: u64,
-    expires_at: Option<String>,
+pub(crate) struct Window {
+    pub(crate) duration_hours: u64,
+    pub(crate) token_used: u64,
+    pub(crate) token_cap: u64,
+    pub(crate) expires_at: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -410,7 +445,11 @@ fn meter(
     parts.join(" · ")
 }
 
-async fn usage(rpc: &Rpc, provider: &str, cancelled: &CancellationToken) -> Result<String, Error> {
+pub(crate) async fn usage_report(
+    rpc: &Rpc,
+    provider: &str,
+    cancelled: Option<&CancellationToken>,
+) -> Result<Option<Usage>, Error> {
     #[derive(Deserialize)]
     struct Status {
         account: Option<Value>,
@@ -419,14 +458,21 @@ async fn usage(rpc: &Rpc, provider: &str, cancelled: &CancellationToken) -> Resu
         .typed("account.status", json!({"providerId":provider}))
         .await?;
     if status.account.is_none() {
-        return Ok(format!("Sign in to {provider} to view subscription usage."));
+        return Ok(None);
     }
-    if cancelled.is_cancelled() {
+    if cancelled.is_some_and(CancellationToken::is_cancelled) {
         return Err(Error::request_cancelled());
     }
-    let report: Usage = rpc
-        .typed("account.usage", json!({"providerId":provider}))
-        .await?;
+    Ok(Some(
+        rpc.typed("account.usage", json!({"providerId":provider}))
+            .await?,
+    ))
+}
+
+async fn usage(rpc: &Rpc, provider: &str, cancelled: &CancellationToken) -> Result<String, Error> {
+    let Some(report) = usage_report(rpc, provider, Some(cancelled)).await? else {
+        return Ok(format!("Sign in to {provider} to view subscription usage."));
+    };
     let mut lines = Vec::new();
     if let Some(plan) = report.plan {
         let fields: Vec<_> = [plan.name, plan.status].into_iter().flatten().collect();

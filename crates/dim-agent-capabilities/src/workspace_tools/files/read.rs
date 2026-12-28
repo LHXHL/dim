@@ -5,8 +5,8 @@ use super::{
     failed, field, hex, invalid_input, js_len, not_regular, object, refused, resolve_path,
     succeeded,
 };
-use crate::host::HostError;
-use crate::images::{self, ImageKind, ImageRefusal, ImageSize, ScaledImage, Sniffed};
+use crate::file_storage::images::{self, ImageKind, ImageRefusal, ImageSize, ScaledImage, Sniffed};
+use crate::host::{BLOB_REF_PREFIX, HostError, SessionFileErrorCode, SessionFiles};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
     ImageSource, ImageSourceType, JsonObject, ToolContent, ToolContentBlock, ToolResult,
@@ -32,6 +32,7 @@ const _: () = assert!(
 );
 const DETECT_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 64 * 1024;
+const BLOB_OUTPUT_READ_CHUNK_BYTES: u64 = 1024 * 1024;
 
 const BINARY_EXTENSIONS: &[&str] = &[
     "zip", "gz", "tar", "bz2", "xz", "7z", "rar", "exe", "dll", "so", "dylib", "bin", "wasm",
@@ -212,14 +213,23 @@ pub(super) async fn run(
     cancel: CancellationToken,
 ) -> Result<ToolResult, super::FsHostError> {
     let established = reads.established();
-    let reply = match env.host.as_ref() {
-        Some(host) => {
-            host.read(env.cwd, input.clone(), env.boundary.clone(), cancel.clone())
-                .await?
+    let reply = if env.target.is_local()
+        && input
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|raw| raw.starts_with(BLOB_REF_PREFIX))
+    {
+        read_blob(tools, env, input, cancel.clone()).await?
+    } else {
+        match env.host.as_ref() {
+            Some(host) => {
+                host.read(env.cwd, input.clone(), env.boundary.clone(), cancel.clone())
+                    .await?
+            }
+            None => op(&tools.fs, env.cwd, input, cancel.clone())
+                .await
+                .map_err(super::FsHostError::Host)?,
         }
-        None => op(&tools.fs, env.cwd, input, cancel.clone())
-            .await
-            .map_err(super::FsHostError::Host)?,
     };
     let result = offload(tools, env, call_id, reply.result, &cancel).await?;
     if let (Some(binding), path) = (reply.binding, reply.path)
@@ -228,6 +238,233 @@ pub(super) async fn run(
         reads.set(super::reads_key(env.target, &path), binding, established);
     }
     Ok(result)
+}
+
+enum BlobReadTarget<'a> {
+    SessionFile {
+        file_id: &'a str,
+        name: Option<&'a str>,
+    },
+    ExecOutput {
+        name: &'a str,
+    },
+}
+
+fn valid_blob_name_segment(segment: &str) -> bool {
+    !segment.is_empty() && !matches!(segment, "." | "..") && !segment.contains(['/', '\\', '\0'])
+}
+
+fn parse_blob_read_target(raw: &str) -> Option<BlobReadTarget<'_>> {
+    if let Some(rest) = raw.strip_prefix("blob:session-files/") {
+        let (file_id, name) = match rest.split_once('/') {
+            Some((file_id, name)) => (file_id, Some(name)),
+            None => (rest, None),
+        };
+        uuid::Uuid::parse_str(file_id).ok()?;
+        if let Some(name) = name
+            && !valid_blob_name_segment(name)
+        {
+            return None;
+        }
+        return Some(BlobReadTarget::SessionFile { file_id, name });
+    }
+    if let Some(rest) = raw.strip_prefix("blob:exec-output/") {
+        let (session_segment, name) = rest.split_once('/')?;
+        if !valid_blob_name_segment(session_segment) || !valid_blob_name_segment(name) {
+            return None;
+        }
+        return Some(BlobReadTarget::ExecOutput { name });
+    }
+    None
+}
+
+async fn fetch_session_file_bytes(
+    files: &SessionFiles,
+    session_id: &str,
+    file_id: &str,
+    display: &str,
+    cancel: &CancellationToken,
+) -> Result<Result<Vec<u8>, ToolResult>, super::FsHostError> {
+    let mut bytes = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(super::FsHostError::Host(cancelled()));
+        }
+        let chunk = match AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
+            .read(
+                session_id.to_owned(),
+                file_id.to_owned(),
+                bytes.len() as u64,
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                return match error.code {
+                    SessionFileErrorCode::Cancelled => Err(super::FsHostError::Host(cancelled())),
+                    SessionFileErrorCode::NotFound
+                    | SessionFileErrorCode::Missing
+                    | SessionFileErrorCode::Disappeared => Ok(Err(blob_not_found(display))),
+                    _ => Ok(Err(failed(
+                        format!("Failed to read file: {}", error.message),
+                        json!({ "code": "read_error" }),
+                    ))),
+                };
+            }
+        };
+        if chunk.is_empty() {
+            return Ok(Ok(bytes));
+        }
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > crate::file_storage::MAX_STAGED_SESSION_FILE_BYTES {
+            return Ok(Err(failed(
+                format!("Stored file exceeds read limit: {display}"),
+                json!({ "code": "read_error" }),
+            )));
+        }
+    }
+}
+
+async fn fetch_exec_output_bytes(
+    files: &SessionFiles,
+    session_id: &str,
+    output_ref: &str,
+    cancel: &CancellationToken,
+) -> Result<Result<Vec<u8>, ToolResult>, super::FsHostError> {
+    let mut bytes = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(super::FsHostError::Host(cancelled()));
+        }
+        let range = match AsRef::<dyn crate::host::SessionFilesService>::as_ref(files)
+            .read_output_range(
+                session_id.to_owned(),
+                output_ref.to_owned(),
+                bytes.len() as u64,
+                BLOB_OUTPUT_READ_CHUNK_BYTES,
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(range) => range,
+            Err(error) => {
+                return match error.code {
+                    SessionFileErrorCode::Cancelled => Err(super::FsHostError::Host(cancelled())),
+                    SessionFileErrorCode::NotFound
+                    | SessionFileErrorCode::Missing
+                    | SessionFileErrorCode::Disappeared => Ok(Err(blob_not_found(output_ref))),
+                    _ => Ok(Err(failed(
+                        format!("Failed to read file: {}", error.message),
+                        json!({ "code": "read_error" }),
+                    ))),
+                };
+            }
+        };
+        if range.bytes.is_empty() {
+            return Ok(Ok(bytes));
+        }
+        bytes.extend_from_slice(&range.bytes);
+        if bytes.len() as u64 >= range.total_bytes {
+            return Ok(Ok(bytes));
+        }
+        if bytes.len() as u64 > crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT {
+            return Ok(Err(failed(
+                format!("Stored output exceeds read limit: {output_ref}"),
+                json!({ "code": "read_error" }),
+            )));
+        }
+    }
+}
+
+fn blob_not_found(display: &str) -> ToolResult {
+    failed(
+        format!("File not found: {display}"),
+        json!({ "code": "file_not_found" }),
+    )
+}
+
+async fn read_blob(
+    tools: &FileTools,
+    env: &super::FileEnv<'_>,
+    input: &JsonObject,
+    cancel: CancellationToken,
+) -> Result<WorkspaceReadReply, super::FsHostError> {
+    let input = match parse(input) {
+        Ok(input) => input,
+        Err(result) => {
+            return Ok(WorkspaceReadReply {
+                result,
+                path: String::new(),
+                binding: None,
+            });
+        }
+    };
+    let Some(files) = env.session_files else {
+        return Ok(WorkspaceReadReply {
+            result: blob_not_found(&input.path),
+            path: String::new(),
+            binding: None,
+        });
+    };
+    let Some(target) = parse_blob_read_target(&input.path) else {
+        return Ok(WorkspaceReadReply {
+            result: blob_not_found(&input.path),
+            path: String::new(),
+            binding: None,
+        });
+    };
+    let (fetched, extension) = match target {
+        BlobReadTarget::SessionFile { file_id, name } => {
+            let ext = name
+                .and_then(|n| Path::new(n).extension())
+                .map(|ext| ext.to_string_lossy().to_lowercase());
+            let fetched =
+                fetch_session_file_bytes(files, env.session_id, file_id, &input.path, &cancel)
+                    .await?;
+            (fetched, ext)
+        }
+        BlobReadTarget::ExecOutput { name } => {
+            let ext = Path::new(name)
+                .extension()
+                .map(|ext| ext.to_string_lossy().to_lowercase());
+            let fetched =
+                fetch_exec_output_bytes(files, env.session_id, &input.path, &cancel).await?;
+            (fetched, ext)
+        }
+    };
+    let bytes = match fetched {
+        Ok(bytes) => bytes,
+        Err(result) => {
+            return Ok(WorkspaceReadReply {
+                result,
+                path: String::new(),
+                binding: None,
+            });
+        }
+    };
+    let decode_budget = tools.fs.image_decode_budget().clone();
+    let result = blocking(move || {
+        let size = bytes.len() as u64;
+        let mut cursor = std::io::Cursor::new(bytes);
+        read_from_reader(
+            &mut cursor,
+            size,
+            extension.as_deref(),
+            &input,
+            &decode_budget,
+            &cancel,
+        )
+        .map(|(result, _)| result)
+    })
+    .await
+    .map_err(super::FsHostError::Host)?
+    .map_err(|Cancelled| super::FsHostError::Host(cancelled()))?;
+    Ok(WorkspaceReadReply {
+        result,
+        path: String::new(),
+        binding: None,
+    })
 }
 
 async fn offload(
@@ -378,31 +615,52 @@ fn read_text(
         Err(TargetError::Refused) => return done(refused(&path)),
         Err(TargetError::Io(error)) => return done(open_failure(&error, display)),
     };
+    let size = match file.metadata() {
+        Ok(opened) => opened.len(),
+        Err(error) => return done(open_failure(&error, display)),
+    };
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase());
+    let (result, binding) = read_from_reader(
+        &mut file,
+        size,
+        extension.as_deref(),
+        input,
+        decode_budget,
+        cancel,
+    )?;
+    Ok((result, binding.map(|binding| (path, binding))))
+}
+
+fn read_from_reader<R: Read + Seek>(
+    file: &mut R,
+    size: u64,
+    extension: Option<&str>,
+    input: &Input,
+    decode_budget: &images::ImageDecodeBudget,
+    cancel: &CancellationToken,
+) -> Result<(ToolResult, Option<TextFileBinding>), Cancelled> {
+    let done = |result| Ok((result, None));
+    let display = &input.path;
     let mut head = Vec::with_capacity(DETECT_BYTES);
-    if let Err(error) = (&mut file).take(DETECT_BYTES as u64).read_to_end(&mut head) {
+    if let Err(error) = (&mut *file)
+        .take(DETECT_BYTES as u64)
+        .read_to_end(&mut head)
+    {
         return done(open_failure(&error, display));
     }
     Cancelled::check(cancel)?;
     if let Some(sniffed) = images::sniff(&head) {
         return match sniffed {
             Sniffed::Image(_) => Ok((
-                read_image(
-                    &mut file,
-                    display,
-                    stat.size_bytes,
-                    input,
-                    decode_budget,
-                    cancel,
-                )?,
+                read_image(file, display, size, input, decode_budget, cancel)?,
                 None,
             )),
             Sniffed::Unsupported(name) => done(unsupported_image(display, name)),
         };
     }
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase());
-    if extension.is_some_and(|extension| BINARY_EXTENSIONS.contains(&extension.as_str())) {
+    if extension.is_some_and(|extension| BINARY_EXTENSIONS.contains(&extension)) {
         return done(binary(display));
     }
     let resolved = match codec::resolve_encoding(&head, input.encoding.as_deref()) {
@@ -416,15 +674,11 @@ fn read_text(
     {
         return done(binary(display));
     }
-    let size = match file.metadata() {
-        Ok(opened) => opened.len(),
-        Err(error) => return done(open_failure(&error, display)),
-    };
     let content_bytes = size.saturating_sub(codec::bom_bytes(resolved.bom).len() as u64);
     if content_bytes > 0 && input.offset() > content_bytes {
         return done(offset_out_of_range(input.offset()));
     }
-    let text = match stream_text(&mut file, &path, &resolved, input, cancel)? {
+    let text = match stream_text(file, display, &resolved, input, cancel)? {
         Ok(text) => text,
         Err(result) => return done(result),
     };
@@ -438,7 +692,7 @@ fn read_text(
     };
     let mut structured = json!({
         "path": display,
-        "size": stat.size_bytes,
+        "size": size,
         "revision": hex(&binding.raw_revision),
         "encoding": codec::encoding_json(&binding.encoding),
         "encodingSource": codec::source_str(binding.encoding_source),
@@ -446,14 +700,14 @@ fn read_text(
         "eol": codec::eol_str(binding.eol),
     });
     if !text.has_content {
-        return Ok((succeeded("", structured), Some((path, binding))));
+        return Ok((succeeded("", structured), Some(binding)));
     }
     if input.offset() > text.total_lines {
         return done(offset_out_of_range(input.offset()));
     }
     structured["kind"] = json!("text");
     let content = render_window(&text.window, input, text.total_lines);
-    Ok((succeeded(content, structured), Some((path, binding))))
+    Ok((succeeded(content, structured), Some(binding)))
 }
 
 struct StreamedText {
@@ -464,9 +718,9 @@ struct StreamedText {
     eol: super::super::file_reads::Eol,
 }
 
-fn stream_text(
-    file: &mut std::fs::File,
-    path: &Path,
+fn stream_text<R: Read + Seek>(
+    file: &mut R,
+    display: &str,
     resolved: &codec::ResolvedEncoding,
     input: &Input,
     cancel: &CancellationToken,
@@ -519,7 +773,7 @@ fn stream_text(
             return Ok(Err(invalid_bytes(&resolved.encoding).into_result()));
         }
         if decoded.contains('\0') {
-            return Ok(Err(binary(&path.display().to_string())));
+            return Ok(Err(binary(display)));
         }
         if !decoded.is_empty() {
             has_content = true;
@@ -666,8 +920,8 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
     content
 }
 
-fn read_image(
-    file: &mut std::fs::File,
+fn read_image<R: Read + Seek>(
+    file: &mut R,
     display: &str,
     size: u64,
     input: &Input,

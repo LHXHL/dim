@@ -346,6 +346,8 @@ function nightlyRegistry(t, shipped = platforms, { staged = false, channel = 'al
     ...(staged ? { [stagingTag]: manifest.version } : {}),
   };
   writeFileSync(remote, JSON.stringify({ tags: initialTags, installs: [], syncs: [] }));
+  const fetchesFile = path.join(root, 'tarball-fetches.json');
+  writeFileSync(fetchesFile, '[]');
   const preload = path.join(root, 'registry.mjs');
   writeFileSync(preload, `
     import assert from 'node:assert/strict';
@@ -354,6 +356,8 @@ function nightlyRegistry(t, shipped = platforms, { staged = false, channel = 'al
     import path from 'node:path';
     const failure = process.env.FAILURE;
     const tarballMisses = Number(process.env.TARBALL_404 ?? 0);
+    const tarballMissPackage = process.env.TARBALL_404_PACKAGE ?? '';
+    const fetchesFile = ${JSON.stringify(fetchesFile)};
     const transient = Number(process.env.TRANSIENT ?? 0);
     const bodyResets = Number(process.env.BODY_RESET ?? 0);
     const tagTransient = Number(process.env.TAG_TRANSIENT ?? 0);
@@ -416,7 +420,10 @@ function nightlyRegistry(t, shipped = platforms, { staged = false, channel = 'al
       if (failure === 'server') return new Response('', { status: 503 });
       if (failure === 'missing' && name === 'dimcode-windows-x64') return new Response('', { status: 404 });
       if (ref === '-') {
-        if (tarballReads < tarballMisses) { tarballReads += 1; return new Response('', { status: 404 }); }
+        if ((!tarballMissPackage || name === tarballMissPackage) && tarballReads < tarballMisses) { tarballReads += 1; return new Response('', { status: 404 }); }
+        const fetched = JSON.parse(readFileSync(fetchesFile, 'utf8'));
+        fetched.push(name);
+        writeFileSync(fetchesFile, JSON.stringify(fetched));
         return new Response(readFileSync(path.join(root, name + '-' + version + '.tgz')));
       }
       if (ref !== version && ref !== 'latest' && ref !== channel) return new Response('', { status: 404 });
@@ -485,17 +492,18 @@ function nightlyRegistry(t, shipped = platforms, { staged = false, channel = 'al
   `, { mode: 0o755 });
   const check = fileURLToPath(new URL('./check-alpha-registry.mjs', import.meta.url));
   return { receipt, remote, initialTags,
-    run(mode, flag = '--dry-run', failure = '', { tarballMisses = 0, tagLag = 0, transient = 0, bodyResets = 0,
+    run(mode, flag = '--dry-run', failure = '', { tarballMisses = 0, tarballMissPackage = '', tagLag = 0, transient = 0, bodyResets = 0,
       tagTransient = 0, tagStatus = 503, promoteSettle = 2000 } = {}) {
       return spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, check, receipt, mode, flag], {
         encoding: 'utf8', timeout: 10_000,
         env: { ...process.env, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, FAILURE: failure,
-          TARBALL_404: String(tarballMisses), TAG_LAG: String(tagLag), TRANSIENT: String(transient),
+          TARBALL_404: String(tarballMisses), TARBALL_404_PACKAGE: tarballMissPackage, TAG_LAG: String(tagLag), TRANSIENT: String(transient),
           BODY_RESET: String(bodyResets), TAG_TRANSIENT: String(tagTransient), TAG_STATUS: String(tagStatus),
           DIM_REGISTRY_PROMOTE_SETTLE_MS: String(promoteSettle), ...settle },
       });
     },
     read() { return JSON.parse(readFileSync(remote)); },
+    tarballFetches() { return JSON.parse(readFileSync(fetchesFile, 'utf8')); },
   };
 }
 
@@ -688,6 +696,36 @@ test('backs off and verifies a tarball that propagates after the normal registry
   assert.match(ready.stdout, /reading again in 25 ms[\s\S]*reading again in 50 ms[\s\S]*reading again in 1600 ms/);
   assert.match(ready.stdout, /Verified provenance: dimcode-darwin-arm64@1\.2\.3-alpha\.10/);
   assert.deepEqual(registry.read().tags, remote.tags);
+});
+
+test('skips already verified packages on promotion retries and uses the raised default settle window', async (t) => {
+  const registry = nightlyRegistry(t, platforms.slice(0, 2));
+  assert.equal(registry.run('snapshot').status, 0);
+  const promoted = registry.run('promote', '--apply', '', {
+    tarballMisses: 3,
+    tarballMissPackage: 'dimcode-darwin-x64',
+    promoteSettle: 6000,
+  });
+  assert.equal(promoted.status, 0, promoted.stderr);
+  assert.deepEqual(
+    registry.tarballFetches().filter(name => name === 'dimcode-darwin-arm64'),
+    ['dimcode-darwin-arm64'],
+    'an already verified tarball must not be re-downloaded while waiting on a later package',
+  );
+  assert.deepEqual(
+    registry.tarballFetches().filter(name => name === 'dimcode-darwin-x64'),
+    ['dimcode-darwin-x64'],
+  );
+  const defaults = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', `import { promoteSettleMilliseconds } from ${JSON.stringify(new URL('./registry-wait.mjs', import.meta.url).href)}; console.log(promoteSettleMilliseconds);`],
+    { encoding: 'utf8', env: { ...process.env, DIM_REGISTRY_PROMOTE_SETTLE_MS: undefined } },
+  );
+  assert.equal(defaults.status, 0, defaults.stderr);
+  assert.equal(defaults.stdout.trim(), '1800000');
+  const workflow = readFileSync(new URL('../.github/workflows/npm-publish.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /publish:\n[\s\S]*?timeout-minutes: 50/);
+  assert.match(workflow, /name: Verify provenance and promote channel dist-tags\n\s+env:\n\s+DIM_REGISTRY_PROMOTE_SETTLE_MS: '1800000'/);
 });
 
 test('waits out a dist-tag the registry serves stale after a successful write', (t) => {

@@ -1,3 +1,5 @@
+mod usage;
+
 use std::{
     collections::VecDeque,
     future::Future,
@@ -98,6 +100,7 @@ fn driver(fetch: Arc<ScriptedFetch>) -> AimuxDriver {
     AimuxDriver {
         files: None,
         identity: ModelIdentity::default(),
+        recording: None,
         transport: ReqwestFetch::default(),
         fetch,
         generation: CancellationToken::new(),
@@ -111,6 +114,7 @@ fn driver_with(fetch: FetchFunction) -> AimuxDriver {
     AimuxDriver {
         files: None,
         identity: ModelIdentity::default(),
+        recording: None,
         transport: ReqwestFetch::default(),
         fetch,
         generation: CancellationToken::new(),
@@ -124,6 +128,7 @@ fn budgeted_driver(fetch: FetchFunction, requests: RequestBudget) -> AimuxDriver
     AimuxDriver {
         files: None,
         identity: ModelIdentity::default(),
+        recording: None,
         transport: ReqwestFetch::default(),
         fetch,
         generation: CancellationToken::new(),
@@ -1604,7 +1609,7 @@ async fn non_official_routes_keep_their_exact_requests() {
 #[tokio::test]
 async fn a_suggestion_request_after_a_search_turn_declares_no_search_tool() {
     let turn = search_request(Some(true), vec![Message::text(Role::User, "查一下")]);
-    let suggestion = dim_agent_capabilities::prompt_suggestion::suggestion_request(
+    let suggestion = dim_agent_capabilities::agent_loop::prompt_suggestion::suggestion_request(
         &Arc::new(turn),
         &[MessagePart::Text {
             provider_metadata: None,

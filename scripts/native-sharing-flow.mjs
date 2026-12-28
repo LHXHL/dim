@@ -186,7 +186,9 @@ test('a remembered shared link carries independent native streams, large frames 
   const {port, terminalPort} = types[0].config;
   assert.equal(port, Number(address.split(':').at(-1)));
   assert.ok(terminalPort > 0 && terminalPort !== port);
-  assert.deepEqual(types[0], {id: 'lan', state: 'ready', routes: [address], config: {port, terminalPort}});
+  assert.deepEqual(types[0].routes, [{address}]);
+  const {routes: _routes, ...lanStatus} = types[0];
+  assert.deepEqual(lanStatus, {id: 'lan', state: 'ready', config: {port, terminalPort}});
   assert.equal(types[1].id, 'tailscale');
   const runtime = path.join(b, 'rust', 'sharing', 'lan-runtime');
   const listener = (await readdir(runtime)).find(name => name.startsWith('listener-'));
@@ -535,7 +537,7 @@ test('an additional sharing row can enroll, reconnect and unload independently',
     assert.deepEqual(enabled.types.map(row => row.id), ['lan', 'test-tcp']);
     assert.deepEqual(enabled.addresses, initial.addresses, appErr);
     assert.deepEqual(enabled.types[1].config, { profile: 'test-tcp' });
-    const extra = await tunnel('test-tcp', enabled.types[1].routes[0], (await share('pair-code')).code);
+    const extra = await tunnel('test-tcp', enabled.types[1].routes[0].address, (await share('pair-code')).code);
     assert.equal((await extra.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
     const picker = await run(['--home', a, 'known', '--picker'], '', binary);
     assert.equal(picker.code, 0, picker.err);
@@ -548,7 +550,7 @@ test('an additional sharing row can enroll, reconnect and unload independently',
     await extra.closed;
     assert.equal((await lan.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
     const again = await share('method', 'test-tcp', 'on');
-    const reconnected = await tunnel('test-tcp', again.types[1].routes[0]);
+    const reconnected = await tunnel('test-tcp', again.types[1].routes[0].address);
     const onlyExtra = await share('method', 'lan', 'off');
     assert.deepEqual(onlyExtra.types.map(row => row.id), ['test-tcp']);
     await lan.closed;

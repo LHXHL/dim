@@ -2,11 +2,11 @@ use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
+    context::summary_strategy::ProductSummaryStrategyConfig,
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
     model_provider::ModelProviderPlugin,
-    prompt_state::PromptSnapshot,
-    summary_strategy::ProductSummaryStrategyConfig,
+    prompt::state::PromptSnapshot,
     timeline_tree::BranchToolConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
@@ -413,7 +413,7 @@ async fn launch_configured(native: &Path, models: Arc<AimuxModels>) -> RunningSe
         },
         BranchToolConfig::default(),
     );
-    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
     defaults::install_compaction(
         &mut builder,
         models.clone(),

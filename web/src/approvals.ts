@@ -64,3 +64,30 @@ export function fileGrant(
   if (typeof path !== "string" || path.trim() === "") return undefined
   return { path, kind: "file", mode: tool === "read" ? "read" : "write" }
 }
+
+function stripWindowsVerbatim(path: string): string {
+  if (!path.startsWith("\\\\?\\")) return path
+  const tail = path.slice(4)
+  if (/^UNC\\/i.test(tail)) return "\\\\" + tail.slice(4)
+  return /^[a-z]:\\/i.test(tail) ? tail : path
+}
+
+function sameDisplayPath(requested: string, resolved: string): boolean {
+  if (requested === resolved) return true
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(resolved)) {
+    requested = stripWindowsVerbatim(requested).replaceAll("\\", "/").toLowerCase()
+    resolved = resolved.replaceAll("\\", "/").toLowerCase()
+    if (!requested.startsWith("//") && !/^[a-z]:\//.test(requested)) return false
+  }
+  const parts = (path: string) => path.split("/").filter(part => part && part !== ".").join("/")
+  return requested.startsWith("/") === resolved.startsWith("/") && parts(requested) === parts(resolved)
+}
+
+export function resolvedGrantPath(request: ApprovalRequest): string | undefined {
+  const path = request.grant?.path
+  if (!path) return undefined
+  const resolved = stripWindowsVerbatim(path)
+  const raw = request.call.input.path ?? request.call.input.filePath
+  if (typeof raw === "string" && sameDisplayPath(raw, resolved)) return undefined
+  return resolved.replace(/[\r\n\t]/g, " ").replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, "") || undefined
+}

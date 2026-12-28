@@ -19,6 +19,18 @@ struct Params {
     input_id: Option<String>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeletedInput {
+    branch_id: String,
+    through: u64,
+    turn: (),
+    output: (),
+    input_deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaced_by: Option<String>,
+}
+
 pub struct LoopMethodsPlugin {
     tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
@@ -119,9 +131,24 @@ impl DynPlugin for LoopMethodsPlugin {
                             unreachable!("input terminal position")
                         };
                         if kind == "input/deleted" {
-                            return Ok(
-                                json!({"branchId":p.branch_id,"through":found.through,"turn":null,"output":null,"inputDeleted":true}),
+                            let deleted = position.as_u64().expect("deleted input sequence");
+                            let lookup = super::input_queue::input_replacements(
+                                &tree,
+                                &p.branch_id,
+                                deleted,
                             );
+                            let mut links = tokio::select! {
+                                _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                                result = lookup => result?,
+                            };
+                            return crate::methods::reply(DeletedInput {
+                                branch_id: p.branch_id,
+                                through: found.through,
+                                turn: (),
+                                output: (),
+                                input_deleted: true,
+                                replaced_by: links.remove(&deleted),
+                            });
                         }
                         consumed.through =
                             Some(position.as_u64().expect("consumed input sequence"));

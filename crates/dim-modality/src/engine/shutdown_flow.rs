@@ -1,16 +1,16 @@
 use super::*;
 use crate::understand_tests::DeclaredCategories;
 use dim_agent_capabilities::{
-    file_storage::FileStoragePlugin,
+    file_storage::{FileStoragePlugin, plugin_files::PluginFilesPlugin},
     host::{HostError, HostFuture, ResolveModalityConnection},
-    provider_service::{
+    model_provider::service::{
         InvokeReply, InvokeRequest, PreferencesRequest, ProviderOperations, ProviderService,
         ResolveRequest, SelectableReply, SelectableRequest,
     },
 };
 use dim_agent_runtime::{Names, wait_active};
 use dim_agent_types::ModelSelection;
-use dim_app_server::{plugin_files::PluginFilesPlugin, settings::SettingsPlugin};
+use dim_app_server::settings::SettingsPlugin;
 
 #[derive(Default)]
 struct HeldConnection {

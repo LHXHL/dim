@@ -1,16 +1,16 @@
 use dim_agent_capabilities::{
-    approval::{Approval, DecideRequest},
     defaults,
-    execution_settings::{ExecutionSettings, Switches},
     file_storage::FileStoragePlugin,
     host::*,
+    host_platform::execution_settings::{ExecutionSettings, Switches},
     host_platform::{HostFacts, SandboxBackend, ShellStatus, testing},
     methods::SessionMethods,
-    permission::{Permission, PermissionRules, ReadCommandRules},
-    provider_service::{
+    model_provider::service::{
         InvokeReply, InvokeRequest, PreferencesRequest, ProviderOperations, ProviderService,
         ResolveRequest, SelectableReply, SelectableRequest,
     },
+    permission::approval::{Approval, DecideRequest},
+    permission::{Permission, PermissionRules, ReadCommandRules},
     timeline_tree::{CreateLine, TimelineTree, never_cancelled},
     tool_registry::definition,
 };
@@ -20,7 +20,9 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::*;
 use dim_app_server::{
-    auto_review::{AutoReviewConfig, AutoReviewDecisionRecord, EXTENSION_KEY, ReviewOutcome},
+    permissions::auto_review::{
+        AutoReviewConfig, AutoReviewDecisionRecord, EXTENSION_KEY, ReviewOutcome,
+    },
     settings::SettingsPlugin,
     storage::{SqliteStorage, SqliteTimelineStore},
 };
@@ -528,10 +530,10 @@ async fn start_host_with_switches(
         ])))
     });
     builder.plugin(|names| Ok(Box::new(SettingsPlugin::new(names, 0, Vec::new())?)));
-    dim_app_server::auto_review::install(&mut builder);
-    dim_agent_capabilities::prompt_sources::install_fixed(
+    dim_app_server::permissions::auto_review::install(&mut builder);
+    dim_agent_capabilities::prompt::sources::install_fixed(
         &mut builder,
-        Arc::new(EmptyPromptHost),
+        Arc::new(EmptyPrompt),
         None,
     );
     defaults::install_with_prompt_capability(
@@ -541,7 +543,7 @@ async fn start_host_with_switches(
     builder.require_feature(
         Feature::new("ContextMethods").session("ContextMethods", |names| {
             Ok(Box::new(
-                dim_agent_capabilities::context_methods::ContextMethodsPlugin::new(names)?,
+                dim_agent_capabilities::context::methods::ContextMethodsPlugin::new(names)?,
             ))
         }),
     );
@@ -784,7 +786,7 @@ async fn stage1_decision_model_fast_paths_and_escalates_cleanly() {
 
     let allowed = approval
         .admit(
-            dim_agent_capabilities::approval::AdmitRequest {
+            dim_agent_capabilities::permission::approval::AdmitRequest {
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
@@ -808,7 +810,7 @@ async fn stage1_decision_model_fast_paths_and_escalates_cleanly() {
 
     let denied = approval
         .admit(
-            dim_agent_capabilities::approval::AdmitRequest {
+            dim_agent_capabilities::permission::approval::AdmitRequest {
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r2".into(),
@@ -828,7 +830,7 @@ async fn stage1_decision_model_fast_paths_and_escalates_cleanly() {
         )
         .await;
     match denied {
-        Err(dim_agent_capabilities::approval::AdmitError::Denied { reason }) => {
+        Err(dim_agent_capabilities::permission::approval::AdmitError::Denied { reason }) => {
             assert!(reason.contains("destructive"), "{reason}");
         }
         other => panic!("expected Stage 1 deny, got {other:?}"),
@@ -839,7 +841,7 @@ async fn stage1_decision_model_fast_paths_and_escalates_cleanly() {
     let escalated = tokio::spawn(async move {
         approval_task
             .admit(
-                dim_agent_capabilities::approval::AdmitRequest {
+                dim_agent_capabilities::permission::approval::AdmitRequest {
                     source: BranchSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r3".into(),
@@ -917,7 +919,7 @@ async fn fallback_unsandboxed_oversized_and_human_required_never_auto_allow_or_b
     let unsandboxed_task = tokio::spawn(async move {
         unsandboxed_approval
             .admit(
-                dim_agent_capabilities::approval::AdmitRequest {
+                dim_agent_capabilities::permission::approval::AdmitRequest {
                     source: BranchSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r0".into(),
@@ -982,7 +984,7 @@ async fn fallback_unsandboxed_oversized_and_human_required_never_auto_allow_or_b
         let task = tokio::spawn(async move {
             approval_clone
                 .admit(
-                    dim_agent_capabilities::approval::AdmitRequest {
+                    dim_agent_capabilities::permission::approval::AdmitRequest {
                         source: BranchSource::Tool {
                             turn_id: "t1".into(),
                             request_id: call_id.into(),
@@ -1020,7 +1022,7 @@ async fn fallback_unsandboxed_oversized_and_human_required_never_auto_allow_or_b
     let resource_task = tokio::spawn(async move {
         resource_approval
             .admit(
-                dim_agent_capabilities::approval::AdmitRequest {
+                dim_agent_capabilities::permission::approval::AdmitRequest {
                     source: BranchSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r4".into(),
@@ -1108,7 +1110,7 @@ async fn mid_review_deny_and_preset_change_supersede_pending_allow_without_allow
     let a1 = approval.clone();
     let disallow_task = tokio::spawn(async move {
         a1.admit(
-            dim_agent_capabilities::approval::AdmitRequest {
+            dim_agent_capabilities::permission::approval::AdmitRequest {
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
@@ -1143,7 +1145,7 @@ async fn mid_review_deny_and_preset_change_supersede_pending_allow_without_allow
     release_disallow.notify_one();
     assert!(matches!(
         disallow_task.await.unwrap(),
-        Err(dim_agent_capabilities::approval::AdmitError::Denied { .. })
+        Err(dim_agent_capabilities::permission::approval::AdmitError::Denied { .. })
     ));
 
     permission
@@ -1160,7 +1162,7 @@ async fn mid_review_deny_and_preset_change_supersede_pending_allow_without_allow
     let a2 = approval.clone();
     let rule_deny_task = tokio::spawn(async move {
         a2.admit(
-            dim_agent_capabilities::approval::AdmitRequest {
+            dim_agent_capabilities::permission::approval::AdmitRequest {
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r2".into(),
@@ -1189,14 +1191,14 @@ async fn mid_review_deny_and_preset_change_supersede_pending_allow_without_allow
     release_rule_deny.notify_one();
     assert!(matches!(
         rule_deny_task.await.unwrap(),
-        Err(dim_agent_capabilities::approval::AdmitError::Denied { .. })
+        Err(dim_agent_capabilities::permission::approval::AdmitError::Denied { .. })
     ));
 
     rules.set(vec![]);
     let a3 = approval.clone();
     let preset_task = tokio::spawn(async move {
         a3.admit(
-            dim_agent_capabilities::approval::AdmitRequest {
+            dim_agent_capabilities::permission::approval::AdmitRequest {
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r3".into(),
@@ -1278,7 +1280,7 @@ async fn member_approval_allow_always_routes_to_human_without_model_call() {
     let a = approval.clone();
     let task = tokio::spawn(async move {
         a.admit(
-            dim_agent_capabilities::approval::AdmitRequest {
+            dim_agent_capabilities::permission::approval::AdmitRequest {
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
@@ -1519,7 +1521,7 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
     restored.idle(&host_branch).await.unwrap();
     restored.idle(&user_branch).await.unwrap();
 
-    let admit_request = || dim_agent_capabilities::approval::AdmitRequest {
+    let admit_request = || dim_agent_capabilities::permission::approval::AdmitRequest {
         source: BranchSource::Tool {
             turn_id: "t1".into(),
             request_id: "r1".into(),
@@ -1721,7 +1723,7 @@ async fn provider_error_fallback_and_totals_dedup_stage1_preservation_and_mixed_
     let a = approval.clone();
     let task = tokio::spawn(async move {
         a.admit(
-            dim_agent_capabilities::approval::AdmitRequest {
+            dim_agent_capabilities::permission::approval::AdmitRequest {
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
@@ -1819,7 +1821,7 @@ async fn write_only_sandbox_reports_truthful_escalation_and_snapshot_state() {
         let exec_task = tokio::spawn(async move {
             local_exec
                 .admit(
-                    dim_agent_capabilities::approval::AdmitRequest {
+                    dim_agent_capabilities::permission::approval::AdmitRequest {
                         source: BranchSource::Tool {
                             turn_id: "t1".into(),
                             request_id: "r1".into(),
@@ -1858,7 +1860,7 @@ async fn write_only_sandbox_reports_truthful_escalation_and_snapshot_state() {
 
         let api_decision = approval
             .admit(
-                dim_agent_capabilities::approval::AdmitRequest {
+                dim_agent_capabilities::permission::approval::AdmitRequest {
                     source: BranchSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r2".into(),
@@ -1979,10 +1981,10 @@ async fn auto_review_checks_network_mode_sandbox_readiness() {
                 ])))
             });
             builder.plugin(|names| Ok(Box::new(SettingsPlugin::new(names, 0, Vec::new())?)));
-            dim_app_server::auto_review::install(&mut builder);
-            dim_agent_capabilities::prompt_sources::install_fixed(
+            dim_app_server::permissions::auto_review::install(&mut builder);
+            dim_agent_capabilities::prompt::sources::install_fixed(
                 &mut builder,
-                Arc::new(EmptyPromptHost),
+                Arc::new(EmptyPrompt),
                 None,
             );
             defaults::install_with_prompt_capability(
@@ -1993,7 +1995,7 @@ async fn auto_review_checks_network_mode_sandbox_readiness() {
                 "ContextMethods",
                 |names| {
                     Ok(Box::new(
-                        dim_agent_capabilities::context_methods::ContextMethodsPlugin::new(names)?,
+                        dim_agent_capabilities::context::methods::ContextMethodsPlugin::new(names)?,
                     ))
                 },
             ));
@@ -2025,7 +2027,7 @@ async fn auto_review_checks_network_mode_sandbox_readiness() {
     let offline_task = tokio::spawn(async move {
         admit_offline
             .admit(
-                dim_agent_capabilities::approval::AdmitRequest {
+                dim_agent_capabilities::permission::approval::AdmitRequest {
                     source: BranchSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r1".into(),
@@ -2082,7 +2084,7 @@ async fn auto_review_checks_network_mode_sandbox_readiness() {
         .unwrap();
     online_approval
         .admit(
-            dim_agent_capabilities::approval::AdmitRequest {
+            dim_agent_capabilities::permission::approval::AdmitRequest {
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r2".into(),

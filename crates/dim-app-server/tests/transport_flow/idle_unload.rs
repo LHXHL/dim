@@ -6,6 +6,46 @@ use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{SessionScope, TimelineLifecycle};
 use dim_app_server::mcp::config::McpSettings;
 use dim_app_server::settings::{Settings, SettingsScope};
+
+async fn read_mcp_settings(
+    settings: &Settings,
+    scope: SettingsScope,
+    cancel: &CancellationToken,
+) -> dim_app_server::settings::SettingsSnapshot<McpSettings> {
+    let snapshot =
+        dim_app_server::settings::read_private(settings, McpSettings::NAMESPACE, scope, cancel)
+            .await
+            .unwrap();
+    let document = serde_json::from_value(snapshot.document).unwrap();
+    dim_app_server::settings::SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    }
+}
+async fn replace_mcp_settings(
+    settings: &Settings,
+    scope: SettingsScope,
+    expected_revision: &str,
+    document: McpSettings,
+    cancel: &CancellationToken,
+) -> dim_app_server::settings::SettingsSnapshot<McpSettings> {
+    let snapshot = dim_app_server::settings::replace_private(
+        settings,
+        McpSettings::NAMESPACE,
+        scope,
+        expected_revision,
+        serde_json::to_value(document).unwrap(),
+        cancel,
+    )
+    .await
+    .unwrap();
+    let document = serde_json::from_value(snapshot.document).unwrap();
+    dim_app_server::settings::SettingsSnapshot {
+        revision: snapshot.revision,
+        document,
+    }
+}
+
 use rutis::host::CtxHost;
 use std::sync::Weak;
 use tokio::sync::Notify;
@@ -644,7 +684,7 @@ impl dim_agent_capabilities::host::ModelDriver for HeldStream {
         use dim_agent_capabilities::host::ModelChunk;
         Box::pin(async move {
             let stream = dim_agent_capabilities::host::ModelDriver::invoke(
-                &dim_agent_capabilities::adapters::EchoModel,
+                &dim_agent_capabilities::defaults::adapters::EchoModel,
                 request,
                 connection,
                 cancel,
@@ -1362,9 +1402,7 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
-    let missing = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-        .await
-        .unwrap();
+    let missing = read_mcp_settings(&settings, scope, &cancel).await;
     assert_eq!(missing.revision, "missing");
     assert_ok(
         &client
@@ -1375,18 +1413,15 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
         testing::root_held(&files, root),
         "the other Session still uses the project"
     );
-    let written = dim_app_server::settings::replace_typed(
+    let written = replace_mcp_settings(
         &settings,
         scope,
         &missing.revision,
         McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
         &cancel,
     )
-    .await
-    .unwrap();
-    let read = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-        .await
-        .unwrap();
+    .await;
+    let read = read_mcp_settings(&settings, scope, &cancel).await;
     assert!(
         read.document == written.document,
         "the second Session read back the document it wrote"
@@ -1427,23 +1462,17 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
-    let missing = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-        .await
-        .unwrap();
-    dim_app_server::settings::replace_typed(
+    let missing = read_mcp_settings(&settings, scope, &cancel).await;
+    replace_mcp_settings(
         &settings,
         scope,
         &missing.revision,
         McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
         &cancel,
     )
-    .await
-    .unwrap();
+    .await;
     assert_ne!(
-        dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-            .await
-            .unwrap()
-            .revision,
+        read_mcp_settings(&settings, scope, &cancel).await.revision,
         "missing",
         "the first directory holds the written document"
     );
@@ -1462,30 +1491,364 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         Some(root),
         "the registration kept the authorization and its index"
     );
-    let replaced = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-        .await
-        .unwrap();
+    let replaced = read_mcp_settings(&settings, scope, &cancel).await;
     assert_eq!(
         replaced.revision, "missing",
         "the root serves the replacement directory, which holds no document"
     );
-    dim_app_server::settings::replace_typed(
+    replace_mcp_settings(
         &settings,
         scope,
         &replaced.revision,
         McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
         &cancel,
     )
-    .await
-    .unwrap();
+    .await;
     assert_ne!(
-        dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
-            .await
-            .unwrap()
-            .revision,
+        read_mcp_settings(&settings, scope, &cancel).await.revision,
         "missing",
         "the replacement directory holds the document written through the root"
     );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_unload_preserves_session_tmpdir_until_explicit_close_or_delete() {
+    use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
+    use dim_agent_capabilities::{
+        defaults,
+        host::{ToolExecutionContext, cancelled_on},
+        host_platform::{HostPlatform, SandboxBackend},
+        model_provider::ModelProviderPlugin,
+        timeline_tree::BranchToolConfig,
+        tool_registry::{RunCall, ToolRegistry},
+        workspace_tools::WorkspaceToolsConfig,
+    };
+    use dim_agent_types::{ToolCall, ToolContent};
+
+    let store = Store::new();
+    let loads = Loads::default();
+    let models = Arc::new(
+        AimuxModels::from_config(
+            serde_json::from_value::<ModelConfigFile>(json!({
+                "defaultModel":{"providerId":"local","modelId":"alpha"},
+                "providers":[{"id":"local","kind":"openai-compatible","baseUrl":"http://127.0.0.1:9/v1",
+                    "models":[{"id":"alpha","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":64}}]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: store.0.join("outputs"),
+        },
+        BranchToolConfig::default(),
+    );
+    dim_app_server::permissions::rules::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    loads.install(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            target_home: Some(store.0.clone()),
+            model_catalog: Some(models),
+            unix_path: Some(store.0.join("daemon.sock")),
+            idle_unload_after: GRACE,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let agent = server.agent().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let platform = server.service::<HostPlatform>().unwrap();
+    if !matches!(platform.sandbox_backend(), SandboxBackend::Available) {
+        server.shutdown();
+        server.join().await.unwrap();
+        return;
+    }
+
+    let project = store.0.canonicalize().unwrap().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let policy = json!({"preset": "workspace-write", "allowedTools": ["exec"]});
+
+    let run_exec = |session: &dim_agent_runtime::Session, command: &str, call_id: &str| {
+        let root = server.root().clone();
+        let registry = session.session_service::<ToolRegistry>().unwrap();
+        let declarations = registry.declarations();
+        let adoption = registry
+            .adopt(&root, declarations.tools, declarations.sources)
+            .unwrap()
+            .adoption;
+        let command = command.to_owned();
+        let call_id = call_id.to_owned();
+        async move {
+            let result = registry
+                .run(
+                    RunCall {
+                        adoption,
+                        call: ToolCall {
+                            id: call_id,
+                            name: "exec".into(),
+                            input: json!({ "command": command }).as_object().unwrap().clone(),
+                        },
+                        caller: ToolExecutionContext {
+                            branch_id: "main".into(),
+                            turn_id: "turn-1".into(),
+                            request_id: "req-1".into(),
+                            env_cwd: None,
+                        },
+                    },
+                    cancelled_on(&CancellationToken::new()),
+                )
+                .await
+                .unwrap();
+            match result.content {
+                ToolContent::Text(text) => text,
+                ToolContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter_map(dim_agent_types::ToolContentBlock::text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            }
+        }
+    };
+
+    let resolve_host_dir = |sandbox_tmpdir: &str, marker: &str| -> std::path::PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = marker;
+            std::path::PathBuf::from(sandbox_tmpdir)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let session_dir = std::path::Path::new(sandbox_tmpdir)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("dim-s-")
+                .unwrap();
+            let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            std::fs::read_dir(&base)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("dim-s-"))
+                })
+                .filter_map(|root| std::fs::read_dir(root.path()).ok())
+                .flatten()
+                .flatten()
+                .map(|instance| instance.path().join(session_dir))
+                .find(|candidate| candidate.join(marker).is_file())
+                .unwrap_or_else(|| {
+                    panic!("could not locate host session temp dir for {sandbox_tmpdir}")
+                })
+        }
+    };
+
+    let created_a = client
+        .rpc(
+            "session.create",
+            json!({"cwd": project.clone(), "tools": ["exec"], "permissionPolicy": policy}),
+        )
+        .await;
+    assert_ok(&created_a);
+    let sid_a = created_a["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid_a}))
+            .await,
+    );
+    let out_a1 = {
+        let session_a = agent.get_session(&sid_a).unwrap();
+        run_exec(
+            &session_a,
+            "printf 'keep-across-unload' > \"$TMPDIR/state.txt\" && printf 'TMPDIR=%s\\n' \"$TMPDIR\"",
+            "call-a1",
+        )
+        .await
+    };
+    let tmpdir_a = out_a1
+        .lines()
+        .find_map(|line| line.strip_prefix("TMPDIR="))
+        .unwrap_or_else(|| panic!("missing TMPDIR= in {out_a1}"))
+        .trim()
+        .to_owned();
+    let host_dir_a = resolve_host_dir(&tmpdir_a, "state.txt");
+    assert_eq!(
+        std::fs::read_to_string(host_dir_a.join("state.txt")).unwrap(),
+        "keep-across-unload"
+    );
+    assert_eq!(loads.of(&sid_a), (1, false));
+
+    assert_ok(
+        &client
+            .rpc("session.detach", json!({"sessionId": sid_a}))
+            .await,
+    );
+    loads.released(&sid_a).await;
+    assert!(
+        host_dir_a.is_dir(),
+        "idle unload must preserve Session TMPDIR on disk"
+    );
+    assert_eq!(
+        std::fs::read_to_string(host_dir_a.join("state.txt")).unwrap(),
+        "keep-across-unload"
+    );
+
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid_a}))
+            .await,
+    );
+    assert_eq!(loads.of(&sid_a), (2, true));
+    let out_a2 = {
+        let restored_a = agent.get_session(&sid_a).unwrap();
+        run_exec(
+            &restored_a,
+            "printf 'TMPDIR=%s\\nVAL=%s\\n' \"$TMPDIR\" \"$(cat \"$TMPDIR/state.txt\")\"",
+            "call-a2",
+        )
+        .await
+    };
+    assert!(
+        out_a2.contains(&format!("TMPDIR={tmpdir_a}")),
+        "restored Session must reuse the same TMPDIR: {out_a2}"
+    );
+    assert!(
+        out_a2.contains("VAL=keep-across-unload"),
+        "restored Session must read file written before idle unload: {out_a2}"
+    );
+
+    assert_ok(
+        &client
+            .rpc("session.detach", json!({"sessionId": sid_a}))
+            .await,
+    );
+    loads.released(&sid_a).await;
+    assert!(
+        host_dir_a.is_dir(),
+        "second idle unload must still preserve Session TMPDIR"
+    );
+    assert_ok(
+        &client
+            .rpc("session.close", json!({"sessionId": sid_a}))
+            .await,
+    );
+    assert!(
+        !host_dir_a.exists(),
+        "closing an unloaded Session must remove its TMPDIR"
+    );
+
+    let created_b = client
+        .rpc(
+            "session.create",
+            json!({"cwd": project.clone(), "tools": ["exec"], "permissionPolicy": policy}),
+        )
+        .await;
+    assert_ok(&created_b);
+    let sid_b = created_b["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid_b}))
+            .await,
+    );
+    let out_b = {
+        let session_b = agent.get_session(&sid_b).unwrap();
+        run_exec(
+            &session_b,
+            "printf 'delete-unloaded' > \"$TMPDIR/del.txt\" && printf 'TMPDIR=%s\\n' \"$TMPDIR\"",
+            "call-b1",
+        )
+        .await
+    };
+    let tmpdir_b = out_b
+        .lines()
+        .find_map(|line| line.strip_prefix("TMPDIR="))
+        .unwrap_or_else(|| panic!("missing TMPDIR= in {out_b}"))
+        .trim()
+        .to_owned();
+    let host_dir_b = resolve_host_dir(&tmpdir_b, "del.txt");
+    assert_ok(
+        &client
+            .rpc("session.detach", json!({"sessionId": sid_b}))
+            .await,
+    );
+    loads.released(&sid_b).await;
+    assert!(
+        host_dir_b.is_dir(),
+        "idle unload must preserve Session B TMPDIR before delete"
+    );
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": sid_b}))
+            .await,
+    );
+    assert!(
+        !host_dir_b.exists(),
+        "deleting an unloaded Session must remove its TMPDIR"
+    );
+
+    let created_c = client
+        .rpc(
+            "session.create",
+            json!({"cwd": project, "tools": ["exec"], "permissionPolicy": policy}),
+        )
+        .await;
+    assert_ok(&created_c);
+    let sid_c = created_c["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid_c}))
+            .await,
+    );
+    let out_c = {
+        let session_c = agent.get_session(&sid_c).unwrap();
+        run_exec(
+            &session_c,
+            "printf 'close-loaded' > \"$TMPDIR/loaded.txt\" && printf 'TMPDIR=%s\\n' \"$TMPDIR\"",
+            "call-c1",
+        )
+        .await
+    };
+    let tmpdir_c = out_c
+        .lines()
+        .find_map(|line| line.strip_prefix("TMPDIR="))
+        .unwrap_or_else(|| panic!("missing TMPDIR= in {out_c}"))
+        .trim()
+        .to_owned();
+    let host_dir_c = resolve_host_dir(&tmpdir_c, "loaded.txt");
+    assert!(host_dir_c.is_dir());
+    assert_ok(
+        &client
+            .rpc("session.close", json!({"sessionId": sid_c}))
+            .await,
+    );
+    assert!(
+        !host_dir_c.exists(),
+        "explicit close on a loaded Session must remove its TMPDIR"
+    );
+
     server.shutdown();
     server.join().await.unwrap();
 }

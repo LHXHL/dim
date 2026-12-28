@@ -4,7 +4,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, RwLock},
+    io::{self, Write},
+    sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -24,6 +25,29 @@ pub(crate) enum Native {
     Closed,
 }
 
+enum Delivery {
+    Waiting(oneshot::Sender<()>),
+    Active(mpsc::Sender<Native>),
+    Closed,
+}
+
+impl Delivery {
+    fn send(&self, event: Native) -> bool {
+        match self {
+            Self::Waiting(_) => true,
+            Self::Active(tx) => tx.try_send(event).is_ok(),
+            Self::Closed => false,
+        }
+    }
+}
+
+pub(crate) fn report_new_instance() {
+    let _ = writeln!(
+        io::stderr(),
+        "ACP reconnected to a new App Server instance; restoring persisted sessions"
+    );
+}
+
 struct Call {
     generation: u64,
     method: &'static str,
@@ -40,6 +64,7 @@ struct State {
     generation: u64,
     ready: bool,
     features: Vec<String>,
+    delivery: Delivery,
 }
 
 pub(crate) fn unavailable() -> Error {
@@ -73,16 +98,37 @@ impl Rpc {
         client: Client,
         tasks: &TaskTracker,
         stop: CancellationToken,
-    ) -> (Self, mpsc::Receiver<Native>) {
+    ) -> (Self, oneshot::Receiver<()>) {
+        let (failure, failed) = oneshot::channel();
         let state = Arc::new(RwLock::new(State {
+            delivery: Delivery::Waiting(failure),
             generation: 0,
             ready: true,
             features: client.features().to_vec(),
         }));
         let (calls, incoming) = mpsc::channel(128);
+        let driver = Driver {
+            state: state.clone(),
+            pending: HashMap::new(),
+        };
+        tasks.spawn(drive(client, incoming, stop, driver));
+        (Self { calls, state }, failed)
+    }
+
+    pub(crate) fn waiting_for_subscription(&self) -> bool {
+        self.state
+            .read()
+            .is_ok_and(|state| matches!(state.delivery, Delivery::Waiting(_)))
+    }
+
+    pub(crate) fn subscribe(&self) -> Result<mpsc::Receiver<Native>, Error> {
+        let mut state = self.state.write().map_err(|_| unavailable())?;
+        if !matches!(state.delivery, Delivery::Waiting(_)) {
+            return Err(unavailable());
+        }
         let (notices, events) = mpsc::channel(256);
-        tasks.spawn(drive(client, incoming, notices, stop, state.clone()));
-        (Self { calls, state }, events)
+        state.delivery = Delivery::Active(notices);
+        Ok(events)
     }
 
     pub(crate) fn supports(&self, method: &str) -> bool {
@@ -97,15 +143,12 @@ impl Rpc {
         ) || self
             .state
             .read()
-            .unwrap()
-            .features
-            .iter()
-            .any(|feature| feature == method)
+            .is_ok_and(|state| state.features.iter().any(|feature| feature == method))
     }
 
     pub(crate) async fn call(&self, method: &'static str, params: Value) -> Result<Value, Error> {
         let generation = {
-            let state = self.state.read().unwrap();
+            let state = self.state.read().map_err(|_| unavailable())?;
             if !state.ready {
                 return Err(unavailable());
             }
@@ -124,10 +167,13 @@ impl Rpc {
         result.await.map_err(|_| unavailable())?
     }
     pub(crate) fn generation(&self) -> u64 {
-        self.state.read().unwrap().generation
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation
     }
     pub(crate) fn ready(&self) -> bool {
-        self.state.read().unwrap().ready
+        self.state.read().is_ok_and(|state| state.ready)
     }
 
     pub(crate) async fn typed<T: DeserializeOwned>(
@@ -142,17 +188,39 @@ impl Rpc {
     }
 }
 
+struct Driver {
+    state: Arc<RwLock<State>>,
+    pending: HashMap<u64, oneshot::Sender<Result<Value, Error>>>,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        let delivery = {
+            let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            state.ready = false;
+            std::mem::replace(&mut state.delivery, Delivery::Closed)
+        };
+        for (_, reply) in self.pending.drain() {
+            let _ = reply.send(Err(unavailable()));
+        }
+        if let Delivery::Waiting(failure) = delivery {
+            let _ = failure.send(());
+        } else {
+            delivery.send(Native::Closed);
+        }
+    }
+}
+
 async fn drive(
     mut client: Client,
     mut calls: mpsc::Receiver<Call>,
-    notices: mpsc::Sender<Native>,
     stop: CancellationToken,
-    state: Arc<RwLock<State>>,
+    mut driver: Driver,
 ) {
     let config = client.connection_config().clone();
     let mut attached = HashSet::new();
     let mut usable = true;
-    let mut pending: HashMap<u64, oneshot::Sender<Result<Value, Error>>> = HashMap::new();
+    let Driver { state, pending } = &mut driver;
     'connection: loop {
         loop {
             tokio::select! {
@@ -192,24 +260,24 @@ async fn drive(
                     }
                     Ok(Message::Notice { method, params }) => {
                         let notice = Native::Notice { method, params };
-                        if notices.try_send(notice).is_err() { break 'connection; }
+                        if !state.read().unwrap().delivery.send(notice) { break 'connection; }
                     }
                     Err(error) if error.downcast_ref::<std::io::Error>().is_some() => break,
                     Err(_) => break 'connection,
                 }
             }
         }
+        usable = false;
         {
             let mut state = state.write().unwrap();
             state.ready = false;
             state.generation += 1;
-        }
-        usable = false;
-        for (_, reply) in pending.drain() {
-            let _ = reply.send(Err(unavailable()));
-        }
-        if notices.try_send(Native::Lost).is_err() {
-            break;
+            for (_, reply) in pending.drain() {
+                let _ = reply.send(Err(unavailable()));
+            }
+            if !state.delivery.send(Native::Lost) {
+                break;
+            }
         }
         let instance = client.instance_id().to_owned();
         attached.clear();
@@ -218,7 +286,10 @@ async fn drive(
             let mut delay = Duration::from_millis(250);
             loop {
                 tokio::time::sleep(delay).await;
-                if let Ok(client) = Client::connect(&config).await {
+                if let Ok(client) =
+                    Client::connect_with_features(&config, &[dim_agent_types::USAGE_SOURCE_FEATURE])
+                        .await
+                {
                     return client;
                 }
                 delay = (delay * 2).min(Duration::from_secs(2));
@@ -234,17 +305,18 @@ async fn drive(
                 restored = &mut reconnect => {
                     client = restored;
                     usable = true;
-                    {
-                        let mut state = state.write().unwrap();
-                        state.ready = true;
-                        state.features = client.features().to_vec();
+                    let mut state = state.write().unwrap();
+                    state.ready = true;
+                    state.features = client.features().to_vec();
+                    let same_instance = client.instance_id() == instance;
+                    if !same_instance && matches!(state.delivery, Delivery::Waiting(_)) {
+                        drop(state);
+                        report_new_instance();
+                    } else if !state.delivery.send(Native::Restored {
+                        same_instance, generation: state.generation, deadline,
+                    }) {
+                        break 'connection;
                     }
-                    let restored = Native::Restored {
-                        same_instance: client.instance_id() == instance,
-                        generation: state.read().unwrap().generation,
-                        deadline,
-                    };
-                    if notices.try_send(restored).is_err() { break 'connection; }
                     break;
                 }
                 call = calls.recv() => {
@@ -254,10 +326,7 @@ async fn drive(
             }
         }
     }
-    state.write().unwrap().ready = false;
-    for reply in pending.into_values() {
-        let _ = reply.send(Err(unavailable()));
-    }
+    drop(driver);
     if stop.is_cancelled() && usable {
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             for id in attached {
@@ -266,7 +335,6 @@ async fn drive(
         })
         .await;
     }
-    let _ = notices.try_send(Native::Closed);
 }
 
 fn track(attached: &mut HashSet<String>, call: &Call) {

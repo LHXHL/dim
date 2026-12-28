@@ -2619,7 +2619,7 @@ async fn extension_events_keep_their_own_rows_and_restore_unchanged() {
 
 #[tokio::test]
 async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_inputs() {
-    use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
+    use dim_agent_capabilities::agent_loop::input_queue::{InputQueue, Withdrawal};
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -9473,18 +9473,18 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
     }
 
     let stored: serde_json::Value = serde_json::from_str(&read("openai")).unwrap();
-    let entries: Vec<dim_app_server::model_catalog::ModelEntry> = stored["models"]
+    let entries: Vec<dim_app_server::provider::model_catalog::ModelEntry> = stored["models"]
         .as_array()
         .unwrap()
         .iter()
         .chain(stored["userModels"].as_array().unwrap())
         .map(|entry| serde_json::from_value(entry.clone()).unwrap())
         .collect();
-    let bundled = dim_app_server::model_catalog::BundledCatalog::load().unwrap();
+    let bundled = dim_app_server::provider::model_catalog::BundledCatalog::load().unwrap();
     let effective = bundled.effective_models(
-        &dim_app_server::model_catalog::ProviderProjection {
+        &dim_app_server::provider::model_catalog::ProviderProjection {
             provider_id: "openai".into(),
-            source: Some(dim_app_server::model_catalog::ModelSource::Builtin),
+            source: Some(dim_app_server::provider::model_catalog::ModelSource::Builtin),
             models: entries.clone(),
             ..Default::default()
         },
@@ -13351,9 +13351,9 @@ async fn sqlite_upgrades_v70_to_v71_and_refuses_future_format() {
 }
 
 #[tokio::test]
-async fn sqlite_upgrades_v72_to_v73_and_refuses_future_format() {
+async fn sqlite_upgrades_v73_to_v74_and_refuses_future_format() {
     let dir = tempfile::Builder::new()
-        .prefix("dim-v72-v73-")
+        .prefix("dim-v73-v74-")
         .tempdir()
         .unwrap();
     let db_path = dir.path().join("native.sqlite");
@@ -13370,8 +13370,8 @@ async fn sqlite_upgrades_v72_to_v73_and_refuses_future_format() {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 72));
-             INSERT INTO agent_store_format VALUES (72);",
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 73));
+             INSERT INTO agent_store_format VALUES (73);",
         )
         .unwrap();
     }
@@ -13384,8 +13384,8 @@ async fn sqlite_upgrades_v72_to_v73_and_refuses_future_format() {
         })
         .unwrap();
     assert!(
-        version >= 73,
-        "the v72 upgrade must write at least v73: {version}"
+        version >= 74,
+        "the v73 upgrade must write at least v74: {version}"
     );
     assert_eq!(version, STORE_FORMAT);
     let session_exists: i64 = Connection::open(&db_path)

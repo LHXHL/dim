@@ -1,8 +1,8 @@
-use crate::host::{HostError, HostErrorKind, SessionFiles};
-use crate::images::{ImageDestination, RequestImageBudget};
-use crate::images::{
+use crate::file_storage::images::{ImageDestination, RequestImageBudget};
+use crate::file_storage::images::{
     REQUEST_IMAGE_FORMATS, image_reference, image_reference_or_placeholder, takes_image_format,
 };
+use crate::host::{HostError, HostErrorKind, SessionFiles};
 use base64::Engine;
 use dim_agent_types::*;
 use std::sync::Arc;
@@ -167,7 +167,7 @@ impl ImageRoute<'_> {
         budget: Option<&mut RequestImageBudget>,
         required: bool,
     ) -> Result<Routed, HostError> {
-        crate::context_policy::check_cancel(self.cancel)?;
+        crate::context::policy::check_cancel(self.cancel)?;
         let Some(budget) = budget else {
             return Ok(if source.source_type == ImageSourceType::Base64 {
                 Routed::Text(image_reference_or_placeholder(source))
@@ -181,14 +181,22 @@ impl ImageRoute<'_> {
             .as_ref()
             .is_none_or(|snapshot| snapshot.capabilities.vision);
         let resolved = if source.source_type == ImageSourceType::File && sendable(source) {
-            match crate::session_files::resolve(self.request, self.files, source, self.cancel).await
+            match crate::file_storage::session_files::resolve(
+                self.request,
+                self.files,
+                source,
+                self.cancel,
+            )
+            .await
             {
                 Ok(resolved) => Some(resolved),
                 Err(HostError::Failed {
                     kind: HostErrorKind::FileMissing,
                     ..
                 }) if !required => {
-                    return Ok(Routed::Text(crate::images::MISSING_STORED_FILE.into()));
+                    return Ok(Routed::Text(
+                        crate::file_storage::images::MISSING_STORED_FILE.into(),
+                    ));
                 }
                 Err(error) => return Err(error),
             }
@@ -206,7 +214,7 @@ impl ImageRoute<'_> {
         {
             match budget.include(source.data.as_ref().map_or(0, String::len)) {
                 Ok(()) => return Ok(resolved.map_or(Routed::Keep, Routed::Resolved)),
-                Err(error) if required => return Err(error),
+                Err(error) if required => return Err(error.into()),
                 Err(_) => {}
             }
         }
@@ -389,7 +397,7 @@ mod tests {
     #[tokio::test]
     async fn the_encoded_image_budget_stops_adaptation_before_the_remaining_images() {
         let opened = Arc::new(Files::new());
-        let files = SessionFiles(opened.clone());
+        let files = SessionFiles::new(opened.clone());
         let mut request = ModelRequest::new(
             "provider",
             "model",
@@ -478,7 +486,7 @@ mod tests {
         );
         let adapted = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -489,7 +497,9 @@ mod tests {
         };
         assert!(matches!(&parts[0], MessagePart::Image { .. }));
         match &parts[1] {
-            MessagePart::Text { text, .. } => assert_eq!(text, crate::images::MISSING_STORED_FILE),
+            MessagePart::Text { text, .. } => {
+                assert_eq!(text, crate::file_storage::images::MISSING_STORED_FILE)
+            }
             part => panic!("the lost image became {part:?}"),
         }
     }
@@ -531,7 +541,7 @@ mod tests {
         );
         let adapted = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -549,7 +559,9 @@ mod tests {
         };
         assert!(matches!(&blocks[0], ToolContentBlock::Image { .. }));
         match &blocks[1] {
-            ToolContentBlock::Text { text } => assert_eq!(text, crate::images::MISSING_STORED_FILE),
+            ToolContentBlock::Text { text } => {
+                assert_eq!(text, crate::file_storage::images::MISSING_STORED_FILE)
+            }
             block => panic!("the lost tool image became {block:?}"),
         }
     }
@@ -569,7 +581,7 @@ mod tests {
         );
         let error = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -608,7 +620,7 @@ mod tests {
         );
         let error = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -649,7 +661,7 @@ mod tests {
         );
         let error = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
@@ -674,7 +686,7 @@ mod tests {
         );
         let adapted = adapt(
             &request,
-            Some(&SessionFiles(files)),
+            Some(&SessionFiles::new(files)),
             ImageDestination::default(),
             &CancellationToken::new(),
         )
