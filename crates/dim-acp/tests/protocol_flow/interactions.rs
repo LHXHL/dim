@@ -768,17 +768,20 @@ async fn attach_waits_for_unfinished_tools_in_the_current_history_window() {
     .await;
     assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
     c.notice("approval.request", approval("call", "confirm", json!({})));
-    let permission = h.interaction(PERMISSION).await;
+    let permission = h.frame().await;
+    assert_eq!(permission["method"], PERMISSION, "{permission}");
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let barrier = h.frame().await;
+    assert_eq!(barrier["id"], 3, "{barrier}");
     c.notice("approval.request", approval("busy", "confirm", json!({})));
-    let busy = h.frame().await;
-    assert_eq!(busy["method"], PERMISSION, "{busy}");
-    h.state("requires_action").await;
+    let busy = h.blocked(PERMISSION).await;
     c.resolve("approval-busy", "deny");
     h.withdrawn(&busy).await;
     c.resolve("approval-call", "allow");
     h.withdrawn(&permission).await;
     h.state("running").await;
-    h.barrier(&mut c, 3).await;
+    h.barrier(&mut c, 4).await;
     h.finish().await;
 }
 
