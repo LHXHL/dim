@@ -1220,6 +1220,96 @@ async fn a_switch_over_the_byte_budget_uses_the_fresh_snapshot_cutoff() {
     h.finish().await;
 }
 
+async fn resume_after_ended_turn() -> (Harness, Controls, Value) {
+    let (mut h, mut c) = initialized().await;
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":14})).await;
+    c.directory("main").await;
+    let read = c.call("session.turn.get").await;
+    c.ok(
+        &read,
+        json!({"branchId":"main","through":14,"turn":{"sequence":10,"turnId":"last","ended":true}}),
+    );
+    (h, c, read)
+}
+
+#[tokio::test]
+async fn resume_discards_partial_compaction_when_the_previous_turn_is_too_large() {
+    for partial in [
+        None,
+        Some(json!([compact_command(6)])),
+        Some(json!([compact_command(6), compacting(7)])),
+    ] {
+        let (mut h, mut c, read) = resume_after_ended_turn().await;
+        let failed = if let Some(events) = partial {
+            let scan = c.latest_turn_scan(&read, 14).await;
+            c.ok(
+                &scan,
+                json!({"through":14,"events":events,"nextAfter":7,"done":false}),
+            );
+            let next = c.call("session.history").await;
+            assert_eq!(next["params"]["after"], 7);
+            next
+        } else {
+            let latest = c.call("session.history").await;
+            assert_eq!(latest["params"]["latestTurn"], true);
+            latest
+        };
+        c.reject(&failed, "history_too_large");
+        let tail = c.call("session.history").await;
+        assert_eq!(
+            tail["params"],
+            json!({"sessionId":"session","branchId":"main","after":10,"through":14})
+        );
+        c.ok(&tail, page(14, json!([])));
+        c.directory("main").await;
+        assert!(h.state("idle").await.get("stopReason").is_none());
+        assert!(h.answer(2).await["result"].is_object());
+
+        h.unkeyed(3, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(3).await;
+        h.state("running").await;
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 4).await.is_empty());
+        c.event("main", compact_command(15));
+        assert_eq!(collect_stops(&mut h, &mut c, 6).await, ["main"]);
+        c.event("main", cancelled_before_start(16, 15));
+        c.reject(&compact, "compaction_cancelled");
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn resume_reports_other_history_errors_and_oversized_current_work() {
+    for current in [false, true] {
+        let (mut h, mut c, read) = resume_after_ended_turn().await;
+        let scan = c.latest_turn_scan(&read, 14).await;
+        let (request, error) = if current {
+            c.ok(
+                &scan,
+                json!({"through":14,"events":[turn("last",10,Some("done"))],
+                "nextAfter":10,"done":false}),
+            );
+            let tail = c.call("session.history").await;
+            assert_eq!(tail["params"]["after"], 10);
+            (tail, "history_too_large")
+        } else {
+            (scan, "storage_failed")
+        };
+        c.reject(&request, error);
+        assert_eq!(c.next_method().await, "session.detach");
+        assert_eq!(h.answer(2).await["error"]["data"]["nativeAppError"], error);
+        h.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn live_and_offline_switches_adopt_old_compaction_and_background_before_cancel() {
     for disconnected in [false, true] {
