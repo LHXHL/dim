@@ -89,6 +89,8 @@ async fn delayed_withdrawal_still_targets_the_original_turn() {
     );
     let pending = f.send("withdraw me").await;
     f.inputs("main", 2).await;
+    let sync = f.send("/usage help").await;
+    f.peer.accepted(sync).await;
     f.peer
         .notify("session/cancel", json!({"sessionId":f.id}))
         .await;
