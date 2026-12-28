@@ -3722,10 +3722,14 @@ async fn replay_defers_cancellation_until_the_new_manual_compaction_starts() {
     h.finish().await;
 }
 
+fn cancelled_before_start(sequence: u64, command: u64) -> Value {
+    json!({"id":"end","sequence":sequence,"create_at":1,"type":"context","name":"compaction",
+        "data":{"command":command,"through":command,"status":"cancelled","reason":"stopped"}})
+}
+
 #[tokio::test]
 async fn replay_tracks_manual_acceptance_across_the_history_cut() {
-    let ended = json!({"id":"end","sequence":10,"create_at":1,"type":"context","name":"compaction",
-        "data":{"command":9,"through":9,"status":"cancelled","reason":"stopped"}});
+    let ended = cancelled_before_start(10, 9);
     for (live_end, history, pending) in [
         (true, page(9, json!([compact_command(9)])), false),
         (false, page(10, json!([ended])), false),
@@ -3754,6 +3758,37 @@ async fn replay_tracks_manual_acceptance_across_the_history_cut() {
             c.event("main", compact_command(11));
         }
         assert_eq!(collect_stops(&mut h, &mut c, 8).await, ["main"]);
+        c.reject(&compact, "compaction_cancelled");
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn reconnect_keeps_a_manual_acceptance_until_start_or_end() {
+    for (events, pending) in [
+        (json!([]), true),
+        (json!([cancelled_before_start(10, 9)]), false),
+        (
+            json!([compacting(10), compacted(11, 10, "completed")]),
+            false,
+        ),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compact_command(9));
+        h.barrier(&mut c, 3).await;
+        let read = reconnect_read(&mut c, "fixture", 11).await;
+        c.ok(&read, page(11, events));
+        h.unkeyed(4, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(4).await;
+        h.state("running").await;
+        h.cancel().await;
+        if !pending {
+            assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+            c.event("main", compact_command(12));
+        }
+        assert_eq!(collect_stops(&mut h, &mut c, 7).await, ["main"]);
         c.reject(&compact, "compaction_cancelled");
         assert_eq!(h.state("idle").await["stopReason"], "cancelled");
         h.finish().await;
