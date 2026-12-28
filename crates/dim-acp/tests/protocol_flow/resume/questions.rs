@@ -127,6 +127,48 @@ async fn no_popup(mut h: Harness, mut c: Controls) {
 }
 
 #[tokio::test]
+async fn resume_without_replay_ignores_tools_and_questions_in_the_last_ended_turn() {
+    let (mut h, mut c) = initialized_with(Daemon::Questions).await;
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.directory("main").await;
+    let read = c.call("session.turn.get").await;
+    c.ok(
+        &read,
+        json!({"branchId":"main","through":8,
+        "turn":{"sequence":8,"turnId":"busy","ended":true}}),
+    );
+    let scan = c.latest_turn_scan(&read, 8).await;
+    c.ok(
+        &scan,
+        page(
+            8,
+            json!([
+                asked("tool", 6, "confirm"),
+                asked("question", 7, "ask_user"),
+                turn("busy", 8, Some("cancelled"))
+            ]),
+        ),
+    );
+    c.answer(
+        "session.question.pending",
+        json!({"branchId":"main","through":8,"batches":[]}),
+    )
+    .await;
+    c.directory("main").await;
+    h.state("idle").await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert!(reply["result"].is_object());
+    no_popup(h, c).await;
+}
+
+#[tokio::test]
 async fn ordinary_tool_traffic_does_not_delay_switch_cancel_or_prompt() {
     let (mut h, mut c) = open(false).await;
     c.event("main", changed("child", 9));
