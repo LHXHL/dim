@@ -2071,3 +2071,42 @@ async fn only_confirmed_closure_retires_a_reconnecting_session() {
     assert_eq!(h.answer(4).await["error"]["code"], -32002);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn a_private_input_is_still_owned_after_losing_its_submit_reply() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "private").await;
+    let submit = c.call("session.submit").await;
+    c.event("main", input(&submit, "mine", 9));
+    c.event("main", terminal("mine", 10, "applied"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "mine");
+    let read = reconnect_read(&mut c, "fixture", 12).await;
+    c.ok(
+        &read,
+        page(
+            12,
+            json!([turn("active", 11, None), terminal("mine", 12, "consumed")]),
+        ),
+    );
+    h.state("running").await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    c.clients(2).await;
+    let current = tokio::select! {
+        method=c.methods.recv()=>panic!("detached without checking the private input: {method:?}"),
+        read=c.native.recv()=>read.unwrap(),
+    };
+    assert_eq!(current["method"], "session.turn.get");
+    c.ok(&current,json!({"branchId":"main","through":12,"turn":{"turnId":"active","sequence":11,"ended":false}}));
+    c.answer(
+        "session.history",
+        page(12, json!([terminal("mine", 12, "consumed")])),
+    )
+    .await;
+    c.answer("session.stop", json!({})).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    h.state("idle").await;
+    assert_eq!(h.answer(4).await["result"], json!({}));
+    h.finish().await;
+}

@@ -304,6 +304,9 @@ impl State {
                     })
                 {
                     let p = &self.pending[i];
+                    if p.key.is_none() {
+                        self.submitted.insert(notice.event.id.clone());
+                    }
                     self.awaiting_receipt
                         .insert(p.token, (p.key.is_some(), notice.event.id.clone()));
                     self.bind(
@@ -403,11 +406,7 @@ impl State {
         Ok(())
     }
     pub(super) fn close_timeout(&mut self, id: &str) -> Result<(), Error> {
-        for (_, (keyed, input)) in self.awaiting_receipt.drain() {
-            if !keyed {
-                self.submitted.insert(input);
-            }
-        }
+        self.awaiting_receipt.clear();
         for i in (0..self.pending.len()).rev() {
             let p = &self.pending[i];
             if p.operation().is_some() {
@@ -931,9 +930,9 @@ impl Gateway {
             Action::Delivered(op, result) => {
                 let pending = v.pending.iter().position(|p| p.operation() == Some(op));
                 let early = v.awaiting_receipt.remove(&op);
-                let sending = pending
-                    .map(|i| &v.pending[i])
-                    .filter(|p| p.written() && matches!(p.stage, Stage::Sending(..)));
+                let sending = pending.map(|i| &v.pending[i]).filter(|p| {
+                    p.written() && (p.key.is_none() || matches!(p.stage, Stage::Sending(..)))
+                });
                 let keyed = early
                     .as_ref()
                     .map(|(keyed, _)| *keyed)
@@ -944,7 +943,9 @@ impl Gateway {
                             let input = early.map_or_else(|| r.input().to_owned(), |(_, id)| id);
                             v.submitted.insert(input);
                         }
-                        Ok(Delivery::Found(_) | Delivery::Missing) | Err(_) if s.removing => {
+                        Ok(Delivery::Found(_) | Delivery::Missing) | Err(_)
+                            if s.removing && keyed =>
+                        {
                             v.close_error = Some(busy());
                         }
                         _ => {}
