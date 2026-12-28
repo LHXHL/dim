@@ -3359,10 +3359,22 @@ async fn reconnect_keeps_a_live_interrupt_and_reads_only_to_the_last_new_failure
 }
 
 #[tokio::test]
-async fn cancelling_an_unannounced_compaction_uses_the_command_branch_after_redirect() {
+async fn cancelling_an_unannounced_compaction_skips_the_old_branch_after_redirect() {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
+    cancel_after_redirect(h, c, compact, false).await;
+}
+
+#[tokio::test]
+async fn cancellation_after_compaction_leaves_a_new_turn_on_the_old_branch_running() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    cancel_after_redirect(h, c, compact, true).await;
+}
+
+async fn cancel_after_redirect(mut h: Harness, mut c: Controls, compact: Value, completed: bool) {
     h.answer(3).await;
     h.state("running").await;
     h.unkeyed(4, "next").await;
@@ -3371,13 +3383,22 @@ async fn cancelling_an_unannounced_compaction_uses_the_command_branch_after_redi
     c.directory("other").await;
     let retry = c.call("session.submit").await;
     assert_eq!(retry["params"]["branchId"], "other");
+    if completed {
+        c.event("main", compacting(10));
+        c.event("main", compacted(11, 10, "completed"));
+        c.event("main", turn("another-client", 12, None));
+        h.barrier(&mut c, 5).await;
+        c.reject(&retry, "input_blocked");
+        assert!(h.answer(4).await["error"].is_object());
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+        c.ok(&compact, json!({"status":"completed","sequence":11}));
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.finish().await;
+        return;
+    }
     h.cancel().await;
-    let stop = c.call("session.stop").await;
-    assert_eq!(
-        stop["params"],
-        json!({"sessionId":"session","branchId":"main"})
-    );
-    c.ok(&stop, json!({"sequence":10}));
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
     c.reject(&compact, "compaction_cancelled");
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     c.reject(&retry, "input_blocked");

@@ -195,9 +195,8 @@ impl State {
             matches!(stop.stage, StopStage::Sent(_))
                 || match &stop.target {
                     StopTarget::Turn(_) => true,
-                    StopTarget::Manual(start) => {
-                        stop.branch == branch && self.activity.compacting.contains_key(start)
-                    }
+                    _ if stop.branch != branch => false,
+                    StopTarget::Manual(start) => self.activity.compacting.contains_key(start),
                     StopTarget::Command(token) => self
                         .commands
                         .front()
