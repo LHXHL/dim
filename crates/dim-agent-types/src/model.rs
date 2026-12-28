@@ -1126,6 +1126,18 @@ pub struct RequestMetadata {
     pub extensions: JsonObject,
 }
 
+impl RequestMetadata {
+    pub const SCOPED_ROUTE_PROVIDER: &str = "scopedRouteProvider";
+
+    pub fn logical_provider(&self) -> Option<&str> {
+        self.extensions.get(Self::SCOPED_ROUTE_PROVIDER)?.as_str()
+    }
+
+    pub fn provider_protocol(&self) -> Option<ModelProtocol> {
+        serde_json::from_value(self.extensions.get("providerProtocol")?.clone()).ok()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelRequest {

@@ -4,6 +4,9 @@ use dim_agent_capabilities::permission::approval::DecideError;
 use std::{net::Shutdown, os::fd::OwnedFd};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "acp/usage.rs"]
+mod usage;
+
 const METHODS: &[&str] = &[
     "session.attach",
     "session.attach.expectedCwd",
@@ -1783,7 +1786,12 @@ impl Peer {
             assert!(
                 matches!(
                     frame["method"].as_str(),
-                    Some("session/update" | "_lody/subagents/event" | "_lody/rate_limits/update")
+                    Some(
+                        "session/update"
+                            | "_lody/subagents/event"
+                            | "_lody/rate_limits/update"
+                            | "_lody/session/usage_update"
+                    )
                 ),
                 "{frame}"
             );
@@ -1859,7 +1867,12 @@ impl Peer {
                 panic!("timed out waiting for {what}; received: {:?}", self.updates);
             };
             match frame["method"].as_str() {
-                Some("session/update" | "_lody/subagents/event" | "_lody/rate_limits/update") => {
+                Some(
+                    "session/update"
+                    | "_lody/subagents/event"
+                    | "_lody/rate_limits/update"
+                    | "_lody/session/usage_update",
+                ) => {
                     let matched = predicate(&frame);
                     self.updates.push(frame.clone());
                     if matched {
@@ -5386,7 +5399,7 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
                 request.read_exact(&mut bytes).unwrap();
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(body["model"], "acp-route-fixture");
-                let data = "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":\"acp-route-fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ROUTE_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let data = "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":\"acp-route-fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ROUTE_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":4500,\"completion_tokens\":45,\"total_tokens\":4545,\"prompt_tokens_details\":{\"cached_tokens\":4000}}}\n\ndata: [DONE]\n\n";
                 completed
                     .send((
                         path,
@@ -5418,9 +5431,21 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
             .clone()
     };
     let create = json!({"cwd":home.0,"mcpServers":[]});
-    let acp_init = json!({"protocolVersion":1,"clientCapabilities":{}});
-    for peer in [&mut a, &mut b] {
-        let initialized = call(peer, "initialize", acp_init.clone());
+    for (peer, declared) in [(&mut a, true), (&mut b, false)] {
+        let capabilities = if declared {
+            json!({"_meta":{"lody":{}}})
+        } else {
+            json!({})
+        };
+        let initialized = call(
+            peer,
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":capabilities}),
+        );
+        assert_eq!(
+            initialized["result"]["agentCapabilities"]["_meta"]["lody"].get("usage"),
+            declared.then_some(&json!({"version":1}))
+        );
         assert_eq!(
             initialized["result"]["agentCapabilities"]["providers"],
             json!({})
@@ -5605,6 +5630,34 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
             json!({"sessionId":session_id,"prompt":[{"type":"text","text":"Check route after disable"}]}),
         );
         assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    }
+    let usage = |peer: &Peer| {
+        peer.updates
+            .iter()
+            .filter(|frame| frame["method"] == "_lody/session/usage_update")
+            .map(|frame| frame["params"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(usage(&b).is_empty());
+    let updates = usage(&a);
+    assert_eq!(updates.len(), 4, "{updates:?}");
+    let key = format!("{provider}/acp-route-fixture");
+    let row = json!({"inputTokens":500,"outputTokens":45,"cacheReadInputTokens":4000});
+    for ((update, id), n) in updates
+        .iter()
+        .zip([a_id, stored.as_str(), replacement, a_id])
+        .zip([1, 1, 1, 2])
+    {
+        assert_eq!(update["sessionId"], id);
+        assert_eq!(update["usage"], row);
+        assert_eq!(
+            update["delta"],
+            json!({"usage":row,"modelUsage":{(&key):row}})
+        );
+        assert_eq!(
+            update["modelUsage"],
+            json!({(&key):{"inputTokens":500*n,"outputTokens":45*n,"cacheReadInputTokens":4000*n}})
+        );
     }
     let observed = model.join().unwrap();
     assert_eq!(

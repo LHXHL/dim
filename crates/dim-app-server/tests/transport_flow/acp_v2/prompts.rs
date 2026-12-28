@@ -44,14 +44,6 @@ fn prompt(id: &str, key: &str) -> Value {
 }
 
 impl Peer {
-    async fn notify(&mut self, method: &str, params: Value) {
-        let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
-        self.stream
-            .get_mut()
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-    }
     async fn ended(&mut self, count: usize) {
         while self
             .updates

@@ -27,16 +27,60 @@ pub enum SessionBroadcastEvent {
     },
     Closed,
 }
+
+pub struct UsageCall {
+    turn_id: String,
+    request_id: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub protocol: Option<dim_agent_types::ModelProtocol>,
+}
+
+fn usage_call(
+    in_flight: &Mutex<Option<Arc<UsageCall>>>,
+    event: &EventKind,
+) -> Option<Arc<UsageCall>> {
+    match event {
+        EventKind::ModelCall(data) => {
+            let request = &data.request;
+            let metadata = request.metadata.as_ref();
+            *in_flight.lock().unwrap() = Some(Arc::new(UsageCall {
+                turn_id: data.turn_id.clone(),
+                request_id: data.request_id.clone(),
+                provider_id: metadata
+                    .and_then(|m| m.logical_provider())
+                    .unwrap_or(&request.provider_id)
+                    .to_owned(),
+                model_id: request.model_id.clone(),
+                protocol: metadata.and_then(|m| m.provider_protocol()),
+            }));
+        }
+        EventKind::ModelUsage(data) => {
+            return in_flight
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|call| call.turn_id == data.turn_id && call.request_id == data.request_id)
+                .cloned();
+        }
+        EventKind::ModelOutputEnd(_) | EventKind::TurnEnd(_) => *in_flight.lock().unwrap() = None,
+        _ => {}
+    }
+    None
+}
+
 pub struct SessionBroadcast {
     channel: String,
     pub record: SessionBroadcastEvent,
     pub replaced_by: Option<String>,
+    pub usage_call: Option<Arc<UsageCall>>,
 }
 impl SessionBroadcast {
     pub fn new(session_id: &str, record: SessionBroadcastEvent) -> Self {
         Self {
             channel: session_channel(session_id),
             replaced_by: None,
+            usage_call: None,
             record,
         }
     }
@@ -58,6 +102,7 @@ impl<'de> Deserialize<'de> for SessionBroadcast {
         Ok(Self {
             channel: String::new(),
             replaced_by: None,
+            usage_call: None,
             record: SessionBroadcastEvent::deserialize(deserializer)?,
         })
     }
@@ -217,6 +262,7 @@ impl DynPlugin for SessionBroadcastPlugin {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let timeline = ctx.require_at(&self.timeline)?;
+            let in_flight = Mutex::new(None);
             let messages = Mutex::new((0, VecDeque::new()));
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let session_id = lifecycle.identity().session_id;
@@ -249,12 +295,14 @@ impl DynPlugin for SessionBroadcastPlugin {
                             pending.push_back(event.id.clone());
                         }
                     }
+                    let usage_call = usage_call(&in_flight, &event.kind);
                     let record = SessionBroadcastEvent::Event {
                         branch_id: branch_id.clone(),
                         event,
                     };
                     let mut broadcast = SessionBroadcast::new(&session_id, record);
                     broadcast.replaced_by = replaced_by;
+                    broadcast.usage_call = usage_call;
                     let _ = emitter.emit(broadcast);
                     Box::pin(async { Ok(()) })
                 }),
