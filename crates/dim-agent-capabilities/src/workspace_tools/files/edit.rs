@@ -1,4 +1,5 @@
 use super::super::file_reads::{Eol, FileReads, TextFileBinding};
+use super::change::{FileChange, Operation, exact_hunks};
 use super::codec;
 use super::write::write_target;
 use super::{
@@ -428,6 +429,12 @@ fn edit_locked(
         Err(error) => return done(error.into_result()),
     };
     Cancelled::check(cancel)?;
+    let change = FileChange {
+        path,
+        operation: Operation::Modify,
+        hunks: exact_hunks(&binding.encoding, &bytes, &written),
+    };
+    Cancelled::check(cancel)?;
     let warning = match write_target(
         &target,
         &written,
@@ -453,6 +460,7 @@ fn edit_locked(
             "replacementCount": count,
             "revision": hex(&raw_revision),
             "diff": diff,
+            "fileChange": change,
         }),
         display,
     );

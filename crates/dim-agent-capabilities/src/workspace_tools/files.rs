@@ -3,6 +3,7 @@
     reason = "the `Err` variant is `ToolResult`, the model-facing failure reply; boxing it would change the tools' contract"
 )]
 
+mod change;
 mod codec;
 mod edit;
 mod read;
