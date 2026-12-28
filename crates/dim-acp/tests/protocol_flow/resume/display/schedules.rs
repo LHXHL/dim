@@ -971,6 +971,8 @@ async fn recovery_order(finish: Finish, events: &[Value], split: usize) {
     match finish {
         Finish::Switch => {
             c.ok(&read,json!({"branchId":"child","through":8,"turn":{"turnId":"last","sequence":8,"ended":true}}));
+            let scan = c.latest_turn_scan(&read, 8).await;
+            c.ok(&scan, page(8, json!([])));
             c.directory("child").await;
         }
         Finish::Local => {

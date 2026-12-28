@@ -88,9 +88,23 @@ impl Local {
 }
 
 struct ManualCompaction {
+    sent: Arc<OnceLock<bool>>,
     branch: String,
-    observed_end: bool,
     discarded: bool,
+}
+
+impl Local {
+    fn cancel(&self) {
+        if let Some(compact) = &self.compact {
+            let _ = compact.sent.set(false);
+        }
+        self.cancel.cancel();
+    }
+
+    fn sent_compaction(&mut self, branch: &str) -> Option<(Uuid, &mut ManualCompaction)> {
+        let c = self.compact.as_mut()?;
+        (c.branch == branch && c.sent.get() == Some(&true)).then_some((self.token, c))
+    }
 }
 
 enum Notice {
@@ -252,23 +266,25 @@ impl State {
     ) -> Option<(Uuid, StopRequest<'a>)> {
         let switching = self.switching.is_some() || self.destination.is_some();
         let manual = self.activity.manual();
-        let mut cmd = self.commands.front_mut();
+        let mut cmd = self
+            .commands
+            .front_mut()
+            .and_then(|local| local.sent_compaction(&projection.branch));
+        let mut stopping_command = false;
         self.stops.retain_mut(|stop| {
             let StopTarget::Compaction { start, command } = &mut stop.target else {
                 return true;
             };
+            let local = cmd.as_mut().filter(|(id, _)| Some(*id) == *command);
             if matches!(stop.stage, StopStage::Sent(_)) {
-                if stop.branch == projection.branch && start.is_none() {
-                    *start = manual;
-                }
+                stopping_command |= local.is_some();
                 return true;
             }
             if stop.branch != projection.branch {
                 return false;
             }
-            let local = cmd.as_mut().filter(|c| Some(c.token) == *command);
             if !switching && projection.turn.is_some() {
-                if let Some(compact) = local.and_then(|c| c.compact.as_mut()) {
+                if let Some((_, compact)) = local {
                     compact.discarded = true;
                 }
                 return false;
@@ -276,17 +292,12 @@ impl State {
             *start = start.filter(|id| manual == Some(*id));
             local.is_some() || start.is_some()
         });
-        let awaiting_start = manual.is_none()
-            && cmd
-                .and_then(|c| c.compact.as_ref())
-                .is_some_and(|c| c.observed_end);
+        let defer_compaction = switching
+            || stopping_command
+            || manual.is_none() && self.activity.pending_manual.is_none();
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
-            _ if (switching || awaiting_start)
-                && matches!(stop.target, StopTarget::Compaction { .. }) =>
-            {
-                false
-            }
+            _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
             StopStage::Waiting(waiting) => !self.pending.iter().any(|p| {
                 waiting.contains(&p.token)
                     && p.withdraw_failed.is_none()
@@ -295,9 +306,13 @@ impl State {
         })?;
         let token = Uuid::new_v4();
         stop.stage = StopStage::Sent(token);
-        let turn_id = match &stop.target {
+        let turn_id = match &mut stop.target {
             StopTarget::Turn(id) => Some(id.as_str()),
-            _ => None,
+            StopTarget::Compaction { start, command } => {
+                *start = manual;
+                *command = cmd.map(|(id, _)| id);
+                None
+            }
         };
         Some((
             token,
@@ -316,17 +331,20 @@ impl State {
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
         for local in self.commands.drain(..) {
-            local.cancel.cancel();
+            local.cancel();
         }
         self.close_error = None;
         self.seen.clear();
         self.stops.retain_mut(|stop| {
+            if matches!(stop.stage, StopStage::Sent(_)) {
+                return false;
+            }
             if let StopTarget::Compaction { start, .. } = &mut stop.target
                 && start.is_none()
             {
                 *start = self.activity.manual();
             }
-            matches!(stop.stage, StopStage::Waiting(_))
+            true
         });
         for p in &mut self.pending {
             if let Stage::Sending(sent, abort) = &p.stage {
@@ -503,7 +521,7 @@ impl State {
     }
     pub(super) fn abandon(&mut self) -> Result<(), Error> {
         for local in self.commands.drain(..) {
-            local.cancel.cancel();
+            local.cancel();
         }
         while let Some(p) = self.pending.first() {
             p.abort_preparation();
@@ -548,7 +566,7 @@ impl State {
             p.cancel();
         }
         for local in &self.commands {
-            local.cancel.cancel();
+            local.cancel();
         }
     }
 }
@@ -574,7 +592,7 @@ impl Session {
         let v = &mut self.v2;
         v.cancel_pending();
         let branch = &self.projection.branch;
-        let (branch, target) = if let Some(next) = &v.destination {
+        let (branch, mut target) = if let Some(next) = &v.destination {
             let (Some(branch), Some(turn)) = (&next.branch, &next.turn) else {
                 return;
             };
@@ -590,35 +608,53 @@ impl Session {
         } else {
             let start = v.activity.manual();
             let command = v.commands.front_mut().and_then(|local| {
-                let compact = local.compact.as_mut().filter(|c| c.branch == *branch)?;
+                let (token, compact) = local.sent_compaction(branch)?;
                 compact.discarded = false;
-                Some(local.token)
+                Some(token)
             });
             if start.is_none() && command.is_none() {
                 return;
             }
             (branch, StopTarget::Compaction { start, command })
         };
-        for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
-            use StopTarget::Compaction;
-            match (&stop.target, &target) {
-                (Compaction { .. }, Compaction { .. })
-                    if matches!(stop.stage, StopStage::Waiting(_)) =>
-                {
-                    stop.target = target;
-                    return;
-                }
-                (Compaction { start: a, .. }, Compaction { start: b, .. }) if a == b => return,
-                (a, b) if a == b => return,
-                _ => {}
-            }
-        }
         let waiting = v
             .pending
             .iter()
             .filter(|p| p.queued_on(branch))
             .map(|p| p.token)
             .collect();
+        for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
+            use StopTarget::Compaction;
+            if matches!(stop.stage, StopStage::Waiting(_))
+                && (stop.target == target
+                    || matches!(
+                        (&stop.target, &target),
+                        (Compaction { .. }, Compaction { .. })
+                    ))
+            {
+                stop.target = target;
+                stop.stage = StopStage::Waiting(waiting);
+                return;
+            }
+            match (&stop.target, &mut target) {
+                (
+                    Compaction { start, command },
+                    Compaction {
+                        start: id,
+                        command: cmd,
+                    },
+                ) => {
+                    if id.is_some() && id == start || id.is_none() && cmd == command {
+                        return;
+                    }
+                    if cmd == command {
+                        *cmd = None;
+                    }
+                }
+                (a, b) if a == b => return,
+                _ => {}
+            }
+        }
         v.stops.push(Stop {
             branch: branch.clone(),
             target,
@@ -643,6 +679,7 @@ impl Session {
         self.v2.abandon()?;
         self.projection.turn = None;
         self.v2.activity.compacting.clear();
+        self.v2.activity.pending_manual = None;
         updates.extend(if running {
             self.snapshot(Some(v2::StopReason::Cancelled))
         } else if announced || report == Some(CloseReport::BackgroundChanged) {
@@ -759,10 +796,11 @@ impl Gateway {
             && local.words.is_empty()
             && s.config.methods.contains("session.context.compact");
         local.compact = server_compact.then(|| ManualCompaction {
+            sent: Arc::default(),
             branch: s.projection.branch.clone(),
-            observed_end: false,
             discarded: false,
         });
+        let sent = local.compact.as_ref().map(|c| c.sent.clone());
         let (token, name, words, cancel) = (
             local.token,
             local.name.clone(),
@@ -773,10 +811,22 @@ impl Gateway {
         let branch = s.projection.branch.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled(), if !server_compact => Err(Error::request_cancelled()),
-                result=crate::commands::run(&rpc,&id,&branch,&config,&name,&words,&cancel)=>result,
+            let result = if let Some(sent) = sent {
+                #[cfg(feature = "testing")]
+                crate::lookup_gate::pause(&format!("compact:{id}")).await;
+                if !cancel.is_cancelled() && sent.set(true).is_ok() {
+                    crate::commands::compact(&rpc, &id, &branch).await
+                } else {
+                    Err(Error::request_cancelled())
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(Error::request_cancelled()),
+                    result = crate::commands::run(
+                        &rpc, &id, &branch, &config, &name, &words, &cancel
+                    ) => result,
+                }
             };
             Work::PromptV2(id, Action::Command(token, result))
         });

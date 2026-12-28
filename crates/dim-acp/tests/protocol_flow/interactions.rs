@@ -431,6 +431,73 @@ async fn only_the_last_settlement_resumes_a_blocked_turn_and_content_follows_run
 }
 
 #[tokio::test]
+async fn overlapping_compaction_stops_leave_permissions_and_questions_answerable() {
+    let (mut h, mut c) = client(true, json!({"form":{}})).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+    c.event("main", compact_command(9));
+    let first = c.call("session.stop").await;
+    c.event(
+        "main",
+        json!({"id":"end","sequence":10,"create_at":1,"type":"context","name":"compaction",
+            "data":{"command":9,"through":9,"status":"cancelled","reason":"stopped"}}),
+    );
+    c.reject(&compact, "compaction_cancelled");
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+
+    c.event("main", compact_command(11));
+    c.event("main", compacting(12));
+    h.state("running").await;
+    let mut host = approval("host", "confirm", json!({}));
+    host["source"] = json!({"kind":"host","operation_id":"host"});
+    c.notice("approval.request", host);
+    let permission = h.interaction(PERMISSION).await;
+    h.cancel().await;
+    let second = c.call("session.stop").await;
+    assert_eq!(
+        second["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
+    c.event("main", compacted(13, 12, "cancelled"));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+
+    c.event("main", turn("turn", 14, None));
+    h.state("running").await;
+    c.event("main", batch(15, json!([ask("ask")])));
+    assert_eq!(h.state("requires_action").await["background"], json!([]));
+    h.tool_status("main", "ask", "pending").await;
+    let form = h.frame().await;
+    assert_eq!(form["method"], FORM);
+    assert_eq!(
+        form["params"]["toolCallId"],
+        json!(["main", "model", "ask"]).to_string()
+    );
+    c.reject(&second, "connection_busy");
+    c.ok(&first, json!({}));
+    assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+    h.respond(&permission, selected("reject_once")).await;
+    let denial = c.call("approval.respond").await;
+    assert_eq!(denial["params"]["requestId"], "approval-host");
+    c.ok(&denial, json!({}));
+    h.respond(&form, accepted_form()).await;
+    let answer = c.call("session.question.respond").await;
+    assert_eq!(answer["params"]["callId"], "ask");
+    c.ok(&answer, json!({}));
+    let mut completed = result(16, "ask");
+    completed["data"]["call_event_id"] = json!("step-15");
+    c.event("main", completed);
+    h.state("running").await;
+    h.tool_status("main", "ask", "completed").await;
+    c.event("main", turn("turn", 17, Some("done")));
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn discarding_a_compaction_stop_keeps_the_next_turns_permission_and_question_answerable() {
     let (mut h, mut c) = client(true, json!({"form":{}})).await;
     c.event("main", compacting(9));
