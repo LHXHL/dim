@@ -10,6 +10,7 @@ mod stream;
 
 pub use models::AimuxModels;
 pub use plugin::{AimuxPlugin, ConfiguredModelPlugin, ConfiguredModelsPlugin};
+pub use recording::ModelRequestRecording;
 
 pub use identity::{ModelIdentity, environment_user_agent};
 
@@ -48,6 +49,7 @@ pub fn register_names(builder: &mut AgentBuilder) {
 
 pub fn install(builder: &mut AgentBuilder) {
     register_names(builder);
+    builder.process_value(std::sync::Arc::new(ModelRequestRecording::default()));
     builder.require_feature(
         dim_agent_runtime::Feature::new("ConfiguredModel").session("ConfiguredModel", |names| {
             Ok(Box::new(ConfiguredModelPlugin::new(names)?))

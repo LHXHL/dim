@@ -6,7 +6,11 @@ use aimux_provider::options::CallOptions;
 use aimux_provider::shared::SharedProviderOptions;
 use aimux_provider_utils::{DiagnosticScope, FetchObserver, ScopedDiagnosticStream};
 use futures_util::Stream;
-use std::{future::Future, path::Path, sync::Arc};
+use std::{
+    future::Future,
+    path::Path,
+    sync::{Arc, RwLock},
+};
 
 struct StartupRecorder(Arc<dyn Recorder>);
 
@@ -182,8 +186,40 @@ impl Drop for Pending {
     }
 }
 
-pub(crate) fn capture(call_id: String, startup: bool) -> Option<Capture> {
-    let mut recorder = recorder()?;
+#[derive(Clone, Default)]
+pub struct ModelRequestRecording {
+    recorder: Arc<RwLock<Option<Arc<dyn Recorder>>>>,
+}
+
+impl ModelRequestRecording {
+    pub fn set_directory(&self, directory: Option<&Path>) -> Result<(), RecordingError> {
+        let next = open_recorder(directory)?;
+        let previous = std::mem::replace(
+            &mut *self.recorder.write().unwrap_or_else(|e| e.into_inner()),
+            next,
+        );
+        drop(previous);
+        Ok(())
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.recorder
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub(crate) fn capture(&self, call_id: String, startup: bool) -> Option<Capture> {
+        let recorder = self
+            .recorder
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        Some(build_capture(recorder, call_id, startup))
+    }
+}
+
+fn build_capture(mut recorder: Arc<dyn Recorder>, call_id: String, startup: bool) -> Capture {
     if startup {
         recorder = Arc::new(StartupRecorder(recorder));
     }
@@ -192,23 +228,31 @@ pub(crate) fn capture(call_id: String, startup: bool) -> Option<Capture> {
         recorder.clone(),
     ));
     let scope = DiagnosticScope::new(call_id.clone(), vec![observer]);
-    Some(Capture {
+    Capture {
         recorder,
         call_id,
         scope,
-    })
+    }
 }
 
-pub fn set_request_recording(directory: Option<&Path>) -> Result<(), RecordingError> {
-    let recorder = match directory {
+pub(crate) fn capture(call_id: String, startup: bool) -> Option<Capture> {
+    let recorder = recorder()?;
+    Some(build_capture(recorder, call_id, startup))
+}
+
+fn open_recorder(directory: Option<&Path>) -> Result<Option<Arc<dyn Recorder>>, RecordingError> {
+    match directory {
         Some(directory) => {
             secure(directory)?;
             let recorder = JsonlRecorder::try_new(directory)?;
-            Some(Arc::new(recorder) as Arc<dyn Recorder>)
+            Ok(Some(Arc::new(recorder) as Arc<dyn Recorder>))
         }
-        None => None,
-    };
-    init_recording(recorder);
+        None => Ok(None),
+    }
+}
+
+pub fn set_request_recording(directory: Option<&Path>) -> Result<(), RecordingError> {
+    init_recording(open_recorder(directory)?);
     Ok(())
 }
 

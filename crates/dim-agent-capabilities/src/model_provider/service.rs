@@ -238,6 +238,16 @@ pub trait ProviderOperations: Send + Sync + 'static {
         request: InvokeRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'_, InvokeReply>;
+    fn invoke_observed(
+        &self,
+        request: InvokeRequest,
+        started: std::time::Instant,
+        first_chunk: crate::model_provider::auxiliary::FirstChunkTiming,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, InvokeReply> {
+        let _ = (started, first_chunk);
+        self.invoke(request, cancel)
+    }
     fn decide(
         &self,
         request: ModelDecisionRequest,
@@ -290,12 +300,56 @@ fn unsupported(operation: &str) -> HostError {
     )
 }
 
+pub const AUXILIARY_CALL_EVENT: &str = "providerService/call";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuxiliaryCallStatus {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuxiliaryModelCallObserved {
+    pub provider_id: String,
+    pub model_id: String,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_chunk_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    pub status: AuxiliaryCallStatus,
+}
+
+impl rutis::Event for AuxiliaryModelCallObserved {
+    const NAME: &'static str = AUXILIARY_CALL_EVENT;
+    type Value = ();
+    fn name(&self) -> &str {
+        AUXILIARY_CALL_EVENT
+    }
+}
+
 #[derive(Clone)]
-pub struct ProviderService(Arc<dyn ProviderOperations>);
+pub struct ProviderService {
+    operations: Arc<dyn ProviderOperations>,
+    emitter: Option<rutis::Ctx>,
+}
 
 impl ProviderService {
     pub fn new(operations: Arc<dyn ProviderOperations>) -> Self {
-        Self(operations)
+        Self {
+            operations,
+            emitter: None,
+        }
+    }
+
+    pub fn with_emitter(operations: Arc<dyn ProviderOperations>, ctx: &rutis::Ctx) -> Self {
+        Self {
+            operations,
+            emitter: Some(ctx.clone()),
+        }
     }
 }
 
@@ -304,7 +358,7 @@ impl ProviderService {
     pub async fn resolve(&self, request: ResolveRequest) -> Result<ModelSelection, ModelPortError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        self.0
+        self.operations
             .resolve(request, cancel)
             .await
             .map_err(ModelPortError::from)
@@ -316,7 +370,7 @@ impl ProviderService {
     ) -> Result<ModelSelection, ModelPortError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        self.0
+        self.operations
             .preferences(request, cancel)
             .await
             .map_err(ModelPortError::from)
@@ -328,7 +382,7 @@ impl ProviderService {
     ) -> Result<SelectableReply, ModelPortError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        self.0
+        self.operations
             .selectable(request, cancel)
             .await
             .map_err(ModelPortError::from)
@@ -339,11 +393,35 @@ impl ProviderService {
         request: InvokeRequest,
         cancelled: CancelledFn,
     ) -> Result<InvokeReply, ModelPortError> {
+        let provider_id = request.request.provider_id.clone();
+        let model_id = request.request.model_id.clone();
+        let started = std::time::Instant::now();
+        let first_chunk = crate::model_provider::auxiliary::FirstChunkTiming::default();
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        crate::host::call_until_cancelled(cancelled, cancel.clone(), self.0.invoke(request, cancel))
-            .await
-            .map_err(ModelPortError::from)
+        let result = crate::host::call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.operations
+                .invoke_observed(request, started, first_chunk.clone(), cancel),
+        )
+        .await;
+        if let Some(emitter) = &self.emitter {
+            let (status, usage) = match &result {
+                Ok(reply) => (AuxiliaryCallStatus::Completed, reply.usage.clone()),
+                Err(HostError::Cancelled(_)) => (AuxiliaryCallStatus::Cancelled, None),
+                Err(_) => (AuxiliaryCallStatus::Failed, None),
+            };
+            let _ = emitter.emit(AuxiliaryModelCallObserved {
+                provider_id,
+                model_id,
+                duration_ms: started.elapsed().as_millis() as u64,
+                first_chunk_ms: first_chunk.get(),
+                usage,
+                status,
+            });
+        }
+        result.map_err(ModelPortError::from)
     }
 
     pub async fn decide(
@@ -359,9 +437,13 @@ impl ProviderService {
         }
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        crate::host::call_until_cancelled(cancelled, cancel.clone(), self.0.decide(request, cancel))
-            .await
-            .map_err(ModelPortError::from)
+        crate::host::call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.operations.decide(request, cancel),
+        )
+        .await
+        .map_err(ModelPortError::from)
     }
 
     pub async fn adopt_startup<F>(
@@ -380,7 +462,9 @@ impl ProviderService {
     {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        self.0.adopt_startup(request, Arc::new(adopt), cancel).await
+        self.operations
+            .adopt_startup(request, Arc::new(adopt), cancel)
+            .await
     }
 
     pub async fn retain_startup(
@@ -389,7 +473,7 @@ impl ProviderService {
     ) -> Result<(), ModelPortError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        self.0
+        self.operations
             .retain_startup(request, cancel)
             .await
             .map_err(ModelPortError::from)
@@ -401,7 +485,7 @@ impl ProviderService {
     ) -> Result<MediaRouteReply, ModelPortError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        self.0
+        self.operations
             .media_route(request, cancel)
             .await
             .map_err(ModelPortError::from)
@@ -413,7 +497,7 @@ impl ProviderService {
     ) -> Result<CredentialReply, ModelPortError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        self.0
+        self.operations
             .credential(request, cancel)
             .await
             .map_err(ModelPortError::from)
@@ -552,4 +636,197 @@ where
     T: serde::Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dim_agent_types::{Message, Role};
+    use rutis::host::CtxHost;
+    use std::sync::Mutex;
+
+    enum Outcome {
+        Ok,
+        Cancelled,
+        Failed,
+    }
+
+    struct StubOperations(Mutex<Outcome>);
+
+    impl ProviderOperations for StubOperations {
+        fn resolve(
+            &self,
+            _request: ResolveRequest,
+            _cancel: CancellationToken,
+        ) -> HostFuture<'_, ModelSelection> {
+            Box::pin(async { Err(unsupported("resolve")) })
+        }
+
+        fn preferences(
+            &self,
+            _request: PreferencesRequest,
+            _cancel: CancellationToken,
+        ) -> HostFuture<'_, ModelSelection> {
+            Box::pin(async { Err(unsupported("preferences")) })
+        }
+
+        fn selectable(
+            &self,
+            _request: SelectableRequest,
+            _cancel: CancellationToken,
+        ) -> HostFuture<'_, SelectableReply> {
+            Box::pin(async { Err(unsupported("selectable")) })
+        }
+
+        fn invoke(
+            &self,
+            request: InvokeRequest,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, InvokeReply> {
+            self.invoke_observed(
+                request,
+                std::time::Instant::now(),
+                crate::model_provider::auxiliary::FirstChunkTiming::default(),
+                cancel,
+            )
+        }
+
+        fn invoke_observed(
+            &self,
+            _request: InvokeRequest,
+            started: std::time::Instant,
+            first_chunk: crate::model_provider::auxiliary::FirstChunkTiming,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, InvokeReply> {
+            use crate::host::{ModelChunk, ModelStream};
+            use crate::model_provider::auxiliary::collect_observed;
+            let outcome = std::mem::replace(&mut *self.0.lock().unwrap(), Outcome::Ok);
+            Box::pin(async move {
+                let stream: ModelStream = match outcome {
+                    Outcome::Ok => Box::pin(futures_util::stream::unfold(0u8, |step| async move {
+                        match step {
+                            0 => {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                Some((Ok(ModelChunk::Text("ok".into())), 1))
+                            }
+                            1 => Some((
+                                Ok(ModelChunk::Usage(Usage {
+                                    prompt_tokens: 10.0,
+                                    completion_tokens: 5.0,
+                                    total_tokens: 15.0,
+                                    cache_read_tokens: None,
+                                    cache_write_tokens: None,
+                                    reasoning_tokens: None,
+                                    cost: None,
+                                    currency: None,
+                                })),
+                                2,
+                            )),
+                            2 => Some((
+                                Ok(ModelChunk::MessageStop {
+                                    message_id: "m1".into(),
+                                    reason: ModelStopReason::EndTurn,
+                                }),
+                                3,
+                            )),
+                            _ => None,
+                        }
+                    })),
+                    Outcome::Cancelled => Box::pin(futures_util::stream::once(async move {
+                        cancel.cancelled().await;
+                        Err(HostError::Cancelled("secret cancel body".into()))
+                    })),
+                    Outcome::Failed => Box::pin(futures_util::stream::once(async {
+                        Err(HostError::failed("secret upstream error body"))
+                    })),
+                };
+                let collected = collect_observed(stream, started, &first_chunk).await?;
+                Ok(InvokeReply {
+                    text: collected.text,
+                    stop_reason: collected.stop_reason,
+                    usage: collected.usage,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_emits_redacted_auxiliary_call_events() {
+        let root = rutis::Ctx::root().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _listener = root
+            .listen::<AuxiliaryModelCallObserved>()
+            .name(AUXILIARY_CALL_EVENT)
+            .on(move |event, _| {
+                let _ = tx.send((*event).clone());
+                async { Ok(None) }
+            })
+            .unwrap();
+
+        let ops = Arc::new(StubOperations(Mutex::new(Outcome::Ok)));
+        let service = ProviderService::with_emitter(ops.clone(), &root);
+        let cancel = CancellationToken::new();
+        let req = || InvokeRequest {
+            request: ModelRequest::new(
+                "acme",
+                "small",
+                vec![Message::text(Role::User, "sk-secret-do-not-emit")],
+            ),
+            mode: InvokeMode::Once,
+        };
+
+        assert!(service.invoke(req(), cancelled_on(&cancel)).await.is_ok());
+        *ops.0.lock().unwrap() = Outcome::Cancelled;
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            service.invoke(req(), cancelled_on(&cancelled)).await,
+            Err(ModelPortError::Cancelled { .. })
+        ));
+        *ops.0.lock().unwrap() = Outcome::Failed;
+        assert!(matches!(
+            service.invoke(req(), cancelled_on(&cancel)).await,
+            Err(ModelPortError::Failed { .. })
+        ));
+
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            events.push(
+                tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+
+        assert_eq!(events[0].provider_id, "acme");
+        assert_eq!(events[0].model_id, "small");
+        assert_eq!(events[0].status, AuxiliaryCallStatus::Completed);
+        assert!(events[0].first_chunk_ms.is_some());
+        assert!(events[0].first_chunk_ms.unwrap() <= events[0].duration_ms);
+        assert!(
+            serde_json::to_string(&events[0])
+                .unwrap()
+                .contains("\"firstChunkMs\":")
+        );
+        assert_eq!(
+            events[0].usage.as_ref().map(|usage| usage.total_tokens),
+            Some(15.0)
+        );
+
+        assert_eq!(events[1].status, AuxiliaryCallStatus::Cancelled);
+        assert!(events[1].first_chunk_ms.is_none());
+        assert!(events[1].usage.is_none());
+
+        assert_eq!(events[2].status, AuxiliaryCallStatus::Failed);
+        assert!(events[2].first_chunk_ms.is_none());
+        assert!(events[2].usage.is_none());
+
+        for event in &events {
+            let wire = serde_json::to_string(event).unwrap();
+            assert!(!wire.contains("sk-secret-do-not-emit"), "{wire}");
+            assert!(!wire.contains("secret cancel body"), "{wire}");
+            assert!(!wire.contains("secret upstream error body"), "{wire}");
+        }
+    }
 }

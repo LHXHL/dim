@@ -1572,6 +1572,33 @@ fn provider_codes_and_request_ids_are_one_bounded_line() {
     assert!(request_id.starts_with("first "), "{request_id}");
 }
 
+#[test]
+fn xai_responses_can_report_more_reasoning_than_text_tokens() {
+    let usage = NativeUsage {
+        input_tokens: InputTokenUsage {
+            total: Some(32),
+            ..Default::default()
+        },
+        output_tokens: OutputTokenUsage {
+            total: Some(9),
+            reasoning: Some(110),
+            ..Default::default()
+        },
+        raw: Some(
+            serde_json::from_value(json!({
+                "input_tokens": 32, "output_tokens": 9, "total_tokens": 151,
+                "output_tokens_details": {"reasoning_tokens": 110}
+            }))
+            .unwrap(),
+        ),
+    };
+    let recorded = usage_chunk(ModelProtocol::XaiResponses, usage).unwrap();
+    assert_eq!(recorded.prompt_tokens, 32.0);
+    assert_eq!(recorded.completion_tokens, 119.0);
+    assert_eq!(recorded.reasoning_tokens, Some(110.0));
+    assert_eq!(recorded.total_tokens, 151.0);
+}
+
 #[tokio::test]
 async fn recorded_reasoning_tokens_reach_the_agent_usage() {
     let usage = NativeUsage {

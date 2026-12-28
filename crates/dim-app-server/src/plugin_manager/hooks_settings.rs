@@ -742,6 +742,14 @@ pub struct HookSourcesRequest {
     pub cwd: String,
 }
 
+fn uses_bare_relative_command(command: &str) -> bool {
+    let trimmed = command.trim_start();
+    trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+}
+
 fn validate_hooks_plugin(
     plugin: &str,
     dir: &str,
@@ -751,6 +759,26 @@ fn validate_hooks_plugin(
     serde_json::from_value::<HooksDocument>(document)
         .map_err(|_| SettingsError::Invalid("invalid hook document"))
         .and_then(|document| {
+            for handler in document
+                .hooks
+                .values()
+                .flatten()
+                .flat_map(|group| &group.hooks)
+            {
+                if handler
+                    .command
+                    .as_deref()
+                    .is_some_and(uses_bare_relative_command)
+                    || handler
+                        .command_windows
+                        .as_deref()
+                        .is_some_and(uses_bare_relative_command)
+                {
+                    return Err(SettingsError::Invalid(
+                        "plugin hook commands run in the workspace; use $DIM_PLUGIN_ROOT/ for bundled scripts",
+                    ));
+                }
+            }
             let registration = HooksPluginDocument {
                 dir,
                 hooks: document.hooks,
@@ -1219,5 +1247,79 @@ mod tests {
         assert!(matches!(snapshot.sources[1].state, HookSourceState::Ok));
         root.shutdown().await.unwrap();
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn plugin_hooks_reject_bare_relative_commands() {
+        let dir = std::env::temp_dir().join("dim-hook-plugin");
+        let dir = dir.to_str().unwrap();
+        for command in [
+            "./scripts/check.sh",
+            "../shared/check.sh",
+            "./scripts/check.sh --config \"$DIM_PLUGIN_ROOT/config.json\"",
+            ".\\scripts\\check.cmd",
+            "..\\shared\\check.cmd",
+        ] {
+            let error = validate_hooks_plugin(
+                "demo",
+                dir,
+                serde_json::json!({
+                    "hooks": {
+                        "PostToolUse": [{
+                            "hooks": [{ "type": "command", "command": command }]
+                        }]
+                    }
+                }),
+            )
+            .err()
+            .expect("expected bare relative hook command error");
+            assert_eq!(
+                error.reason(),
+                Some(
+                    "plugin hook commands run in the workspace; use $DIM_PLUGIN_ROOT/ for bundled scripts"
+                )
+            );
+        }
+        let win_error = validate_hooks_plugin(
+            "demo",
+            dir,
+            serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [{
+                        "hooks": [{
+                            "type": "command",
+                            "command": "$DIM_PLUGIN_ROOT/scripts/check.sh",
+                            "commandWindows": "./scripts/check.cmd"
+                        }]
+                    }]
+                }
+            }),
+        )
+        .err()
+        .expect("expected bare relative windows hook command error");
+        assert_eq!(
+            win_error.reason(),
+            Some(
+                "plugin hook commands run in the workspace; use $DIM_PLUGIN_ROOT/ for bundled scripts"
+            )
+        );
+        for command in [
+            "$DIM_PLUGIN_ROOT/scripts/check.sh",
+            "${DIM_PLUGIN_ROOT}/scripts/check.sh",
+            "fixture-guard",
+        ] {
+            validate_hooks_plugin(
+                "demo",
+                dir,
+                serde_json::json!({
+                    "hooks": {
+                        "PostToolUse": [{
+                            "hooks": [{ "type": "command", "command": command }]
+                        }]
+                    }
+                }),
+            )
+            .unwrap();
+        }
     }
 }

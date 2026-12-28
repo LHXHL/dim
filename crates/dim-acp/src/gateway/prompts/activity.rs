@@ -571,10 +571,10 @@ pub(in crate::gateway) async fn recover_gap(
                 .turn
                 .as_ref()
                 .is_some_and(|turn| match &event.content {
-                    EventContent::TurnStart(data) => &data.turn_id == turn,
-                    EventContent::ToolCall(data) => &data.turn_id == turn,
-                    EventContent::ToolCompleted(data) => &data.turn_id == turn,
-                    EventContent::ToolResult(data) => &data.turn_id == turn,
+                    EventContent::TurnStart(data) => data.turn_id == turn.turn_id,
+                    EventContent::ToolCall(data) => data.turn_id == turn.turn_id,
+                    EventContent::ToolCompleted(data) => data.turn_id == turn.turn_id,
+                    EventContent::ToolResult(data) => data.turn_id == turn.turn_id,
                     _ => false,
                 });
             if current_turn

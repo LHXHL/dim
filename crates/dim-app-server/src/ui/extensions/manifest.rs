@@ -72,6 +72,15 @@ pub(super) fn relative(value: &str) -> Result<&Path, String> {
     Ok(path)
 }
 
+const SUPPORTED_PLACEMENTS: &[&str] = &["session-panel"];
+const SUPPORTED_CAPABILITIES: &[&str] = &[
+    "session.state",
+    "session.history",
+    "session.submit",
+    "session.stop",
+    "resources",
+];
+
 pub(super) fn validate_panels(panels: &[Panel]) -> Result<(), String> {
     if panels.is_empty() {
         return Err("UI panels must not be empty".into());
@@ -102,6 +111,9 @@ pub(super) fn validate_panels(panels: &[Panel]) -> Result<(), String> {
         if let Some(icon) = &panel.icon {
             relative(icon)?;
         }
+        if !SUPPORTED_PLACEMENTS.contains(&panel.placement.as_str()) {
+            return Err("Unsupported UI panel placement; expected session-panel".into());
+        }
         let mut required = BTreeSet::new();
         if panel
             .requires
@@ -109,6 +121,16 @@ pub(super) fn validate_panels(panels: &[Panel]) -> Result<(), String> {
             .any(|name| name.is_empty() || !required.insert(name))
         {
             return Err("UI capability names must be nonempty and unique".into());
+        }
+        if panel
+            .requires
+            .iter()
+            .any(|name| !SUPPORTED_CAPABILITIES.contains(&name.as_str()))
+        {
+            return Err(
+                "Unsupported UI panel capability; expected session.state, session.history, session.submit, session.stop, or resources"
+                    .into(),
+            );
         }
         let mut methods = BTreeSet::new();
         if panel.methods.iter().any(|method| {

@@ -11,6 +11,31 @@ fn last_list_state(messages: &str) -> &str {
     &messages[at..]
 }
 
+pub(super) fn enable_project_skill_in_settings(home: &Path, name: &str) {
+    let root = home.join("work/.agents/skills");
+    let root = root.canonicalize().unwrap_or(root);
+    let id = format!(
+        "workspace:{}:{name}",
+        root.to_string_lossy().replace('\\', "/")
+    );
+    let path = home.join("skills.json");
+    let mut document = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({"disabledSkillIds": []}));
+    let list = document
+        .as_object_mut()
+        .unwrap()
+        .entry("enabledProjectSkillIds")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap();
+    if !list.iter().any(|entry| entry.as_str() == Some(&id)) {
+        list.push(json!(id));
+    }
+    std::fs::write(path, serde_json::to_string(&document).unwrap()).unwrap();
+}
+
 fn write_skill(home: &Path, name: &str, description: &str, body: &str) {
     let dir = home.join("work/.agents/skills").join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -19,6 +44,7 @@ fn write_skill(home: &Path, name: &str, description: &str, body: &str) {
         format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n"),
     )
     .unwrap();
+    enable_project_skill_in_settings(home, name);
 }
 
 fn write_project_skills(home: &Path) {
@@ -2038,6 +2064,7 @@ async fn a_child_branch_and_a_fork_see_the_list_the_parent_was_delivered() {
         "Writes product documentation",
         "Follow docs-style.",
     );
+    enable_project_skill_in_settings(home.path(), "release-ops");
     let (server, mut plain, model) = product(home.path(), None).await;
     select_model(&mut plain).await;
     let mut client = update_client(&server).await;
@@ -4754,6 +4781,7 @@ fn write_hidden_skill(home: &Path, name: &str, description: &str, body: &str) {
         ),
     )
     .unwrap();
+    enable_project_skill_in_settings(home, name);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4828,6 +4856,7 @@ async fn an_append_adoption_recomputes_the_list_from_the_current_catalog() {
         "Writes product documentation",
         "Follow docs-style.",
     );
+    enable_project_skill_in_settings(home.path(), "new-skill");
     let (server, mut plain, model) = product(home.path(), None).await;
     select_model(&mut plain).await;
     let mut client = update_client(&server).await;
@@ -5102,6 +5131,98 @@ async fn an_append_adoption_does_not_rewrite_an_unchanged_list() {
         before,
         "an absent list wrote another Revoke"
     );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_skills_start_disabled_until_explicitly_enabled() {
+    let home = private_temp_dir("dh-skills-project-default-");
+    let dir = home.path().join("work/.agents/skills/opt-in");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: opt-in\ndescription: Requires explicit enablement\n---\n\nOPT-IN-BODY\n",
+    )
+    .unwrap();
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+    let cwd = home.path().join("work").to_string_lossy().to_string();
+    let catalog = client.rpc("skills.catalog", json!({"cwd": cwd})).await;
+    assert_ok(&catalog);
+    let entry = catalog["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "opt-in")
+        .unwrap();
+    assert_eq!(entry["source"], "project", "{entry}");
+    assert_eq!(entry["enabled"], false, "{entry}");
+    let id = create(&mut client, home.path(), json!({"tools": ["skill"]})).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    deletion::turn(&mut client, &id, "before enable").await;
+    assert!(skill_names(&mut client, &id, "main").await.is_empty());
+    assert!(latest_skill_list(&session).await.is_none());
+    let before = {
+        let requests = model.requests.lock().unwrap();
+        let req = requests.last().unwrap();
+        format!(
+            "{}\n{}",
+            serde_json::to_string(&req.system).unwrap(),
+            serde_json::to_string(&req.messages).unwrap()
+        )
+    };
+    assert!(!before.contains("opt-in"), "{before}");
+
+    let skill_id = entry["id"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "skills.set_enabled",
+                json!({"cwd": cwd, "id": skill_id, "enabled": true}),
+            )
+            .await,
+    );
+    settled("enabled project skill appears in session list", async {
+        while !skill_names(&mut client, &id, "main")
+            .await
+            .iter()
+            .any(|name| name == "opt-in")
+            || !latest_skill_list(&session)
+                .await
+                .is_some_and(|list| list.contains("opt-in"))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    deletion::turn(&mut client, &id, "after enable").await;
+    let enabled =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let last = last_list_state(&enabled);
+    assert!(last.contains("opt-in"), "{last}");
+
+    assert_ok(
+        &client
+            .rpc(
+                "skills.set_enabled",
+                json!({"cwd": cwd, "id": skill_id, "enabled": false}),
+            )
+            .await,
+    );
+    settled("disabled project skill leaves session list", async {
+        while skill_names(&mut client, &id, "main")
+            .await
+            .iter()
+            .any(|name| name == "opt-in")
+            || latest_skill_list(&session).await.as_deref()
+                != Some("<dim-state source=\"dim/skills/list\" cleared=\"true\"></dim-state>")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     server.shutdown();
     server.join().await.unwrap();
 }

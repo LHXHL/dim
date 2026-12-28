@@ -1456,6 +1456,7 @@ fn write_member_skills(home: &Path) {
             format!("---\nname: {name}\ndescription: {description}\n---\n\nFollow {name}.\n"),
         )
         .unwrap();
+        super::skills::enable_project_skill_in_settings(home, name);
     }
 }
 

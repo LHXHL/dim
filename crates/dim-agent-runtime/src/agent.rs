@@ -163,6 +163,7 @@ impl Agent {
         id: String,
         options: RestoreSessionOptions,
     ) -> Result<Session> {
+        self.check_anchor()?;
         let mut config = self
             .0
             .assembly
@@ -182,6 +183,24 @@ impl Agent {
         crate::memory::trim_if_large();
         Ok(session)
     }
+    fn check_anchor(&self) -> Result<()> {
+        if self.0.closing.is_cancelled() {
+            return Err(AgentError::Closed("agent".into()));
+        }
+        if !self
+            .0
+            .placement
+            .anchor
+            .scope()
+            .iter()
+            .any(|scope| scope.group == AGENT_GROUP)
+        {
+            return Err(AgentError::Build(format!(
+                "anchor context has no enclosing {AGENT_GROUP} instance; create an {AGENT_GROUP} instance with Loader::create_instance and pass a Ctx from inside it to AgentBuilder::build"
+            )));
+        }
+        Ok(())
+    }
     async fn create(
         &self,
         id: String,
@@ -189,9 +208,7 @@ impl Agent {
         start: SessionStart,
         extension: Option<Extension>,
     ) -> Result<Session> {
-        if self.0.closing.is_cancelled() {
-            return Err(AgentError::Closed("agent".into()));
-        }
+        self.check_anchor()?;
         let assembly = self.0.assembly.clone();
         let (send, mut recv) = watch::channel(None);
         {
@@ -729,4 +746,143 @@ fn below(
         id = *parent;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_session_rejects_anchor_without_enclosing_agent_group() {
+        let root = rutis::Ctx::root().unwrap();
+        let builder = AgentBuilder::new(AgentConfig::default());
+        let plugin = rutis_loader::LoaderPlugin::new(
+            Modules::new(),
+            rutis_loader::LoaderOptions {
+                catalog: builder.catalog().clone(),
+                ..Default::default()
+            },
+        );
+        let loader = plugin.handle();
+        let _view = root.plugin(plugin);
+        let agent = builder.build(loader, &root);
+        let error = agent
+            .create_session(SessionConfig::default(), CreateSessionOptions::default())
+            .await
+            .err()
+            .expect("missing agent group must fail");
+        assert!(
+            matches!(&error, AgentError::Build(message) if message.contains(AGENT_GROUP)),
+            "expected Build error naming {AGENT_GROUP}, got {error:?}"
+        );
+        agent.close().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+
+    struct SlowConfigStore {
+        inner: MemoryTimelineStore,
+        config_reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TimelineStore for SlowConfigStore {
+        fn query<'a>(
+            &'a self,
+            scope: &'a TimelineReadScope,
+            query: &'a crate::QuerySpec,
+            page: Option<&'a crate::QueryPage>,
+        ) -> BoxFuture<'a, Result<crate::QueryResult>> {
+            self.inner.query(scope, query, page)
+        }
+        fn create_session<'a>(
+            &'a self,
+            session_id: &'a str,
+            config: &'a SessionConfig,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.inner.create_session(session_id, config)
+        }
+        fn rollback_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.inner.rollback_session(session_id)
+        }
+        fn release_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.inner.release_session(session_id)
+        }
+        fn session_config<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<Option<SessionConfig>>> {
+            let reads = self.config_reads.clone();
+            Box::pin(async move {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                self.inner.session_config(session_id).await
+            })
+        }
+        fn branches<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<Vec<StoredBranch>>> {
+            self.inner.branches(session_id)
+        }
+        fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, Result<u64>> {
+            self.inner.head(key)
+        }
+        fn append(
+            &self,
+            key: TimelineKey,
+            events: Vec<StoredEvent>,
+            publish: PublishCallback,
+        ) -> Result<()> {
+            self.inner.append(key, events, publish)
+        }
+        fn batch_end<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            sequence: u64,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.inner.batch_end(key, sequence)
+        }
+        fn trace<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            sequence: u64,
+        ) -> BoxFuture<'a, Result<Option<TimelineTrace>>> {
+            self.inner.trace(key, sequence)
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_session_rejects_anchor_without_enclosing_agent_group_before_store_io() {
+        let root = rutis::Ctx::root().unwrap();
+        let config_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        builder.timeline_store(TimelineStoreBinding::new(Arc::new(SlowConfigStore {
+            inner: MemoryTimelineStore::default(),
+            config_reads: config_reads.clone(),
+        })));
+        let plugin = rutis_loader::LoaderPlugin::new(
+            Modules::new(),
+            rutis_loader::LoaderOptions {
+                catalog: builder.catalog().clone(),
+                ..Default::default()
+            },
+        );
+        let loader = plugin.handle();
+        let _view = root.plugin(plugin);
+        let agent = builder.build(loader, &root);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            agent.restore_session("missing".into(), RestoreSessionOptions::default()),
+        )
+        .await
+        .expect("restore_session must fail before waiting on store I/O");
+        let error = result.err().expect("missing agent group must fail");
+        assert!(
+            matches!(&error, AgentError::Build(message) if message.contains(AGENT_GROUP)),
+            "expected Build error naming {AGENT_GROUP}, got {error:?}"
+        );
+        assert_eq!(
+            config_reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "restore_session must not call session_config when anchor lacks {AGENT_GROUP}"
+        );
+        agent.close().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
 }
