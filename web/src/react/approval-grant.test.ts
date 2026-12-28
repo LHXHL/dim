@@ -166,4 +166,30 @@ describe("Approval resolved grant path", () => {
     })
     expect(container.querySelector(".rw-approval-resolved")).toBeNull()
   })
+
+  it("strips Windows verbatim prefixes and sanitizes control and bidi characters", async () => {
+    await renderApproval({
+      sessionId: "s-1",
+      branchId: ROOT_BRANCH_ID,
+      requestId: "req-win-same",
+      call: { name: "write", input: { path: "C:\\work\\note.txt", content: "hello" } },
+      reason: "PreToolUse hook asked for confirmation",
+      env: "local",
+      grant: { path: "\\\\?\\C:\\work\\note.txt", kind: "file", mode: "write" },
+    })
+    expect(container.querySelector(".rw-approval-resolved")).toBeNull()
+
+    await renderApproval({
+      sessionId: "s-1",
+      branchId: ROOT_BRANCH_ID,
+      requestId: "req-win-diff",
+      call: { name: "write", input: { path: "C:\\work\\link.txt", content: "hello" } },
+      reason: "PreToolUse hook asked for confirmation",
+      env: "local",
+      grant: { path: "\\\\?\\C:\\outside\\\u202esecret\n\u0007.txt\u2069", kind: "file", mode: "write" },
+    })
+    expect(container.querySelector(".rw-approval-resolved")?.textContent).toBe(
+      "Resolves to: C:\\outside\\secret .txt",
+    )
+  })
 })

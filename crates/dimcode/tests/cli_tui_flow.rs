@@ -10605,7 +10605,23 @@ fn tui_member_approval_shows_target_environment_and_only_allow_once_or_reject() 
 fn tui_approval_shows_resolved_grant_path_only_when_it_differs() {
     for fullscreen in [false, true] {
         let home = Home::new();
-        let daemon = home.daemon(|wire| {
+        let workspace = home.0.join("work");
+        fs::create_dir(&workspace).unwrap();
+        let target = home.0.join("real-secret.txt");
+        fs::write(&target, "secret").unwrap();
+        std::os::unix::fs::symlink(&target, workspace.join("data")).unwrap();
+        let expected = format!(
+            "Resolves to: {}",
+            fs::canonicalize(&target).unwrap().display()
+        );
+        let resolved =
+            dim_agent_capabilities::permission::session_grants::resolve_grant_path_with_home(
+                &workspace,
+                Some(&home.0),
+                "./data",
+            )
+            .unwrap();
+        let daemon = home.daemon(move |wire| {
             wire.hello(&[]);
             let attach = wire.read("session.attach");
             wire.reply(&attach, attach_record(&attach));
@@ -10627,7 +10643,7 @@ fn tui_approval_shows_resolved_grant_path_only_when_it_differs() {
                     "call": {"name": "write", "input": {"path": "./data", "content": "hi"}},
                     "reason": "PreToolUse hook asked for review",
                     "env": "local",
-                    "grant": {"path": "/outside/real-secret.txt", "kind": "file", "mode": "write"}
+                    "grant": {"path": resolved, "kind": "file", "mode": "write"}
                 }),
             );
             let answer = wire.read("approval.respond");
@@ -10682,7 +10698,7 @@ fn tui_approval_shows_resolved_grant_path_only_when_it_differs() {
         });
         let mut terminal = Terminal::resume_tui(command);
         terminal.resize(120, 24);
-        terminal.until("Resolves to: /outside/real-secret.txt");
+        terminal.until(&expected);
         assert!(
             terminal
                 .transcript

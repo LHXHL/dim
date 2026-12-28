@@ -3236,5 +3236,84 @@ mod tests {
         .with_env(Some("e2b-1".into()), true);
         let rendered = strip(&absent.render_sized(90, 12, &theme.palette).join("\n"));
         assert!(!rendered.contains("Resolves to:"), "{rendered}");
+
+        for (input, grant_path, expected) in [
+            (r"C:\work\note.txt", r"\\?\C:\work\note.txt", None),
+            (r"C:", r"\\?\C:\", Some(r"C:\")),
+            (r"//server/share/dir", r"\\?\unc\server\share\dir", None),
+            (r"c:/Work/Dir///", r"\\?\C:\work\dir", None),
+            (r"\\?\C:\work\note.txt", r"C:\work\note.txt", None),
+            (r"\\SERVER\Share/dir/", r"\\?\UNC\server\share\dir", None),
+            (
+                r"C:\work\link.txt",
+                r"\\?\C:\outside\Real.txt",
+                Some(r"C:\outside\Real.txt"),
+            ),
+            (
+                r".\link.txt",
+                r"\\?\UNC\server\share\real.txt",
+                Some(r"\\server\share\real.txt"),
+            ),
+            (
+                r".\link.txt",
+                r"\\?\Volume{abc}\real.txt",
+                Some(r"\\?\Volume{abc}\real.txt"),
+            ),
+            (
+                "/outside/Same.txt",
+                "/outside/same.txt",
+                Some("/outside/same.txt"),
+            ),
+            (r"/outside/a\b", "/outside/a/b", Some("/outside/a/b")),
+        ] {
+            let prompt = PermissionPrompt::new(
+                "req-path".into(),
+                "main".into(),
+                "Hook replaced reason".into(),
+                "write".into(),
+                serde_json::json!({ "path": input }),
+                false,
+            )
+            .with_grant(Some(SessionGrant {
+                path: std::path::PathBuf::from(grant_path),
+                kind: GrantKind::File,
+                mode: GrantMode::Write,
+            }));
+            let rendered = strip(&prompt.render_sized(100, 12, &theme.palette).join("\n"));
+            match expected {
+                Some(path) => assert!(
+                    rendered.contains(&format!("Resolves to: {path}")),
+                    "{rendered}"
+                ),
+                None => assert!(!rendered.contains("Resolves to:"), "{rendered}"),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permission_prompt_omits_matching_windows_canonical_path() {
+        use dim_agent_types::grant::{GrantKind, GrantMode, SessionGrant};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "a").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        let input = canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        let prompt = PermissionPrompt::new(
+            "req-win".into(),
+            "main".into(),
+            "Hook replaced reason".into(),
+            "write".into(),
+            serde_json::json!({ "path": input }),
+            false,
+        )
+        .with_grant(Some(SessionGrant {
+            path: canonical,
+            kind: GrantKind::File,
+            mode: GrantMode::Write,
+        }));
+        let theme = Theme::system(ColorMode::Ansi16, Appearance::Dark, None);
+        let rendered = strip(&prompt.render_sized(140, 12, &theme.palette).join("\n"));
+        assert!(!rendered.contains("Resolves to:"), "{rendered}");
     }
 }
