@@ -208,37 +208,53 @@ struct SessionId<'a> {
 }
 
 impl State {
+    fn discard_compaction_stop(&mut self, branch: &str) {
+        self.stops.retain(|stop| {
+            let StopTarget::Compaction { command, .. } = stop.target else {
+                return true;
+            };
+            if stop.branch != branch || matches!(stop.stage, StopStage::Sent(_)) {
+                return true;
+            }
+            if let Some(local) = self.commands.front_mut()
+                && Some(local.token) == command
+                && let Some(compact) = &mut local.compact
+            {
+                compact.discarded = true;
+            }
+            false
+        });
+    }
+
     fn next_stop<'a>(
         &'a mut self,
         session_id: &'a str,
         projection: &Projection,
     ) -> Option<(Uuid, StopRequest<'a>)> {
+        if projection.turn.is_some() {
+            self.discard_compaction_stop(&projection.branch);
+        }
         let manual = self.activity.manual();
-        let mut cmd = self
+        let cmd = self
             .commands
             .front_mut()
-            .and_then(|local| local.sent_compaction(&projection.branch));
+            .and_then(|local| local.sent_compaction(&projection.branch))
+            .map(|(token, _)| token);
         let mut stopping_command = false;
         self.stops.retain_mut(|stop| {
             let StopTarget::Compaction { start, command } = &mut stop.target else {
                 return true;
             };
-            let local = cmd.as_mut().filter(|(id, _)| Some(*id) == *command);
+            let local = cmd.is_some() && cmd == *command;
             if matches!(stop.stage, StopStage::Sent(_)) {
-                stopping_command |= local.is_some();
+                stopping_command |= local;
                 return true;
             }
             if stop.branch != projection.branch {
                 return false;
             }
-            if projection.turn.is_some() {
-                if let Some((_, compact)) = local {
-                    compact.discarded = true;
-                }
-                return false;
-            }
             *start = start.filter(|id| manual == Some(*id));
-            local.is_some() || start.is_some()
+            local || start.is_some()
         });
         let defer_compaction =
             stopping_command || manual.is_none() && self.activity.pending_manual.is_none();
@@ -257,7 +273,7 @@ impl State {
             StopTarget::Turn(id) => Some(id.as_str()),
             StopTarget::Compaction { start, command } => {
                 *start = manual;
-                *command = cmd.map(|(id, _)| id);
+                *command = cmd;
                 None
             }
         };

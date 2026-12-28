@@ -2454,16 +2454,11 @@ async fn compact_reply_settles_without_a_start_notification() {
 
 #[tokio::test]
 async fn cancellation_waits_for_a_new_manual_compaction_after_the_previous_one_ends() {
-    cancel_across_compactions(false, false).await;
-    cancel_across_compactions(false, true).await;
+    cancel_after_compaction_end(false).await;
+    cancel_after_compaction_end(true).await;
 }
 
-#[tokio::test]
-async fn pending_withdrawal_preserves_compaction_cancellation_across_a_late_end() {
-    cancel_across_compactions(true, false).await;
-}
-
-async fn cancel_across_compactions(withdraw: bool, intervening_turn: bool) {
+async fn cancel_after_compaction_end(intervening_turn: bool) {
     let (mut h, mut c) = open(false).await;
     c.event("main", compact_command(9));
     c.event("main", compacting(10));
@@ -2471,21 +2466,9 @@ async fn cancel_across_compactions(withdraw: bool, intervening_turn: bool) {
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
     h.answer(3).await;
-    if withdraw {
-        h.unkeyed(4, "held").await;
-        c.queued("held", 11).await;
-        h.barrier(&mut c, 5).await;
-        h.cancel().await;
-        let pending = c.call("session.input.withdraw").await;
-        c.event("main", compacted(12, 10, "completed"));
-        h.barrier(&mut c, 6).await;
-        c.ok(&pending, json!({"status":"deleted","sequence":13}));
-        assert_eq!(h.answer(4).await["error"]["code"], -32800);
-    } else {
-        c.event("main", compacted(12, 10, "completed"));
-        h.barrier(&mut c, 6).await;
-        h.cancel().await;
-    }
+    c.event("main", compacted(12, 10, "completed"));
+    h.barrier(&mut c, 6).await;
+    h.cancel().await;
     assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
     if intervening_turn {
         c.event("main", turn("other", 13, None));
@@ -2507,6 +2490,141 @@ async fn cancel_across_compactions(withdraw: bool, intervening_turn: bool) {
     c.reject(&compact, "compaction_cancelled");
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+    h.finish().await;
+}
+
+async fn cancel_during_withdrawal(
+    before: Vec<Value>,
+    during: Vec<Value>,
+) -> (Harness, Controls, Value) {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    h.unkeyed(4, "held").await;
+    c.queued("held", 9).await;
+    for event in before {
+        c.event("main", event);
+    }
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    let withdraw = c.call("session.input.withdraw").await;
+    for event in during {
+        c.event("main", event);
+    }
+    h.barrier(&mut c, 6).await;
+    c.ok(&withdraw, json!({"status":"deleted","sequence":15}));
+    assert_eq!(h.answer(4).await["error"]["code"], -32800);
+    (h, c, compact)
+}
+
+async fn require_fresh_cancel(before: Vec<Value>, mut during: Vec<Value>, started: bool) {
+    if started {
+        during.extend([compact_command(13), compacting(14)]);
+    }
+    let (mut h, mut c, compact) = cancel_during_withdrawal(before, during).await;
+    assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    if !started {
+        c.event("main", compact_command(16));
+        assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+    }
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
+    if !started {
+        c.event("main", compacting(17));
+    }
+    c.event(
+        "main",
+        compacted(19, if started { 14 } else { 17 }, "cancelled"),
+    );
+    c.ok(&stop, json!({"sequence":18}));
+    c.ok(&compact, json!({"status":"completed","sequence":12}));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 11).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn compaction_ending_during_withdrawal_does_not_stop_the_next_accepted_command() {
+    require_fresh_cancel(
+        vec![compact_command(10), compacting(11)],
+        vec![compacted(12, 11, "completed")],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn compaction_ending_during_withdrawal_does_not_stop_the_next_running_compaction() {
+    require_fresh_cancel(
+        vec![compact_command(10), compacting(11)],
+        vec![compacted(12, 11, "completed")],
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn first_compaction_seen_during_withdrawal_expires_the_stop_at_its_end() {
+    require_fresh_cancel(
+        vec![],
+        vec![
+            compact_command(10),
+            compacting(11),
+            compacted(12, 11, "completed"),
+        ],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unstarted_compaction_ending_during_withdrawal_expires_the_stop() {
+    let end = json!({"id":"end","sequence":12,"create_at":1,"type":"context","name":"compaction",
+        "data":{"command":10,"through":10,"status":"cancelled","reason":"stopped"}});
+    let (mut h, mut c, compact) =
+        cancel_during_withdrawal(vec![], vec![compact_command(10), end]).await;
+    c.event("main", compact_command(16));
+    assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    h.cancel().await;
+    assert_eq!(collect_stops(&mut h, &mut c, 9).await, ["main"]);
+    c.reject(&compact, "compaction_cancelled");
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn automatic_compaction_ending_during_withdrawal_keeps_the_manual_stop() {
+    let mut automatic = compacting(11);
+    automatic["data"] = json!({"trigger":"threshold","strategy":"summary","through":10});
+    let (mut h, mut c, compact) =
+        cancel_during_withdrawal(vec![], vec![automatic, compacted(12, 11, "completed")]).await;
+    c.event("main", compact_command(16));
+    assert_eq!(collect_stops(&mut h, &mut c, 7).await, ["main"]);
+    c.reject(&compact, "compaction_cancelled");
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn compaction_expiry_releases_new_prompts_and_preserves_normal_completion() {
+    let (mut h, mut c, compact) = cancel_during_withdrawal(
+        vec![compact_command(10), compacting(11)],
+        vec![compacted(12, 11, "completed")],
+    )
+    .await;
+    h.unkeyed(7, "next").await;
+    c.queued("next", 16).await;
+    c.event("main", terminal("next", 17, "applied"));
+    assert_eq!(h.answer(7).await["result"]["messageId"], "next");
+    c.ok(&compact, json!({"status":"completed","sequence":12}));
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
     h.finish().await;
 }
 
@@ -3748,7 +3866,12 @@ async fn compact_reply_during_withdrawal(success: bool, next: Option<bool>) {
             "completed"
         };
         c.event("main", compacted(15, 14, status));
-        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        let reason = if success && !cancel_again {
+            "end_turn"
+        } else {
+            "cancelled"
+        };
+        assert_eq!(h.state("idle").await["stopReason"], reason);
     }
     assert!(collect_stops(&mut h, &mut c, 20).await.is_empty());
     h.finish().await;
