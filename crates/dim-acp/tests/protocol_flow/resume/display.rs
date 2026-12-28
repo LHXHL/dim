@@ -1723,7 +1723,7 @@ async fn file_changes_use_execution_side_paths_and_omit_absent_patches() {
 }
 
 #[tokio::test]
-async fn file_changes_require_a_successful_matching_call_without_mcp_identity() {
+async fn file_changes_require_a_successful_write_or_edit_call() {
     let (mut h, c) = open(false).await;
     c.event(
         "main",
@@ -1731,7 +1731,8 @@ async fn file_changes_require_a_successful_matching_call_without_mcp_identity() 
             9,
             "tool-call",
             json!({"calls":[
-                {"id":"m","name":"write","input":{},"mcp":{"serverId":"server","toolName":"write"}},
+                {"id":"m","name":"mcp_docs_write_hd7dbf1154b0f","input":{},
+                 "mcp":{"serverId":"docs","toolName":"write"}},
                 {"id":"e","name":"edit","input":{}},
                 {"id":"r","name":"read","input":{}},
                 {"id":"l","name":"write","input":{"path":"new","content":"created"}}

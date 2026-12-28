@@ -24,7 +24,6 @@ pub(in crate::gateway) struct Record {
     sequence: u64,
     delivered: u64,
     deferred: bool,
-    mcp: bool,
     before_history: Option<Box<Call>>,
 }
 
@@ -281,7 +280,6 @@ impl Tools {
         if let Some((turn, call)) = approval.subject_tool() {
             let mut record = Record::new(&approval.branch_id, turn, &call);
             record.call = call;
-            record.mcp = approval.call.mcp.is_some();
             self.preparing.push((token.sent.clone(), record));
         }
     }
@@ -290,10 +288,7 @@ impl Tools {
         for (sent, r) in self.preparing.extract_if(.., |(s, _)| s.get().is_some()) {
             let id = r.call.tool_call_id.to_string();
             if sent.get() == Some(&true) && !self.finished.contains_key(&id) {
-                self.records
-                    .entry(id)
-                    .and_modify(|current| current.mcp |= r.mcp)
-                    .or_insert(r);
+                self.records.entry(id).or_insert(r);
             }
         }
     }
@@ -354,7 +349,6 @@ impl Tools {
 
     fn merge(&mut self, id: String, record: Record) -> &mut Record {
         let current = self.records.entry(id).or_insert_with(|| record.clone());
-        current.mcp |= record.mcp;
         if !terminal(&current.call)
             && (record.sequence > current.sequence || terminal(&record.call))
         {
@@ -562,7 +556,7 @@ impl Tools {
                 .map(|(id, r)| (id.clone(), r.turn.clone())),
             _ => None,
         };
-        let mut apply = |turn: &str, mut patch: Call, result: Option<&ToolResult>, mcp: bool| {
+        let mut apply = |turn: &str, mut patch: Call, result: Option<&ToolResult>| {
             let key = patch.tool_call_id.to_string();
             if self.finished.contains_key(&key)
                 || view != View::Current && !self.records.contains_key(&key)
@@ -576,7 +570,6 @@ impl Tools {
             if terminal(&r.call) {
                 return;
             }
-            r.mcp |= mcp;
             if sequence != 0 && r.sequence >= sequence {
                 if !patch.raw_input.is_value() || r.call.raw_input.is_value() {
                     return;
@@ -621,7 +614,6 @@ impl Tools {
             if let Some(result) = result {
                 let diff = if matches!(event, EventContent::ToolResult(_))
                     && patch.status.value() == Some(&Status::Completed)
-                    && !r.mcp
                     && matches!(
                         r.call.name.value().map(String::as_str),
                         Some("write" | "edit")
@@ -679,35 +671,22 @@ impl Tools {
                     d.mcp.as_ref(),
                 ),
                 None,
-                d.mcp.is_some(),
             ),
-            EventContent::ToolUse(d) => apply(
-                &d.turn_id,
-                call(&d.request_id, &d.call),
-                None,
-                d.call.mcp.is_some(),
-            ),
+            EventContent::ToolUse(d) => apply(&d.turn_id, call(&d.request_id, &d.call), None),
             EventContent::ToolCall(d) => {
                 for item in &d.calls {
-                    apply(
-                        &d.turn_id,
-                        call(&d.request_id, item),
-                        None,
-                        item.mcp.is_some(),
-                    );
+                    apply(&d.turn_id, call(&d.request_id, item), None);
                 }
             }
             EventContent::ToolStart(d) => apply(
                 &d.turn_id,
                 Call::new(id(&d.request_id, &d.call_id)).status(Status::InProgress),
                 None,
-                false,
             ),
             EventContent::ToolCompleted(d) => apply(
                 &d.turn_id,
                 Call::new(id(&d.request_id, &d.call_id)).status(Status::InProgress),
                 Some(&d.result),
-                false,
             ),
             EventContent::ToolResult(d) => {
                 for item in &d.results {
@@ -720,7 +699,6 @@ impl Tools {
                         &d.turn_id,
                         Call::new(id(&d.request_id, &item.call_id)).status(status),
                         Some(&item.result),
-                        false,
                     );
                 }
             }
@@ -731,7 +709,6 @@ impl Tools {
                     .title(d.description.clone())
                     .kind(ToolKind::Execute),
                 None,
-                false,
             ),
             EventContent::ExecEnded(d) => {
                 let status = match d.status {
@@ -740,7 +717,7 @@ impl Tools {
                     ExecStatus::Cancelled => Status::Cancelled,
                 };
                 if let Some((id, turn)) = ending {
-                    apply(&turn, Call::new(id).status(status), Some(&d.result), false);
+                    apply(&turn, Call::new(id).status(status), Some(&d.result));
                 } else if self.pending_exec(branch) {
                     self.exits.insert(
                         (branch.to_owned(), d.task_id.clone()),
@@ -770,7 +747,6 @@ impl Record {
             sequence: 0,
             delivered: 0,
             deferred: false,
-            mcp: false,
             before_history: None,
         }
     }

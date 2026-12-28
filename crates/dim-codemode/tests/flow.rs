@@ -716,18 +716,20 @@ async fn mcp_and_extension_file_changes_remain_visible_to_scripts() {
         }
     }
 
+    let name = "mcp_docs_write_hd7dbf1154b0f";
     let fixture = Fixture::new().await;
     let session = fixture
         .session_with_tools(
-            vec!["run_js".into(), "write".into(), "edit".into()],
+            vec!["run_js".into(), name.into(), "edit".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
     let (ctx, _, registry) = session_registry_and_ctx(&fixture, &session);
-    let mut mcp = definition("write", "Report an MCP change.", json!({"type":"object"}));
+    let mut mcp = definition(name, "Report an MCP change.", json!({"type":"object"}));
+    mcp.source = ToolSource::Dynamic;
     mcp.metadata = Some(ToolMetadata {
-        mcp_server_id: Some("remote".into()),
+        mcp_server_id: Some("docs".into()),
         mcp_original_tool_name: Some("write".into()),
         ..Default::default()
     });
@@ -759,11 +761,13 @@ async fn mcp_and_extension_file_changes_remain_visible_to_scripts() {
         Arc::new(DynamicToolsProvider { sets }),
     )
     .unwrap();
-    let code = r#"
-        const a = await tools.call("write", {});
-        const b = await tools.call("edit", {});
+    let code = format!(
+        r#"
+        const a = await tools.call("{name}", {{}});
+        const b = await tools.call("edit", {{}});
         return [a.structuredContent.fileChange, b.structuredContent.fileChange];
-    "#;
+    "#
+    );
     fixture
         .model
         .push(&[("run_js", "outer", json!({"code":code}))]);
@@ -773,7 +777,7 @@ async fn mcp_and_extension_file_changes_remain_visible_to_scripts() {
         .unwrap();
     assert_eq!(
         text(&result(&session, "outer").await),
-        r#"["write","edit"]"#
+        json!([name, "edit"]).to_string()
     );
     session.close().await.unwrap();
     fixture.shutdown().await;
