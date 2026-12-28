@@ -2282,6 +2282,78 @@ async fn compact_reply_settles_without_a_start_notification() {
 }
 
 #[tokio::test]
+async fn cancellation_waits_for_a_new_manual_compaction_after_the_previous_one_ends() {
+    cancel_across_compactions(false).await;
+}
+
+#[tokio::test]
+async fn pending_withdrawal_preserves_compaction_cancellation_across_a_late_end() {
+    cancel_across_compactions(true).await;
+}
+
+async fn cancel_across_compactions(withdraw: bool) {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(10));
+    h.state("running").await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    if withdraw {
+        h.unkeyed(4, "held").await;
+        c.queued("held", 11).await;
+        h.barrier(&mut c, 5).await;
+        h.cancel().await;
+        let pending = c.call("session.input.withdraw").await;
+        c.event("main", compacted(12, 10, "completed"));
+        h.barrier(&mut c, 6).await;
+        c.ok(&pending, json!({"status":"deleted","sequence":13}));
+        assert_eq!(h.answer(4).await["error"]["code"], -32800);
+    } else {
+        c.event("main", compacted(12, 10, "completed"));
+        h.barrier(&mut c, 6).await;
+        h.cancel().await;
+    }
+    assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    c.event("main", compacting(15));
+    let stop = c.call("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
+    c.event("main", compacted(17, 15, "cancelled"));
+    c.ok(&stop, json!({"sequence":17}));
+    c.reject(&compact, "compaction_cancelled");
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn deferred_compaction_cancellation_does_not_block_a_named_turn_stop() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(10));
+    h.state("running").await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    c.event("main", compacted(11, 10, "completed"));
+    h.barrier(&mut c, 4).await;
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+    c.event("main", turn("later", 12, None));
+    h.barrier(&mut c, 7).await;
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["turnId"], "later");
+    c.event("main", turn("later", 13, Some("cancelled")));
+    c.ok(&stop, json!({"stopped":true,"sequence":13}));
+    c.ok(&compact, json!({"status":"completed","sequence":11}));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn cancellation_after_compaction_does_not_stop_the_branch_while_awaiting_the_reply() {
     for shared in [false, true] {
         let (mut h, mut c) = open(false).await;
@@ -2305,6 +2377,16 @@ async fn cancellation_after_compaction_does_not_stop_the_branch_while_awaiting_t
         assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
         c.ok(&compact, json!({"status":"completed","sequence":11}));
         assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        c.event("main", turn("another-client", 12, None));
+        h.state("running").await;
+        assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+        c.event("main", turn("another-client", 13, Some("done")));
+        assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+        c.event("main", compacting(15));
+        h.state("running").await;
+        assert!(collect_stops(&mut h, &mut c, 11).await.is_empty());
+        c.event("main", compacted(16, 15, "completed"));
+        assert_eq!(h.state("idle").await["stopReason"], "end_turn");
         h.finish().await;
     }
 }
@@ -3423,9 +3505,31 @@ async fn cancellation_after_compaction_leaves_a_new_turn_on_the_old_branch_runni
     cancel_after_redirect(h, c, compact, true).await;
 }
 
-async fn cancel_after_redirect(mut h: Harness, mut c: Controls, compact: Value, completed: bool) {
-    h.answer(3).await;
+#[tokio::test]
+async fn cancellation_after_compaction_does_not_follow_a_branch_switch() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(10));
     h.state("running").await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    c.event("main", compacted(11, 10, "completed"));
+    h.barrier(&mut c, 5).await;
+    let retry = redirect_during_compaction(&mut h, &mut c).await;
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+    c.event("main", compacting(13));
+    c.event("other", compacting(10));
+    assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
+    c.event("other", compacted(11, 10, "completed"));
+    c.ok(&compact, json!({"status":"completed","sequence":11}));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    c.reject(&retry, "input_blocked");
+    assert!(h.answer(4).await["error"].is_object());
+    h.finish().await;
+}
+
+async fn redirect_during_compaction(h: &mut Harness, c: &mut Controls) -> Value {
     h.unkeyed(4, "next").await;
     let redirect = c.call("session.submit").await;
     c.reject(&redirect, "branch_not_default");
@@ -3433,6 +3537,13 @@ async fn cancel_after_redirect(mut h: Harness, mut c: Controls, compact: Value, 
     c.switched("other").await;
     let retry = c.call("session.submit").await;
     assert_eq!(retry["params"]["branchId"], "other");
+    retry
+}
+
+async fn cancel_after_redirect(mut h: Harness, mut c: Controls, compact: Value, completed: bool) {
+    h.answer(3).await;
+    h.state("running").await;
+    let retry = redirect_during_compaction(&mut h, &mut c).await;
     if completed {
         c.event("main", compacting(10));
         c.event("main", compacted(11, 10, "completed"));

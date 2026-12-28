@@ -2677,6 +2677,48 @@ async fn old_branch_consumption_never_redirects_a_cancel() {
 }
 
 #[tokio::test]
+async fn reconnect_releases_a_deferred_stop_without_cancelling_the_next_compaction() {
+    for (instance, ended_live) in [
+        ("fixture", true),
+        ("fixture", false),
+        ("replacement", false),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(9));
+        h.state("running").await;
+        h.unkeyed(3, "/compact").await;
+        c.call("session.context.compact").await;
+        h.answer(3).await;
+        let end = compacted(10, 9, "completed");
+        if ended_live {
+            c.event("main", end.clone());
+            h.barrier(&mut c, 4).await;
+            h.cancel().await;
+            assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+        }
+        let read = reconnect_read(&mut c, instance, 12).await;
+        if !ended_live {
+            h.cancel().await;
+            h.barrier(&mut c, 7).await;
+        }
+        let events = if !ended_live && instance == "fixture" {
+            json!([end, compacting(12)])
+        } else {
+            json!([compacting(12)])
+        };
+        c.ok(&read, page(12, events));
+        h.unkeyed(8, "next").await;
+        c.queued("next", 13).await;
+        c.event("main", terminal("next", 14, "applied"));
+        assert_eq!(h.answer(8).await["result"]["messageId"], "next");
+        assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+        c.event("main", compacted(15, 12, "completed"));
+        h.state("idle").await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn restart_preserves_compaction_started_in_the_gap() {
     let (mut h, mut c) = open(false).await;
     let first = reconnect_read(&mut c, "replacement", 10).await;

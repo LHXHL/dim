@@ -64,8 +64,13 @@ struct Local {
     token: Uuid,
     name: String,
     words: String,
-    compact_branch: Option<String>,
+    compact: Option<ManualCompaction>,
     cancel: CancellationToken,
+}
+
+struct ManualCompaction {
+    branch: String,
+    observed_end: bool,
 }
 
 enum Notice {
@@ -225,6 +230,8 @@ impl State {
         session_id: &'a str,
         branch: &str,
     ) -> Option<(Uuid, StopRequest<'a>)> {
+        let compact = self.commands.front().and_then(|cmd| cmd.compact.as_ref());
+        let awaiting_start = compact.is_some_and(|c| c.observed_end);
         self.stops.retain(|stop| {
             matches!(stop.stage, StopStage::Sent(_))
                 || match &stop.target {
@@ -243,6 +250,7 @@ impl State {
                 return false;
             };
             (!switching || matches!(stop.target, StopTarget::Turn(_)))
+                && !(awaiting_start && matches!(stop.target, StopTarget::Command(_)))
                 && !self.pending.iter().any(|p| {
                     waiting.contains(&p.token)
                         && p.withdraw_failed.is_none()
@@ -529,9 +537,9 @@ impl Session {
         {
             (branch, StopTarget::Manual(start))
         } else if let Some(local) = v.commands.front()
-            && let Some(branch) = &local.compact_branch
+            && let Some(compact) = &local.compact
         {
-            (branch, StopTarget::Command(local.token))
+            (&compact.branch, StopTarget::Command(local.token))
         } else {
             return;
         };
@@ -679,7 +687,10 @@ impl Gateway {
         let server_compact = local.name == "compact"
             && local.words.is_empty()
             && s.config.methods.contains("session.context.compact");
-        local.compact_branch = server_compact.then(|| s.projection.branch.clone());
+        local.compact = server_compact.then(|| ManualCompaction {
+            branch: s.projection.branch.clone(),
+            observed_end: false,
+        });
         let (token, name, words, cancel) = (
             local.token,
             local.name.clone(),
@@ -1015,7 +1026,7 @@ impl Gateway {
                     Ok(Delivery::Command(name, words)) => {
                         let token = p.token;
                         let local = Local {
-                            compact_branch: None,
+                            compact: None,
                             token,
                             name,
                             words,
