@@ -328,6 +328,15 @@ async fn session_cancel_does_not_cover_a_following_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_withdraws_before_pipelined_resume() {
+    check_withdrawal_after_close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_withdrawal_survives_server_restart() {
+    check_withdrawal_after_close(true).await;
+}
+
+async fn check_withdrawal_after_close(restart: bool) {
     let mut f = Fixture::start().await;
     let mut first = f.hold().await;
     let old = f.send("again").await;
@@ -336,8 +345,12 @@ async fn close_withdraws_before_pipelined_resume() {
         .peer
         .send("session/close", json!({"sessionId":f.id}))
         .await;
-    let request = f.replay_request();
-    let reopen = f.peer.send("session/resume", request).await;
+    let reopen = if restart {
+        None
+    } else {
+        let request = f.replay_request();
+        Some(f.peer.send("session/resume", request).await)
+    };
     assert_eq!(f.peer.reply(old).await["error"]["code"], -32800);
     assert_eq!(f.peer.reply(close).await["result"], json!({}));
     assert!(
@@ -348,6 +361,20 @@ async fn close_withdraws_before_pipelined_resume() {
     );
     f.peer.updates.clear();
     settled("first model cancelled", first.closed()).await;
+    let reopen = match reopen {
+        Some(request) => request,
+        None => {
+            f.peer.finish().await;
+            f.server.shutdown();
+            f.server.join().await.unwrap();
+            (f.server, _) =
+                launch_with_model(Arc::new(MockTools), f.model.clone(), f.store.config()).await;
+            f.peer = Peer::connect(&f.server).await;
+            f.peer.initialize().await;
+            let request = f.replay_request();
+            f.peer.send("session/resume", request).await
+        }
+    };
     assert!(f.peer.reply(reopen).await["result"].is_object());
     let replay = history(&f.peer.updates);
     assert!(replay.iter().any(|u| u["messageId"] == ids[0]));
