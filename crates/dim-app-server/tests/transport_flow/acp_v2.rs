@@ -5,6 +5,9 @@ use rutis::host::FiberView;
 use tokio::io::DuplexStream;
 use tokio::sync::oneshot;
 
+#[path = "acp_v2/usage.rs"]
+mod usage;
+
 const BASE: &str = "http://127.0.0.1:1/v1";
 const ROUTE: &str = "http://127.0.0.1:2/routed/v1";
 
@@ -23,17 +26,20 @@ impl Peer {
     }
 
     async fn connect_as(server: &RunningServer, agent_id: Option<String>) -> Self {
-        let native = dim_client::Client::connect(&dim_client::ConnectionConfig {
-            endpoint: server.unix_path.clone().unwrap(),
-            server: dim_client::Server {
-                program: "unused".into(),
-                embedded: false,
+        let native = dim_client::Client::connect_with_features(
+            &dim_client::ConnectionConfig {
+                endpoint: server.unix_path.clone().unwrap(),
+                server: dim_client::Server {
+                    program: "unused".into(),
+                    embedded: false,
+                },
+                profile: None,
+                client_kind: "other",
+                client_name: "AcpGateway",
+                protocol_version: 3,
             },
-            profile: None,
-            client_kind: "other",
-            client_name: "AcpGateway",
-            protocol_version: 3,
-        })
+            &[dim_agent_types::USAGE_SOURCE_FEATURE],
+        )
         .await
         .unwrap();
         Self::mount(native, agent_id).await
