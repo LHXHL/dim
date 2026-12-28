@@ -692,3 +692,36 @@ async fn switching_branches_keeps_both_images_during_the_second_read() {
     assert_eq!(result["content"][1]["content"]["data"], "BAUG");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn closing_a_shared_view_finishes_foreground_calls_before_idle() {
+    for external in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        let id = open_command(&mut h, &c).await;
+        c.event("main",json!({"sequence":11,"create_at":1,"type":"exec","name":"started",
+            "data":{"turn_id":"turn","request_id":"request","call_id":"b","task_id":"task","description":"test","output_path":""}}));
+        let task = update(&mut h, "tool_call_update").await;
+        assert_eq!(task["status"], "in_progress");
+        update(&mut h, "state_update").await;
+        if external {
+            c.frames.send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).unwrap();
+        } else {
+            h.request(3, "session/close", json!({"sessionId":"session"}))
+                .await;
+            c.directory("main").await;
+            c.clients(2).await;
+            assert_eq!(c.next_method().await, "session.detach");
+        }
+        let result = update(&mut h, "tool_call_update").await;
+        assert_eq!(result["toolCallId"], id);
+        assert_eq!(result["status"], "cancelled");
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["state"], "idle");
+        assert_eq!(idle["stopReason"], "cancelled");
+        assert_eq!(idle["background"][0]["toolCallId"], task["toolCallId"]);
+        if !external {
+            assert_eq!(h.frame().await["id"], 3);
+        }
+        h.finish().await;
+    }
+}

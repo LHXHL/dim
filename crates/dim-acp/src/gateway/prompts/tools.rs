@@ -187,6 +187,10 @@ impl Tools {
             TurnOutcome::Failed { .. } => Status::Failed,
             TurnOutcome::Cancelled { .. } | TurnOutcome::Completed { .. } => Status::Cancelled,
         };
+        self.finish_foreground(status)
+    }
+
+    pub(super) fn finish_foreground(&mut self, status: Status) -> Vec<Update> {
         let mut updates = Vec::new();
         self.open.retain(|id, _| {
             if self.background.values().any(|call| call == id) {

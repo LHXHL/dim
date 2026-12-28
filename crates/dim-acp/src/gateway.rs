@@ -3407,7 +3407,7 @@ impl Gateway {
                         s.v2.close_timeout(&id)?;
                         if s.v2.switching.as_ref().is_some_and(resume::Switch::closed) {
                             s.closed_v2()?;
-                            for update in s.images.interrupt() {
+                            for update in s.closing_tools() {
                                 self.update_v2(&id, update)?;
                             }
                             self.sessions.remove(&id);
@@ -3426,7 +3426,7 @@ impl Gateway {
                     close.stage = CloseStage::Acknowledged;
                     if close.method == "session.close" && result.is_ok() {
                         if let Some(Slot::Ready(mut s)) = self.sessions.remove(&id) {
-                            for update in s.images.interrupt().into_iter().chain(s.closed_v2()?) {
+                            for update in s.closing_tools().into_iter().chain(s.closed_v2()?) {
                                 self.update_v2(&id, update)?;
                             }
                         }
@@ -4087,8 +4087,7 @@ impl Gateway {
                 Some(Slot::Ready(mut session)) => {
                     if self.protocol == ProtocolVersion::V2 {
                         for update in session
-                            .images
-                            .interrupt()
+                            .closing_tools()
                             .into_iter()
                             .chain(session.closed_v2()?)
                         {

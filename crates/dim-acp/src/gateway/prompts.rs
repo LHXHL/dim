@@ -453,6 +453,16 @@ impl Session {
         }
     }
 
+    pub(super) fn closing_tools(&mut self) -> Vec<v2::SessionUpdate> {
+        let mut updates = self.images.interrupt();
+        for tools in std::iter::once(&mut self.v2.activity.tools)
+            .chain(self.v2.previous_tools.values_mut().map(|(_, tools)| tools))
+        {
+            updates.extend(tools.finish_foreground(v2::ToolCallStatus::Cancelled));
+        }
+        updates
+    }
+
     pub(super) fn closed_v2(&mut self) -> Result<Option<v2::SessionUpdate>, Error> {
         let report = self.v2.close_report.take();
         let running = report
