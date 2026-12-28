@@ -779,11 +779,12 @@ async fn failed_background_stop_keeps_the_session_attached_for_retry() {
 async fn shared_close_history(
     h: &mut Harness,
     c: &mut Controls,
+    id: u64,
     start: u64,
     through: u64,
     events: Value,
 ) {
-    h.request(4, "session/close", json!({"sessionId":"session"}))
+    h.request(id, "session/close", json!({"sessionId":"session"}))
         .await;
     c.directory("main").await;
     c.clients(2).await;
@@ -799,7 +800,7 @@ async fn shared_close_history(
     c.ok(&read, page(through, events));
 }
 
-async fn finish_shared_close(mut h: Harness, mut c: Controls, stop: bool) {
+async fn finish_shared_close(mut h: Harness, mut c: Controls, id: u64, stop: bool) {
     if stop {
         let request = c.call("session.stop").await;
         assert_eq!(request["params"]["branchId"], "main");
@@ -814,7 +815,7 @@ async fn finish_shared_close(mut h: Harness, mut c: Controls, stop: bool) {
     })
     .await
     .unwrap();
-    assert_eq!(h.answer(4).await["result"], json!({}));
+    assert_eq!(h.answer(id).await["result"], json!({}));
     h.finish().await;
 }
 
@@ -841,6 +842,7 @@ async fn shared_close_requires_exclusive_ownership_of_the_opening_inputs() {
         shared_close_history(
             &mut h,
             &mut c,
+            4,
             seq + 2,
             seq + 5,
             json!([
@@ -861,9 +863,12 @@ async fn shared_close_requires_exclusive_ownership_of_the_opening_inputs() {
                 ]}),
             );
         } else {
-            c.reject(&pending, "unavailable");
+            c.frames
+                .send(json!({"jsonrpc":"2.0","id":pending["id"],
+                "error":{"code":-32601,"message":"Method not found"}}))
+                .unwrap();
         }
-        finish_shared_close(h, c, mode == Some("append")).await;
+        finish_shared_close(h, c, 4, mode == Some("append")).await;
     }
 }
 
@@ -904,6 +909,7 @@ async fn shared_close_ignores_steering_after_the_first_model_request() {
         shared_close_history(
             &mut h,
             &mut c,
+            4,
             11,
             19,
             json!([
@@ -918,8 +924,46 @@ async fn shared_close_ignores_steering_after_the_first_model_request() {
             ]),
         )
         .await;
-        finish_shared_close(h, c, mine_first).await;
+        finish_shared_close(h, c, 4, mine_first).await;
     }
+}
+
+#[tokio::test]
+async fn failed_opening_input_lookup_keeps_the_shared_session_attached_for_retry() {
+    let (mut h, mut c) = open(false).await;
+    let mut note = message("note", 9);
+    note["data"]["mode"] = json!("append");
+    c.event("main", note);
+    c.event("main", terminal("note", 10, "applied"));
+    h.unkeyed(3, "mine").await;
+    c.queued("mine", 11).await;
+    c.event("main", terminal("mine", 12, "applied"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "mine");
+    c.event("main", turn("current", 13, None));
+    h.state("running").await;
+    let events = json!([
+        terminal("note", 14, "consumed"),
+        terminal("mine", 15, "consumed"),
+        model_start("current", 16)
+    ]);
+    shared_close_history(&mut h, &mut c, 4, 13, 16, events.clone()).await;
+    let pending = c.call("session.input.pending").await;
+    c.reject(&pending, "unavailable");
+    tokio::select! {
+        answer=h.answer(4)=>assert_eq!(answer["error"]["code"],-32001,"{answer}"),
+        method=c.methods.recv()=>panic!("detached after a failed lookup: {method:?}"),
+        request=c.native.recv()=>panic!("unexpected request after a failed lookup: {request:?}"),
+    }
+    shared_close_history(&mut h, &mut c, 5, 13, 16, events).await;
+    c.answer(
+        "session.input.pending",
+        json!({"branchId":"main","through":13,"inputs":[
+            {"inputId":"note","mode":"append","sequence":9,"applied":true},
+            {"inputId":"mine","mode":"queue","sequence":11,"applied":true}
+        ]}),
+    )
+    .await;
+    finish_shared_close(h, c, 5, true).await;
 }
 
 #[tokio::test]

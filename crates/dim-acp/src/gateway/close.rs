@@ -262,7 +262,7 @@ async fn stop(
         settled(
             async {
                 let turn = if shared_session {
-                    let Ok(Some(turn)) = owned_turn(rpc, target, submitted).await else {
+                    let Some(turn) = owned_turn(rpc, target, submitted).await? else {
                         return Ok(());
                     };
                     Some(turn)
