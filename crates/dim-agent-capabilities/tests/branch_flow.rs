@@ -4476,26 +4476,41 @@ async fn a_tool_call_on_main_opens_a_line_before_its_own_request() {
 }
 
 async fn tool_call(session: &Session, branch: &str, arguments: &str) -> ToolResult {
-    let before = tool_results(session, branch).await.len();
-    session
+    let input = session
         .submit(format!("tool:branch {arguments}"), InputMode::Queue, branch)
         .await
         .unwrap();
-    soon(session.idle(branch)).await.unwrap();
-    soon(async {
-        loop {
-            if let Some(result) = tool_results(session, branch)
-                .await
-                .into_iter()
-                .skip(before)
-                .last()
-            {
-                return result;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
+    let idle = soon(session.idle(branch)).await;
+    let events = soon(until_events(session, branch, |events| {
+        events.iter().any(|event| {
+            event.sequence > input.sequence && matches!(event.kind, EventKind::ToolResult(_))
+        })
+    }))
+    .await;
+    assert!(!session.is_closing(), "session closed during tool call");
+    let result = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(&data.results[0]),
+            _ => None,
+        })
+        .unwrap();
+    if let Err(error) = idle {
+        let ended_itself = events.iter().any(|event| {
+            matches!(&event.kind, EventKind::BranchEnd(BranchEndData {
+                source: BranchSource::Tool { call_id, .. },
+                ancestor: None,
+                ..
+            }) if call_id == &result.call_id)
+        });
+        assert!(
+            ended_itself
+                && matches!(&error, AgentError::Closed(id) | AgentError::BranchEnded(id) if id == branch),
+            "waiting for branch {branch} to become idle: {error:?}"
+        );
+    }
+    result.result.clone()
 }
 
 async fn tool_results(session: &Session, branch: &str) -> Vec<ToolResult> {

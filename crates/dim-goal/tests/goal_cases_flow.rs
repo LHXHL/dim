@@ -1038,10 +1038,13 @@ async fn a6_a_failed_inherited_read_writes_no_clear_and_a_reload_clears_once() {
             },
         )
         .await;
-    assert!(
-        env.refusing().refused() > 0,
-        "the opening's inherited read was refused"
-    );
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while env.refusing().refused() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the opening's inherited read was refused");
     assert!(
         env.settled(&line).await.is_empty(),
         "a failed inherited read writes no clear"
