@@ -496,3 +496,69 @@ async fn close_in_gap(failed: bool, end: bool) {
 async fn reconnect_close_keeps_results_before_history_arrives() {
     close_in_gap(false, false).await;
 }
+
+async fn missed_handoff(failed: bool, during_gap: bool) {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("turn", 9, None));
+    update(&mut h, "state_update").await;
+    let mut calls = command_call();
+    calls["data"]["calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"b","name":"read","input":{"path":"notes"}}));
+    c.event("main", calls);
+    let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+    let other = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    update(&mut h, "state_update").await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.directory("child").await;
+    let gap = c.call("session.history").await;
+    update(&mut h, "session_info_update").await;
+    let metadata = json!({"type":"running","taskId":"job"});
+    let batch = step(
+        13,
+        "tool-result",
+        json!({"call_event_id":"step-10","results":[
+            {"call_id":"a","result":{"content":"background","structuredContent":metadata}},
+            {"call_id":"b","result":{"content":"notes","structuredContent":metadata}}
+        ]}),
+    );
+    if during_gap {
+        c.event("main", batch.clone());
+    }
+    c.ok(&gap, page(8, json!([])));
+    update(&mut h, "config_option_update").await;
+    if !during_gap {
+        c.event("main", batch);
+    }
+    let handoff = update(&mut h, "tool_call_update").await;
+    assert_eq!(handoff["toolCallId"], id);
+    assert_eq!(handoff["status"], "in_progress");
+    assert_eq!(handoff["content"][0]["content"]["text"], "background");
+    let read = update(&mut h, "tool_call_update").await;
+    assert_eq!(read["toolCallId"], other);
+    assert_eq!(read["status"], "completed");
+    let list = update(&mut h, "state_update").await;
+    assert_eq!(list["background"].as_array().unwrap().len(), 1);
+    assert_eq!(list["background"][0]["toolCallId"], id);
+    c.event("main", ended(14, failed));
+    let exit = update(&mut h, "tool_call_update").await;
+    assert_eq!(exit["toolCallId"], id);
+    assert_eq!(exit["status"], if failed { "failed" } else { "completed" });
+    assert_eq!(exit["content"][0]["content"]["text"], "exit");
+    assert_eq!(
+        update(&mut h, "state_update").await["background"],
+        json!([])
+    );
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_recovers_only_the_exec_handoff_on_another_branch() {
+    missed_handoff(true, false).await;
+}

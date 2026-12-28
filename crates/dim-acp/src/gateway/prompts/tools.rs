@@ -1,6 +1,8 @@
 use super::*;
 use crate::projection::{presentation, preview, tool_id};
-use dim_agent_types::{ExecStatus, McpToolIdentity, PendingExec, ToolContent, ToolContentBlock};
+use dim_agent_types::{
+    ExecStatus, McpToolIdentity, PendingExec, ToolContent, ToolContentBlock, ToolResult,
+};
 use std::collections::BTreeMap;
 use v2::{SessionUpdate as Update, ToolCallStatus as Status, ToolCallUpdate as Call, ToolKind};
 
@@ -408,7 +410,7 @@ impl Tools {
             None
         };
         let mut apply =
-            |turn: &str, mut patch: Call, result: Option<&ToolContent>| {
+            |turn: &str, mut patch: Call, result: Option<&ToolResult>| {
                 let key = patch.tool_call_id.to_string();
                 if self.finished.contains_key(&key)
                     || view != View::Current && !self.records.contains_key(&key)
@@ -439,10 +441,22 @@ impl Tools {
                         patch.title = Default::default();
                         patch.kind = Default::default();
                     }
-                } else if r.task.is_some() && matches!(event, EventContent::ToolResult(_)) {
-                    patch = patch.status(Status::InProgress);
+                } else if matches!(event, EventContent::ToolResult(_)) {
+                    if r.task.is_none()
+                        && r.call.name.value().is_some_and(|name| name == "exec")
+                        && patch.status.value() == Some(&Status::Completed)
+                        && let Some(data) = result.and_then(|r| r.structured_content.as_ref())
+                        && data.get("type").and_then(Value::as_str) == Some("running")
+                        && let Some(task) = data.get("taskId").and_then(Value::as_str)
+                    {
+                        r.task = Some(task.to_owned());
+                        r.deferred = matches!(view, View::Switching(_));
+                    }
+                    if r.task.is_some() {
+                        patch = patch.status(Status::InProgress);
+                    }
                 }
-                if let Some(result) = result {
+                if let Some(result) = result.map(|r| &r.content) {
                     if terminal(&patch)
                     && let ToolContent::Blocks(blocks) = result
                     && blocks.iter().any(
@@ -490,7 +504,7 @@ impl Tools {
             EventContent::ToolCompleted(d) => apply(
                 &d.turn_id,
                 Call::new(id(&d.request_id, &d.call_id)).status(Status::InProgress),
-                Some(&d.result.content),
+                Some(&d.result),
             ),
             EventContent::ToolResult(d) => {
                 for item in &d.results {
@@ -502,7 +516,7 @@ impl Tools {
                     apply(
                         &d.turn_id,
                         Call::new(id(&d.request_id, &item.call_id)).status(status),
-                        Some(&item.result.content),
+                        Some(&item.result),
                     );
                 }
             }
@@ -521,7 +535,7 @@ impl Tools {
                         ExecStatus::Failed => Status::Failed,
                         ExecStatus::Cancelled => Status::Cancelled,
                     };
-                    apply(&turn, Call::new(id).status(status), Some(&d.result.content));
+                    apply(&turn, Call::new(id).status(status), Some(&d.result));
                 }
             }
             _ => {}
