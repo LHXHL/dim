@@ -88,7 +88,6 @@ impl Local {
 struct ManualCompaction {
     sent: Arc<OnceLock<bool>>,
     branch: String,
-    observed_end: bool,
     discarded: bool,
 }
 
@@ -293,7 +292,7 @@ impl State {
         });
         let defer_compaction = switching
             || stopping_command
-            || manual.is_none() && cmd.as_ref().is_some_and(|(_, c)| c.observed_end);
+            || manual.is_none() && self.activity.pending_manual.is_none();
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
             _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
@@ -329,6 +328,7 @@ impl State {
         self.switching = None;
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
+        self.activity.resolve_manual(self.activity.pending_manual);
         for local in self.commands.drain(..) {
             local.cancel();
         }
@@ -669,6 +669,7 @@ impl Session {
         self.v2.abandon()?;
         self.projection.turn = None;
         self.v2.activity.compacting.clear();
+        self.v2.activity.pending_manual = None;
         Ok(if running {
             self.snapshot(Some(v2::StopReason::Cancelled))
         } else if report == Some(CloseReport::BackgroundChanged) {
@@ -785,7 +786,6 @@ impl Gateway {
         local.compact = server_compact.then(|| ManualCompaction {
             sent: Arc::default(),
             branch: s.projection.branch.clone(),
-            observed_end: false,
             discarded: false,
         });
         let sent = local.compact.as_ref().map(|c| c.sent.clone());

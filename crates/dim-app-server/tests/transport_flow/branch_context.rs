@@ -16,19 +16,31 @@ use dim_agent_types::{
     PromptEntry, PromptScope,
 };
 
-struct Window;
+struct Window(Option<Arc<CompactionGate>>);
 impl ResolveContextModel for Window {
     fn resolve(
         &self,
         request: Arc<dim_agent_types::ModelRequest>,
-        _: CancellationToken,
+        cancel: CancellationToken,
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
-        Box::pin(async move { Ok(window_facts(16_000, 200., &request)) })
+        Box::pin(async move {
+            if let Some(gate) = &self.0
+                && gate.hold_resolution.swap(false, Ordering::SeqCst)
+            {
+                gate.ready.notify_one();
+                cancel.cancelled().await;
+                return Err(dim_agent_capabilities::host::HostError::Cancelled(
+                    "stopped".into(),
+                ));
+            }
+            Ok(window_facts(16_000, 200., &request))
+        })
     }
 }
 
 #[derive(Default)]
 pub(super) struct CompactionGate {
+    pub hold_resolution: AtomicBool,
     tools: Option<super::collaboration::GateTools>,
     pub ready: tokio::sync::Notify,
     pub proceed: tokio::sync::Notify,
@@ -136,7 +148,9 @@ fn context_builder(
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
-        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Window)))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Window(
+            gate.clone(),
+        ))))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(
             KeepsHistory(gate),
         )))))

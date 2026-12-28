@@ -3723,6 +3723,73 @@ async fn replay_defers_cancellation_until_the_new_manual_compaction_starts() {
 }
 
 #[tokio::test]
+async fn replay_tracks_manual_acceptance_across_the_history_cut() {
+    let ended = json!({"id":"end","sequence":10,"create_at":1,"type":"context","name":"compaction",
+        "data":{"command":9,"through":9,"status":"cancelled","reason":"stopped"}});
+    for (live_end, history, pending) in [
+        (true, page(9, json!([compact_command(9)])), false),
+        (false, page(10, json!([ended])), false),
+        (false, page(10, json!([])), true),
+        (false, page(8, json!([])), true),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        h.unkeyed(3, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(3).await;
+        h.state("running").await;
+        let read = begin(&mut h, &mut c, 4).await;
+        c.event("main", compact_command(9));
+        if live_end {
+            c.event("main", ended.clone());
+        }
+        h.barrier(&mut c, 5).await;
+        c.ok(&read, history);
+        c.directory("main").await;
+        update(&mut h, "replay_complete").await;
+        h.state("running").await;
+        assert!(h.answer(4).await["result"].is_object());
+        h.cancel().await;
+        if !pending {
+            assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+            c.event("main", compact_command(11));
+        }
+        assert_eq!(collect_stops(&mut h, &mut c, 8).await, ["main"]);
+        c.reject(&compact, "compaction_cancelled");
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_does_not_reuse_an_old_compaction_acceptance() {
+    for branch in ["main", "child"] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compact_command(9));
+        h.barrier(&mut c, 3).await;
+        if branch == "main" {
+            let read = reconnect_read(&mut c, "replacement", 10).await;
+            c.ok(&read, page(10, json!([])));
+        } else {
+            c.event("main", changed("child", 10));
+            c.switched("child").await;
+        }
+        h.unkeyed(4, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        assert_eq!(compact["params"]["branchId"], branch);
+        h.answer(4).await;
+        h.state("running").await;
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+        c.event(branch, compacting(12));
+        assert_eq!(collect_stops(&mut h, &mut c, 7).await, [branch]);
+        c.event(branch, compacted(13, 12, "cancelled"));
+        c.reject(&compact, "compaction_cancelled");
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn replay_preserves_cancellation_of_a_compaction_that_started_after_a_stop() {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
@@ -3731,6 +3798,8 @@ async fn replay_preserves_cancellation_of_a_compaction_that_started_after_a_stop
     h.state("running").await;
     let read = begin(&mut h, &mut c, 4).await;
     h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 14).await.is_empty());
+    c.event("main", compact_command(9));
     let first = c.call("session.stop").await;
     c.event("main", compacting(11));
     h.barrier(&mut c, 5).await;

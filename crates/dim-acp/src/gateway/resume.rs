@@ -415,7 +415,10 @@ fn default_changed(method: &str, params: &Value) -> bool {
 }
 
 impl Session {
-    fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
+    fn adopt(&mut self, mut session: Session, questions: Vec<PendingQuestions>) {
+        if self.projection.branch == session.projection.branch {
+            session.v2.activity.merge_manual(&self.v2.activity);
+        }
         self.v2.activity = session.v2.activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
@@ -578,6 +581,7 @@ impl<'a> Read<'a> {
                 if matches!(
                     &event.content,
                     EventContent::StopInterrupt
+                        | EventContent::Compact
                         | EventContent::CompactionStart(_)
                         | EventContent::Compaction(_)
                         | EventContent::CompactionSummary(_)

@@ -421,11 +421,19 @@ async fn overlapping_compaction_stops_leave_permissions_and_questions_answerable
     h.answer(3).await;
     h.state("running").await;
     h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+    c.event("main", compact_command(9));
     let first = c.call("session.stop").await;
+    c.event(
+        "main",
+        json!({"id":"end","sequence":10,"create_at":1,"type":"context","name":"compaction",
+            "data":{"command":9,"through":9,"status":"cancelled","reason":"stopped"}}),
+    );
     c.reject(&compact, "compaction_cancelled");
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
 
-    c.event("main", compacting(9));
+    c.event("main", compact_command(11));
+    c.event("main", compacting(12));
     h.state("running").await;
     let mut host = approval("host", "confirm", json!({}));
     host["source"] = json!({"kind":"host","operation_id":"host"});
@@ -437,12 +445,12 @@ async fn overlapping_compaction_stops_leave_permissions_and_questions_answerable
         second["params"],
         json!({"sessionId":"session","branchId":"main"})
     );
-    c.event("main", compacted(10, 9, "cancelled"));
+    c.event("main", compacted(13, 12, "cancelled"));
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
 
-    c.event("main", turn("turn", 11, None));
+    c.event("main", turn("turn", 14, None));
     h.state("running").await;
-    c.event("main", batch(12, json!([ask("ask")])));
+    c.event("main", batch(15, json!([ask("ask")])));
     let form = h.blocked(FORM).await;
     c.reject(&second, "connection_busy");
     c.ok(&first, json!({}));
@@ -455,11 +463,11 @@ async fn overlapping_compaction_stops_leave_permissions_and_questions_answerable
     let answer = c.call("session.question.respond").await;
     assert_eq!(answer["params"]["callId"], "ask");
     c.ok(&answer, json!({}));
-    let mut completed = result(13, "ask");
-    completed["data"]["call_event_id"] = json!("step-12");
+    let mut completed = result(16, "ask");
+    completed["data"]["call_event_id"] = json!("step-15");
     c.event("main", completed);
     h.state("running").await;
-    c.event("main", turn("turn", 14, Some("done")));
+    c.event("main", turn("turn", 17, Some("done")));
     assert_eq!(h.state("idle").await["stopReason"], "end_turn");
     h.finish().await;
 }
