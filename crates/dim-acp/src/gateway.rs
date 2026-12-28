@@ -4150,7 +4150,7 @@ impl Gateway {
                     }
                     if self.protocol == ProtocolVersion::V2 {
                         if let Some(update) = session.progress_v2(progress) {
-                            self.update_v2(&id, update)?;
+                            session.send_update(&self.cx, &self.outbox, &id, update)?;
                         }
                         return Ok(());
                     }
@@ -4738,27 +4738,15 @@ impl Gateway {
             EventContent::Configuration(_) | EventContent::PermissionChanged(_)
         );
         if self.protocol == ProtocolVersion::V2 {
-            session.projection.through = notice.event.sequence;
             let image = session.live_image(&notice.event);
             let updates = session.project_v2(&notice.event);
             for update in updates {
                 if matches!(&update, v2::SessionUpdate::StateUpdate(_)) {
                     session.v2.activity.reported = true;
                 }
-                let params = encode_native(v2::UpdateSessionNotification::new(
-                    notice.session_id.clone(),
-                    update,
-                ))?;
-                if session
-                    .v2
-                    .switching
-                    .as_ref()
-                    .is_some_and(resume::Switch::reconnecting)
-                {
-                    self.outbox.wait_for_room("session/update", &params).await?;
-                }
-                self.outbox.notify(&self.cx, "session/update", params)?;
+                session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
             }
+            session.delivered_through(notice.event.sequence);
             session.v2.event(&notice, &session.projection.branch)?;
             if let Some((input, user)) = image {
                 self.load_image(notice.session_id.clone(), input, user);

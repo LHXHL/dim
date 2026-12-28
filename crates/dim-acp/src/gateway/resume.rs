@@ -1,7 +1,7 @@
 use super::*;
 use dim_agent_types::PendingQuestionBatch;
 use dim_client::wire::BranchDirectory;
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 use v2::SessionUpdate as Update;
 
 const HELD_BYTES: usize = 8 * 1024 * 1024;
@@ -52,7 +52,7 @@ impl Pending {
 #[derive(Default)]
 pub(super) struct Held {
     images: Vec<(CancellationToken, Encoded)>,
-    notices: Vec<(String, Value)>,
+    notices: VecDeque<(String, Value)>,
     bytes: usize,
 }
 
@@ -69,22 +69,22 @@ impl Held {
         };
         let mut bytes = self.bytes + size(params)?;
         let replace = method == "session.model.progress"
-            && self.notices.last().is_some_and(|(last, prev)| {
+            && self.notices.back().is_some_and(|(last, prev)| {
                 last == method
                     && ["branchId", "requestId", "textOffset"]
                         .iter()
                         .all(|key| prev[*key] == params[*key])
             });
         if replace {
-            bytes -= size(&self.notices.last().unwrap().1)?;
+            bytes -= size(&self.notices.back().unwrap().1)?;
         }
         if !self.fits(bytes, replace) {
             return Ok(false);
         }
         if replace {
-            self.notices.pop();
+            self.notices.pop_back();
         }
-        self.notices.push((method.into(), params.clone()));
+        self.notices.push_back((method.into(), params.clone()));
         self.bytes = bytes;
         Ok(true)
     }
@@ -107,8 +107,65 @@ enum Reconnect {
 
 pub(crate) enum SyncResult {
     Attached(Box<Attached>, String),
-    History(Vec<Event>, u64, Option<u64>),
+    History(VecDeque<Event>, u64, Option<u64>),
+    Live,
     Snapshot(Snapshot),
+}
+
+#[derive(Default)]
+pub(super) struct Delivery {
+    frames: VecDeque<(usize, Value)>,
+    through: Option<u64>,
+}
+
+impl Session {
+    pub(super) fn send_update(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        id: &str,
+        update: Update,
+    ) -> Result<(), Error> {
+        let params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
+        if self.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
+            let size = serde_json::to_vec(&params)
+                .map_err(|_| Error::internal_error())?
+                .len()
+                + 128;
+            if !self.v2.delivery.frames.is_empty() || !outbox.replay_fits(size) {
+                self.v2.delivery.frames.push_back((size, params));
+                return Ok(());
+            }
+        }
+        outbox.notify(cx, "session/update", params)
+    }
+
+    fn flush_delivery(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+    ) -> Result<bool, Error> {
+        let delivery = &mut self.v2.delivery;
+        while let Some((size, _)) = delivery.frames.front() {
+            if !outbox.replay_fits(*size) {
+                return Ok(false);
+            }
+            let (_, params) = delivery.frames.pop_front().unwrap();
+            outbox.notify(cx, "session/update", params)?;
+        }
+        if let Some(through) = delivery.through.take() {
+            self.projection.through = through;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn delivered_through(&mut self, seq: u64) {
+        if self.v2.delivery.frames.is_empty() {
+            self.projection.through = seq;
+        } else {
+            self.v2.delivery.through = Some(seq);
+        }
+    }
 }
 
 impl Switch {
@@ -1160,6 +1217,13 @@ impl Gateway {
         });
     }
 
+    fn wait_for_delivery(&self, id: String, token: u64, result: SyncResult) {
+        let outbox = self.outbox.clone();
+        self.spawn(
+            async move { Work::Switched(id, token, outbox.drained().await.map(|_| result)) },
+        );
+    }
+
     pub(super) async fn switched(
         &mut self,
         id: String,
@@ -1169,9 +1233,16 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
-        let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
+        if s.v2.switching.as_ref().is_none_or(|v| v.token != token) {
             return Ok(());
-        };
+        }
+        if !s.flush_delivery(&self.cx, &self.outbox)?
+            && let Ok(page) = result
+        {
+            self.wait_for_delivery(id, token, page);
+            return Ok(());
+        }
+        let switch = s.v2.switching.as_mut().unwrap();
         if let Err(e) = &result
             && (e.code == crate::protocol::session_not_found(&id).code
                 || e.data
@@ -1231,18 +1302,36 @@ impl Gateway {
                     }
                     return Ok(());
                 }
-                Ok(SyncResult::History(events, through, next)) => {
+                Ok(SyncResult::Live) => {
+                    if switch.stale {
+                        switch.stale = false;
+                        switch.reconnect = Some(Reconnect::History(None));
+                        self.sync(id, None, false);
+                        return Ok(());
+                    }
+                }
+                Ok(SyncResult::History(mut events, through, next)) => {
                     let branch = s.projection.branch.clone();
                     if branch == ROOT_BRANCH_ID {
                         s.v2.root_through = s.v2.root_through.max(through);
                     }
-                    for event in events {
+                    while let Some(event) = events.pop_front() {
                         self.event_notice(EventNotice {
                             session_id: id.clone(),
                             branch_id: branch.clone(),
                             event,
                         })
                         .await?;
+                        if let Some(Slot::Ready(s)) = self.sessions.get(&id)
+                            && !s.v2.delivery.frames.is_empty()
+                        {
+                            self.wait_for_delivery(
+                                id,
+                                token,
+                                SyncResult::History(events, through, next),
+                            );
+                            return Ok(());
+                        }
                     }
                     let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                         return Ok(());
@@ -1294,13 +1383,17 @@ impl Gateway {
                 }
             }
         }
-        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
-            return Ok(());
-        };
-        let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
-            return Ok(());
-        };
-        for (method, params) in std::mem::take(&mut switch.held).notices {
+        while let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            let Some(switch) = s.v2.switching.as_mut().filter(|sw| sw.token == token) else {
+                return Ok(());
+            };
+            if !s.v2.delivery.frames.is_empty() {
+                self.wait_for_delivery(id, token, SyncResult::Live);
+                return Ok(());
+            }
+            let Some((method, params)) = switch.held.notices.pop_front() else {
+                break;
+            };
             self.dispatch_notice(method, params).await?;
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)

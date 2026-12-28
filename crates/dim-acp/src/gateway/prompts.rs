@@ -12,6 +12,7 @@ use v2::ContentBlock as Block;
 pub(super) struct State {
     pub(super) activity: activity::Activity,
     pub(super) switching: Option<resume::Switch>,
+    pub(super) delivery: resume::Delivery,
     pub(super) root_through: u64,
     pub(super) submitted: HashSet<String>,
     awaiting_receipt: HashMap<Uuid, Outstanding>,

@@ -2538,3 +2538,95 @@ async fn private_timeout_then_disconnect_recovers_input() {
     assert_eq!(h.answer(6).await["result"], json!({}));
     h.finish().await;
 }
+
+async fn backlogged() -> (Harness, Controls) {
+    let (mut h, mut c) = open(false).await;
+    let mut req = reconnect_read(&mut c, "fixture", 216).await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"other","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.directory("main").await;
+    c.answer("session.turn.get",json!({"branchId":"main","through":8,"turn":{"turnId":"other-live","sequence":8,"ended":false}})).await;
+    c.directory("main").await;
+    h.state("running").await;
+    h.answer(3).await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 5).await;
+    let part = "z".repeat(65536);
+    for first in (9..=185).step_by(16) {
+        let events = (first..first + 16)
+            .map(|n| delta(n, "text", &part))
+            .collect::<Vec<_>>();
+        c.ok(
+            &req,
+            json!({"through":216,"nextAfter":first+15,"done":false,"events":events}),
+        );
+        if first < 185 {
+            req = c.call("session.history").await;
+        }
+    }
+    for _ in 0..1500 {
+        tokio::task::yield_now().await;
+    }
+    assert!(c.native.is_empty(), "must be waiting for output space");
+    (h, c)
+}
+
+#[tokio::test]
+async fn slow_reader_other_session_and_deadline() {
+    let (mut h, mut c) = backlogged().await;
+    tokio::time::pause();
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"other"}}),
+    )
+    .await;
+    h.request(6, "session/list", json!({})).await;
+    for _ in 0..64 {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let u = update(&mut h, "agent_message_chunk").await;
+        assert_eq!(u["content"]["text"].as_str().unwrap().len(), 65536);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    tokio::time::resume();
+    let early = c.native.len();
+    for _ in 64..191 {
+        update(&mut h, "agent_message_chunk").await;
+    }
+    let mut called = Vec::new();
+    for _ in 0..3 {
+        let r = c.native.recv().await.unwrap();
+        called.push(r["method"].clone());
+        match r["method"].as_str().unwrap() {
+            "session.history" => c.ok(&r, page(216, json!([]))),
+            "session.stop" => {
+                assert_eq!(r["params"]["sessionId"], "other");
+                c.ok(&r, json!({}));
+            }
+            "session.list" => c.ok(&r, json!([])),
+            _ => panic!("{r}"),
+        }
+    }
+    let mut responses = Vec::new();
+    while responses.len() < 2 {
+        let f = h.frame().await;
+        if f["id"].is_number() {
+            if f["id"] == 4 {
+                assert_eq!(f["error"]["code"], -32001);
+            }
+            responses.push(f["id"].clone());
+        }
+    }
+    h.finish().await;
+    assert!(
+        early >= 2,
+        "after 32s only {early} calls; after draining: {called:?}, replies {responses:?}"
+    );
+}
