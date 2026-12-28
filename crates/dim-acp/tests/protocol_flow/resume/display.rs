@@ -179,9 +179,9 @@ fn tool_events() -> Vec<Value> {
 
 type Calls = std::collections::BTreeMap<String, Value>;
 
-async fn batch(h: &mut Harness, branch: &str) -> Calls {
+async fn batch(h: &mut Harness, branch: &str, replayed: bool) -> Calls {
     let mut calls = Calls::new();
-    for index in 0..10 {
+    for index in 0..if replayed { 4 } else { 10 } {
         let patch = update(h, "tool_call_update").await;
         let id = patch["toolCallId"].as_str().unwrap().to_owned();
         assert!(patch.get("rawOutput").is_none() && patch.get("_meta").is_none());
@@ -192,6 +192,13 @@ async fn batch(h: &mut Harness, branch: &str) -> Calls {
                 assert_ne!(&call[key], value, "unchanged field in {patch}");
                 call[key] = value.clone();
             }
+        }
+        if replayed {
+            assert!(matches!(
+                patch["status"].as_str(),
+                Some("completed" | "failed")
+            ));
+            continue;
         }
         match index {
             0 => {
@@ -246,7 +253,7 @@ async fn live_tools_and_replay_fold_identically_across_branches() {
         for event in &events {
             c.event(branch, event.clone());
         }
-        live.extend(batch(&mut h, branch).await);
+        live.extend(batch(&mut h, branch, false).await);
     }
     assert_eq!(live.len(), 8);
     c.event("child", message("barrier", 18));
@@ -264,7 +271,7 @@ async fn live_tools_and_replay_fold_identically_across_branches() {
     for (branch, through) in [("main", 17), ("child", 19)] {
         c.answer("session.history", page(through, json!(events)))
             .await;
-        replayed.extend(batch(&mut h, branch).await);
+        replayed.extend(batch(&mut h, branch, true).await);
     }
     c.answer("session.branches", tree).await;
     update(&mut h, "replay_complete").await;
@@ -486,20 +493,23 @@ async fn interrupted_turns_settle_unfinished_calls_live_and_in_replay() {
             c.event("main", event.clone());
         }
         h.state("running").await;
+        let pending = update(&mut h, "tool_call_update").await;
+        let running = update(&mut h, "tool_call_update").await;
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(running["status"], "in_progress");
         for live in [true, false] {
             if !live {
                 let first = begin(&mut h, &mut c, 3).await;
                 c.ok(&first, page(12, json!(events)));
                 c.directory("main").await;
             }
-            let pending = update(&mut h, "tool_call_update").await;
-            let running = update(&mut h, "tool_call_update").await;
-            assert_eq!(pending["status"], "pending");
-            assert_eq!(running["status"], "in_progress");
-            for call in [pending, running] {
+            for call in [&pending, &running] {
                 let result = update(&mut h, "tool_call_update").await;
                 assert_eq!(result["toolCallId"], call["toolCallId"]);
                 assert_eq!(result["status"], status);
+                if !live {
+                    assert_eq!(result["name"], call["name"]);
+                }
             }
             if !live {
                 update(&mut h, "replay_complete").await;
@@ -724,4 +734,57 @@ async fn closing_a_shared_view_finishes_foreground_calls_before_idle() {
         }
         h.finish().await;
     }
+}
+
+#[tokio::test]
+async fn an_incomplete_replay_does_not_reopen_a_finished_command() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event(
+        "main",
+        step(
+            11,
+            "tool-result",
+            json!({"results":[{"call_id":"a","result":{"content":"built"}}]}),
+        ),
+    );
+    c.event("main", turn("turn", 12, Some("done")));
+    let live = update(&mut h, "tool_call_update").await;
+    assert_eq!(live["toolCallId"], id);
+    assert_eq!(live["status"], "completed");
+    h.state("idle").await;
+    let first = begin(&mut h, &mut c, 3).await;
+    c.ok(&first,json!({"through":12,"nextAfter":10,"done":false,"events":[turn("turn",9,None),
+        step(10,"tool-call",json!({"calls":[{"id":"a","name":"exec","input":{"command":"build"}}]}))]}));
+    let second = c.call("session.history").await;
+    c.reject(&second, "service_reloading");
+    let response = h.frame().await;
+    assert_eq!(response["id"], 3, "{response}");
+    assert_eq!(response["error"]["code"], -32001);
+    c.event("main", turn("next", 13, None));
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_emits_an_open_call_once_at_the_cut() {
+    let (mut h, mut c) = initialized().await;
+    let first = begin(&mut h, &mut c, 2).await;
+    let events = tool_events();
+    c.ok(&first, page(13, json!(&events[..5])));
+    c.directory("main").await;
+    let call = update(&mut h, "tool_call_update").await;
+    assert_eq!(call["status"], "in_progress");
+    assert_eq!(call["name"], "read");
+    assert_eq!(call["rawInput"]["offset"], 2);
+    assert_eq!(call["content"][0]["content"]["text"], "early");
+    for name in ["mcp_opaque", "write"] {
+        let call = update(&mut h, "tool_call_update").await;
+        assert_eq!(call["name"], name);
+        assert_eq!(call["status"], "pending");
+    }
+    update(&mut h, "replay_complete").await;
+    h.state("idle").await;
+    assert_eq!(h.frame().await["id"], 2);
+    h.finish().await;
 }

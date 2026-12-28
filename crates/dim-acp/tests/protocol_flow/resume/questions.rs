@@ -263,9 +263,9 @@ async fn an_answer_already_in_the_resume_snapshot_closes_the_live_question() {
     )
     .await;
     c.directory("main").await;
-    for status in ["pending", "completed"] {
-        assert_eq!(update(&mut h, "tool_call_update").await["status"], status);
-    }
+    let replayed = update(&mut h, "tool_call_update").await;
+    assert_eq!(replayed["name"], "ask_user");
+    assert_eq!(replayed["status"], "completed");
     update(&mut h, "replay_complete").await;
     update(&mut h, "state_update").await;
     assert_eq!(h.frame().await["id"], 3);

@@ -107,7 +107,10 @@ async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) ->
 #[derive(Clone)]
 pub(in crate::gateway) enum ImageRead {
     User(UserInput),
-    Tool(v2::ToolCallStatus, Vec<dim_agent_types::ToolContentBlock>),
+    Tool(
+        Box<v2::ToolCallUpdate>,
+        Vec<dim_agent_types::ToolContentBlock>,
+    ),
 }
 
 impl ImageRead {
@@ -117,9 +120,7 @@ impl ImageRead {
                 let _ = load_images(rpc, id, &mut user, false).await;
                 Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
             }
-            Self::Tool(status, result) => {
-                tools::loaded_result(rpc, id, input, status, result).await
-            }
+            Self::Tool(call, result) => tools::loaded_result(rpc, id, *call, result).await,
         }
     }
 }

@@ -4,9 +4,17 @@ use dim_agent_types::{ExecStatus, McpToolIdentity, PendingExec, ToolContent, Too
 use std::collections::BTreeMap;
 use v2::{SessionUpdate as Update, ToolCallStatus as Status, ToolCallUpdate as Call, ToolKind};
 
+#[derive(Default, PartialEq)]
+enum View {
+    #[default]
+    Live,
+    Following,
+    Replay,
+}
+
 #[derive(Default)]
 pub(in crate::gateway) struct Tools {
-    following: bool,
+    view: View,
     open: BTreeMap<String, Call>,
     settled: HashSet<String>,
     pub(super) background: BTreeMap<String, String>,
@@ -78,25 +86,22 @@ fn content(result: &ToolContent) -> Vec<v2::ToolCallContent> {
 }
 
 impl ImageRead {
-    pub(in crate::gateway) fn interrupted(self, id: String) -> Option<Update> {
-        let Self::Tool(status, blocks) = self else {
+    pub(in crate::gateway) fn interrupted(self) -> Option<Update> {
+        let Self::Tool(call, blocks) = self else {
             return None;
         };
         let output = blocks
             .iter()
             .filter_map(|b| visible(b, UNAVAILABLE_IMAGE))
             .collect::<Vec<_>>();
-        Some(Update::ToolCallUpdate(
-            Call::new(id).status(status).content(output),
-        ))
+        Some(Update::ToolCallUpdate((*call).content(output)))
     }
 }
 
 pub(super) async fn loaded_result(
     rpc: &Rpc,
     id: &str,
-    input: String,
-    status: Status,
+    call: Call,
     blocks: Vec<ToolContentBlock>,
 ) -> Update {
     let mut files = Vec::new();
@@ -119,7 +124,6 @@ pub(super) async fn loaded_result(
             block => output.extend(visible(&block, UNAVAILABLE_IMAGE)),
         }
     }
-    let call = Call::new(input).status(status);
     let fallback = Update::ToolCallUpdate(call.clone().content(output.clone()));
     let size = |part: &v2::ToolCallContent| {
         serde_json::to_vec(part)
@@ -159,12 +163,12 @@ impl Tools {
 
     pub(super) fn follow(mut self) -> Self {
         self.settled = HashSet::new();
-        self.following = true;
+        self.view = View::Following;
         self
     }
 
     fn ignores(&self, id: &str) -> bool {
-        self.settled.contains(id) || self.following && !self.open.contains_key(id)
+        self.settled.contains(id) || self.view == View::Following && !self.open.contains_key(id)
     }
 
     pub(in crate::gateway) fn current(&self) -> Vec<Update> {
@@ -175,10 +179,19 @@ impl Tools {
             .collect()
     }
 
+    pub(in crate::gateway) fn begin_replay(&mut self) {
+        self.view = View::Replay;
+    }
+
+    pub(in crate::gateway) fn finish_replay(&mut self) -> Vec<Update> {
+        self.view = View::Live;
+        self.current()
+    }
+
     pub(super) fn leave(self) -> Vec<Update> {
         self.open
-            .into_keys()
-            .map(|id| Update::ToolCallUpdate(Call::new(id).status(Status::Cancelled)))
+            .into_values()
+            .map(|call| Update::ToolCallUpdate(call.status(Status::Cancelled)))
             .collect()
     }
 
@@ -192,14 +205,17 @@ impl Tools {
 
     pub(super) fn finish_foreground(&mut self, status: Status) -> Vec<Update> {
         let mut updates = Vec::new();
-        self.open.retain(|id, _| {
+        self.open.retain(|id, current| {
             if self.background.values().any(|call| call == id) {
                 return true;
             }
             self.settled.insert(id.clone());
-            updates.push(Update::ToolCallUpdate(
-                Call::new(id.clone()).status(status.clone()),
-            ));
+            let call = if self.view == View::Replay {
+                current.clone()
+            } else {
+                Call::new(id.clone())
+            };
+            updates.push(Update::ToolCallUpdate(call.status(status.clone())));
             false
         });
         updates
@@ -218,6 +234,10 @@ impl Tools {
             || patch.status == current.status
         {
             patch.status = Default::default();
+        }
+        if self.view == View::Replay {
+            current.apply_update(patch);
+            return None;
         }
         omit_unchanged(&mut patch.name, &current.name);
         omit_unchanged(&mut patch.title, &current.title);
@@ -250,19 +270,22 @@ impl Tools {
             return None;
         }
         self.settled.insert(id.clone());
-        self.open.remove(&id);
+        let call = self
+            .open
+            .remove(&id)
+            .filter(|_| self.view == View::Replay)
+            .unwrap_or_else(|| Call::new(id.clone()))
+            .status(status);
         if let ToolContent::Blocks(blocks) = result
             && blocks.iter().any(|block| {
                 matches!(block,
                 ToolContentBlock::Image { source } if source.file_id.is_some())
             })
         {
-            images.push((id, ImageRead::Tool(status, blocks.clone())));
+            images.push((id, ImageRead::Tool(Box::new(call), blocks.clone())));
             return None;
         }
-        Some(Update::ToolCallUpdate(
-            Call::new(id).status(status).content(content(result)),
-        ))
+        Some(Update::ToolCallUpdate(call.content(content(result))))
     }
 
     fn detach(&mut self, task: &str, id: String, title: &str) -> Option<Update> {

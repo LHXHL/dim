@@ -1868,7 +1868,14 @@ async fn tool_calls_keep_their_name_input_and_result_on_replay() {
     peer.updates.clear();
     let replay = json!({"sessionId":id,"cwd":store.0,"replayFrom":{"type":"start"}});
     peer.ok("session/resume", replay).await;
-    assert_eq!(tools(history(&peer.updates)), live);
+    let mut merged = first.clone();
+    for patch in &live[1..] {
+        merged
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+    }
+    assert_eq!(tools(history(&peer.updates)), [merged]);
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();

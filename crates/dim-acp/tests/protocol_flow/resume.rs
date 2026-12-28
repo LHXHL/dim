@@ -164,10 +164,12 @@ async fn replay_walks_an_ended_parent_to_its_cut_and_settles_inherited_work() {
     );
     c.answer("session.branches", tree).await;
     assert_eq!(update(&mut h, "user_message").await["messageId"], "root");
-    let started = update(&mut h, "tool_call_update").await;
-    assert_eq!(started["status"], "in_progress");
     let ended = update(&mut h, "tool_call_update").await;
-    assert_eq!(ended["toolCallId"], started["toolCallId"]);
+    assert_eq!(
+        ended["toolCallId"],
+        json!(["main", "r", "call"]).to_string()
+    );
+    assert_eq!(ended["title"], "build");
     assert_eq!(ended["status"], "cancelled");
     for id in ["append", "child"] {
         assert_eq!(update(&mut h, "user_message").await["messageId"], id);

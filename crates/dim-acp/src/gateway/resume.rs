@@ -825,7 +825,7 @@ impl Images {
     pub(super) fn interrupt(&mut self) -> Vec<Update> {
         self.reads
             .drain()
-            .filter_map(|(id, (read, _))| read.interrupted(id))
+            .filter_map(|(_, (read, _))| read.interrupted())
             .collect()
     }
 }
@@ -1040,6 +1040,7 @@ impl Publisher {
         for index in 0..=chain.current() {
             let branch = chain.branch(index);
             s.projection.enter_branch(branch);
+            s.v2.activity.tools.begin_replay();
             let mut after = 0;
             let mut through = chain.cut(index).or(head);
             loop {
@@ -1094,10 +1095,13 @@ impl Publisher {
                 after = cursor;
             }
             self.flush(id, &s.projection, &mut queue, true).await?;
-            if index != chain.current() {
-                for update in s.leave_ancestor() {
-                    self.emit(id, update, None).await?;
-                }
+            let open = if index == chain.current() {
+                s.v2.activity.tools.finish_replay()
+            } else {
+                s.leave_ancestor()
+            };
+            for update in open {
+                self.emit(id, update, None).await?;
             }
         }
         if !self.outbox.replay_fits(HELD_BYTES) {
