@@ -1,4 +1,5 @@
 use super::*;
+use crate::interaction::Approval;
 use crate::projection::{presentation, preview, tool_id};
 use dim_agent_types::{
     ExecStatus, McpToolIdentity, PendingExec, ToolContent, ToolContentBlock, ToolResult,
@@ -36,6 +37,7 @@ pub(in crate::gateway) fn terminal(call: &Call) -> bool {
 #[derive(Default)]
 pub(in crate::gateway) struct Tools {
     replay: bool,
+    preparing: Vec<(Arc<OnceLock<bool>>, Record)>,
     records: BTreeMap<String, Record>,
     finished: HashMap<String, Status>,
     exits: HashMap<(String, String), (Status, ToolResult)>,
@@ -188,18 +190,26 @@ fn omit_unchanged<T: Default + PartialEq>(field: &mut T, current: &T) {
 }
 
 impl Tools {
-    pub(in crate::gateway) fn approval(&mut self, branch: &str, turn: &str, call: Call) {
-        let id = call.tool_call_id.to_string();
-        if !self.finished.contains_key(&id) {
-            self.records.entry(id).or_insert_with(|| {
-                let mut record = Record::new(branch, turn, &call);
-                record.call = call;
-                record
-            });
+    pub(in crate::gateway) fn approval(&mut self, token: &ClientRequest, approval: &Approval) {
+        self.sent_approvals();
+        if let Some((turn, call)) = approval.subject_tool() {
+            let mut record = Record::new(&approval.branch_id, turn, &call);
+            record.call = call;
+            self.preparing.push((token.sent.clone(), record));
         }
     }
 
-    pub(in crate::gateway) fn calls(&self, finished: bool) -> Vec<Update> {
+    fn sent_approvals(&mut self) {
+        for (sent, r) in self.preparing.extract_if(.., |(s, _)| s.get().is_some()) {
+            let id = r.call.tool_call_id.to_string();
+            if sent.get() == Some(&true) && !self.finished.contains_key(&id) {
+                self.records.entry(id).or_insert(r);
+            }
+        }
+    }
+
+    pub(in crate::gateway) fn calls(&mut self, finished: bool) -> Vec<Update> {
+        self.sent_approvals();
         self.records
             .values()
             .filter(|r| terminal(&r.call) == finished)
@@ -264,6 +274,7 @@ impl Tools {
     }
 
     pub(in crate::gateway) fn adopt(&mut self, snapshot: Self, updates: &mut Vec<Update>) {
+        self.sent_approvals();
         updates.clear();
         for (id, mut r) in snapshot.records {
             if self.finished.contains_key(&id)
@@ -303,6 +314,7 @@ impl Tools {
     }
 
     pub(in crate::gateway) fn historical(&mut self, record: &mut Record, ancestor: bool) -> Call {
+        self.sent_approvals();
         let id = record.call.tool_call_id.0.as_ref();
         if let Some(status) = self.finished.get(id) {
             return Call::new(id.to_owned()).status(status.clone());
@@ -315,6 +327,7 @@ impl Tools {
     }
 
     pub(in crate::gateway) fn remember(&mut self, call: &Call) -> bool {
+        self.sent_approvals();
         let Some(r) = self
             .records
             .get_mut(call.tool_call_id.0.as_ref())
@@ -348,6 +361,7 @@ impl Tools {
         turn: Option<(&str, &str)>,
         status: Status,
     ) -> Vec<Update> {
+        self.sent_approvals();
         let mut updates = Vec::new();
         for r in self.records.values_mut() {
             if terminal(&r.call)
@@ -425,6 +439,7 @@ impl Tools {
         view: View<'_>,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
+        self.sent_approvals();
         let mut updates = Vec::new();
         let branch = match view {
             View::Current => current,

@@ -5,7 +5,7 @@ use agent_client_protocol::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -15,6 +15,7 @@ const REPLAY_RESERVE: usize = 4 * 1024 * 1024;
 pub(crate) struct ClientRequest {
     pub stop: CancellationToken,
     handle: Arc<Mutex<Option<RequestCancellationHandle>>>,
+    pub sent: Arc<OnceLock<bool>>,
 }
 
 impl ClientRequest {
@@ -22,11 +23,13 @@ impl ClientRequest {
         Self {
             stop,
             handle: Arc::default(),
+            sent: Arc::default(),
         }
     }
 
     pub(crate) fn cancel(&self) {
         let mut handle = self.handle.lock().unwrap();
+        self.sent.get_or_init(|| false);
         if let Some(request) = handle.take() {
             let _ = request.cancel();
         }
@@ -184,7 +187,9 @@ impl Outbox {
             if cx.protocol_version() == Some(agent_client_protocol::schema::ProtocolVersion::V2) {
                 *handle = Some(request.cancellation_handle());
             }
-            request.block_task()
+            let response = request.block_task();
+            pending.sent.get_or_init(|| true);
+            response
         };
         response.await
     }

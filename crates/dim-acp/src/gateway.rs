@@ -1094,10 +1094,8 @@ impl Gateway {
             token.cancel();
             return None;
         }
-        if self.protocol == ProtocolVersion::V2
-            && let Some((turn, call)) = approval.subject_tool()
-        {
-            session.v2.tools.approval(&approval.branch_id, turn, call);
+        if self.protocol == ProtocolVersion::V2 {
+            session.v2.tools.approval(&token, &approval);
         }
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
         Some(async move {

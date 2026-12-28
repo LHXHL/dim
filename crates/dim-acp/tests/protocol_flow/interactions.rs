@@ -1647,3 +1647,40 @@ async fn interrupted_replay_withdraws_the_form_before_releasing_a_held_result() 
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn recovery_other_branch_resolves_before_permission_is_sent() {
+    let (mut h, mut c) = client(true, json!({})).await;
+    c.event("other", turn("turn", 9, None));
+    c.event(
+        "other",
+        batch(
+            10,
+            json!([{
+                "id":"call","name":"member_approval_allow","input":{"approvalId":"route"}
+            }]),
+        ),
+    );
+    let mut request = approval(
+        "call",
+        "member_approval_allow",
+        json!({"approvalId":"route"}),
+    );
+    request["branchId"] = json!("other");
+    c.notice("approval.request", request);
+    let detail = c.call(DETAIL).await;
+    c.resolve_on("other", "approval-call", "deny");
+    c.ok(&detail, json!({"state":"ended"}));
+    let mut end = result(14, "call");
+    end["data"]["results"][0]["result"] = json!({"content":"denied","isError":true});
+    c.event("other", end);
+    c.event("other", turn("turn", 15, Some("done")));
+    h.request(90, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let first = h.frame().await;
+    h.finish().await;
+    assert_eq!(
+        first["id"], 90,
+        "No subject was ever sent on this connection: {first}"
+    );
+}
