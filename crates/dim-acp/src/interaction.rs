@@ -55,6 +55,21 @@ impl Approval {
     }
 }
 
+fn permission_description(fields: Vec<(&str, String)>) -> String {
+    let longest = fields
+        .iter()
+        .flat_map(|(_, value)| value.split(|c| c != '`'))
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    fields
+        .into_iter()
+        .map(|(label, value)| format!("{label}\n{fence}\n{value}\n{fence}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn permission_meta(name: &str, tool: Option<&ApprovalToolMeta>) -> Map<String, Value> {
     let tool = tool.cloned().unwrap_or(ApprovalToolMeta {
         name: name.to_owned(),
@@ -235,30 +250,32 @@ pub(crate) async fn approval(
         let params = if cx.protocol_version()
             == Some(agent_client_protocol::schema::ProtocolVersion::V2)
         {
-            let mut description = Vec::new();
+            let mut fields = Vec::new();
             if let Some(env) = &approval.env {
-                description.push(format!("Target environment: {env}"));
+                fields.push(("Target environment", env.clone()));
             }
             if let Some(error) = &retry {
-                description.push(format!("Previous attempt failed: {error}"));
+                fields.push(("Previous attempt failed", error.clone()));
             }
             if !approval.reason.trim().is_empty() {
-                description.push(approval.reason.clone());
+                fields.push(("Reason", approval.reason.clone()));
             }
-            let member_call = match &detail {
+            let call = match &detail {
                 Some(Ok(MemberApprovalDetail::Pending { descriptor, .. })) => {
-                    description.push(descriptor.reason.clone());
-                    Some(&descriptor.call)
+                    fields.push(("Member request reason", descriptor.reason.clone()));
+                    &descriptor.call
                 }
-                _ => None,
+                _ => &approval.call,
             };
-            let call = member_call.unwrap_or(&approval.call);
-            description.push(format!("Tool: {}", call.name));
+            fields.push(("Tool", call.name.clone()));
             for (name, value) in &call.input {
-                let value = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned);
-                description.push(format!("{name}: {value}"));
+                fields.push(("Parameter", name.clone()));
+                fields.push((
+                    "Requested value",
+                    value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned),
+                ));
             }
             serde_json::to_value(
                 v2::RequestPermissionRequest::new(
@@ -266,7 +283,7 @@ pub(crate) async fn approval(
                     title,
                     options!(v2),
                 )
-                .description(description.join("\n"))
+                .description(permission_description(fields))
                 .subject(approval.subject()),
             )
         } else {
