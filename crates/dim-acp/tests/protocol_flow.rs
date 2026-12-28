@@ -1591,5 +1591,501 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
     }
 }
 
+async fn v1_attach(controls: &mut Controls, through: u64, turn_running: bool, events: &[Value]) {
+    loop {
+        let call = timeout_at(controls.deadline, controls.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let result = match call["method"].as_str().unwrap() {
+            "session.attach" => json!({"sequence":through}),
+            "session.branches" => json!({"branches":[]}),
+            "session.history" => {
+                json!({"events":events,"through":through,"nextBefore":events.first().map(|e| &e["sequence"]),"nextAfter":through,"done":true})
+            }
+            "session.turn.get" => {
+                let turn =
+                    turn_running.then(|| json!({"turnId":"other","sequence":7,"ended":false}));
+                json!({"branchId":"main","through":through,"turn":turn,"output":null})
+            }
+            other => panic!("unexpected setup call {other}"),
+        };
+        controls
+            .frames
+            .send(json!({"jsonrpc":"2.0","id":call["id"],"result":result}))
+            .unwrap();
+        if call["method"] == "session.turn.get" {
+            break;
+        }
+    }
+}
+
+async fn v1_reconnect(
+    harness: &mut Harness,
+    controls: &mut Controls,
+    turn_running: bool,
+    history: &[Value],
+) {
+    let applied = history.last().unwrap();
+    let through = applied["sequence"].as_u64().unwrap();
+    controls.frames.send(json!("fixture")).unwrap();
+    v1_attach(controls, through, turn_running, history).await;
+    let selected = timeout_at(controls.deadline, controls.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected["method"], "session.turn.get");
+    assert_eq!(selected["params"]["inputId"], applied["data"]["input_id"]);
+    controls
+        .frames
+        .send(json!({
+            "jsonrpc":"2.0","id":selected["id"],
+            "result":{"branchId":"main","through":through,"turn":null,"output":null}
+        }))
+        .unwrap();
+    loop {
+        let frame = harness.frame().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        if frame["params"]["update"]["_meta"]["dim/history"]["replace"] == true {
+            break;
+        }
+    }
+}
+
+async fn v1_script_session(turn_running: bool) -> (Harness, Controls, Value) {
+    let (mut harness, mut controls) = start(Daemon::Script).await;
+    let init = harness
+        .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 1);
+    harness
+        .request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
+        .await;
+    let create = timeout_at(controls.deadline, controls.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(create["method"], "session.create");
+    controls
+        .frames
+        .send(json!({"jsonrpc":"2.0","id":create["id"],"result":{"sessionId":"session"}}))
+        .unwrap();
+    v1_attach(&mut controls, 8, turn_running, &[]).await;
+    let created = harness.reply(2).await;
+    assert_eq!(created["result"]["sessionId"], "session");
+    harness
+        .request(
+            3,
+            "session/prompt",
+            json!({"sessionId":"session","prompt":[{"type":"text","text":"queued"}]}),
+        )
+        .await;
+    let submit = timeout_at(controls.deadline, controls.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(submit["method"], "session.submit");
+    let input = json!({
+        "id":"orig","sequence":9,"create_at":1,"type":"input","name":"message",
+        "data":{"submission_id":submit["params"]["submissionId"],"user":{"content":[{"type":"text","text":"queued"}]},"mode":"queue"}
+    });
+    controls
+        .frames
+        .send(json!({"jsonrpc":"2.0","id":submit["id"],"result":{"event":input}}))
+        .unwrap();
+    controls
+        .frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":"main","event":input}}))
+        .unwrap();
+    (harness, controls, input)
+}
+
+fn script_event(seq: u64, id: &str, kind: &str, name: &str, data: Value) -> Value {
+    json!({
+        "jsonrpc":"2.0","method":"session.event",
+        "params":{
+            "sessionId":"session","branchId":"main",
+            "event":{"id":id,"sequence":seq,"create_at":1,"type":kind,"name":name,"data":data}
+        }
+    })
+}
+
+fn script_replaced(seq: u64, old: &str, new: &str) -> Value {
+    json!({
+        "jsonrpc":"2.0","method":"session.event",
+        "params":{
+            "sessionId":"session","branchId":"main",
+            "event":{"id":format!("del-{seq}"),"sequence":seq,"create_at":1,"type":"input","name":"deleted","data":{"input_id":old},"replacedBy":new}
+        }
+    })
+}
+
+async fn v1_cancel(harness: &mut Harness) {
+    send(
+        &mut harness.writer,
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session"}}),
+    )
+    .await;
+}
+
+async fn v1_sync(harness: &mut Harness, controls: &mut Controls, revision: u64) {
+    let title = format!("sync-{revision}");
+    controls
+        .frames
+        .send(json!({
+            "jsonrpc":"2.0","method":"session.notice",
+            "params":{
+                "sessionId":"session","source":"SessionStore","kind":"title",
+                "data":{"title":title,"titleRevision":revision,"titleSource":"user"}
+            }
+        }))
+        .unwrap();
+    loop {
+        let frame = harness.frame().await;
+        if frame["method"] == "session/update"
+            && frame["params"]["update"]["sessionUpdate"] == "session_info_update"
+            && frame["params"]["update"]["title"] == title
+        {
+            break;
+        }
+        assert_eq!(
+            frame["method"], "session/update",
+            "unexpected frame {frame}"
+        );
+    }
+    assert!(
+        controls.native.try_recv().is_err(),
+        "unexpected native call before sync-{revision}"
+    );
+}
+
+fn v1_steer_events() -> [Value; 3] {
+    [
+        script_event(
+            10,
+            "steered",
+            "input",
+            "message",
+            json!({"user":{"content":[{"type":"text","text":"steered"}]},"mode":"steer"}),
+        ),
+        script_replaced(11, "orig", "steered"),
+        script_event(
+            12,
+            "applied",
+            "input",
+            "applied",
+            json!({"input_id":"steered","mode":"steer"}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn v1_steered_prompt_cancel_before_consumption_leaves_running_turn_alone() {
+    #[derive(Clone, Copy)]
+    enum Order {
+        AppliedBeforeCancel,
+        AppliedBeforeReconnect,
+        AppliedDuringReconnect,
+        ReleaseBeforeNotHeld,
+        NotHeldBeforeRelease,
+        NotHeldBeforeSecondApplied,
+    }
+    for order in [
+        Order::AppliedBeforeCancel,
+        Order::AppliedBeforeReconnect,
+        Order::AppliedDuringReconnect,
+        Order::ReleaseBeforeNotHeld,
+        Order::NotHeldBeforeRelease,
+        Order::NotHeldBeforeSecondApplied,
+    ] {
+        let (mut harness, mut controls, input) = v1_script_session(true).await;
+        let [steered, deleted, applied] = v1_steer_events();
+        let replace = |controls: &Controls| {
+            controls.frames.send(steered.clone()).unwrap();
+            controls.frames.send(deleted.clone()).unwrap();
+        };
+        let steer_events = |controls: &Controls| {
+            replace(controls);
+            controls.frames.send(applied.clone()).unwrap();
+        };
+        match order {
+            Order::AppliedBeforeCancel
+            | Order::AppliedBeforeReconnect
+            | Order::AppliedDuringReconnect => {
+                replace(&controls);
+                if !matches!(order, Order::AppliedDuringReconnect) {
+                    controls.frames.send(applied.clone()).unwrap();
+                }
+                v1_sync(&mut harness, &mut controls, 1).await;
+                if !matches!(order, Order::AppliedBeforeCancel) {
+                    let history = [
+                        input,
+                        steered["params"]["event"].clone(),
+                        deleted["params"]["event"].clone(),
+                        applied["params"]["event"].clone(),
+                    ];
+                    v1_reconnect(&mut harness, &mut controls, true, &history).await;
+                }
+                v1_cancel(&mut harness).await;
+            }
+            Order::ReleaseBeforeNotHeld => {
+                v1_sync(&mut harness, &mut controls, 1).await;
+                v1_cancel(&mut harness).await;
+                let w = timeout_at(controls.deadline, controls.native.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(w["method"], "session.input.withdraw");
+                assert_eq!(w["params"]["inputId"], "orig");
+                steer_events(&controls);
+                v1_sync(&mut harness, &mut controls, 2).await;
+                controls
+                    .frames
+                    .send(json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"notHeld"}}))
+                    .unwrap();
+            }
+            Order::NotHeldBeforeRelease => {
+                v1_sync(&mut harness, &mut controls, 1).await;
+                v1_cancel(&mut harness).await;
+                let w = timeout_at(controls.deadline, controls.native.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(w["method"], "session.input.withdraw");
+                assert_eq!(w["params"]["inputId"], "orig");
+                controls
+                    .frames
+                    .send(json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"notHeld"}}))
+                    .unwrap();
+                v1_sync(&mut harness, &mut controls, 2).await;
+                steer_events(&controls);
+                let w2 = timeout_at(controls.deadline, controls.native.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(w2["method"], "session.input.withdraw");
+                assert_eq!(w2["params"]["inputId"], "steered");
+                controls
+                    .frames
+                    .send(json!({"jsonrpc":"2.0","id":w2["id"],"result":{"status":"notHeld"}}))
+                    .unwrap();
+            }
+            Order::NotHeldBeforeSecondApplied => {
+                v1_sync(&mut harness, &mut controls, 1).await;
+                v1_cancel(&mut harness).await;
+                let w = timeout_at(controls.deadline, controls.native.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(w["method"], "session.input.withdraw");
+                controls
+                    .frames
+                    .send(json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"notHeld"}}))
+                    .unwrap();
+                replace(&controls);
+                let w2 = timeout_at(controls.deadline, controls.native.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(w2["method"], "session.input.withdraw");
+                assert_eq!(w2["params"]["inputId"], "steered");
+                controls
+                    .frames
+                    .send(json!({"jsonrpc":"2.0","id":w2["id"],"result":{"status":"notHeld"}}))
+                    .unwrap();
+                v1_sync(&mut harness, &mut controls, 2).await;
+                controls.frames.send(applied).unwrap();
+            }
+        }
+        let reply = tokio::select! {
+            reply = harness.reply(3) => reply,
+            call = controls.native.recv() => panic!("unexpected native call: {call:?}"),
+        };
+        assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+        assert_eq!(
+            reply["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+            "{reply}"
+        );
+        v1_sync(&mut harness, &mut controls, 3).await;
+        controls
+            .frames
+            .send(script_event(
+                13,
+                "consumed",
+                "input",
+                "consumed",
+                json!({"input_id":"steered"}),
+            ))
+            .unwrap();
+        controls
+            .frames
+            .send(script_event(
+                14,
+                "end",
+                "turn",
+                "end",
+                json!({"turn_id":"other","status":"completed","reason":"end_turn"}),
+            ))
+            .unwrap();
+        v1_sync(&mut harness, &mut controls, 4).await;
+        harness.shutdown().await;
+        let trailing = harness.read_until_close().await;
+        assert!(
+            trailing.iter().all(|f| f.get("id") != Some(&json!(3))),
+            "duplicate prompt reply: {trailing:?}"
+        );
+        harness.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn v1_steered_prompt_cancel_after_consumption_stops_the_turn() {
+    let (mut harness, mut controls, _) = v1_script_session(true).await;
+    for event in v1_steer_events() {
+        controls.frames.send(event).unwrap();
+    }
+    controls
+        .frames
+        .send(script_event(
+            13,
+            "consumed",
+            "input",
+            "consumed",
+            json!({"input_id":"steered"}),
+        ))
+        .unwrap();
+    v1_sync(&mut harness, &mut controls, 1).await;
+    v1_cancel(&mut harness).await;
+    let stop = timeout_at(controls.deadline, controls.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop["method"], "session.stop");
+    controls
+        .frames
+        .send(json!({"jsonrpc":"2.0","id":stop["id"],"result":{}}))
+        .unwrap();
+    controls
+        .frames
+        .send(script_event(
+            14,
+            "end",
+            "turn",
+            "end",
+            json!({"turn_id":"other","status":"cancelled","reason":"interrupted"}),
+        ))
+        .unwrap();
+    let reply = harness.reply(3).await;
+    assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    assert!(
+        reply["result"]["_meta"]["dim"]["nativeCancellation"].is_null(),
+        "{reply}"
+    );
+    harness.shutdown().await;
+    let trailing = harness.read_until_close().await;
+    assert!(
+        trailing.iter().all(|f| f.get("id") != Some(&json!(3))),
+        "duplicate prompt reply: {trailing:?}"
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn v1_idle_released_prompt_cancel_before_turn_start_still_stops() {
+    #[derive(Clone, Copy)]
+    enum Order {
+        AppliedBeforeCancel,
+        AppliedBeforeReconnect,
+        AppliedDuringReconnect,
+        AppliedBeforeNotHeld,
+        NotHeldBeforeApplied,
+    }
+    for order in [
+        Order::AppliedBeforeCancel,
+        Order::AppliedBeforeReconnect,
+        Order::AppliedDuringReconnect,
+        Order::AppliedBeforeNotHeld,
+        Order::NotHeldBeforeApplied,
+    ] {
+        let (mut harness, mut controls, input) = v1_script_session(false).await;
+        let applied = script_event(
+            10,
+            "applied",
+            "input",
+            "applied",
+            json!({"input_id":"orig","mode":"queue"}),
+        );
+        match order {
+            Order::AppliedBeforeCancel
+            | Order::AppliedBeforeReconnect
+            | Order::AppliedDuringReconnect => {
+                if !matches!(order, Order::AppliedDuringReconnect) {
+                    controls.frames.send(applied.clone()).unwrap();
+                }
+                v1_sync(&mut harness, &mut controls, 1).await;
+                if !matches!(order, Order::AppliedBeforeCancel) {
+                    let history = [input, applied["params"]["event"].clone()];
+                    v1_reconnect(&mut harness, &mut controls, false, &history).await;
+                }
+                v1_cancel(&mut harness).await;
+            }
+            Order::AppliedBeforeNotHeld => {
+                v1_sync(&mut harness, &mut controls, 1).await;
+                v1_cancel(&mut harness).await;
+                let w = timeout_at(controls.deadline, controls.native.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(w["method"], "session.input.withdraw");
+                assert_eq!(w["params"]["inputId"], "orig");
+                controls.frames.send(applied).unwrap();
+                v1_sync(&mut harness, &mut controls, 2).await;
+                controls
+                    .frames
+                    .send(json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"notHeld"}}))
+                    .unwrap();
+            }
+            Order::NotHeldBeforeApplied => {
+                v1_sync(&mut harness, &mut controls, 1).await;
+                v1_cancel(&mut harness).await;
+                let w = timeout_at(controls.deadline, controls.native.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(w["method"], "session.input.withdraw");
+                assert_eq!(w["params"]["inputId"], "orig");
+                controls
+                    .frames
+                    .send(json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"notHeld"}}))
+                    .unwrap();
+                v1_sync(&mut harness, &mut controls, 2).await;
+                controls.frames.send(applied).unwrap();
+            }
+        }
+        let stop = timeout_at(controls.deadline, controls.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stop["method"], "session.stop");
+        controls
+            .frames
+            .send(json!({"jsonrpc":"2.0","id":stop["id"],"result":{}}))
+            .unwrap();
+        let reply = harness.reply(3).await;
+        assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+        assert!(
+            reply["result"]["_meta"]["dim"]["nativeCancellation"].is_null(),
+            "{reply}"
+        );
+        harness.shutdown().await;
+        let trailing = harness.read_until_close().await;
+        assert!(
+            trailing.iter().all(|f| f.get("id") != Some(&json!(3))),
+            "duplicate prompt reply: {trailing:?}"
+        );
+        harness.finish().await;
+    }
+}
+
 #[path = "protocol_flow/prompts.rs"]
 mod prompts;

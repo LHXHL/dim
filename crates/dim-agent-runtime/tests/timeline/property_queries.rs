@@ -597,7 +597,7 @@ async fn direct_memory_store_and_evaluator_reject_invalid_queries() {
         (
             fields(&["unknown"]),
             Some(some_page.clone()),
-            "a property must name an event field or position",
+            "a property must name kind, id, create_at, tags, position, position.branch_id, position.sequence, context.render, context.state, parent_call_id, data, or data.<field>",
         ),
     ];
 

@@ -538,6 +538,27 @@ pub struct Usage {
     pub currency: Option<String>,
 }
 
+impl Usage {
+    pub fn from_token_counts(
+        prompt_including_cache_reads_and_writes: f64,
+        completion_including_reasoning: f64,
+        reported_cache_read_tokens: Option<f64>,
+        reported_cache_write_tokens: Option<f64>,
+        reported_reasoning_tokens: Option<f64>,
+    ) -> Self {
+        Self {
+            prompt_tokens: prompt_including_cache_reads_and_writes,
+            completion_tokens: completion_including_reasoning,
+            total_tokens: prompt_including_cache_reads_and_writes + completion_including_reasoning,
+            cache_read_tokens: reported_cache_read_tokens,
+            cache_write_tokens: reported_cache_write_tokens,
+            reasoning_tokens: reported_reasoning_tokens,
+            cost: None,
+            currency: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenAiProviderOptions {
@@ -1103,6 +1124,18 @@ pub struct RequestMetadata {
     pub agent_id: Option<String>,
     #[serde(flatten)]
     pub extensions: JsonObject,
+}
+
+impl RequestMetadata {
+    pub const SCOPED_ROUTE_PROVIDER: &str = "scopedRouteProvider";
+
+    pub fn logical_provider(&self) -> Option<&str> {
+        self.extensions.get(Self::SCOPED_ROUTE_PROVIDER)?.as_str()
+    }
+
+    pub fn provider_protocol(&self) -> Option<ModelProtocol> {
+        serde_json::from_value(self.extensions.get("providerProtocol")?.clone()).ok()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -575,6 +575,8 @@ pub struct EventNotice {
     pub session_id: String,
     pub branch_id: String,
     pub event: ProductEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_source: Option<dim_agent_types::UsageSource>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

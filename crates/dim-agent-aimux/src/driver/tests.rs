@@ -1,3 +1,5 @@
+mod usage;
+
 use std::{
     collections::VecDeque,
     future::Future,
@@ -98,6 +100,7 @@ fn driver(fetch: Arc<ScriptedFetch>) -> AimuxDriver {
     AimuxDriver {
         files: None,
         identity: ModelIdentity::default(),
+        recording: None,
         transport: ReqwestFetch::default(),
         fetch,
         generation: CancellationToken::new(),
@@ -111,6 +114,7 @@ fn driver_with(fetch: FetchFunction) -> AimuxDriver {
     AimuxDriver {
         files: None,
         identity: ModelIdentity::default(),
+        recording: None,
         transport: ReqwestFetch::default(),
         fetch,
         generation: CancellationToken::new(),
@@ -124,6 +128,7 @@ fn budgeted_driver(fetch: FetchFunction, requests: RequestBudget) -> AimuxDriver
     AimuxDriver {
         files: None,
         identity: ModelIdentity::default(),
+        recording: None,
         transport: ReqwestFetch::default(),
         fetch,
         generation: CancellationToken::new(),

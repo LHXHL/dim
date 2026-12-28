@@ -42,6 +42,8 @@ const STAGING: &str = ".agents/.staging";
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SkillDocument {
     disabled_skill_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    enabled_project_skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     plugin_skills: BTreeMap<String, PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -52,6 +54,7 @@ pub(crate) struct SkillDocument {
 impl SkillDocument {
     fn validate(&self) -> crate::settings::Result<()> {
         if self.extra.contains_key("disabledSkillIds")
+            || self.extra.contains_key("enabledProjectSkillIds")
             || self.extra.contains_key("pluginSkills")
             || self.extra.contains_key("installations")
         {
@@ -60,6 +63,7 @@ impl SkillDocument {
         if self
             .disabled_skill_ids
             .iter()
+            .chain(&self.enabled_project_skill_ids)
             .any(|id| id.trim().is_empty())
         {
             return Err(SettingsError::Invalid("empty Skill id"));
@@ -116,6 +120,7 @@ fn skill_declaration() -> SourceDeclaration {
             "type": "object",
             "properties": {
                 "disabledSkillIds": { "type": "array", "default": [] },
+                "enabledProjectSkillIds": { "type": "array" },
                 "pluginSkills": { "type": "object" },
                 "installations": { "type": "object" }
             }
@@ -216,6 +221,11 @@ impl SkillSettings for SkillStorage {
             Ok(SkillSettingsSnapshot {
                 version: snapshot.revision,
                 disabled: snapshot.document.disabled_skill_ids.into_iter().collect(),
+                enabled_project: snapshot
+                    .document
+                    .enabled_project_skill_ids
+                    .into_iter()
+                    .collect(),
                 plugins: snapshot.document.plugin_skills,
                 installations: snapshot.document.installations,
             })
@@ -237,13 +247,31 @@ impl SkillSettings for SkillStorage {
                 return Err(SkillSettingsError::Conflict);
             }
             let mut document = current.document;
-            if document.disabled_skill_ids.contains(&id) != enabled {
-                return Ok(current.revision);
-            }
-            if enabled {
+            if id.starts_with("workspace:") {
+                let stale_disabled = document.disabled_skill_ids.contains(&id);
+                let currently_enabled = document.enabled_project_skill_ids.contains(&id);
+                if currently_enabled == enabled && !stale_disabled {
+                    return Ok(current.revision);
+                }
                 document.disabled_skill_ids.retain(|value| value != &id);
+                if enabled {
+                    if !currently_enabled {
+                        document.enabled_project_skill_ids.push(id);
+                    }
+                } else {
+                    document
+                        .enabled_project_skill_ids
+                        .retain(|value| value != &id);
+                }
             } else {
-                document.disabled_skill_ids.push(id);
+                if document.disabled_skill_ids.contains(&id) != enabled {
+                    return Ok(current.revision);
+                }
+                if enabled {
+                    document.disabled_skill_ids.retain(|value| value != &id);
+                } else {
+                    document.disabled_skill_ids.push(id);
+                }
             }
             Ok(
                 replace_skill_document(&self.settings, &expected, document, &cancel)
@@ -1020,6 +1048,44 @@ mod tests {
         let reloaded: SkillDocument = serde_json::from_str(&text).unwrap();
         reloaded.validate().unwrap();
         assert_eq!(reloaded.installations["acme"].skills, ["writing/review"]);
+    }
+
+    #[test]
+    fn enabled_project_skill_ids_validate_and_round_trip() {
+        let mut document: SkillDocument = serde_json::from_str(
+            r#"{"disabledSkillIds":["user:a"],"enabledProjectSkillIds":["workspace:/repo/.agents/skills:check"],"customField":{"kept":true}}"#,
+        )
+        .unwrap();
+        document.validate().unwrap();
+        let text = serde_json::to_string(&document).unwrap();
+        assert!(
+            text.contains(r#""enabledProjectSkillIds":["workspace:/repo/.agents/skills:check"]"#),
+            "{text}"
+        );
+        let reloaded: SkillDocument = serde_json::from_str(&text).unwrap();
+        reloaded.validate().unwrap();
+        assert_eq!(
+            reloaded.enabled_project_skill_ids,
+            ["workspace:/repo/.agents/skills:check"]
+        );
+
+        let empty_entry: SkillDocument =
+            serde_json::from_str(r#"{"disabledSkillIds":[],"enabledProjectSkillIds":["  "]}"#)
+                .unwrap();
+        assert!(empty_entry.validate().is_err());
+
+        document
+            .extra
+            .insert("enabledProjectSkillIds".into(), serde_json::json!([]));
+        assert!(document.validate().is_err());
+
+        let legacy: SkillDocument = serde_json::from_str(r#"{"disabledSkillIds":[]}"#).unwrap();
+        assert!(legacy.enabled_project_skill_ids.is_empty());
+        assert!(
+            !serde_json::to_string(&legacy)
+                .unwrap()
+                .contains("enabledProjectSkillIds")
+        );
     }
 
     #[test]

@@ -2233,16 +2233,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     if cfg!(target_os = "linux") {
         assert!(skill["filePath"].as_str().unwrap().contains('\u{fffd}'));
     }
+    assert_eq!(skill["enabled"], false, "{skill}");
     let skill_id = skill["id"].clone();
-    assert_ok(
-        &client
-            .rpc(
-                "skills.set_enabled",
-                json!({"cwd":work,"id":skill_id,"enabled":false}),
-            )
-            .await,
-    );
-    skills_posted(&session, false).await;
     assert_ok(
         &client
             .rpc(
@@ -2252,6 +2244,15 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
             .await,
     );
     skills_posted(&session, true).await;
+    assert_ok(
+        &client
+            .rpc(
+                "skills.set_enabled",
+                json!({"cwd":work,"id":skill_id,"enabled":false}),
+            )
+            .await,
+    );
+    skills_posted(&session, false).await;
     assert_ok(&client.rpc("session.skills", branch.clone()).await);
 
     assert_ok(&client.rpc("session.submit", json!({"sessionId":sid,"branchId":"main","text":"tool:write {\"path\":\"result.txt\",\"content\":\"product output\\n\"}"})).await);

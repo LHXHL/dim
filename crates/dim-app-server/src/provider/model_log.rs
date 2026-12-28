@@ -2,6 +2,7 @@ use crate::settings::{
     ReadSettings, Settings, SettingsChanged, SettingsScope, SourceDeclaration, SourceId,
     settings_changes,
 };
+use dim_agent_aimux::ModelRequestRecording;
 use dim_agent_capabilities::{
     file_storage::{FileStorage, RootRef},
     host::cancelled_on,
@@ -43,6 +44,7 @@ pub struct ModelLogPlugin {
     settings: Key<Settings>,
     files: Key<FileStorage>,
     home: usize,
+    recording: Option<ModelRequestRecording>,
     order: Arc<Mutex<()>>,
 }
 
@@ -52,8 +54,14 @@ impl ModelLogPlugin {
             settings: names.key()?,
             files: names.key()?,
             home,
+            recording: None,
             order: Arc::new(Mutex::new(())),
         })
+    }
+
+    pub fn with_recording(mut self, recording: ModelRequestRecording) -> Self {
+        self.recording = Some(recording);
+        self
     }
 }
 
@@ -70,15 +78,33 @@ impl DynPlugin for ModelLogPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
+            let recording = self
+                .recording
+                .clone()
+                .or_else(|| {
+                    ctx.get::<ModelRequestRecording>()
+                        .map(|shared| (*shared).clone())
+                })
+                .unwrap_or_default();
             let source = settings.register(ctx, source_declaration())?;
-            if let Err(error) = apply(&settings, &source, &files, self.home, &self.order).await {
+            if let Err(error) = apply(
+                &settings,
+                &source,
+                &files,
+                self.home,
+                &recording,
+                &self.order,
+            )
+            .await
+            {
                 return Err(rutis::Error::from(ErrorKind::PluginFailed(error)));
             }
-            if let Err(error) = ctx.effect(|| async {
-                let _ = dim_agent_aimux::recording::set_request_recording(None);
+            let cleanup = recording.clone();
+            if let Err(error) = ctx.effect(move || async move {
+                let _ = cleanup.set_directory(None);
                 Ok(())
             }) {
-                let _ = dim_agent_aimux::recording::set_request_recording(None);
+                let _ = recording.set_directory(None);
                 return Err(error);
             }
             let settings = settings.clone();
@@ -91,9 +117,12 @@ impl DynPlugin for ModelLogPlugin {
                     let settings = settings.clone();
                     let source = source.clone();
                     let files = files.clone();
+                    let recording = recording.clone();
                     let order = order.clone();
                     async move {
-                        if let Err(error) = apply(&settings, &source, &files, home, &order).await {
+                        if let Err(error) =
+                            apply(&settings, &source, &files, home, &recording, &order).await
+                        {
                             tracing::warn!(%error, "model request recording was not updated");
                         }
                         Ok(None)
@@ -109,6 +138,7 @@ async fn apply(
     source: &SourceId,
     files: &FileStorage,
     home: usize,
+    recording: &ModelRequestRecording,
     order: &Mutex<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _order = order.lock().await;
@@ -128,6 +158,6 @@ async fn apply(
         .await?;
     let document: Document = serde_json::from_value(value)?;
     let directory = document.enabled.then(|| root.join("model-log"));
-    dim_agent_aimux::recording::set_request_recording(directory.as_deref())?;
+    recording.set_directory(directory.as_deref())?;
     Ok(())
 }

@@ -8,7 +8,7 @@ import test from 'node:test'
 
 import compatPlugins from './plugins/compat-plugins/index.mts'
 import { checkBundleUpdate, installBundle, removeOwnedBundle } from './plugins/compat-plugins/installer.mts'
-import { discoverBundles, readManifest } from './plugins/compat-plugins/manifest.mts'
+import { discoverBundles, inspectBundleDir, readManifest } from './plugins/compat-plugins/manifest.mts'
 import { MarketplaceRegistry } from './plugins/compat-plugins/marketplace.mts'
 import { translateHooksConfig, translateMcpConfig } from './plugins/compat-plugins/translate.mts'
 
@@ -634,5 +634,75 @@ test('MarketplaceRegistry honors sha/commit pins and records git marketplace rev
     assert.equal(installedMember.provenance?.resolvedRevision, mktCommit)
     const memberCheck = await checkBundleUpdate(installedMember)
     assert.equal(memberCheck.status, 'current')
+  })
+})
+
+test('inspectBundleDir and compat_plugin.inspect warn on unsupported Claude/Codex components without failing', async () => {
+  await withTempDir(async home => {
+    const bundleDir = path.join(home, 'bundle')
+    await writeJson(path.join(bundleDir, '.claude-plugin', 'plugin.json'), {
+      name: 'rich-kit',
+      version: '1.0.0',
+      commands: './custom-commands',
+      agents: './agents',
+      statusLine: { type: 'command', command: 'echo status' },
+      lspServers: { rust: { command: 'rust-analyzer' } },
+      outputStyles: './styles',
+    })
+    await fs.mkdir(path.join(bundleDir, 'agents'), { recursive: true })
+    await fs.mkdir(path.join(bundleDir, 'commands'), { recursive: true })
+
+    const bundle = await inspectBundleDir(bundleDir, 'installed', false)
+    assert.deepEqual(bundle.warnings, [
+      "Unsupported component 'commands' ignored; use skills/ in Dim",
+      "Unsupported component 'agents' ignored; use skills/ in Dim",
+      "Unsupported component 'statusLine' ignored; not supported in Dim",
+      "Unsupported component 'lspServers' ignored; not supported in Dim",
+      "Unsupported component 'outputStyles' ignored; use skills/ in Dim",
+    ])
+
+    const dirOnly = path.join(home, 'dir-only')
+    await writeJson(path.join(dirOnly, '.codex-plugin', 'plugin.json'), {
+      name: 'dir-only-kit',
+    })
+    await fs.mkdir(path.join(dirOnly, 'agents'), { recursive: true })
+    await fs.mkdir(path.join(dirOnly, 'outputStyles'), { recursive: true })
+    const dirOnlyBundle = await inspectBundleDir(dirOnly, 'installed', false)
+    assert.deepEqual(dirOnlyBundle.warnings, [
+      "Unsupported component 'agents' ignored; use skills/ in Dim",
+      "Unsupported component 'outputStyles' ignored; use skills/ in Dim",
+    ])
+
+    const state = new Map()
+    let dispatch
+    const services = {
+      hostPlatform: { info: async () => ({ home }) },
+      managementMethods: {
+        register(namespace, _, handler) {
+          if (namespace === 'compat_plugin') dispatch = handler
+        },
+      },
+      pluginFiles: {
+        async createDirectory({ name }) {
+          const dir = path.join(home, name)
+          await fs.mkdir(dir, { recursive: true })
+          return dir
+        },
+        async withLock({ name }, change) {
+          const { text, value } = await change(state.get(name) ?? null)
+          if (text !== undefined) state.set(name, text)
+          return value
+        },
+      },
+    }
+    await compatPlugins.apply({ use: name => services[name] })
+    const call = (action, params = {}) => dispatch({ method: `compat_plugin.${action}`, params })
+    const installed = await call('install', { source: bundleDir, enable: false })
+    assert.equal(installed.kind, 'value')
+    assert.deepEqual(installed.value.plugin.warnings, bundle.warnings)
+
+    const inspected = await call('inspect', { name: 'rich-kit' })
+    assert.equal(inspected.kind, 'value')
+    assert.deepEqual(inspected.value.warnings, bundle.warnings)
   })
 })

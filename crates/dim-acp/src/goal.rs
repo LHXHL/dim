@@ -24,13 +24,31 @@ pub(crate) struct Run {
     driving: bool,
 }
 
-#[derive(PartialEq)]
-enum Input {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Input {
     Queued,
     Withdrawing,
     StartingTurn,
     AppliedDuringTurn,
     Consumed,
+}
+
+impl Input {
+    pub(crate) fn applied(turn: Option<&str>) -> Self {
+        if turn.is_some() {
+            Self::AppliedDuringTurn
+        } else {
+            Self::StartingTurn
+        }
+    }
+}
+
+pub(crate) fn stops_turn(
+    consumed_turn: Option<&str>,
+    current_turn: Option<&str>,
+    starting: bool,
+) -> bool {
+    current_turn.is_some() && consumed_turn == current_turn || starting
 }
 
 pub(crate) enum Cancel {
@@ -106,10 +124,10 @@ impl Run {
         if !self.recovered && through < self.paused.unwrap_or(sequence) {
             return None;
         }
-        let starting = self.inputs.values().any(|(_, s)| *s == Input::StartingTurn);
-        if turn.is_some() && self.turn.as_deref() == turn
-            || !self.recovered && self.paused.is_some() && starting
-        {
+        let starting = !self.recovered
+            && self.paused.is_some()
+            && self.inputs.values().any(|(_, s)| *s == Input::StartingTurn);
+        if stops_turn(self.turn.as_deref(), turn, starting) {
             self.stopped = Some(turn.map(str::to_owned));
             return Some(Cancel::Stop);
         }
@@ -188,11 +206,7 @@ impl State {
             }
             (EventContent::InputApplied(data), Some(run)) => {
                 if let Some((_, status)) = run.inputs.get_mut(&data.input_id) {
-                    *status = if turn.is_some() {
-                        Input::AppliedDuringTurn
-                    } else {
-                        Input::StartingTurn
-                    };
+                    *status = Input::applied(turn);
                 }
                 return;
             }

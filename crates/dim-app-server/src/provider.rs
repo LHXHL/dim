@@ -4408,9 +4408,11 @@ impl DynPlugin for ProviderPlugin {
             let resolver = Arc::new(ProductResolver(service.clone()));
             ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
             ctx.provide(ModalityConnectionHost(resolver))?;
-            let face = dim_agent_capabilities::model_provider::service::ProviderService::new(
-                Arc::new(face::Face(service.clone())),
-            );
+            let face =
+                dim_agent_capabilities::model_provider::service::ProviderService::with_emitter(
+                    Arc::new(face::Face(service.clone())),
+                    ctx,
+                );
             ctx.provide(face)?;
             management::provide(ctx, &methods, service.clone())?;
             ctx.provide_as::<ProviderService>(service)?;
@@ -4439,10 +4441,7 @@ pub(crate) fn image_destination(
 pub(crate) fn provider_protocol(
     metadata: Option<&dim_agent_types::RequestMetadata>,
 ) -> Option<ModelProtocol> {
-    metadata?
-        .extensions
-        .get("providerProtocol")
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
+    metadata?.provider_protocol()
 }
 
 pub(crate) fn adopted_selection_preferences(
