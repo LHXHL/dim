@@ -208,20 +208,11 @@ impl Session {
         updates
     }
 
-    pub(in crate::gateway) fn replay_from(&self) -> (u64, HashSet<u64>) {
-        (self.projection.through, self.v2.activity.compacting.clone())
-    }
-    pub(in crate::gateway) fn retire_compactions(
-        &mut self,
-        starts: HashSet<u64>,
-    ) -> Option<Update> {
-        if starts.is_empty() {
+    pub(in crate::gateway) fn retire_compactions(&mut self) -> Option<Update> {
+        if self.v2.activity.compacting.is_empty() {
             return None;
         }
-        self.v2
-            .activity
-            .compacting
-            .retain(|start| !starts.contains(start));
+        self.v2.activity.compacting.clear();
         self.settle_v2(Reason::Cancelled)
     }
 
@@ -456,56 +447,4 @@ impl Session {
         }
         updates
     }
-}
-
-pub(in crate::gateway) async fn recover_gap(
-    rpc: &Rpc,
-    session_id: &str,
-    prepared: &mut Prepared,
-    (after, mut outstanding): (u64, HashSet<u64>),
-    same_instance: bool,
-) -> Result<HashSet<u64>, Error> {
-    let child = prepared.history.last_mut().expect("a history window");
-    let start = |event: &Event| match &event.content {
-        EventContent::Compaction(end) => end.start,
-        EventContent::CompactionSummary(end) => end.start,
-        _ => None,
-    };
-    for sequence in child.events.iter().filter_map(start) {
-        outstanding.remove(&sequence);
-    }
-    let original = child.events.len();
-    let through = child
-        .events
-        .first()
-        .map_or(prepared.through, |e| e.sequence.saturating_sub(1));
-    let mut started = HashMap::new();
-    resume::scan(rpc, session_id, &prepared.branch, after, through, |event| {
-        if let Some(sequence) = start(&event) {
-            started.remove(&sequence);
-            if outstanding.remove(&sequence) {
-                child.events.push(event);
-            }
-        } else if same_instance && matches!(event.content, EventContent::CompactionStart(_)) {
-            started.insert(event.sequence, event);
-        } else if matches!(&event.content, EventContent::TurnEnd(_))
-            || matches!(
-                &event.content,
-                EventContent::ModelEnd(m)
-                    if matches!(&m.outcome, ModelOutputOutcome::Failed { .. })
-            )
-        {
-            child.events.push(event);
-        }
-        false
-    })
-    .await?;
-    child.events.extend(started.into_values());
-    if original != child.events.len() {
-        child.events.sort_by_key(|event| event.sequence);
-    }
-    if same_instance {
-        outstanding.clear();
-    }
-    Ok(outstanding)
 }

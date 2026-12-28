@@ -72,12 +72,16 @@ impl Controls {
             self.switched(branch).await;
             return;
         }
-        self.answer("session.history", page(8, json!([]))).await;
-        self.answer(
-            "session.turn.get",
-            json!({"branchId":branch,"through":8,"turn":null,"output":null}),
-        )
-        .await;
+        let read = self.call("session.history").await;
+        let through = read["params"]["after"].as_u64().unwrap_or(8);
+        self.ok(&read, page(through, json!([])));
+        if read["params"]["after"].is_null() {
+            self.answer(
+                "session.turn.get",
+                json!({"branchId":branch,"through":8,"turn":null,"output":null}),
+            )
+            .await;
+        }
     }
 }
 
@@ -352,10 +356,9 @@ async fn submitted_or_held_prompts_reconcile_on_the_original_branch() {
             )
             .await;
             c.directory(branch).await;
-            c.answer("session.history",json!({"through":11,"nextBefore":1,"nextAfter":11,"events":[turn("prior",11,Some("done"))]})).await;
             c.answer(
-                "session.turn.get",
-                json!({"branchId":branch,"through":11,"turn":null}),
+                "session.history",
+                page(11, json!([turn("prior", 11, Some("done"))])),
             )
             .await;
             assert_eq!(h.state("idle").await["stopReason"], "end_turn");
@@ -774,18 +777,16 @@ async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
         )
         .await;
         c.directory("main").await;
-        c.answer("session.history", page(20, json!([]))).await;
-        c.answer(
-            "session.turn.get",
-            json!({"branchId":"main","through":20,"turn":null,"output":null}),
-        )
-        .await;
+        assert_eq!(
+            h.frame().await["params"]["update"]["sessionUpdate"],
+            "session_info_update"
+        );
         let history = tokio::select! {
             frame=h.frame()=>panic!("recovered without checking the omitted compaction: {frame}"),
             history=c.call("session.history")=>history,
         };
         assert_eq!(history["params"]["after"], 9);
-        assert_eq!(history["params"]["through"], 20);
+        assert!(history["params"]["through"].is_null());
         let events: Vec<_> = outcome
             .map(|status| compacted(10, 9, status))
             .into_iter()
@@ -1033,17 +1034,9 @@ async fn offline_release_recovers_failure_without_a_turn_start() {
     end["data"] = json!({"turn_id":"offline","status":"failed","error":"offline failure"});
     let mut events:Vec<_>=(17..80).map(|n|json!({"id":format!("text-{n}"),"sequence":n,"create_at":1,"type":"step","name":"text","data":{"turn_id":"offline","request_id":"model","delta":"output"}})).collect();
     events.push(end);
-    c.answer(
-        "session.history",
-        json!({"through":80,"events":events,"nextBefore":17,"nextAfter":80}),
-    )
-    .await;
-    let result = json!({"branchId":"main","through":80,"turn":{"turnId":"offline","sequence":80,"ended":true,"outcome":{"status":"failed","error":"offline failure"}}});
-    c.answer("session.turn.get", result.clone()).await;
     let gap = c.call("session.history").await;
     assert_eq!(gap["params"]["after"], 8);
-    assert_eq!(gap["params"]["through"], 16);
-    c.ok(&gap, page(16, json!([])));
+    c.ok(&gap, page(80, json!(events)));
     c.answer(
         "session.input_lookup",
         accepted("main", input(&first, "one", 9), "released"),
@@ -1286,25 +1279,17 @@ async fn released_before_disconnect_reports_a_missing_start_or_a_whole_gap() {
         c.directory("main").await;
         let mut end = turn("offline", 79, Some("failed"));
         end["data"] = json!({"turn_id":"offline","status":"failed","error":"offline failure"});
-        let events = if end_visible {
-            vec![end.clone()]
-        } else {
-            vec![]
-        };
-        c.answer(
-            "session.history",
-            json!({"through":80,"nextBefore":1,"nextAfter":80,"events":events}),
-        )
-        .await;
-        c.answer("session.turn.get",json!({"branchId":"main","through":80,"turn":{"turnId":"offline","sequence":79,"ended":true,"outcome":{"status":"failed","error":"offline failure"}}})).await;
-        let gap = c.call("session.history").await;
+        let mut gap = c.call("session.history").await;
         assert_eq!(gap["params"]["after"], 10);
-        let through = if end_visible { 78 } else { 80 };
-        assert_eq!(gap["params"]["through"], through);
-        c.ok(
-            &gap,
-            page(through, if end_visible { json!([]) } else { json!([end]) }),
-        );
+        if !end_visible {
+            c.ok(
+                &gap,
+                json!({"through":80,"nextAfter":78,"done":false,"events":[]}),
+            );
+            gap = c.call("session.history").await;
+            assert_eq!(gap["params"]["after"], 78);
+        }
+        c.ok(&gap, page(80, json!([end])));
         h.state("running").await;
         assert_eq!(h.state("idle").await["error"]["message"], "offline failure");
         h.finish().await;
@@ -1325,13 +1310,19 @@ async fn replayed_end_is_not_reported_again_after_a_second_disconnect() {
         )
         .await;
         c.directory("main").await;
-        c.answer(
-            "session.history",
-            json!({"through":12,"nextBefore":1,"nextAfter":12,"events":[e,terminal("one",10,"applied"),turn("t",11,None),turn("t",12,Some("done"))]}),
-        )
-        .await;
-        let result = json!({"branchId":"main","through":12,"turn":{"turnId":"t","sequence":12,"ended":true,"outcome":{"status":"completed","reason":"done"}}});
-        c.answer("session.turn.get", result.clone()).await;
+        let read = c.call("session.history").await;
+        let events = if pass == 0 {
+            json!([
+                e,
+                terminal("one", 10, "applied"),
+                turn("t", 11, None),
+                turn("t", 12, Some("done"))
+            ])
+        } else {
+            json!([])
+        };
+        assert_eq!(read["params"]["after"], if pass == 0 { 8 } else { 12 });
+        c.ok(&read, page(12, events));
         if pass == 0 {
             h.state("running").await;
             assert_eq!(h.state("idle").await["stopReason"], "end_turn");
@@ -1340,12 +1331,14 @@ async fn replayed_end_is_not_reported_again_after_a_second_disconnect() {
         if pass == 1 {
             c.ok(&read, accepted("main", e.clone(), "released"));
             loop {
-                tokio::select! {
-                    frame=h.frame()=>{
-                        assert_ne!(frame["params"]["update"]["sessionUpdate"],"state_update","{frame}");
-                        if frame["id"]==3 {assert_eq!(frame["result"]["messageId"],"one");break;}
-                    }
-                    q=c.call("session.turn.get")=>c.ok(&q,result.clone())
+                let frame = h.frame().await;
+                assert_ne!(
+                    frame["params"]["update"]["sessionUpdate"], "state_update",
+                    "{frame}"
+                );
+                if frame["id"] == 3 {
+                    assert_eq!(frame["result"]["messageId"], "one");
+                    break;
                 }
             }
         }
@@ -1441,7 +1434,7 @@ async fn second_disconnect_retires_the_previous_receipt_poll() {
 }
 
 #[tokio::test]
-async fn reconnect_replays_every_end_across_pages_without_replaying_gap_text() {
+async fn reconnect_replays_text_and_every_end_across_pages() {
     let (mut h, mut c) = open(false).await;
     c.event("main", turn("a", 9, None));
     h.state("running").await;
@@ -1452,37 +1445,50 @@ async fn reconnect_replays_every_end_across_pages_without_replaying_gap_text() {
     )
     .await;
     c.directory("main").await;
-    c.answer(
-        "session.history",
-        json!({"through":80,"nextBefore":1,"nextAfter":80,
-        "events":[turn("c",79,None),turn("c",80,Some("done"))]}),
-    )
-    .await;
-    c.answer("session.turn.get",json!({"branchId":"main","through":80,"turn":{"turnId":"c","sequence":80,"ended":true,"outcome":{"status":"completed","reason":"done"}}})).await;
     let first = c.call("session.history").await;
     assert_eq!(first["params"]["after"], 9);
-    assert_eq!(first["params"]["through"], 78);
+    assert!(first["params"]["through"].is_null());
     c.ok(
         &first,
-        json!({"through":78,"nextAfter":40,"done":false,"events":[
+        json!({"through":80,"nextAfter":40,"done":false,"events":[
         turn("a",10,Some("done")),turn("b",11,None),
         {"id":"text","sequence":12,"create_at":1,"type":"step","name":"text",
          "data":{"turn_id":"b","request_id":"model","delta":"gap text"}}]}),
     );
     let next = c.call("session.history").await;
     assert_eq!(next["params"]["after"], 40);
-    assert_eq!(next["params"]["through"], 78);
+    assert_eq!(next["params"]["through"], 80);
     let mut failed = turn("b", 70, Some("failed"));
     failed["data"] = json!({"turn_id":"b","status":"failed","error":"middle failure"});
     let model_end = json!({"id":"model-end","sequence":69,"create_at":1,
         "type":"step","name":"model-output-end","data":{"turn_id":"b","request_id":"model",
         "status":"failed","error":"middle failure","failure":{"kind":"auth_rejected",
         "attempts":1,"waitedMs":0}}});
-    c.ok(&next, page(78, json!([model_end, failed])));
-    for reason in ["end_turn", "", "error", "", "end_turn"] {
+    c.ok(
+        &next,
+        page(
+            80,
+            json!([
+                model_end,
+                failed,
+                turn("c", 79, None),
+                turn("c", 80, Some("done"))
+            ]),
+        ),
+    );
+    assert_eq!(
+        h.frame().await["params"]["update"]["sessionUpdate"],
+        "session_info_update"
+    );
+    for reason in ["end_turn", "", "text", "error", "", "end_turn"] {
         let expected = if reason.is_empty() { "running" } else { "idle" };
         let f = h.frame().await;
         let update = &f["params"]["update"];
+        if reason == "text" {
+            assert_eq!(update["sessionUpdate"], "agent_message_chunk");
+            assert_eq!(update["content"]["text"], "gap text");
+            continue;
+        }
         assert_eq!(update["state"], expected, "{f}");
         if expected == "idle" {
             assert_eq!(update["stopReason"], reason);
@@ -1616,7 +1622,6 @@ async fn reconnect_queued(h: &mut Harness, c: &mut Controls) -> (Value, Value) {
     .await;
     c.directory("main").await;
     c.answer("session.history", page(10, json!([]))).await;
-    c.answer("session.turn.get",json!({"branchId":"main","through":10,"turn":{"turnId":"active","sequence":9,"ended":false}})).await;
     (event, c.call("session.input_lookup").await)
 }
 

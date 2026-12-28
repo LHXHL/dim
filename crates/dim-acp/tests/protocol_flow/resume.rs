@@ -1027,12 +1027,6 @@ async fn reconnect_recovers_a_compaction_that_began_and_left_the_window_offline(
     c.frames.send(json!("fixture")).unwrap();
     c.answer("session.attach", json!({"sequence":60})).await;
     c.directory("main").await;
-    c.answer("session.history", page(60, json!([]))).await;
-    c.answer(
-        "session.turn.get",
-        json!({"branchId":"main","through":60,"turn":null}),
-    )
-    .await;
     let gap = c.call("session.history").await;
     assert_eq!(gap["params"]["after"], 8);
     c.ok(&gap, page(60, json!([compacting(9)])));
@@ -1980,5 +1974,93 @@ async fn cancellation_on_a_new_branch_is_independent_of_the_old_stop() {
     c.ok(&repeat, json!({}));
     c.event("child", turn("new", 6, Some("cancelled")));
     h.state("idle").await;
+    h.finish().await;
+}
+
+async fn reconnect_read(c: &mut Controls, instance: &str, end: u64) -> Value {
+    c.frames.send(json!(instance)).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":end})).await;
+    c.directory("main").await;
+    c.call("session.history").await
+}
+
+#[tokio::test]
+async fn reconnect_keeps_each_page_across_read_failure_and_another_disconnect() {
+    for disconnect in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        h.prompt(3, "held").await;
+        c.unseen().await;
+        c.queued("k", 10).await;
+        h.barrier(&mut c, 4).await;
+        let first = reconnect_read(&mut c, "fixture", 200).await;
+        assert_eq!(first["params"]["after"], 10);
+        c.ok(&first,json!({"through":200,"nextAfter":12,"done":false,"events":[replaced("k","edited",11),message("edited",12)]}));
+        let second = c.call("session.history").await;
+        assert_eq!(second["params"]["after"], 12);
+        assert_eq!(second["params"]["through"], 200);
+        let retry = if disconnect {
+            reconnect_read(&mut c, "replacement", 200).await
+        } else {
+            c.reject(&second, "service_reloading");
+            let retry = c.call("session.history").await;
+            assert_eq!(retry["params"], second["params"]);
+            retry
+        };
+        assert_eq!(retry["params"]["after"], 12);
+        c.event("main", turn("b", 201, Some("done")));
+        c.ok(&retry,json!({"through":200,"nextAfter":16,"done":false,"events":[turn("a",13,Some("done")), terminal("edited",14,"applied"),turn("b",15,None),terminal("edited",16,"consumed")]}));
+        let last = c.call("session.history").await;
+        assert_eq!(last["params"]["after"], 16);
+        h.state("idle").await;
+        let edit = update(&mut h, "user_message").await;
+        assert_eq!(edit["messageId"], "edited");
+        assert_eq!(edit["content"][0]["text"], "edited");
+        assert_eq!(h.answer(3).await["result"]["messageId"], "edited");
+        h.state("running").await;
+        c.ok(&last, page(200, json!([delta(199, "text", "after")])));
+        assert_eq!(
+            update(&mut h, "agent_message_chunk").await["content"]["text"],
+            "after"
+        );
+        assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+        h.barrier(&mut c, 5).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_reconnect_page_keeps_the_native_session_cancellable_and_closable() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("active", 9, None));
+    h.state("running").await;
+    let page = reconnect_read(&mut c, "fixture", 20).await;
+    c.reject(&page, "service_reloading");
+    let retry = c.call("session.history").await;
+    assert_eq!(retry["params"], page["params"]);
+    h.cancel().await;
+    c.answer("session.stop", json!({})).await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.close_alone().await;
+    h.state("idle").await;
+    assert_eq!(h.answer(3).await["result"], json!({}));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn only_confirmed_closure_retires_a_reconnecting_session() {
+    let (mut h, mut c) = open(false).await;
+    c.frames.send(json!("fixture")).unwrap();
+    let first = c.call("session.attach").await;
+    c.reject(&first, "service_reloading");
+    let retry = c.call("session.attach").await;
+    assert_eq!(first["params"], retry["params"]);
+    c.reject(&retry, "session_closed");
+    h.barrier(&mut c, 3).await;
+    h.unkeyed(4, "missing").await;
+    assert_eq!(h.answer(4).await["error"]["code"], -32002);
     h.finish().await;
 }

@@ -73,7 +73,7 @@ pub(crate) enum Work {
     Frame(String, resume::Frame),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     ResumeCleaned(String, u64),
-    Switched(String, u64, Result<resume::Snapshot, Error>),
+    Switched(String, u64, Result<resume::SyncResult, Error>),
     Response {
         reply: Responder,
         result: Result<Value, Error>,
@@ -169,7 +169,7 @@ pub(crate) enum Work {
     },
     Recovered {
         id: String,
-        result: Result<Recovery, Error>,
+        result: Result<Box<RecoveredSession>, Error>,
     },
     Listed {
         reply: Responder,
@@ -210,13 +210,7 @@ pub(crate) struct HistoryPage {
 
 const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
-pub(crate) enum Recovery {
-    Moved(String, Box<Attached>),
-    Continued(Box<RecoveredSession>),
-}
-
 pub(crate) struct RecoveredSession {
-    retired_compactions: HashSet<u64>,
     prepared: Prepared,
     input: Option<String>,
     prompt_turn: Option<TurnRead>,
@@ -3673,32 +3667,8 @@ impl Gateway {
                 };
                 let buffered = std::mem::take(session.recovery.as_mut().unwrap());
                 let goal = match result {
-                    Ok(Recovery::Moved(branch, attached)) => {
-                        session.questions = dim_client::question::Pending::default();
-                        session.question_through.clear();
-                        session.grantable =
-                            attached.origin.as_deref().is_some_and(|o| o != "internal")
-                                && attached.parent_session_id.is_none();
-                        session.agent_id = attached.agent_id;
-                        session.recovery = None;
-                        session.v2.switching.get_or_insert_default().refresh = true;
-                        self.begin_switch(id.clone(), Some(branch));
-                        for (method, params) in buffered {
-                            self.deliver_notice(method, params).await?;
-                        }
-                        self.title(
-                            &id,
-                            attached.title,
-                            attached.title_revision,
-                            attached.title_source,
-                        )
-                        .await?;
-                        self.finish_recovery();
-                        return Ok(());
-                    }
-                    Ok(Recovery::Continued(recovered)) => {
+                    Ok(recovered) => {
                         let RecoveredSession {
-                            retired_compactions,
                             prepared,
                             input,
                             prompt_turn,
@@ -3724,16 +3694,13 @@ impl Gateway {
                         session.chain =
                             (prepared.branch != ROOT_BRANCH_ID).then(|| prepared.chain.clone());
                         session.before = before;
-                        let v2 = self.protocol == ProtocolVersion::V2;
                         let previous_through = if moved { 0 } else { previous_through };
                         let branch = prepared.branch.clone();
-                        if !v2 {
-                            session.projection = Projection::new(
-                                branch.clone(),
-                                session.cwd.clone(),
-                                self.compaction_updates,
-                            );
-                        }
+                        session.projection = Projection::new(
+                            branch.clone(),
+                            session.cwd.clone(),
+                            self.compaction_updates,
+                        );
                         session.questions = dim_client::question::Pending::default();
                         session.question_through.clear();
                         let title = prepared.title;
@@ -3741,7 +3708,6 @@ impl Gateway {
                         let title_source = prepared.title_source;
                         let provider_moved = replace_config(session, prepared.config);
                         session.model_through = prepared.model_through;
-                        session.v2.activity.config_through = prepared.through;
                         let child = prepared
                             .history
                             .into_iter()
@@ -3775,16 +3741,6 @@ impl Gateway {
                         {
                             prompt.terminal = Some(finish);
                         }
-                        if let Some(update) = session.retire_compactions(retired_compactions) {
-                            self.outbox.notify(
-                                &self.cx,
-                                "session/update",
-                                encode_native(v2::UpdateSessionNotification::new(
-                                    id.clone(),
-                                    update,
-                                ))?,
-                            )?;
-                        }
                         if let Some(prompt) = &mut session.prompt
                             && let Some(read) = prompt_turn
                         {
@@ -3816,9 +3772,7 @@ impl Gateway {
                             prompt.terminal =
                                 Some(Err(submission_unknown(&id, &prompt.submission)));
                         }
-                        if !v2 {
-                            session.projection.enter_branch(branch.clone());
-                        }
+                        session.projection.enter_branch(branch.clone());
                         if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut()) {
                             run.recovered = true;
                             if run.turn != prepared.turn {
@@ -3850,9 +3804,7 @@ impl Gateway {
                         }
                         for event in child.events {
                             if event.sequence <= previous_through {
-                                if !v2
-                                    && let Some(Slot::Ready(session)) = self.sessions.get_mut(&id)
-                                {
+                                if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                                     session.projection.event(&event);
                                     session.projection.through = event.sequence;
                                 }
@@ -3873,31 +3825,14 @@ impl Gateway {
                                     run.restore_input(&old, latest, read, prepared.turn.as_deref());
                                 }
                             }
-                            if v2 {
-                                for update in session.sync_v2(
-                                    &prepared.tasks,
-                                    &prepared.inputs,
-                                    prepared.turn,
-                                ) {
-                                    self.outbox.notify(
-                                        &self.cx,
-                                        "session/update",
-                                        encode_native(v2::UpdateSessionNotification::new(
-                                            id.clone(),
-                                            update,
-                                        ))?,
-                                    )?;
-                                }
-                            } else {
-                                session.projection.turn = prepared.turn;
-                            }
+                            session.projection.turn = prepared.turn;
                             if let Some(output) = prepared.output {
                                 session.projection.active_output(&output);
                             }
                             for input in prepared.inputs {
                                 session.projection.pending_input(input);
                             }
-                            for task in prepared.tasks.into_iter().filter(|_| !v2) {
+                            for task in prepared.tasks {
                                 let update = session.projection.pending_exec(&task);
                                 self.outbox.notify(
                                     &self.cx,
@@ -3938,9 +3873,7 @@ impl Gateway {
                         }
                         self.title(&id, title, title_revision, title_source).await?;
                         self.commands(&id)?;
-                        if self.protocol == ProtocolVersion::V2 {
-                            self.update_configured(&id).await?;
-                        } else if let Some(Slot::Ready(session)) = self.sessions.get(&id) {
+                        if let Some(Slot::Ready(session)) = self.sessions.get(&id) {
                             self.update(
                                 &id,
                                 acp::SessionUpdate::ConfigOptionUpdate(
@@ -3956,7 +3889,6 @@ impl Gateway {
                         prepared.goal
                     }
                     Err(error) => {
-                        session.v2.abandon()?;
                         if let Some(prompt) = session.prompt.take() {
                             if prompt.cancelled {
                                 prompt.reply.respond(cancelled_prompt(true))?;
@@ -3974,9 +3906,6 @@ impl Gateway {
                 }
                 self.goal_read(&id, goal)?;
                 self.questions(&id);
-                if self.protocol == ProtocolVersion::V2 {
-                    self.drive_v2(id.clone())?;
-                }
                 self.finish_recovery();
             }
             Work::Response { reply, result } => reply.respond_with_result(result)?,
@@ -4460,7 +4389,9 @@ impl Gateway {
             if let Some(turn) = session.suggestion.clear() {
                 self.outbox.suggestion(&self.cx, &id, &turn, None)?;
             }
-            session.recovery = Some(Vec::new());
+            if self.protocol != ProtocolVersion::V2 {
+                session.recovery = Some(Vec::new());
+            }
             for snapshot in session.subagents.disconnected(&id) {
                 if self.declarations.subagents {
                     self.outbox
@@ -4476,7 +4407,13 @@ impl Gateway {
         if !same_instance {
             rpc::report_new_instance();
         }
-        let v2 = self.protocol == ProtocolVersion::V2;
+        if self.protocol == ProtocolVersion::V2 {
+            self.recovering = false;
+            for id in self.sessions.keys().cloned().collect::<Vec<_>>() {
+                self.reconnect(id, same_instance);
+            }
+            return;
+        }
         let sessions: Vec<_> = self
             .sessions
             .iter()
@@ -4485,7 +4422,6 @@ impl Gateway {
                     id.clone(),
                     session.cwd.clone(),
                     session.projection.branch.clone(),
-                    v2.then(|| session.replay_from()),
                     session
                         .prompt
                         .as_ref()
@@ -4513,9 +4449,7 @@ impl Gateway {
             self.recovering = false;
         }
         let goals = self.goals();
-        for (id, cwd, conversation, compactions, submission, accepted_input, turn_id, pending) in
-            sessions
-        {
+        for (id, cwd, conversation, submission, accepted_input, turn_id, pending) in sessions {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
             self.spawn_generation(generation, async move {
@@ -4548,31 +4482,11 @@ impl Gateway {
                             }
                         }
                     }
-                    let (mut attached, directory) =
+                    let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
-                    if v2 {
-                        let branch = resume::default_branch(directory.as_ref(), &attached);
-                        if branch != conversation {
-                            mcp.ensure(&id).await?;
-                            return Ok(Recovery::Moved(branch.to_owned(), Box::new(attached)));
-                        }
-                        if attached
-                            .default_branch
-                            .as_ref()
-                            .is_some_and(|b| b.branch_id != conversation)
-                        {
-                            attached.default_branch = None;
-                        }
-                    }
-                    let mut prepared =
+                    let prepared =
                         read_history(&rpc, &id, attached, directory, Some(deadline), goals).await?;
                     let kept = conversation == prepared.branch;
-                    let retired_compactions = if let Some(active) = compactions.filter(|_| kept) {
-                        prompts::recover_gap(&rpc, &id, &mut prepared, active, same_instance)
-                            .await?
-                    } else {
-                        HashSet::new()
-                    };
                     let prompt_turn = if !kept {
                         None
                     } else if let Some(turn) = turn_id {
@@ -4598,13 +4512,12 @@ impl Gateway {
                         }
                     }
                     mcp.ensure(&id).await?;
-                    Ok(Recovery::Continued(Box::new(RecoveredSession {
-                        retired_compactions,
+                    Ok(Box::new(RecoveredSession {
                         prepared,
                         input,
                         prompt_turn,
                         goal_inputs,
-                    })))
+                    }))
                 })
                 .await
                 .unwrap_or_else(|_| Err(rpc::unavailable()));
@@ -4646,7 +4559,11 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) else {
             return Ok(());
         };
-        if session.v2.switching.is_some()
+        if session
+            .v2
+            .switching
+            .as_ref()
+            .is_some_and(|s| !s.reconnecting())
             && matches!(
                 notice.event.content,
                 EventContent::ToolCall(_) | EventContent::ToolResult(_)

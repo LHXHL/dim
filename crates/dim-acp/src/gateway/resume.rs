@@ -92,10 +92,29 @@ impl Held {
 
 #[derive(Default)]
 pub(super) struct Switch {
+    reconnect: Option<Reconnect>,
     token: u64,
     held: Held,
     stale: bool,
     pub(super) refresh: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Reconnect {
+    Attach(bool),
+    History(bool, Option<u64>),
+}
+
+pub(crate) enum SyncResult {
+    Attached(Box<Attached>, String),
+    History(Vec<Event>, u64, Option<u64>),
+    Snapshot(Snapshot),
+}
+
+impl Switch {
+    pub(super) fn reconnecting(&self) -> bool {
+        self.reconnect.is_some()
+    }
 }
 
 impl prompts::State {
@@ -111,13 +130,15 @@ impl prompts::State {
             return Ok(false);
         }
         let event = notice_event(method, params);
-        match (event["type"].as_str(), event["name"].as_str()) {
-            (Some("context"), Some("configured")) | (Some("permission"), Some("changed")) => {
-                switch.stale = true;
-                return Ok(true);
+        if !switch.reconnecting() {
+            match (event["type"].as_str(), event["name"].as_str()) {
+                (Some("context"), Some("configured")) | (Some("permission"), Some("changed")) => {
+                    switch.stale = true;
+                    return Ok(true);
+                }
+                (Some("step"), Some("tool-call" | "tool-result")) => return Ok(false),
+                _ => {}
             }
-            (Some("step"), Some("tool-call" | "tool-result")) => return Ok(false),
-            _ => {}
         }
         if !switch.held.push(method, params)? {
             switch.held = Held::default();
@@ -1053,7 +1074,24 @@ impl Gateway {
         });
     }
 
+    pub(super) fn reconnect(&mut self, id: String, same_instance: bool) {
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            s.v2.switching.get_or_insert_default().reconnect =
+                Some(Reconnect::Attach(same_instance));
+            self.sync(id, None, false);
+        }
+    }
     pub(super) fn begin_switch(&mut self, id: String, branch: Option<String>) {
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+            && let Some(switch) = &mut s.v2.switching
+        {
+            switch.refresh |= switch.reconnect.take().is_some();
+        }
+        let retry = branch.is_none();
+        self.sync(id, branch, retry);
+    }
+
+    fn sync(&mut self, id: String, branch: Option<String>, retry: bool) {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -1064,20 +1102,47 @@ impl Gateway {
         switch.refresh |= std::mem::take(&mut switch.stale);
         let cwd = s.cwd.clone();
         let rpc = self.rpc.clone();
+        let reconnect = switch.reconnect;
+        let current = s.projection.branch.clone();
+        let after = s.projection.through;
+        let mcp = self.mcp.clone();
         self.spawn(async move {
             let result = async {
-                let branch = match branch {
-                    Some(branch) => branch,
-                    None => {
-                        tokio::time::sleep(RETRY).await;
-                        directory(&rpc, &id)
-                            .await?
-                            .default_branch_id
-                            .ok_or_else(Error::internal_error)?
+                if retry {
+                    tokio::time::sleep(RETRY).await;
+                }
+                match reconnect {
+                    Some(Reconnect::Attach(_)) => {
+                        let (attached, tree) =
+                            step(attach_history(&rpc, &id, Some(cwd), None, None)).await?;
+                        step(mcp.ensure(&id)).await?;
+                        let branch = default_branch(tree.as_ref(), &attached).to_owned();
+                        Ok(SyncResult::Attached(Box::new(attached), branch))
                     }
-                };
-                let config = branch_config(&rpc, &id, &branch, None).await?;
-                snapshot(&rpc, &id, &branch, cwd, config, None).await
+                    Some(Reconnect::History(_, through)) => {
+                        let (page, next) =
+                            step(forward(&rpc, &id, &current, after, through)).await?;
+                        let events = page
+                            .events
+                            .into_iter()
+                            .map(decode_native)
+                            .collect::<Result<_, _>>()?;
+                        Ok(SyncResult::History(events, page.through, next))
+                    }
+                    None => {
+                        let branch = match branch {
+                            Some(branch) => branch,
+                            None => directory(&rpc, &id)
+                                .await?
+                                .default_branch_id
+                                .ok_or_else(Error::internal_error)?,
+                        };
+                        let config = branch_config(&rpc, &id, &branch, None).await?;
+                        snapshot(&rpc, &id, &branch, cwd, config, None)
+                            .await
+                            .map(SyncResult::Snapshot)
+                    }
+                }
             }
             .await;
             Work::Switched(id, token, result)
@@ -1088,7 +1153,7 @@ impl Gateway {
         &mut self,
         id: String,
         token: u64,
-        result: Result<Snapshot, Error>,
+        result: Result<SyncResult, Error>,
     ) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
@@ -1096,48 +1161,127 @@ impl Gateway {
         let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
             return Ok(());
         };
+        if let Err(e) = &result
+            && (e.code == crate::protocol::session_not_found(&id).code
+                || e.data
+                    .as_ref()
+                    .is_some_and(|d| d["nativeAppError"] == "session_closed"))
+        {
+            return self
+                .notice(
+                    "session.closed".into(),
+                    encode_native(SessionId { session_id: &id })?,
+                )
+                .await;
+        }
         if s.removing {
             s.switch_dirty = true;
         } else if switch.stale {
-            let branch = result.as_ref().ok().and_then(|s| s.default.clone());
+            let branch = match result {
+                Ok(SyncResult::Snapshot(snapshot)) => snapshot.default,
+                _ => None,
+            };
             self.begin_switch(id, branch);
             return Ok(());
-        } else if let Ok(snapshot) = result {
-            if let Some(branch) = &snapshot.default
-                && branch != &snapshot.session.projection.branch
-            {
-                self.begin_switch(id, Some(branch.clone()));
-                return Ok(());
-            }
-            let moved = s.projection.branch != snapshot.session.projection.branch;
-            if moved || switch.refresh {
-                let Snapshot {
-                    session,
-                    updates,
-                    questions,
-                    ..
-                } = snapshot;
-                let configured = s.config.v2_options() != session.config.v2_options();
-                let reopening = s.reopen_v2().is_some();
-                let before = s.snapshot(None);
-                let old = if moved { s.switch_v2() } else { None };
-                s.adopt(*session, questions);
-                let current = s.snapshot(None);
-                let current = if old.is_some() {
-                    (s.active_v2() || !updates.is_empty()).then_some(current)
-                } else {
-                    (reopening || before != current).then_some(current)
-                };
-                for update in old.into_iter().chain(updates).chain(current.flatten()) {
-                    self.update_v2(&id, update)?;
+        } else {
+            match result {
+                Err(_) => {
+                    self.sync(id, None, true);
+                    return Ok(());
                 }
-                if configured {
+                Ok(SyncResult::Attached(attached, branch)) => {
+                    let Some(Reconnect::Attach(same)) = switch.reconnect else {
+                        unreachable!()
+                    };
+                    s.grantable = attached.origin.as_deref().is_some_and(|o| o != "internal")
+                        && attached.parent_session_id.is_none();
+                    s.agent_id = attached.agent_id;
+                    let moved = branch != s.projection.branch;
+                    if moved {
+                        s.questions = Default::default();
+                        s.question_through.clear();
+                    }
+                    switch.reconnect = Some(Reconnect::History(same, None));
+                    self.title(
+                        &id,
+                        attached.title,
+                        attached.title_revision,
+                        attached.title_source,
+                    )
+                    .await?;
+                    if moved {
+                        self.begin_switch(id, Some(branch));
+                    } else {
+                        self.sync(id, None, false);
+                    }
+                    return Ok(());
+                }
+                Ok(SyncResult::History(events, through, next)) => {
+                    let Some(Reconnect::History(same, _)) = switch.reconnect else {
+                        unreachable!()
+                    };
+                    let branch = s.projection.branch.clone();
+                    if branch == ROOT_BRANCH_ID {
+                        s.v2.root_through = s.v2.root_through.max(through);
+                    }
+                    for event in events {
+                        self.event_notice(EventNotice {
+                            session_id: id.clone(),
+                            branch_id: branch.clone(),
+                            event,
+                        })
+                        .await?;
+                    }
+                    let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+                        return Ok(());
+                    };
+                    s.projection.through = next.unwrap_or(through);
+                    if next.is_some() {
+                        s.v2.switching.as_mut().unwrap().reconnect =
+                            Some(Reconnect::History(same, Some(through)));
+                        self.sync(id, None, false);
+                        return Ok(());
+                    }
+                    if !same && let Some(idle) = s.retire_compactions() {
+                        self.update_v2(&id, idle)?;
+                    }
                     self.update_configured(&id).await?;
                 }
+                Ok(SyncResult::Snapshot(snapshot)) => {
+                    if let Some(branch) = &snapshot.default
+                        && branch != &snapshot.session.projection.branch
+                    {
+                        self.begin_switch(id, Some(branch.clone()));
+                        return Ok(());
+                    }
+                    let moved = s.projection.branch != snapshot.session.projection.branch;
+                    if moved || switch.refresh {
+                        let Snapshot {
+                            session,
+                            updates,
+                            questions,
+                            ..
+                        } = snapshot;
+                        let configured = s.config.v2_options() != session.config.v2_options();
+                        let reopening = s.reopen_v2().is_some();
+                        let before = s.snapshot(None);
+                        let old = if moved { s.switch_v2() } else { None };
+                        s.adopt(*session, questions);
+                        let current = s.snapshot(None);
+                        let current = if old.is_some() {
+                            (s.active_v2() || !updates.is_empty()).then_some(current)
+                        } else {
+                            (reopening || before != current).then_some(current)
+                        };
+                        for update in old.into_iter().chain(updates).chain(current.flatten()) {
+                            self.update_v2(&id, update)?;
+                        }
+                        if configured {
+                            self.update_configured(&id).await?;
+                        }
+                    }
+                }
             }
-        } else {
-            self.begin_switch(id, None);
-            return Ok(());
         }
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());

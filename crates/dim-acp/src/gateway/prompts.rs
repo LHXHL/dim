@@ -1,7 +1,7 @@
 mod activity;
 mod receipts;
 use super::*;
-pub(super) use activity::{loaded_message, recover_gap};
+pub(super) use activity::loaded_message;
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -596,7 +596,11 @@ impl Gateway {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                 return Ok(());
             };
-            if s.recovery.is_some() || s.v2.switching.is_some() || !rpc.ready() {
+            if !rpc.ready()
+                || s.v2.switching.as_ref().is_some_and(|sync| {
+                    !sync.reconnecting() || !s.removing && s.v2.stop == Stop::None
+                })
+            {
                 return Ok(());
             }
             let v = &mut s.v2;
@@ -731,6 +735,7 @@ impl Gateway {
                 _ if !active
                     && v.commands.is_empty()
                     && !self.resumes.contains_key(&id)
+                    && v.switching.is_none()
                     && !s.switch_dirty =>
                 {
                     v.stop = Stop::None
@@ -738,7 +743,7 @@ impl Gateway {
                 Stop::None => {}
                 _ => return Ok(()),
             }
-            if s.removing || self.resumes.contains_key(&id) {
+            if s.removing || v.switching.is_some() || self.resumes.contains_key(&id) {
                 return Ok(());
             }
             let Some(i) = v.pending.iter().position(|p| {
@@ -833,9 +838,6 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
-        if s.recovery.is_some() && !matches!(action, Action::Cancel(_)) {
-            return Ok(());
-        }
         let v = &mut s.v2;
         let notify = |update| {
             self.outbox.notify(
