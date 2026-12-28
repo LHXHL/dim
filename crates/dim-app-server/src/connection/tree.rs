@@ -9,17 +9,25 @@ use dim_agent_capabilities::agent_loop::input_queue::{
 use dim_agent_capabilities::file_storage::images::RequestImageBudget;
 use dim_agent_capabilities::host::{InputFileError, SessionFiles, cancelled_on};
 use dim_agent_capabilities::prompt::Prompt;
-use dim_agent_capabilities::timeline_tree::{TimelineTree, lock_default};
+use dim_agent_capabilities::timeline_tree::{
+    TimelineTree, lock_default, read::submission as session_submission,
+};
 use dim_agent_runtime::{
-    AgentError, BranchOptions, InputCommit, Line, QueryComparison, QueryFilter, QueryOperand,
-    QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec,
-    QueryValue, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
+    AgentError, BranchOptions, Line, QueryComparison, QueryFilter, QueryOperand, QueryOrder,
+    QueryOrderKey, QueryOutput, QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec, QueryValue,
+    TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, EventKind, InputBlock, InputMode, McpToolIdentity, SubmitWarning,
     TimelinePosition,
 };
 use std::collections::{BTreeMap, HashMap};
+
+enum SubmissionRead {
+    Search,
+    Matched,
+    Lookup,
+}
 
 fn publication_unknown() -> RpcError {
     RpcError::app(
@@ -35,6 +43,88 @@ fn branch_not_default() -> RpcError {
         "branch_not_default",
         "The branch is no longer the default",
     )
+}
+
+async fn submission_receipt(
+    tree: &TimelineTree,
+    branch_id: String,
+    input_id: &str,
+) -> Result<SubmissionReceipt, RpcError> {
+    let mut through = None;
+    let mut replaced_by = None;
+    let state = loop {
+        let current = replaced_by.as_deref().unwrap_or(input_id);
+        let result = tree
+            .read(
+                branch_id.clone(),
+                TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: None,
+                    through,
+                    include_publishing: false,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: vec![
+                                QueryFilter::In {
+                                    value: QueryOperand::Field {
+                                        path: "kind".into(),
+                                    },
+                                    values: vec![
+                                        "input/applied".into(),
+                                        "input/consumed".into(),
+                                        "input/deleted".into(),
+                                    ],
+                                },
+                                QueryFilter::In {
+                                    value: QueryOperand::Field {
+                                        path: "data.input_id".into(),
+                                    },
+                                    values: vec![current.into()],
+                                },
+                            ],
+                        }),
+                        select: QuerySelect::Events,
+                        group_by: vec![],
+                        pick: Some(QueryPick::First),
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: std::num::NonZeroU64::MIN,
+                        after: None,
+                    }),
+                },
+            )
+            .await?;
+        let QueryOutput::Events { events } = result.result else {
+            unreachable!("input disposition selects events")
+        };
+        let Some(row) = events.first() else {
+            break SubmissionState::Queued;
+        };
+        match &row.event.kind {
+            EventKind::InputApplied(_) | EventKind::InputConsumed(_) => {
+                break SubmissionState::Released;
+            }
+            EventKind::InputDeleted(_) => {
+                let deleted = row.position.sequence;
+                let Some(next) = input_replacements(tree, &branch_id, deleted)
+                    .await?
+                    .remove(&deleted)
+                else {
+                    break SubmissionState::Deleted;
+                };
+                through = Some(result.through);
+                replaced_by = Some(next);
+            }
+            _ => unreachable!("only input releases and deletions were selected"),
+        }
+    };
+    Ok(SubmissionReceipt {
+        branch_id,
+        inserted: false,
+        state: Some(state),
+        replaced_by,
+    })
 }
 
 pub(super) struct ReadyInput {
@@ -233,8 +323,14 @@ impl Connection {
         })))
     }
 
-    fn submitted(&self, event: Arc<AgentEvent>, warnings: Vec<SubmitWarning>) -> Reply {
+    fn submitted(
+        &self,
+        event: Arc<AgentEvent>,
+        warnings: Vec<SubmitWarning>,
+        receipt: Option<SubmissionReceipt>,
+    ) -> Reply {
         Reply::Submit(SubmitResult {
+            receipt,
             event: wire::ProductEvent::input_message(
                 event,
                 self.protocol_version(),
@@ -248,7 +344,44 @@ impl Connection {
     async fn receipt(&self, line: &Line, id: Option<&str>) -> Result<Option<Reply>, RpcError> {
         let Some(id) = id else { return Ok(None) };
         let event = line.context().lookup(id.to_owned()).await?;
-        Ok(event.map(|event| self.submitted(event, Vec::new())))
+        Ok(event.map(|event| self.submitted(event, Vec::new(), None)))
+    }
+
+    async fn submission_read<T, E: Into<RpcError>>(
+        &self,
+        rpc: &RpcService,
+        stage: SubmissionRead,
+        read: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, RpcError> {
+        let disconnected = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => true,
+            _ = rpc.unloading.cancelled() => false,
+            result = read => return result.map_err(Into::into),
+        };
+        Err(match stage {
+            SubmissionRead::Search => RpcError::interrupted(),
+            SubmissionRead::Matched => publication_unknown(),
+            SubmissionRead::Lookup if disconnected => RpcError::wire(-32000, "Connection closed"),
+            SubmissionRead::Lookup => RpcError::reloading(),
+        })
+    }
+
+    async fn existing_submission(
+        &self,
+        rpc: &RpcService,
+        tree: &TimelineTree,
+        branch: String,
+        event: Arc<AgentEvent>,
+    ) -> Result<Reply, RpcError> {
+        let receipt = self
+            .submission_read(
+                rpc,
+                SubmissionRead::Matched,
+                submission_receipt(tree, branch, &event.id),
+            )
+            .await?;
+        Ok(self.submitted(event, Vec::new(), Some(receipt)))
     }
 
     pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
@@ -260,16 +393,40 @@ impl Connection {
             Some(branch) => branch,
             None => self.unnamed_branch(&session).map_err(RpcError::from)?,
         };
-        let line = self.line_ended_aware(&session, &branch)?;
-        let tree = crate::agents::session_tree::tree(&session)?;
         let require_default = params.require_default;
         let submission = params.submission_id.clone();
-        if require_default && tree.directory().default != branch {
-            return match self.receipt(&line, submission.as_deref()).await? {
-                Some(reply) => Ok(reply),
-                None => Err(branch_not_default()),
-            };
-        }
+        let across = submission.as_deref().filter(|_| params.across_branches);
+        let mut checked_through = BTreeMap::new();
+        let (line, tree) = if let Some(id) = across {
+            let tree = crate::agents::session_tree::tree(&session)?;
+            let stale = tree.directory().default != branch;
+            let search = session_submission(&tree, id, Some(&mut checked_through));
+            if let Some(found) = self
+                .submission_read(rpc, SubmissionRead::Search, search)
+                .await?
+            {
+                let row = self
+                    .submission_read(rpc, SubmissionRead::Matched, found.published())
+                    .await?;
+                return self
+                    .existing_submission(rpc, &tree, row.position.branch_id, row.event)
+                    .await;
+            }
+            if stale {
+                return Err(branch_not_default());
+            }
+            (self.line_ended_aware(&session, &branch)?, tree)
+        } else {
+            let line = self.line_ended_aware(&session, &branch)?;
+            let tree = crate::agents::session_tree::tree(&session)?;
+            if require_default && tree.directory().default != branch {
+                return self
+                    .receipt(&line, submission.as_deref())
+                    .await?
+                    .ok_or_else(branch_not_default);
+            }
+            (line, tree)
+        };
         let publication = line.publication();
         let unavailable = || {
             RpcError::app(
@@ -280,8 +437,10 @@ impl Connection {
         };
         let (adopted, guard) = if let Some(authorization) = params.authorization {
             let id = params.submission_id.as_ref().ok_or_else(unavailable)?;
-            if let Some(event) = line.context().lookup(id.clone()).await? {
-                return Ok(self.submitted(event, Vec::new()));
+            if across.is_none()
+                && let Some(event) = line.context().lookup(id.clone()).await?
+            {
+                return Ok(self.submitted(event, Vec::new(), None));
             }
             let prompt = line.service::<dim_agent_capabilities::prompt::Prompt>()?;
             let (config, through) =
@@ -321,8 +480,11 @@ impl Connection {
             .await?
         {
             PreparedInput::Ready(ready) => (ready.data, ready.warnings, ready.target),
+            PreparedInput::AlreadyQueued(event) if across.is_some() => {
+                return self.existing_submission(rpc, &tree, branch, event).await;
+            }
             PreparedInput::AlreadyQueued(event) => {
-                return Ok(self.submitted(event, Vec::new()));
+                return Ok(self.submitted(event, Vec::new(), None));
             }
         };
         let prepared = if let Some((through, authorization)) = guard {
@@ -364,17 +526,31 @@ impl Connection {
                 _ = rpc.unloading.cancelled() => return Err(RpcError::interrupted()),
                 admitted = lock_default(&tree, &branch) => admitted,
             };
-            let Some(guard) = admitted else {
-                return match self.receipt(&line, submission.as_deref()).await? {
-                    Some(reply) => Ok(reply),
-                    None => Err(branch_not_default()),
-                };
-            };
-            Some(guard)
+            if let Some(id) = across {
+                let search = session_submission(&tree, id, Some(&mut checked_through));
+                if let Some(found) = self
+                    .submission_read(rpc, SubmissionRead::Search, search)
+                    .await?
+                {
+                    drop(admitted);
+                    let row = self
+                        .submission_read(rpc, SubmissionRead::Matched, found.published())
+                        .await?;
+                    return self
+                        .existing_submission(rpc, &tree, row.position.branch_id, row.event)
+                        .await;
+                }
+            } else if admitted.is_none() {
+                return self
+                    .receipt(&line, submission.as_deref())
+                    .await?
+                    .ok_or_else(branch_not_default);
+            }
+            Some(admitted.ok_or_else(branch_not_default)?)
         } else {
             None
         };
-        let writing = async move {
+        let writing = async {
             let written = match prepared {
                 Some((through, connection)) => dim_agent_capabilities::agent_loop::submit_prepared(
                     &line, through, data, target, connection,
@@ -401,18 +577,8 @@ impl Connection {
             writing.await?
         };
         drop(locked);
-        let (event, commit) = (
-            written.event,
-            if written.written {
-                InputCommit::Written
-            } else {
-                InputCommit::Existing
-            },
-        );
-        let warnings = self.warnings_for(match commit {
-            InputCommit::Written => checked,
-            InputCommit::Existing => Vec::new(),
-        });
+        let event = written.event;
+        let warnings = self.warnings_for(if written.written { checked } else { Vec::new() });
         if self.protocol_version() >= 3 {
             let mut published = publication.watch();
             tokio::select! {
@@ -433,7 +599,20 @@ impl Connection {
                 return Err(publication_unknown());
             }
         }
-        Ok(self.submitted(event, warnings))
+        let receipt = if across.is_some() {
+            if !written.written {
+                return self.existing_submission(rpc, &tree, branch, event).await;
+            }
+            Some(SubmissionReceipt {
+                branch_id: branch,
+                inserted: true,
+                state: None,
+                replaced_by: None,
+            })
+        } else {
+            None
+        };
+        Ok(self.submitted(event, warnings, receipt))
     }
 
     pub(super) async fn input_lookup(
@@ -442,30 +621,48 @@ impl Connection {
         params: InputLookup,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        let branch = params.branch_id.as_deref().expect("validated branchId");
-        Ok(Reply::InputLookup(
-            match self
+        let (event, receipt) = if params.across_branches {
+            let tree = crate::agents::session_tree::tree(&session)?;
+            let search = session_submission(&tree, &params.submission_id, None);
+            let Some(found) = self
+                .submission_read(rpc, SubmissionRead::Lookup, search)
+                .await?
+            else {
+                return Ok(Reply::InputLookup(InputLookupResult::Unknown));
+            };
+            let row = self
+                .submission_read(rpc, SubmissionRead::Lookup, found.published())
+                .await?;
+            let receipt = submission_receipt(&tree, row.position.branch_id, &row.event.id);
+            let receipt = self
+                .submission_read(rpc, SubmissionRead::Lookup, receipt)
+                .await?;
+            (row.event, Some(receipt))
+        } else {
+            let branch = params.branch_id.as_deref().expect("validated branchId");
+            let Some(event) = self
                 .line_ended_aware(&session, branch)?
                 .context()
-                .lookup(params.submission_id.clone())
-                .await
-                .map_err(RpcError::from)?
-            {
-                Some(event) => InputLookupResult::Accepted {
-                    execution_authorized: matches!(
-                        &event.kind,
-                        EventKind::InputMessage(data) if data.handover.is_some()
-                    ),
-                    event: wire::ProductEvent::input_message(
-                        event,
-                        self.protocol_version(),
-                        self.web_search_input(),
-                        self.thread_ref_input(),
-                    ),
-                },
-                None => InputLookupResult::Unknown,
-            },
-        ))
+                .lookup(params.submission_id)
+                .await?
+            else {
+                return Ok(Reply::InputLookup(InputLookupResult::Unknown));
+            };
+            (event, None)
+        };
+        Ok(Reply::InputLookup(InputLookupResult::Accepted {
+            receipt,
+            execution_authorized: matches!(
+                &event.kind,
+                EventKind::InputMessage(data) if data.handover.is_some()
+            ),
+            event: wire::ProductEvent::input_message(
+                event,
+                self.protocol_version(),
+                self.web_search_input(),
+                self.thread_ref_input(),
+            ),
+        }))
     }
 
     fn history_read<'a>(&self, tree: &'a TimelineTree, line: Option<&'a Line>) -> HistoryRead<'a> {
