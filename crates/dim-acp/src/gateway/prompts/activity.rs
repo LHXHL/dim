@@ -274,13 +274,19 @@ impl Session {
             .map(|(id, title)| started(id.clone(), title.clone()))
             .collect()
     }
+    fn background_changed(&mut self) -> Option<Update> {
+        if self.v2.close_report == Some(CloseReport::Idle) {
+            self.v2.close_report = Some(CloseReport::BackgroundChanged);
+        }
+        self.snapshot(None)
+    }
     pub(in crate::gateway) fn snapshot(&mut self, reason: Option<Reason>) -> Option<Update> {
         let running = self.active_v2();
-        if let Some(reported) = &mut self.v2.running_at_close {
-            if running || !*reported {
+        if let Some(reported) = &mut self.v2.close_report {
+            if running || *reported != CloseReport::Running {
                 return None;
             }
-            *reported = false;
+            *reported = CloseReport::Idle;
         }
         let background: Vec<_> = self
             .v2
@@ -417,7 +423,7 @@ impl Session {
                     .is_none()
                 {
                     updates.push(started(id, d.description.clone()));
-                    updates.extend(self.snapshot(None));
+                    updates.extend(self.background_changed());
                 }
             }
             EventContent::ExecEnded(d) => {
@@ -435,7 +441,7 @@ impl Session {
                             .status(status)
                             .content(vec![v2::ToolCallContent::Content(Box::new(content))]),
                     ));
-                    updates.extend(self.snapshot(None));
+                    updates.extend(self.background_changed());
                 }
             }
             _ => {}

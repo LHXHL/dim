@@ -1263,7 +1263,7 @@ impl Gateway {
                             ..
                         } = snapshot;
                         let configured = s.config.v2_options() != session.config.v2_options();
-                        let reopening = s.v2.running_at_close.take().is_some();
+                        let reopening = s.v2.close_report.take().is_some();
                         let before = s.snapshot(None);
                         let old = if moved { s.switch_v2() } else { None };
                         s.adopt(*session, questions);

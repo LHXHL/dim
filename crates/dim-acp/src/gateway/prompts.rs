@@ -22,7 +22,14 @@ pub(super) struct State {
     stop: Stop,
     cancelled_inputs: HashMap<String, (String, Check)>,
     close_error: Option<Error>,
-    pub(super) running_at_close: Option<bool>,
+    pub(super) close_report: Option<CloseReport>,
+}
+
+#[derive(PartialEq)]
+pub(super) enum CloseReport {
+    Running,
+    Idle,
+    BackgroundChanged,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Stop {
@@ -437,23 +444,24 @@ impl State {
 
 impl Session {
     pub(super) fn closed_v2(&mut self) -> Result<Option<v2::SessionUpdate>, Error> {
-        let running = self
-            .v2
-            .running_at_close
-            .take()
-            .unwrap_or_else(|| self.active_v2());
+        let report = self.v2.close_report.take();
+        let running = report
+            .as_ref()
+            .map_or_else(|| self.active_v2(), |last| *last == CloseReport::Running);
         self.v2.abandon()?;
         self.projection.turn = None;
         self.v2.activity.compacting.clear();
         Ok(if running {
             self.snapshot(Some(v2::StopReason::Cancelled))
+        } else if report == Some(CloseReport::BackgroundChanged) {
+            self.snapshot(None)
         } else {
             None
         })
     }
 
     pub(super) fn reopen_v2(&mut self) -> Option<v2::SessionUpdate> {
-        self.v2.running_at_close = None;
+        self.v2.close_report = None;
         self.snapshot(None)
     }
 
@@ -692,7 +700,11 @@ impl Gateway {
                     continue;
                 }
                 if v.pending.is_empty() {
-                    s.v2.running_at_close = Some(s.active_v2());
+                    s.v2.close_report = Some(if s.active_v2() {
+                        CloseReport::Running
+                    } else {
+                        CloseReport::Idle
+                    });
                     self.closing.get_mut(&id).unwrap().stage = CloseStage::Sent;
                     return self.close_v2(id);
                 }
