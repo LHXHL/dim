@@ -4321,8 +4321,9 @@ impl Gateway {
     }
 
     fn lost(&mut self) -> Result<(), Error> {
-        for id in self.closing.keys().cloned().collect::<Vec<_>>() {
-            self.finish_close(&id, Err(rpc::unavailable()))?;
+        let closing = self.closing.keys().cloned().collect::<HashSet<_>>();
+        for id in &closing {
+            self.finish_close(id, Err(rpc::unavailable()))?;
         }
 
         self.recovering = true;
@@ -4361,7 +4362,7 @@ impl Gateway {
                 reply.respond_with_error(rpc::unavailable())?;
             }
             if self.protocol == ProtocolVersion::V2
-                && let Some(update) = session.disconnected_v2()
+                && let Some(update) = session.disconnected_v2(closing.contains(&id))
             {
                 self.update_v2(&id, update)?;
             }

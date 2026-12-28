@@ -128,9 +128,7 @@ async fn completed_compaction_expires_the_unsent_stop_in_either_reply_order() {
             let before = &order[..i];
             if step == 'E' && before.contains('R') || step == 'R' && before.contains('E') {
                 let reason = f.h.state("idle").await;
-                if sent == 0 {
-                    assert_eq!(reason["stopReason"], "end_turn", "{order}");
-                }
+                assert_eq!(reason["stopReason"], "end_turn", "{order}");
             }
             sent += f.stops(i).await;
         }
@@ -140,8 +138,13 @@ async fn completed_compaction_expires_the_unsent_stop_in_either_reply_order() {
 }
 
 #[tokio::test]
-async fn a_reply_without_a_sequence_preserves_only_a_start_seen_before_cancel() {
-    for status in ["skipped", "compaction_failed", "compaction_cancelled"] {
+async fn a_reply_without_a_sequence_expires_even_a_running_target() {
+    for status in [
+        "skipped",
+        "compaction_failed",
+        "compaction_cancelled",
+        "operation_interrupted",
+    ] {
         for started in [false, true] {
             let mut f = Withdrawal::begin().await;
             f.accept_next().await;
@@ -161,11 +164,9 @@ async fn a_reply_without_a_sequence_preserves_only_a_start_seen_before_cancel() 
             }
             assert_eq!(f.stops(0).await, 0);
             f.release().await;
-            assert_eq!(
-                f.stops(1).await,
-                usize::from(started),
-                "{status}, started={started}"
-            );
+            assert_eq!(f.stops(1).await, 0, "{status}, started={started}");
+            f.h.cancel().await;
+            assert_eq!(f.stops(2).await, 1);
             f.c.event("main", compacted(20, 18, "completed"));
             let expected = match status {
                 "skipped" => "end_turn",
@@ -198,17 +199,19 @@ async fn a_second_acceptance_can_be_targeted_while_the_first_stop_is_in_flight()
 
 #[tokio::test]
 async fn starting_an_already_targeted_compaction_does_not_queue_a_second_stop() {
-    let (mut h, mut c, compact, first) = cancel_before_manual_start().await;
-    c.event("main", compacting(10));
-    h.barrier(&mut c, 4).await;
-    h.cancel().await;
-    h.barrier(&mut c, 5).await;
-    c.ok(&first, json!({"sequence":11}));
-    assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
-    c.event("main", compacted(12, 10, "cancelled"));
-    c.reject(&compact, "compaction_cancelled");
-    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
-    h.finish().await;
+    for start in [compacting(10), untagged_start(10)] {
+        let (mut h, mut c, compact, first) = cancel_before_manual_start().await;
+        c.event("main", start);
+        h.barrier(&mut c, 4).await;
+        h.cancel().await;
+        h.barrier(&mut c, 5).await;
+        c.ok(&first, json!({"sequence":11}));
+        assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+        c.event("main", compacted(12, 10, "cancelled"));
+        c.reject(&compact, "compaction_cancelled");
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -273,4 +276,164 @@ async fn disconnect_after_compaction_expiry_reports_the_connection_error() {
         "{idle}"
     );
     f.h.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_after_success_waits_for_the_end_notice_and_leaves_the_next_operation_alone() {
+    let mut f = Withdrawal::begin().await;
+    f.complete();
+    assert_eq!(f.stops(0).await, 0);
+    f.h.cancel().await;
+    f.h.barrier(&mut f.c, 7).await;
+    f.release().await;
+    assert_eq!(f.stops(1).await, 0);
+    f.end();
+    assert_eq!(f.h.state("idle").await["stopReason"], "end_turn");
+    f.c.event("main", compact_command(17));
+    f.c.event("main", compacting(18));
+    f.h.state("running").await;
+    assert_eq!(f.stops(2).await, 0);
+    f.h.cancel().await;
+    assert_eq!(f.stops(3).await, 1);
+    f.c.event("main", compacted(20, 18, "cancelled"));
+    f.h.state("idle").await;
+    f.h.finish().await;
+}
+
+#[tokio::test]
+async fn failed_close_or_cancel_on_another_branch_preserves_the_command_result() {
+    for close in [false, true] {
+        let mut f = Withdrawal::begin().await;
+        f.end();
+        assert_eq!(f.stops(0).await, 0);
+        f.release().await;
+        if close {
+            f.h.request(20, "session/close", json!({"sessionId":"session"}))
+                .await;
+            let request = f.c.call("session.close").await;
+            f.c.reject(&request, "busy");
+            assert_eq!(f.h.answer(20).await["error"]["code"], -32001);
+        } else {
+            let retry = redirect_during_compaction(&mut f.h, &mut f.c).await;
+            f.c.reject(&retry, "input_blocked");
+            assert!(f.h.answer(4).await["error"].is_object());
+            f.h.cancel().await;
+        }
+        assert_eq!(f.stops(1).await, 0);
+        f.complete();
+        assert_eq!(
+            f.h.state("idle").await["stopReason"],
+            "end_turn",
+            "close={close}"
+        );
+        f.h.finish().await;
+    }
+}
+
+fn untagged_start(seq: u64) -> Value {
+    let mut event = compacting(seq);
+    event["data"].as_object_mut().unwrap().remove("command");
+    event
+}
+
+#[tokio::test]
+async fn untagged_start_consumes_the_acceptance_and_keeps_its_pending_stop() {
+    let (mut h, mut c, compact) =
+        cancel_during_withdrawal(vec![compact_command(10)], vec![untagged_start(11)]).await;
+    assert_eq!(collect_stops(&mut h, &mut c, 7).await, ["main"]);
+    c.event("main", compacted(16, 11, "completed"));
+    c.ok(&compact, json!({"status":"completed","sequence":16}));
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    h.unkeyed(20, "/compact").await;
+    let next = c.call("session.context.compact").await;
+    h.answer(20).await;
+    h.state("running").await;
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 21).await.is_empty());
+    c.event("main", compact_command(17));
+    assert_eq!(collect_stops(&mut h, &mut c, 23).await, ["main"]);
+    c.reject(&next, "compaction_cancelled");
+    h.state("idle").await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn disconnect_after_stop_reply_preserves_a_sent_cancel() {
+    let (mut h, mut c, _, stop) = cancel_before_manual_start().await;
+    c.ok(&stop, json!({"sequence":10}));
+    h.barrier(&mut c, 4).await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.call("session.attach").await;
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_late_summary_does_not_block_named_stops_or_another_branch() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    c.ok(&compact, json!({"status":"completed","sequence":16}));
+    h.state("idle").await;
+    c.event("main", turn("earlier", 9, None));
+    h.state("running").await;
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["turnId"], "earlier");
+    c.ok(&stop, json!({"stopped":false}));
+    c.event("main", turn("earlier", 10, Some("done")));
+    h.state("idle").await;
+    let retry = redirect_during_compaction(&mut h, &mut c).await;
+    c.reject(&retry, "input_blocked");
+    assert!(h.answer(4).await["error"].is_object());
+    c.event("other", compacting(11));
+    h.state("running").await;
+    h.cancel().await;
+    assert_eq!(collect_stops(&mut h, &mut c, 5).await, ["other"]);
+    c.event("other", compacted(12, 11, "cancelled"));
+    h.state("idle").await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_interrupted_command_reports_error_without_an_active_cancellation() {
+    for failed_close in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        h.unkeyed(3, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(3).await;
+        h.state("running").await;
+        if failed_close {
+            h.request(4, "session/close", json!({"sessionId":"session"}))
+                .await;
+            let close = c.call("session.close").await;
+            c.reject(&close, "busy");
+            assert_eq!(h.answer(4).await["error"]["data"]["nativeAppError"], "busy");
+        }
+        c.reject(&compact, "operation_interrupted");
+        assert_eq!(h.state("idle").await["stopReason"], "error");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn disconnect_during_close_preserves_the_compaction_cancellation() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.call("session.close").await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(
+        h.answer(4).await["error"]["data"]["code"],
+        "daemon_unavailable"
+    );
+    c.call("session.attach").await;
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
 }

@@ -21,12 +21,6 @@ impl Activity {
     pub(super) fn manual(&self) -> Option<u64> {
         self.compacting.values().flatten().copied().max()
     }
-
-    pub(super) fn visible_manual(&self) -> Option<Manual> {
-        self.manual()
-            .map(Manual::Started)
-            .or_else(|| self.pending_manual.map(Manual::Accepted))
-    }
 }
 
 impl Session {
@@ -299,11 +293,11 @@ impl Session {
             }
             EventContent::Compact => activity.pending_manual = Some(event.sequence),
             EventContent::CompactionStart(data) => {
-                if data.command == activity.pending_manual {
-                    activity.pending_manual = None;
-                }
-                let manual = (data.trigger == CompactionTrigger::Manual)
-                    .then_some(data.command.unwrap_or(event.sequence));
+                let manual = (data.trigger == CompactionTrigger::Manual).then(|| {
+                    data.command
+                        .or(activity.pending_manual.take())
+                        .unwrap_or(event.sequence)
+                });
                 activity.compacting.insert(event.sequence, manual);
             }
             EventContent::Compaction(d) => {

@@ -12,6 +12,7 @@ use v2::ContentBlock as Block;
 pub(super) struct State {
     activity: activity::Activity,
     stops: Vec<Stop>,
+    known_through: HashMap<String, u64>,
     commands: std::collections::VecDeque<Local>,
     pending: Vec<Pending>,
     done: HashMap<v2::IdempotencyKey, String>,
@@ -20,25 +21,11 @@ pub(super) struct State {
     running_at_close: Option<bool>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Manual {
-    Accepted(u64),
-    Started(u64),
-}
-
-impl Manual {
-    fn id(self) -> u64 {
-        match self {
-            Self::Accepted(id) | Self::Started(id) => id,
-        }
-    }
-}
-
 #[derive(PartialEq)]
 enum StopTarget {
     Turn(String),
     Compaction {
-        operation: Option<Manual>,
+        operation: Option<u64>,
         command: Option<Uuid>,
     },
 }
@@ -78,8 +65,10 @@ struct ManualCompaction {
 
 impl Local {
     fn cancel(&self) {
-        if let Some(compact) = &self.compact {
-            let _ = compact.sent.set(false);
+        if let Some(compact) = &self.compact
+            && *compact.sent.get_or_init(|| false)
+        {
+            return;
         }
         self.cancel.cancel();
     }
@@ -229,18 +218,30 @@ impl State {
         });
     }
 
+    pub(super) fn observe_through(&mut self, branch: String, through: u64) {
+        let known = self.known_through.entry(branch).or_default();
+        *known = (*known).max(through);
+    }
+
+    fn command_cancelled(&self, local: &Local, closing: bool) -> bool {
+        closing
+            || local.cancel.is_cancelled()
+            || self.stops.iter().any(|stop| {
+                matches!(
+                    stop.target,
+                    StopTarget::Compaction { command: Some(id), .. } if id == local.token
+                )
+            })
+    }
+
     fn compact_reply(&mut self, token: Uuid, through: Option<u64>) {
         self.stops.retain(|stop| {
             let StopTarget::Compaction { operation, command } = stop.target else {
                 return true;
             };
-            if command != Some(token) || matches!(stop.stage, StopStage::Sent(_)) {
-                return true;
-            }
-            match through {
-                Some(end) => operation.is_some_and(|op| op.id() > end),
-                None => matches!(operation, Some(Manual::Started(_))),
-            }
+            command != Some(token)
+                || matches!(stop.stage, StopStage::Sent(_))
+                || through.is_some_and(|end| operation.is_some_and(|id| id > end))
         });
     }
 
@@ -249,10 +250,7 @@ impl State {
         session_id: &'a str,
         projection: &Projection,
     ) -> Option<(Uuid, StopRequest<'a>)> {
-        if projection.turn.is_some() {
-            self.discard_compaction_stop(&projection.branch);
-        }
-        let manual = self.activity.visible_manual();
+        let manual = self.activity.manual().or(self.activity.pending_manual);
         let cmd = self
             .commands
             .front()
@@ -267,15 +265,17 @@ impl State {
                 stopping_command |= local;
                 return true;
             }
-            if stop.branch != projection.branch {
+            if stop.branch != projection.branch || projection.turn.is_some() {
                 return false;
             }
-            match operation {
-                Some(op) => Some(op.id()) == manual.map(Manual::id),
-                None => local,
-            }
+            operation.map_or(local, |id| Some(id) == manual)
         });
-        let defer_compaction = stopping_command || manual.is_none();
+        let defer_compaction = stopping_command
+            || manual.is_none()
+            || self
+                .known_through
+                .get(&projection.branch)
+                .is_some_and(|&end| end > projection.through);
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
             _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
@@ -318,13 +318,15 @@ impl State {
         }
         self.close_error = None;
         self.seen.clear();
-        self.stops.retain_mut(|stop| {
-            if let StopTarget::Compaction { operation, .. } = &mut stop.target
-                && operation.is_none()
-            {
-                *operation = self.activity.manual().map(Manual::Started);
-            }
+        self.stops.retain(|stop| {
             matches!(stop.stage, StopStage::Waiting(_))
+                && !matches!(
+                    stop.target,
+                    StopTarget::Compaction {
+                        operation: None,
+                        ..
+                    }
+                )
         });
         for p in &mut self.pending {
             if let Stage::Sending(sent, abort) = &p.stage {
@@ -446,19 +448,13 @@ impl State {
     }
     pub(super) fn close(&mut self) {
         self.close_error = None;
-        self.cancel_pending(None);
+        self.cancel_pending();
     }
-    fn cancel_pending(&mut self, compact_branch: Option<&str>) {
+    fn cancel_pending(&mut self) {
         for p in &mut self.pending {
             p.cancel();
         }
         for local in &self.commands {
-            if let Some(c) = &local.compact
-                && Some(c.branch.as_str()) == compact_branch
-                && *c.sent.get_or_init(|| false)
-            {
-                continue;
-            }
             local.cancel();
         }
     }
@@ -468,19 +464,22 @@ impl Session {
     pub(super) fn cancel_v2(&mut self) {
         let v = &mut self.v2;
         let branch = &self.projection.branch;
-        v.cancel_pending(self.projection.turn.is_none().then_some(branch.as_str()));
+        v.cancel_pending();
         let target = if let Some(turn) = &self.projection.turn {
             StopTarget::Turn(turn.clone())
         } else {
-            let operation = v.activity.visible_manual();
+            let running = v.activity.manual();
             let command = v
                 .commands
                 .front()
                 .and_then(|local| local.sent_compaction(branch));
-            if command.is_none() && !matches!(operation, Some(Manual::Started(_))) {
+            if command.is_none() && running.is_none() {
                 return;
             }
-            StopTarget::Compaction { operation, command }
+            StopTarget::Compaction {
+                operation: running.or(v.activity.pending_manual),
+                command,
+            }
         };
         let waiting = v
             .pending
@@ -509,11 +508,9 @@ impl Session {
                         command: local,
                     },
                 ) => {
-                    let covered = match selected {
-                        Some(op) => operation.map(Manual::id) == Some(op.id()),
-                        None => command == local,
-                    };
-                    if covered {
+                    if selected.is_some() && operation == selected
+                        || selected.is_none() && command == local
+                    {
                         return;
                     }
                 }
@@ -549,16 +546,12 @@ impl Session {
         self.snapshot(None)
     }
 
-    pub(super) fn disconnected_v2(&mut self) -> Option<v2::SessionUpdate> {
-        let command = self.v2.commands.front().map(|local| {
-            local.cancel.is_cancelled()
-                || self.v2.stops.iter().any(|stop| {
-                    matches!(
-                        stop.target,
-                        StopTarget::Compaction { command: Some(id), .. } if id == local.token
-                    )
-                })
-        });
+    pub(super) fn disconnected_v2(&mut self, closing: bool) -> Option<v2::SessionUpdate> {
+        let command = self
+            .v2
+            .commands
+            .front()
+            .map(|local| self.v2.command_cancelled(local, closing));
         self.v2.lost();
         let reason = if command? {
             v2::StopReason::Cancelled
@@ -902,11 +895,12 @@ impl Gateway {
                     return Ok(());
                 }
                 let local = v.commands.pop_front().unwrap();
-                if local.compact.is_some() {
-                    v.compact_reply(token, through);
-                }
+                let sent = local
+                    .compact
+                    .as_ref()
+                    .filter(|c| c.sent.get() == Some(&true));
                 let mut output = None;
-                let reason = if local.cancel.is_cancelled() {
+                let reason = if sent.is_none() && local.cancel.is_cancelled() {
                     v2::StopReason::Cancelled
                 } else {
                     match result {
@@ -921,18 +915,24 @@ impl Gateway {
                         }
                         Err(e)
                             if local.name == "compact"
-                                && e.data.as_ref().is_some_and(|data| {
-                                    matches!(
-                                        data["nativeAppError"].as_str(),
-                                        Some("compaction_cancelled" | "session_closed")
-                                    )
-                                }) =>
+                                && match e.data.as_ref().and_then(|d| d["nativeAppError"].as_str())
+                                {
+                                    Some("compaction_cancelled" | "session_closed") => true,
+                                    Some("compaction_failed") => false,
+                                    _ => sent.is_some() && v.command_cancelled(&local, s.removing),
+                                } =>
                         {
                             v2::StopReason::Cancelled
                         }
                         Err(e) => activity::failure(&e.message, false),
                     }
                 };
+                if let Some(compact) = sent {
+                    if let Some(end) = through {
+                        v.observe_through(compact.branch.clone(), end);
+                    }
+                    v.compact_reply(token, through);
+                }
                 let idle = s.settle_v2(reason);
                 for update in output.into_iter().chain(idle) {
                     self.update_v2(&id, update)?;

@@ -1652,7 +1652,7 @@ async fn later_compaction_can_be_stopped_before_the_previous_stop_replies() {
 }
 
 #[tokio::test]
-async fn later_compaction_cancellation_waits_for_either_reply_or_expires_at_its_end() {
+async fn later_compaction_cancellation_expires_on_an_unsequenced_reply_or_its_end() {
     for (command_first, end_first) in [(false, false), (true, false), (false, true)] {
         let (mut h, mut c, compact, first) = cancel_before_manual_start().await;
         c.event("main", compacting(11));
@@ -1674,7 +1674,13 @@ async fn later_compaction_cancellation_waits_for_either_reply_or_expires_at_its_
             assert!(stops.is_empty());
             c.event("main", compacted(15, 14, "completed"));
         } else {
-            assert_eq!(stops, ["main"]);
+            if command_first {
+                assert!(stops.is_empty());
+                h.cancel().await;
+                assert_eq!(collect_stops(&mut h, &mut c, 12).await, ["main"]);
+            } else {
+                assert_eq!(stops, ["main"]);
+            }
             c.event("main", compacted(12, 11, "cancelled"));
         }
         if command_first {
@@ -2742,8 +2748,7 @@ async fn cancellation_after_compaction_does_not_stop_the_branch_while_awaiting_t
         h.cancel().await;
         assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
         c.ok(&compact, json!({"status":"completed","sequence":11}));
-        let expected = if shared { "cancelled" } else { "end_turn" };
-        assert_eq!(h.state("idle").await["stopReason"], expected);
+        assert_eq!(h.state("idle").await["stopReason"], "end_turn");
         c.event("main", turn("another-client", 12, None));
         h.state("running").await;
         assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
@@ -3862,7 +3867,15 @@ async fn compact_reply_during_withdrawal(success: bool, next: Option<bool>) {
     assert_eq!(h.answer(4).await["result"]["messageId"], "held");
     if let Some(cancel_again) = next {
         let stops = collect_stops(&mut h, &mut c, 18).await;
-        assert_eq!(stops, if cancel_again { vec!["main"] } else { vec![] });
+        if cancel_again && success {
+            assert_eq!(stops, ["main"]);
+        } else {
+            assert!(stops.is_empty());
+            if cancel_again {
+                h.cancel().await;
+                assert_eq!(collect_stops(&mut h, &mut c, 22).await, ["main"]);
+            }
+        }
         let status = if cancel_again {
             "cancelled"
         } else {
@@ -3952,7 +3965,7 @@ async fn cancellation_after_compaction_does_not_follow_a_branch_switch() {
     assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
     c.event("other", compacted(11, 10, "completed"));
     c.ok(&compact, json!({"status":"completed","sequence":11}));
-    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
     c.reject(&retry, "input_blocked");
     assert!(h.answer(4).await["error"].is_object());
     h.finish().await;
@@ -3982,7 +3995,7 @@ async fn cancel_after_redirect(mut h: Harness, mut c: Controls, compact: Value, 
         h.cancel().await;
         assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
         c.ok(&compact, json!({"status":"completed","sequence":11}));
-        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        assert_eq!(h.state("idle").await["stopReason"], "end_turn");
         h.finish().await;
         return;
     }
