@@ -1,5 +1,8 @@
 // Generated from the service declarations; do not edit.
 
+/** Base64-encoded binary payload (standard RFC 4648 alphabet). */
+export type Base64String = string;
+
 /** What a method's `Err(e)` throws: named after `e`'s type, `code` its variant, `message` its `Display`, `data` its serde value. */
 export interface RustError<Name extends string = string, Code extends string = string, Data = unknown> extends Error {
   readonly name: Name
@@ -25,7 +28,7 @@ export interface AgentLoop {
   /** @throws {LoopOperationErrorThrown} */
   stopTurn(turnId: string, reason: string): Promise<number | bigint | null>
   state(): Promise<LoopSnapshot>
-  observe(listener: (arg0: LoopSnapshot) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
+  observe(listener: (arg0: LoopSnapshot) => void | Promise<void>, cancelled: () => Promise<void>): Promise<void>
 }
 
 export type SessionPresenceRequest = {
@@ -184,7 +187,7 @@ export interface SubmitChecks {
   /** @throws {SubmitCheckRegistrationErrorThrown} */
   register(name: string, check: (arg0: SubmitCheckRequest, arg1: () => Promise<void>) => SubmitCheckReply | Promise<SubmitCheckReply>): Promise<void>
   /** @throws {SubmitCheckErrorThrown} */
-  check(request: SubmitCheckRequest, cancelled: () => void | Promise<void>): Promise<SubmitCheckAnswer>
+  check(request: SubmitCheckRequest, cancelled: () => Promise<void>): Promise<SubmitCheckAnswer>
 }
 
 export type PromptSuggestionConfig = {
@@ -197,7 +200,7 @@ export type PromptSuggestionSettingsError = { code: "failed"; message: string } 
 
 export interface PromptSuggestionSettings {
   /** @throws {PromptSuggestionSettingsErrorThrown} */
-  read(cancelled: () => void | Promise<void>): Promise<PromptSuggestionConfig>
+  read(cancelled: () => Promise<void>): Promise<PromptSuggestionConfig>
 }
 
 export type WaitCallRequest = {
@@ -288,7 +291,7 @@ export interface SessionEnvironments {
 export type PutSessionFile = {
   sessionId: string
   name: string
-  content: string
+  content: Base64String
 }
 
 export type StoredSessionFile = {
@@ -387,7 +390,7 @@ export type Read = {
   length: number | bigint
 }
 
-export type Bytes = string
+export type Bytes = Base64String
 
 export type ReadReply = {
   data?: Bytes | null
@@ -689,7 +692,7 @@ export type HookSourcesError = { code: "failed"; message: string } | { code: "ca
 
 export interface HookSources {
   /** @throws {HookSourcesErrorThrown} */
-  read(request: ReadHookSourcesRequest, cancelled: () => void | Promise<void>): Promise<HookSourcesSnapshot>
+  read(request: ReadHookSourcesRequest, cancelled: () => Promise<void>): Promise<HookSourcesSnapshot>
 }
 
 export type CredentialVariablesReply = {
@@ -754,10 +757,10 @@ export type ToolConcurrency = "concurrent" | "exclusive"
 
 export interface ToolHost {
   /** @throws {HostErrorThrown} */
-  execute(call: { id: string; name: string; input: { [key: string]: unknown } }, caller: ToolExecutionContext, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').ToolResult>
+  execute(call: { id: string; name: string; input: { [key: string]: unknown } }, caller: ToolExecutionContext, cancelled: () => Promise<void>): Promise<import('./plugin.js').ToolResult>
   declarations(): Promise<ToolDefinition[]>
   /** @throws {HostErrorThrown} */
-  resolveWrite(call: { id: string; name: string; input: { [key: string]: unknown } }, cancelled: () => void | Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>
+  resolveWrite(call: { id: string; name: string; input: { [key: string]: unknown } }, cancelled: () => Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>
   ordering(call: { id: string; name: string; input: { [key: string]: unknown } }): Promise<ToolConcurrency>
 }
 
@@ -997,7 +1000,7 @@ export type SpawnWithStdinRequest = {
   cwd: string
   env: Record<string, string | null>
   removeEnvPrefixes?: string[]
-  stdin?: string | null
+  stdin?: Base64String | null
   timeoutMs: number | bigint
   limits: OutputLimits
 }
@@ -1164,7 +1167,7 @@ export type ShellJobStart = {
 
 export type ShellWrite = {
   taskId: string
-  data: string
+  data: Base64String
   command?: ShellCommandStart | null
   job?: ShellJobStart | null
 }
@@ -1204,7 +1207,7 @@ export type ReadOutputRequest = {
 }
 
 export type ReadOutputReply = {
-  data: string
+  data: Base64String
   eof: boolean
 }
 
@@ -1231,24 +1234,24 @@ export type OutputTail = {
 export interface HostPlatform {
   hasStrictBoundary(): Promise<boolean>
   /** @throws {HostPlatformErrorThrown} */
-  spawnConfined(request: ConfinedRequest, cancelled: () => void | Promise<void>): Promise<ConfinedReply>
+  spawnConfined(request: ConfinedRequest, cancelled: () => Promise<void>): Promise<ConfinedReply>
   childPath(request: ChildPathRequest): Promise<string | null>
   /** @throws {HostPlatformErrorThrown} */
   removeOutputDirectory(request: RemoveOutputDirectoryRequest): Promise<void>
   /** @throws {HostPlatformErrorThrown} */
-  spawnWithStdin(request: SpawnWithStdinRequest, cancelled: () => void | Promise<void>): Promise<SpawnWithStdinReply>
+  spawnWithStdin(request: SpawnWithStdinRequest, cancelled: () => Promise<void>): Promise<SpawnWithStdinReply>
   execShell(): Promise<ShellStatus>
   sandboxBackend(): Promise<SandboxBackend>
   /** @throws {HostPlatformErrorThrown} */
-  sandboxBackendFor(request: SandboxBackendRequest, cancelled: () => void | Promise<void>): Promise<SandboxBackend>
+  sandboxBackendFor(request: SandboxBackendRequest, cancelled: () => Promise<void>): Promise<SandboxBackend>
   /** @throws {HostPlatformErrorThrown} */
   execRoot(): Promise<string>
   /** @throws {HostPlatformErrorThrown} */
   info(): Promise<HostInfo>
   /** @throws {HostPlatformErrorThrown} */
-  spawn(request: SpawnRequest, cancelled: () => void | Promise<void>): Promise<SpawnReply>
+  spawn(request: SpawnRequest, cancelled: () => Promise<void>): Promise<SpawnReply>
   /** @throws {HostPlatformErrorThrown} */
-  wait(request: WaitRequest, cancelled: () => void | Promise<void>): Promise<WaitReply>
+  wait(request: WaitRequest, cancelled: () => Promise<void>): Promise<WaitReply>
   /** @throws {HostPlatformErrorThrown} */
   closeStdin(request: TaskRequest): Promise<void>
   /** @throws {HostPlatformErrorThrown} */
@@ -1268,7 +1271,7 @@ export interface HostPlatform {
   /** @throws {HostPlatformErrorThrown} */
   outputFile(request: OutputFileRequest): Promise<OutputPageReply>
   /** @throws {HostPlatformErrorThrown} */
-  readOutput(request: ReadOutputRequest, cancelled: () => void | Promise<void>): Promise<ReadOutputReply>
+  readOutput(request: ReadOutputRequest, cancelled: () => Promise<void>): Promise<ReadOutputReply>
   /** @throws {HostPlatformErrorThrown} */
   stderrTail(request: StderrTailRequest): Promise<StderrTailReply>
   /** @throws {HostPlatformErrorThrown} */
@@ -1289,7 +1292,7 @@ export type ExecutionSettingsError = { code: "failed"; message: string } | { cod
 
 export interface ExecutionSettings {
   /** @throws {ExecutionSettingsErrorThrown} */
-  read(cancelled: () => void | Promise<void>): Promise<Switches>
+  read(cancelled: () => Promise<void>): Promise<Switches>
 }
 
 export type ToolchainView = {
@@ -1347,9 +1350,9 @@ export type UpdateExecShellSettings = {
 
 export interface ExecShellSettingsService {
   /** @throws {ExecShellSettingsErrorThrown} */
-  read(request: Empty, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
+  read(request: Empty, cancelled: () => Promise<void>): Promise<ExecShellSettings>
   /** @throws {ExecShellSettingsErrorThrown} */
-  update(request: UpdateExecShellSettings, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
+  update(request: UpdateExecShellSettings, cancelled: () => Promise<void>): Promise<ExecShellSettings>
 }
 
 export type ReservedMethod = {
@@ -1470,7 +1473,7 @@ export type ModelProgress = {
 
 export interface ModelProvider {
   progress(): Promise<ModelProgress>
-  observe(listener: (arg0: ModelProgress) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
+  observe(listener: (arg0: ModelProgress) => void | Promise<void>, cancelled: () => Promise<void>): Promise<void>
 }
 
 export type ResolveRequest = {
@@ -1843,9 +1846,9 @@ export interface ProviderService {
   /** @throws {ModelPortErrorThrown} */
   selectable(request: SelectableRequest): Promise<SelectableReply>
   /** @throws {ModelPortErrorThrown} */
-  invoke(request: InvokeRequest, cancelled: () => void | Promise<void>): Promise<InvokeReply>
+  invoke(request: InvokeRequest, cancelled: () => Promise<void>): Promise<InvokeReply>
   /** @throws {ModelPortErrorThrown} */
-  decide(request: ModelDecisionRequest, cancelled: () => void | Promise<void>): Promise<ModelDecisionReply>
+  decide(request: ModelDecisionRequest, cancelled: () => Promise<void>): Promise<ModelDecisionReply>
   /** @throws {ModelPortErrorThrown} */
   adoptStartup(request: AdoptStartupRequest, adopt: (arg0: ModelSelection) => AdoptStartupAdopted | Promise<AdoptStartupAdopted>): Promise<AdoptStartupReply>
   /** @throws {ModelPortErrorThrown} */
@@ -1874,7 +1877,7 @@ export type PermissionRulesError = { code: "failed"; message: string } | { code:
 
 export interface PermissionRules {
   /** @throws {PermissionRulesErrorThrown} */
-  rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
+  rules(cancelled: () => Promise<void>): Promise<PermissionRulesReply>
 }
 
 export type ApprovalCallData = {
@@ -1928,9 +1931,9 @@ export type PermissionUpdateError = { conflict: { current: number | bigint } } |
 export interface Permission {
   state(): Promise<PermissionState>
   /** @throws {DecisionErrorThrown} */
-  decide(request: DecisionRequest, cancelled: () => void | Promise<void>): Promise<Decision>
+  decide(request: DecisionRequest, cancelled: () => Promise<void>): Promise<Decision>
   /** @throws {DecisionErrorThrown} */
-  admitDecision(request: AdmitDecisionRequest, cancelled: () => void | Promise<void>): Promise<DecisionReply>
+  admitDecision(request: AdmitDecisionRequest, cancelled: () => Promise<void>): Promise<DecisionReply>
   /** @throws {ErrorThrown} */
   advise(name: string, advise: (arg0: AdviceRequest) => AdviceReply | Promise<AdviceReply>): Promise<void>
   /** @throws {PermissionUpdateErrorThrown} */
@@ -1994,9 +1997,9 @@ export interface Approval {
   /** @throws {DecideErrorThrown} */
   decide(request: DecideRequest): Promise<void>
   /** @throws {AdmitErrorThrown} */
-  admit(request: AdmitRequest, cancelled: () => void | Promise<void>): Promise<void>
+  admit(request: AdmitRequest, cancelled: () => Promise<void>): Promise<void>
   /** @throws {AdmitErrorThrown} */
-  prompt(request: PromptRequest, cancelled: () => void | Promise<void>): Promise<void>
+  prompt(request: PromptRequest, cancelled: () => Promise<void>): Promise<void>
 }
 
 export type WorktreeAssociation = {
@@ -2028,7 +2031,7 @@ export type SessionGrantsError = { code: "failed"; message: string } | { code: "
 
 export interface SessionGrants {
   /** @throws {SessionGrantsErrorThrown} */
-  read(request: Empty, cancelled: () => void | Promise<void>): Promise<SessionGrantsSnapshot>
+  read(request: Empty, cancelled: () => Promise<void>): Promise<SessionGrantsSnapshot>
 }
 
 export type PromptScope =
@@ -2118,11 +2121,11 @@ export type PromptSettingsError = { code: "failed"; message: string } | { code: 
 
 export interface PromptSettings {
   /** @throws {PromptSettingsErrorThrown} */
-  base(cancelled: () => void | Promise<void>): Promise<PromptText>
+  base(cancelled: () => Promise<void>): Promise<PromptText>
   /** @throws {PromptSettingsErrorThrown} */
-  summary(cancelled: () => void | Promise<void>): Promise<PromptText>
+  summary(cancelled: () => Promise<void>): Promise<PromptText>
   /** @throws {PromptSettingsErrorThrown} */
-  skills(cancelled: () => void | Promise<void>): Promise<PromptText>
+  skills(cancelled: () => Promise<void>): Promise<PromptText>
 }
 
 export type ReplyLanguage = "en" | "zh-CN" | "zh-Hant" | "ja" | "ko" | "id" | "de" | "fr" | "es" | "pt-BR" | "pt-PT"
@@ -2162,7 +2165,7 @@ export interface PromptSources {
   /** @throws {PromptRegistrationErrorThrown} */
   register(name: string, load: (arg0: PromptSourceTarget, arg1: string) => PromptEntry | null | Promise<PromptEntry | null>): Promise<void>
   /** @throws {PromptLoadErrorThrown} */
-  load(target: PromptSourceTarget, cancelled: () => void | Promise<void>): Promise<PromptEntry | null>
+  load(target: PromptSourceTarget, cancelled: () => Promise<void>): Promise<PromptEntry | null>
   cancelled(loadId: string): Promise<boolean>
   initial(): Promise<ConfigureUpdate | null>
 }
@@ -2259,20 +2262,20 @@ export interface Settings {
   /** @throws {SettingsFaceErrorThrown} */
   register(declaration: SourceDeclaration): Promise<SourceId>
   /** @throws {SettingsFaceErrorThrown} */
-  read(request: ReadSettings, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
+  read(request: ReadSettings, cancelled: () => Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
   /** @throws {SettingsFaceErrorThrown} */
-  change(request: Change, change: (arg0: import('./plugin.js').BridgeJsonValue) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
+  change(request: Change, change: (arg0: import('./plugin.js').BridgeJsonValue) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
   /** @throws {SettingsFaceErrorThrown} */
-  readUser(request: ReadUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
+  readUser(request: ReadUser, cancelled: () => Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
   /** @throws {SettingsFaceErrorThrown} */
-  replaceUser(request: ReplaceUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
+  replaceUser(request: ReplaceUser, cancelled: () => Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
   /** @throws {SettingsFaceErrorThrown} */
-  agentRead(request: ReadUser, cancelled: () => void | Promise<void>): Promise<AgentDocument>
+  agentRead(request: ReadUser, cancelled: () => Promise<void>): Promise<AgentDocument>
   /** @throws {SettingsFaceErrorThrown} */
-  agentSet(request: AgentSet, cancelled: () => void | Promise<void>): Promise<AgentDocument>
+  agentSet(request: AgentSet, cancelled: () => Promise<void>): Promise<AgentDocument>
   declaredSources(request: DeclaredSources): Promise<DeclaredSource[]>
   /** @throws {SettingsFaceErrorThrown} */
-  authorizeProject(request: AuthorizeProject, cancelled: () => void | Promise<void>): Promise<number | bigint>
+  authorizeProject(request: AuthorizeProject, cancelled: () => Promise<void>): Promise<number | bigint>
   authorizedProjects(): Promise<ProjectAuthorized[]>
 }
 
@@ -2516,7 +2519,7 @@ export type AdoptedConfiguration = {
 export interface TimelineTree {
   directory(): Promise<BranchDirectory>
   /** @throws {AgentErrorThrown} */
-  resolveExisting(line: CreateLine, cancelled: () => void | Promise<void>): Promise<string | null>
+  resolveExisting(line: CreateLine, cancelled: () => Promise<void>): Promise<string | null>
   /** @throws {AgentErrorThrown} */
   line(id: string): Promise<BranchDirectoryEntry>
   /** @throws {AgentErrorThrown} */
@@ -2534,7 +2537,7 @@ export interface TimelineTree {
   /** @throws {AgentErrorThrown} */
   batchEnd(id: string, sequence: number | bigint): Promise<void>
   /** @throws {AgentErrorThrown} */
-  create(line: CreateLine, cancelled: () => void | Promise<void>): Promise<string>
+  create(line: CreateLine, cancelled: () => Promise<void>): Promise<string>
   /** @throws {AgentErrorThrown} */
   display(id: string): Promise<DirectoryDisplay>
   /** @throws {AgentErrorThrown} */
@@ -2657,9 +2660,9 @@ export interface ToolRegistry {
   adopt(tools: ToolDefinition[], sources: ToolSourceVersion[]): Promise<Adoption>
   release(adoption: string): Promise<Released>
   /** @throws {ToolErrorThrown} */
-  run(request: RunCall, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').ToolResult>
+  run(request: RunCall, cancelled: () => Promise<void>): Promise<import('./plugin.js').ToolResult>
   /** @throws {ToolErrorThrown} */
-  resolveWrite(request: ResolveWrite, cancelled: () => void | Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>
+  resolveWrite(request: ResolveWrite, cancelled: () => Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>
   /** @throws {ToolErrorThrown} */
   ordering(adoption: string, call: { id: string; name: string; input: { [key: string]: unknown } }): Promise<ToolConcurrency>
   /** @throws {ToolErrorThrown} */
@@ -2765,7 +2768,7 @@ export interface Questions {
   pendingSummary(): Promise<PendingRequestSummary>
   pendingByBranch(): Promise<Record<string, PendingRequestSummary>>
   /** @throws {AskQuestionsErrorThrown} */
-  askInteractive(request: AskQuestionsRequest, cancelled: () => void | Promise<void>): Promise<AskQuestionsReply>
+  askInteractive(request: AskQuestionsRequest, cancelled: () => Promise<void>): Promise<AskQuestionsReply>
 }
 
 export type BranchPhase = "loading" | "active" | "closing" | "closed"
@@ -3321,9 +3324,9 @@ export type JobHistoryReply = {
 
 export interface ScheduleJobs {
   /** @throws {SchedulerErrorThrown} */
-  list(request: JobListRequest, cancelled: () => void | Promise<void>): Promise<JobListReply>
+  list(request: JobListRequest, cancelled: () => Promise<void>): Promise<JobListReply>
   /** @throws {SchedulerErrorThrown} */
-  get(request: JobRequest, cancelled: () => void | Promise<void>): Promise<JobReply>
+  get(request: JobRequest, cancelled: () => Promise<void>): Promise<JobReply>
   /** @throws {SchedulerErrorThrown} */
   create(request: JobWriteRequest): Promise<JobReply>
   /** @throws {SchedulerErrorThrown} */
@@ -3335,7 +3338,7 @@ export interface ScheduleJobs {
   /** @throws {SchedulerErrorThrown} */
   runNow(request: JobRequest): Promise<Delivery>
   /** @throws {SchedulerErrorThrown} */
-  history(request: JobHistoryRequest, cancelled: () => void | Promise<void>): Promise<JobHistoryReply>
+  history(request: JobHistoryRequest, cancelled: () => Promise<void>): Promise<JobHistoryReply>
 }
 
 export type ProgressKind = "text" | "thinking" | "tool_output"
@@ -3568,7 +3571,7 @@ export type EnvironmentWakeError =
 
 export interface EnvironmentWake {
   /** @throws {EnvironmentWakeErrorThrown} */
-  wake(request: EnvironmentWakeRequest, cancelled: () => void | Promise<void>): Promise<EnvironmentWakeReply>
+  wake(request: EnvironmentWakeRequest, cancelled: () => Promise<void>): Promise<EnvironmentWakeReply>
 }
 
 export type CreateWorktreeRequest = {
@@ -3945,17 +3948,17 @@ export interface DimAccount {
   /** @throws {AccountErrorThrown} */
   availability(): Promise<AvailabilityReply>
   /** @throws {AccountErrorThrown} */
-  subscribe(cancelled: () => void | Promise<void>): Promise<AvailabilityReply>
+  subscribe(cancelled: () => Promise<void>): Promise<AvailabilityReply>
   /** @throws {AccountErrorThrown} */
-  catalog(cancelled: () => void | Promise<void>): Promise<CatalogReply>
+  catalog(cancelled: () => Promise<void>): Promise<CatalogReply>
   /** @throws {AccountErrorThrown} */
-  credential(request: CredentialRequest2, cancelled: () => void | Promise<void>): Promise<CredentialReply2>
+  credential(request: CredentialRequest2, cancelled: () => Promise<void>): Promise<CredentialReply2>
   /** @throws {AccountErrorThrown} */
-  rejected(request: RejectedRequest, cancelled: () => void | Promise<void>): Promise<void>
+  rejected(request: RejectedRequest, cancelled: () => Promise<void>): Promise<void>
   /** @throws {AccountErrorThrown} */
-  search(request: WebSearchRequest, cancelled: () => void | Promise<void>): Promise<WebSearchResponse>
+  search(request: WebSearchRequest, cancelled: () => Promise<void>): Promise<WebSearchResponse>
   /** @throws {AccountErrorThrown} */
-  title(request: TitleRequest, cancelled: () => void | Promise<void>): Promise<TitleReply>
+  title(request: TitleRequest, cancelled: () => Promise<void>): Promise<TitleReply>
 }
 
 export type CatalogRequest = {
@@ -4019,7 +4022,7 @@ export type StorageReport = {
 
 export interface StoreService {
   /** @throws {StoreErrorThrown} */
-  catalog(request: CatalogRequest, cancelled: () => void | Promise<void>): Promise<CatalogResult>
+  catalog(request: CatalogRequest, cancelled: () => Promise<void>): Promise<CatalogResult>
   /** @throws {StoreErrorThrown} */
   sessionConfig(request: SessionIdRequest): Promise<import('./plugin.js').SessionConfig | null>
   /** @throws {StoreErrorThrown} */
@@ -4207,7 +4210,7 @@ export type CodeModeSlotsError =
 
 export interface CodeModeSlots {
   /** @throws {CodeModeSlotsErrorThrown} */
-  run(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
+  run(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
 }
 
 export type TypeDeclaration = {
@@ -4581,21 +4584,21 @@ export type TaskResultReply = {
 
 export interface ModalityTasks {
   /** @throws {ModalityTasksErrorThrown} */
-  capabilities(cancelled: () => void | Promise<void>): Promise<Snapshot2>
+  capabilities(cancelled: () => Promise<void>): Promise<Snapshot2>
   /** @throws {ModalityTasksErrorThrown} */
-  submit(request: TaskSubmit, cancelled: () => void | Promise<void>): Promise<TaskReply>
+  submit(request: TaskSubmit, cancelled: () => Promise<void>): Promise<TaskReply>
   /** @throws {ModalityTasksErrorThrown} */
   status(request: TaskStatus): Promise<TaskReply>
   /** @throws {ModalityTasksErrorThrown} */
   list(request?: TaskList | null): Promise<TaskListReply>
   /** @throws {ModalityTasksErrorThrown} */
-  wait(request: TaskWait, cancelled: () => void | Promise<void>): Promise<TaskReply>
+  wait(request: TaskWait, cancelled: () => Promise<void>): Promise<TaskReply>
   /** @throws {ModalityTasksErrorThrown} */
-  cancel(request: TaskCancel, cancelled: () => void | Promise<void>): Promise<TaskReply>
+  cancel(request: TaskCancel, cancelled: () => Promise<void>): Promise<TaskReply>
   /** @throws {ModalityTasksErrorThrown} */
   export(request: TaskExport): Promise<TaskFileSource>
   /** @throws {ModalityTasksErrorThrown} */
-  result(request: TaskResultQuery, cancelled: () => void | Promise<void>): Promise<TaskResultReply>
+  result(request: TaskResultQuery, cancelled: () => Promise<void>): Promise<TaskResultReply>
 }
 
 export type TargetRequest = {
@@ -4617,7 +4620,7 @@ export type TargetError =
 
 export interface ModalityTargets {
   /** @throws {TargetErrorThrown} */
-  resolve(request: TargetRequest, cancelled: () => void | Promise<void>): Promise<TargetReply>
+  resolve(request: TargetRequest, cancelled: () => Promise<void>): Promise<TargetReply>
 }
 
 export type RunAction = "list" | "start" | "submit" | "status" | "control"
@@ -5137,8 +5140,8 @@ export interface ProcessActivity {
 }
 
 export interface CodeModeSlots {
-  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => void | Promise<void>): Promise<T>
-  run(work: () => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<null>
+  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => Promise<void>): Promise<T>
+  run(work: () => void | Promise<void>, cancelled: () => Promise<void>): Promise<null>
 }
 
 export interface ManagementMethods {

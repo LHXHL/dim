@@ -485,6 +485,86 @@ const _branchBadInject: ProcessPluginSpec = {
   apply() {},
 };
 void _branchBadInject;
+const _extraProcessSpec: ProcessPluginSpec<unknown, { testOracle: { verify(): Promise<boolean> } }> = {
+  name: 'ExtraProcessCheck',
+  inject: ['partRegistry', 'testOracle'],
+  optional: ['uiExtensions'],
+  provides: { testOracle: { verify: 'async' } },
+  apply(ctx) {
+    const withdraw = ctx.provide('testOracle', { verify: async () => true });
+    const oracle = ctx.use('testOracle');
+    const maybeOracle = ctx.get('testOracle');
+    const unlisten = ctx.on('session/abc', (event: SessionBroadcast) => {
+      void event.kind;
+    });
+    const unlistenCustom = ctx.on('custom/event', (payload: string) => {
+      void payload;
+    });
+    ctx.emit('custom/event', 'ready');
+    ctx.effect(() => { withdraw(); unlisten(); unlistenCustom(); });
+    // @ts-expect-error prompt belongs to branch scope, not process scope.
+    void ctx.use('prompt');
+    void [oracle, maybeOracle];
+  },
+};
+const _createValid: import('dimcode/client-protocol').CreateParams = {
+  worktree: { base: 'main', branch: 'experiment' },
+  modelPreferences: { reasoningEffort: { action: 'clear' }, serviceTier: 'flex' },
+};
+const _createInvalidWorktree: import('dimcode/client-protocol').CreateParams = {
+  // @ts-expect-error CreateWorktree accepts only base and branch.
+  worktree: { name: 'experiment' },
+};
+const _createInvalidPrefs: import('dimcode/client-protocol').CreateParams = {
+  // @ts-expect-error ModelPreferenceUpdate rejects unknown preference keys.
+  modelPreferences: { unknownKey: 'high' },
+};
+const _checkWire = (notice: import('dimcode/client-protocol').WireNotification) => {
+  if (notice.method === 'session.display') {
+    const tokens: number | undefined = notice.params.item.data.insufficientSpace?.parts[0]?.tokens;
+    return tokens;
+  }
+  if (notice.method === 'session.model.progress' && notice.params.retry) {
+    const reason: string | null = notice.params.retry.reason;
+    return reason;
+  }
+  return undefined;
+};
+const _wireRetryNull: import('dimcode/client-protocol').WireNotification = {
+  method: 'session.model.progress',
+  params: {
+    sessionId: 's1',
+    branchId: 'main',
+    turnId: 't1',
+    requestId: 'r1',
+    text: '',
+    textOffset: 0,
+    thinking: '',
+    thinkingOffset: 0,
+    tools: [],
+    retry: { attempt: 2, maxAttempts: 3, retryAtMs: 100, kind: 'rate_limited', reason: null },
+  },
+};
+const _adviceCheck = (req: import('dimcode/plugin').AdviceRequest): import('dimcode/plugin').AdviceReply => {
+  void req;
+  return { advice: 'none' };
+};
+const _queryCheck = (
+  q: import('dimcode/plugin').TimelineQuery,
+  s: import('dimcode/plugin').QuerySpec,
+  r: import('dimcode/plugin').QueryResult,
+): [import('dimcode/plugin').TimelineQueryScope, import('dimcode/plugin').QueryFilter | null | undefined, import('dimcode/plugin').QueryOperand | undefined, import('dimcode/plugin').QuerySelect, import('dimcode/plugin').QueryPage | null | undefined, import('dimcode/plugin').QueryOutput] => [
+  q.scope,
+  s.filter,
+  undefined,
+  s.select,
+  q.page,
+  r.result,
+];
+const _validCancel: import('dimcode/plugin').CancelSignal = () => new Promise<void>(() => {});
+// @ts-expect-error CancelSignal requires a Promise<void>, never a synchronous () => {}.
+const _invalidCancel: import('dimcode/plugin').CancelSignal = () => {};
+void [_extraProcessSpec, _createValid, _createInvalidWorktree, _createInvalidPrefs, _checkWire, _wireRetryNull, _adviceCheck, _queryCheck, _validCancel, _invalidCancel];
 type _ScopedOverlap = keyof ProcessServices & keyof SessionServices & keyof BranchServices;
 const _emptyOverlap: _ScopedOverlap[] = [];
 void [_processSpec, _sessionSpec, _branchSpec, _emptyOverlap];
