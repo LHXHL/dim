@@ -1,7 +1,7 @@
 use super::super::file_reads::TextEncoding;
 use serde::Serialize;
 use similar::ChangeTag;
-use std::{fmt::Write, path::Path, time::Duration};
+use std::{collections::HashMap, fmt::Write, path::Path, time::Duration};
 
 pub(super) const DIFF_MAX_BYTES: usize = 64 * 1024;
 const CONTEXT: usize = 3;
@@ -31,8 +31,14 @@ pub(super) fn exact_hunks(encoding: &TextEncoding, before: &[u8], after: &[u8]) 
     if before.contains(&0) || after.contains(&0) {
         return None;
     }
+    let input_bytes = before.len() + after.len();
     let before: Vec<_> = str::from_utf8(before).ok()?.split_inclusive('\n').collect();
     let after: Vec<_> = str::from_utf8(after).ok()?.split_inclusive('\n').collect();
+    if input_bytes + before.len() + after.len() > DIFF_MAX_BYTES
+        && unmatched_line_bytes(&before, &after) > DIFF_MAX_BYTES
+    {
+        return None;
+    }
     let diff = similar::TextDiff::configure()
         .timeout(Duration::from_millis(100))
         .diff_slices(&before, &after);
@@ -81,6 +87,20 @@ pub(super) fn exact_hunks(encoding: &TextEncoding, before: &[u8], after: &[u8]) 
         }
     }
     Some(hunks)
+}
+
+fn unmatched_line_bytes(before: &[&str], after: &[&str]) -> usize {
+    let mut counts = HashMap::<&str, isize>::new();
+    for &line in before {
+        *counts.entry(line).or_default() += 1;
+    }
+    for &line in after {
+        *counts.entry(line).or_default() -= 1;
+    }
+    counts
+        .into_iter()
+        .map(|(line, delta)| (line.len() + 1) * delta.unsigned_abs())
+        .sum()
 }
 
 fn range(consumed: usize, len: usize) -> String {

@@ -1429,6 +1429,29 @@ async fn file_changes_bound_each_file_and_the_complete_hunks_independently() {
 }
 
 #[tokio::test]
+async fn rewrites_omit_hunks_when_unmatched_lines_alone_exceed_the_limit() {
+    let p = "const p = 1;\n";
+    let q = "const q = 2;\n";
+    for common in [0, 1] {
+        let workspace = Workspace::new();
+        let reads = branch();
+        let before = p.repeat(5000 - common) + &q.repeat(common);
+        let after = p.repeat(common) + &q.repeat(5000 - common);
+        workspace.put("file", before.as_bytes());
+        ok(&workspace.read(&reads, "file").await);
+        let result = workspace
+            .call(&reads, "write", json!({"path":"file","content":after}))
+            .await;
+        ok(&result);
+        assert_eq!(workspace.bytes("file"), after.as_bytes());
+        assert_eq!(
+            structured(&result)["fileChange"],
+            json!({"path":workspace.path("file"),"operation":"modify"})
+        );
+    }
+}
+
+#[tokio::test]
 async fn empty_unchanged_binary_and_non_utf8_files_keep_only_the_change_identity() {
     let workspace = Workspace::new();
     let reads = branch();
