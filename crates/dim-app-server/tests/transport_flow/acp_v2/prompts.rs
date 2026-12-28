@@ -1470,3 +1470,164 @@ async fn a_url_only_client_sees_the_question_wait_until_another_client_answers()
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[derive(Default)]
+struct TwoApprovals(AtomicBool);
+
+impl ModelDriver for TwoApprovals {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        use dim_agent_capabilities::host::{ModelChunk, ModelStopReason};
+        if self.0.swap(true, Ordering::SeqCst) {
+            return defaults::adapters::EchoModel.invoke(request, connection, cancel);
+        }
+        let message_id = "pair".to_owned();
+        let mut chunks = vec![Ok(ModelChunk::MessageStart {
+            message_id: message_id.clone(),
+        })];
+        for id in ["one", "two"] {
+            let call = ToolCall {
+                id: id.into(),
+                name: "confirm".into(),
+                input: Default::default(),
+            };
+            chunks.push(Ok(ModelChunk::ToolStart {
+                id: call.id.clone(),
+                name: call.name.clone(),
+            }));
+            chunks.push(Ok(ModelChunk::ToolUse(call)));
+        }
+        chunks.push(Ok(ModelChunk::MessageStop {
+            message_id,
+            reason: ModelStopReason::ToolUse,
+        }));
+        Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream) })
+    }
+}
+
+#[derive(Default)]
+struct HeldTool {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ToolDriver for HeldTool {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![dim_agent_capabilities::tool_registry::definition(
+            "confirm",
+            "Check",
+            json!({"type":"object"}),
+        )]
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            assert_eq!(call.id, "one");
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(ToolResult::text("confirmed"))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_accepted_permission_resumes_before_the_second_decision() {
+    for (local, allow) in [(true, true), (false, true), (false, false)] {
+        let store = super::super::deletion::Store::new();
+        let gate = Arc::new(HeldTool::default());
+        let (server, _) = launch_with_model(
+            gate.clone(),
+            Arc::new(TwoApprovals::default()),
+            store.config(),
+        )
+        .await;
+        let mut native = Client::new_version(&server, false, 3).await;
+        let (mut peer, id) = Peer::interactive(
+            &server,
+            &mut native,
+            json!({"cwd":store.0,"interactive":true,
+            "tools":["confirm"],"permissionPolicy":{"preset":"workspace-write"}}),
+            json!({}),
+        )
+        .await;
+        let mut requests = peer
+            .interactions::<2>(&id, "two calls", "session/request_permission")
+            .await;
+        let mut notices = [
+            native.notice("approval.request").await,
+            native.notice("approval.request").await,
+        ];
+        notices.sort_by_key(|n| n["params"]["source"]["call_id"].to_string());
+        let [first, second] = notices.map(|n| n["params"].clone());
+        let source = &first["source"];
+        assert_eq!(source["call_id"], "one");
+        let call_id = json!(["main", source["request_id"], source["call_id"]]).to_string();
+        if requests[1]["params"]["subject"]["toolCall"]["toolCallId"] == call_id {
+            requests.swap(0, 1);
+        }
+        assert_eq!(
+            requests[0]["params"]["subject"]["toolCall"]["toolCallId"],
+            call_id
+        );
+        assert_eq!(peer.states(), ["running", "requires_action"]);
+        peer.updates.clear();
+        let answer = |request: &Value, decision: &str| {
+            json!({
+                "sessionId":id,"branchId":"main","requestId":request["requestId"],"decision":decision
+            })
+        };
+        if local {
+            peer.answer_interaction(
+                &requests[0],
+                json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+            )
+            .await;
+        } else {
+            let decision = if allow { "allow" } else { "deny" };
+            assert_ok(
+                &native
+                    .rpc("approval.respond", answer(&first, decision))
+                    .await,
+            );
+            let withdrawn = peer.read().await;
+            assert_eq!(withdrawn["method"], "$/cancel_request");
+            assert_eq!(withdrawn["params"]["requestId"], requests[0]["id"]);
+        }
+        if allow {
+            settled("first tool starts", gate.started.notified()).await;
+        }
+        assert_ok(
+            &native
+                .rpc("approval.respond", answer(&second, "deny"))
+                .await,
+        );
+        loop {
+            let frame = peer.read().await;
+            if frame["method"] == "$/cancel_request" {
+                assert_eq!(frame["params"]["requestId"], requests[1]["id"]);
+                break;
+            }
+            peer.update(frame);
+        }
+        gate.release.notify_one();
+        if allow {
+            assert_eq!(peer.states(), ["running"]);
+        } else {
+            assert!(peer.states().is_empty(), "{:?}", peer.updates);
+        }
+        peer.ended(1).await;
+        assert_eq!(peer.states(), ["running", "idle"]);
+        peer.finish().await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
