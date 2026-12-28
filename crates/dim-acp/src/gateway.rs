@@ -1086,21 +1086,16 @@ impl Gateway {
             approval: Some(approval.clone()),
         };
         let withdraw = self.closing.contains_key(&approval.session_id)
-            || session.cancelling_turn().is_some_and(|(branch, turn)| {
-                interaction.foreground(&approval.session_id, branch, turn)
-            });
+            || session
+                .stopping_turns()
+                .any(|(branch, turn)| interaction.foreground(&approval.session_id, branch, turn));
         self.interactions.insert(key.clone(), interaction);
         if withdraw {
             token.cancel();
             return None;
         }
-        if self.protocol == ProtocolVersion::V2
-            && let Some((turn, call)) = approval.subject_tool()
-        {
-            session
-                .v2
-                .tools
-                .approval(&approval.branch_id, turn, call, approval.call.mcp.is_some());
+        if self.protocol == ProtocolVersion::V2 {
+            session.v2.tools.approval(&token, &approval);
         }
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
         Some(async move {
@@ -2678,7 +2673,7 @@ impl Gateway {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                     s.cancel_v2();
-                    if let Some((branch, turn)) = s.cancelling_turn() {
+                    for (branch, turn) in s.stopping_turns() {
                         for interaction in self.interactions.values() {
                             if interaction.foreground(&id, branch, turn) {
                                 interaction.token.cancel();
@@ -3494,8 +3489,7 @@ impl Gateway {
                     if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                         s.v2.close_timeout(&id)?;
                         if s.v2.switching.as_ref().is_some_and(resume::Switch::closed) {
-                            s.v2.abandon()?;
-                            for update in s.closing_tools() {
+                            for update in s.closed_v2()? {
                                 self.update_v2(&id, update)?;
                             }
                             self.sessions.remove(&id);
@@ -4319,26 +4313,30 @@ impl Gateway {
                     self.outbox
                         .notify(&self.cx, "_lody/session/usage_update", update)?;
                 }
-                if !sw.reconnecting() {
-                    if matches!(
+                let recovering = sw.reconnecting();
+                if !recovering
+                    && matches!(
                         notice.event.content,
                         EventContent::ToolCall(_)
                             | EventContent::ToolResult(_)
                             | EventContent::ToolCompleted(_)
-                    ) {
-                        Self::observe_interactions(session, &mut self.interactions, &notice, true);
-                    }
-                    let mut images = Vec::new();
-                    for update in session.tool_updates(
-                        &notice.event,
-                        prompts::tools::View::Switching(&notice.branch_id),
-                        &mut images,
-                    ) {
-                        session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
-                    }
-                    for (input, read) in images {
-                        self.load_image(notice.session_id.clone(), input, read);
-                    }
+                    )
+                {
+                    Self::observe_interactions(session, &mut self.interactions, &notice, true);
+                }
+                let view = if !recovering {
+                    prompts::tools::View::Switching(&notice.branch_id)
+                } else if notice.branch_id == session.projection.branch {
+                    prompts::tools::View::Recovering
+                } else {
+                    prompts::tools::View::Tracked(&notice.branch_id)
+                };
+                let mut images = Vec::new();
+                for update in session.tool_updates(&notice.event, view, &mut images) {
+                    session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+                }
+                for (input, read) in images {
+                    self.load_image(notice.session_id.clone(), input, read);
                 }
             }
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
@@ -5238,8 +5236,8 @@ impl Gateway {
             );
             if self.interactions.contains_key(&key)
                 || session
-                    .cancelling_turn()
-                    .is_some_and(|(branch, _)| branch == call.branch_id)
+                    .stopping_turns()
+                    .any(|(branch, _)| branch == call.branch_id)
             {
                 continue;
             }

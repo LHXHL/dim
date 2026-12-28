@@ -555,8 +555,8 @@ async fn missed_handoff(failed: bool, during_gap: bool) {
         c.event("main", batch.clone());
     }
     c.ok(&gap, page(8, json!([])));
-    update(&mut h, "config_option_update").await;
     if !during_gap {
+        update(&mut h, "config_option_update").await;
         c.event("main", batch);
     }
     let handoff = update(&mut h, "tool_call_update").await;
@@ -569,6 +569,9 @@ async fn missed_handoff(failed: bool, during_gap: bool) {
     let list = update(&mut h, "state_update").await;
     assert_eq!(list["background"].as_array().unwrap().len(), 1);
     assert_eq!(list["background"][0]["toolCallId"], id);
+    if during_gap {
+        update(&mut h, "config_option_update").await;
+    }
     c.event("main", ended(14, failed));
     let exit = update(&mut h, "tool_call_update").await;
     assert_eq!(exit["toolCallId"], id);
@@ -749,4 +752,462 @@ async fn recovery_schedules_close_before_switch() {
         eprintln!("seed={seed} switch, exec started, handoff={handoff}, local shared={shared:?}");
         close_at_handoff(shared, handoff).await;
     }
+}
+
+async fn drain_updates(h: &mut Harness, c: &mut Controls) -> Vec<Value> {
+    h.request(90, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let mut updates = Vec::new();
+    loop {
+        let frame = h.frame().await;
+        if frame["id"] == 90 {
+            return updates;
+        }
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        updates.push(frame["params"]["update"].clone());
+    }
+}
+
+fn check_outcome(updates: &[Value], id: &Value, events: &[Value]) {
+    let (status, text) = outcome(events);
+    let results: Vec<_> = updates
+        .iter()
+        .filter(|u| {
+            u["toolCallId"] == *id
+                && matches!(
+                    u["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled")
+                )
+        })
+        .collect();
+    assert_eq!(results.len(), 1, "{updates:?}");
+    assert_eq!(results[0]["status"], status, "{updates:?}");
+    assert_eq!(results[0]["content"][0]["content"]["text"].as_str(), text);
+    assert!(
+        updates
+            .iter()
+            .rev()
+            .find_map(|u| u["background"].as_array())
+            .is_none_or(|tasks| tasks.iter().all(|task| task["toolCallId"] != *id)),
+        "{updates:?}"
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Finish {
+    Local,
+    External,
+    Switch,
+    Disconnect,
+    Overflow,
+    Timeout,
+}
+
+fn facts(seed: u64) -> Vec<Value> {
+    let mut pick = choices(seed);
+    let failed = pick(2) == 0;
+    let mut events = vec![turn("turn", 16, Some("done"))];
+    if pick(2) == 0 {
+        events.insert(0, result(13, json!("built"), failed));
+    } else {
+        let mut batch = result(14, json!("background"), false);
+        batch["data"]["results"][0]["result"]["structuredContent"] =
+            json!({"type":"running","taskId":"job"});
+        events.insert(0, batch);
+        events.insert(pick(3), ended(15, failed));
+        events.insert(0, started(12));
+    }
+    for (i, event) in events.iter_mut().enumerate() {
+        event["sequence"] = json!(12 + i);
+    }
+    events
+}
+
+async fn recovery_order(finish: Finish, events: &[Value], split: usize) {
+    eprintln!("{finish:?} split={split} events={events:?}");
+    if matches!(finish, Finish::Timeout) {
+        return close_under_pressure(events).await;
+    }
+    let switching = matches!(finish, Finish::Switch | Finish::External);
+    let (mut h, mut c, id) = if switching {
+        let (mut h, c) = open(false).await;
+        let id = open_command(&mut h, &c).await;
+        (h, c, id)
+    } else {
+        command_on_previous_branch().await
+    };
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer(
+        "session.attach",
+        json!({"sequence":if switching {11} else {8}}),
+    )
+    .await;
+    let directory = c.call("session.branches").await;
+    for event in &events[..split] {
+        c.event("main", event.clone());
+    }
+    c.ok(
+        &directory,
+        json!({"defaultBranchId":"child","branches":[
+            {"branchId":"main","state":"open","head":11+split},
+            {"branchId":"child","state":"open","head":8}
+        ]}),
+    );
+    let read = c
+        .call(if switching {
+            "session.turn.get"
+        } else {
+            "session.history"
+        })
+        .await;
+    assert_eq!(read["params"]["branchId"], "child");
+    for event in &events[split..] {
+        c.event("main", event.clone());
+    }
+    let mut updates = drain_updates(&mut h, &mut c).await;
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "session_info_update")
+            .count(),
+        1
+    );
+    match finish {
+        Finish::Switch => {
+            c.ok(&read,json!({"branchId":"child","through":8,"turn":{"turnId":"last","sequence":8,"ended":true}}));
+            c.directory("child").await;
+        }
+        Finish::Local => {
+            h.request(3, "session/close", json!({"sessionId":"session"}))
+                .await;
+            updates.extend(drain_updates(&mut h, &mut c).await);
+            c.ok(&read, page(8, json!([])));
+            c.directory("child").await;
+            c.clients(2).await;
+            assert_eq!(c.next_method().await, "session.detach");
+            loop {
+                let f = h.frame().await;
+                if f["id"] == 3 {
+                    assert!(f["result"].is_object(), "{f}");
+                    break;
+                }
+                updates.push(f["params"]["update"].clone());
+            }
+        }
+        Finish::Disconnect => {
+            c.frames.send(json!("fixture")).unwrap();
+            assert_eq!(c.next_method().await, "reconnected");
+            c.answer("session.attach", json!({"sequence":8})).await;
+            c.directory("child").await;
+            let retry = c.call("session.history").await;
+            assert_eq!(retry["params"]["branchId"], "child");
+            c.ok(&retry, page(8, json!([])));
+            close_externally(&c);
+        }
+        Finish::Overflow => {
+            c.event("child", turn("t", 9, None));
+            let part = "z".repeat(65536);
+            for n in 10..=138 {
+                c.event("child", delta(n, "text", &part));
+            }
+            close_externally(&c);
+        }
+        Finish::External => close_externally(&c),
+        Finish::Timeout => unreachable!(),
+    }
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    h.finish().await;
+    check_outcome(&updates, &id, events);
+}
+
+async fn close_under_pressure(events: &[Value]) {
+    let (mut h, mut c, id) = command_on_previous_branch().await;
+    c.event("child", turn("t", 9, None));
+    h.state("running").await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":217})).await;
+    c.directory("child").await;
+    let mut read = c.call("session.history").await;
+    update(&mut h, "session_info_update").await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 4).await;
+    let clock = freeze_backlog_time();
+    tokio::time::advance(Duration::from_secs(28)).await;
+    let part = "a".repeat(65531);
+    for first in (10..=186).step_by(16) {
+        let events = (first..first + 16)
+            .map(|n| delta(n, "text", &format!("{n:05}{part}")))
+            .collect::<Vec<_>>();
+        c.ok(
+            &read,
+            json!({"through":217,"nextAfter":first+15,"done":false,"events":events}),
+        );
+        if first != 186 {
+            read = c.call("session.history").await;
+        }
+    }
+    for _ in 0..1500 {
+        tokio::task::yield_now().await;
+    }
+    assert!(c.native.is_empty());
+    for event in events {
+        c.event("main", event.clone());
+    }
+    close_externally(&c);
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(3)).await;
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    clock.abort();
+    tokio::time::resume();
+    let mut updates = Vec::new();
+    loop {
+        let f = h.frame().await;
+        if f["id"] == 3 {
+            assert_eq!(f["error"]["code"], -32001);
+            break;
+        }
+        if f["params"]["update"]["sessionUpdate"] != "agent_message_chunk" {
+            updates.push(f["params"]["update"].clone());
+        }
+    }
+    h.finish().await;
+    check_outcome(&updates, &id, events);
+    assert_eq!(updates.last().unwrap()["state"], "idle");
+}
+
+#[tokio::test]
+async fn recovery_history_result_precedes_live_turn_end() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    let gap = reconnect_read(&mut c, "fixture", 11).await;
+    update(&mut h, "session_info_update").await;
+    c.event("main", turn("turn", 12, Some("done")));
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    let events = [result(11, json!("built"), false)];
+    c.ok(&gap, page(11, json!(events)));
+    expect_built(&mut h, &id).await;
+    update(&mut h, "config_option_update").await;
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+fn finished_command() -> [Value; 2] {
+    [
+        result(13, json!("built"), false),
+        turn("turn", 14, Some("done")),
+    ]
+}
+
+#[tokio::test]
+async fn recovery_switch_before_turn_end() {
+    recovery_order(Finish::Switch, &finished_command(), 1).await;
+}
+
+#[tokio::test]
+async fn recovery_close_after_default_change() {
+    recovery_order(Finish::External, &finished_command(), 2).await;
+}
+
+#[tokio::test]
+async fn recovery_second_disconnect() {
+    recovery_order(Finish::Disconnect, &finished_command(), 0).await;
+}
+
+#[tokio::test]
+async fn recovery_held_notice_overflow() {
+    recovery_order(Finish::Overflow, &finished_command(), 0).await;
+}
+
+#[tokio::test]
+async fn recovery_external_close_while_waiting_for_capacity() {
+    close_under_pressure(&finished_command()[..1]).await;
+}
+
+async fn random_recovery(seeds: std::ops::Range<u64>, endings: [Finish; 2]) {
+    for seed in seeds {
+        let mut pick = choices(seed * 17);
+        let finish = endings[pick(2)];
+        let events = facts(seed);
+        let split = pick(events.len() + 1);
+        eprintln!("seed={seed}");
+        recovery_order(finish, &events, split).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_random_switch() {
+    random_recovery(3278020..3278028, [Finish::Switch, Finish::External]).await;
+}
+
+#[tokio::test]
+async fn recovery_random_disconnect() {
+    random_recovery(3278028..3278032, [Finish::Disconnect, Finish::Overflow]).await;
+}
+
+#[tokio::test]
+async fn recovery_random_timeout() {
+    random_recovery(3278036..3278038, [Finish::Timeout, Finish::Local]).await;
+}
+
+async fn exit_before_batch(failed: bool, during_gap: bool) {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("turn", 9, None));
+    update(&mut h, "state_update").await;
+    let mut calls = command_call();
+    calls["data"]["calls"][0]["input"]["runInBackground"] = json!(true);
+    calls["data"]["calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"b","name":"read","input":{"path":"notes"}}));
+    c.event("main", calls);
+    let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+    update(&mut h, "tool_call_update").await;
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    update(&mut h, "state_update").await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":15})).await;
+    c.directory("child").await;
+    let gap = c.call("session.history").await;
+    update(&mut h, "session_info_update").await;
+    if !during_gap {
+        c.ok(&gap, page(8, json!([])));
+        update(&mut h, "config_option_update").await;
+    }
+    let exit = ended(16, failed);
+    c.event("main", exit.clone());
+    c.event(
+        "main",
+        step(
+            17,
+            "tool-completed",
+            json!({
+                "call_event_id":"step-10","call_id":"b","result":{"content":"notes"}
+            }),
+        ),
+    );
+    c.event(
+        "main",
+        step(
+            18,
+            "tool-result",
+            json!({
+                "call_event_id":"step-10","results":[
+                    {"call_id":"a","result":{"content":"background","structuredContent":{
+                        "type":"running","status":"running","taskId":"job"}}},
+                    {"call_id":"b","result":{"content":"notes"}}
+                ]
+            }),
+        ),
+    );
+    c.event("main", turn("turn", 19, Some("done")));
+    if during_gap {
+        c.ok(&gap, page(8, json!([])));
+    }
+    let updates = drain_updates(&mut h, &mut c).await;
+    h.finish().await;
+    check_outcome(&updates, &id, &[exit]);
+    assert!(
+        updates
+            .iter()
+            .all(|u| u["background"].as_array().is_none_or(Vec::is_empty))
+    );
+}
+
+#[tokio::test]
+async fn recovery_exit_before_batch_after_missed_handoff() {
+    exit_before_batch(true, false).await;
+}
+
+#[tokio::test]
+async fn recovery_random_exit_before_batch() {
+    for seed in 3278051..3278055 {
+        let mut pick = choices(seed);
+        eprintln!("seed={seed}");
+        exit_before_batch(pick(2) == 0, pick(2) == 0).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_matches_an_exit_with_the_handoff_found_in_history() {
+    for from_history in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        let id = open_command(&mut h, &c).await;
+        let gap = reconnect_read(&mut c, "fixture", 12).await;
+        update(&mut h, "session_info_update").await;
+        let exit = ended(13, true);
+        c.event("main", exit.clone());
+        assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        if !from_history {
+            c.event("main", started(12));
+        }
+        c.ok(&gap, page(12, json!([started(12)])));
+        let mut updates = Vec::new();
+        loop {
+            let update = h.frame().await["params"]["update"].clone();
+            if update["sessionUpdate"] == "config_option_update" {
+                break;
+            }
+            updates.push(update);
+        }
+        updates.extend(drain_updates(&mut h, &mut c).await);
+        h.finish().await;
+        check_outcome(&updates, &id, &[exit]);
+        assert_eq!(updates.len(), 1, "{updates:?}");
+    }
+}
+
+#[tokio::test]
+async fn discarded_compaction_stop_preserves_the_background_tool_on_disconnect() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(9));
+    h.state("running").await;
+    h.unkeyed(3, "/compact").await;
+    c.call("session.context.compact").await;
+    assert!(h.answer(3).await["result"].is_object());
+    c.event("main", compacted(10, 9, "completed"));
+    h.barrier(&mut c, 4).await;
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+
+    c.event("main", turn("turn", 11, None));
+    c.event(
+        "main",
+        step(12, "tool-call", command_call()["data"].clone()),
+    );
+    let tool = update(&mut h, "tool_call_update").await;
+    assert_eq!(tool["status"], "pending");
+    let id = &tool["toolCallId"];
+    c.event("main", started(13));
+    let handoff = update(&mut h, "tool_call_update").await;
+    assert_eq!(handoff["toolCallId"], *id);
+    assert_eq!(handoff["status"], "in_progress");
+    let running = h.state("running").await;
+    assert_eq!(running["background"][0]["toolCallId"], *id);
+
+    let gap = reconnect_read(&mut c, "fixture", 14).await;
+    update(&mut h, "session_info_update").await;
+    c.ok(&gap, page(14, json!([turn("turn", 14, Some("done"))])));
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "error");
+    assert_eq!(idle["error"]["message"], "App Server disconnected");
+    assert_eq!(idle["background"], running["background"]);
+    update(&mut h, "config_option_update").await;
+    let exit = ended(15, true);
+    c.event("main", exit.clone());
+    let updates = drain_updates(&mut h, &mut c).await;
+    check_outcome(&updates, id, &[exit]);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[1]["background"], json!([]));
+    h.finish().await;
 }
