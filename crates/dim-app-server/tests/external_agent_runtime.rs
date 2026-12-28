@@ -2388,21 +2388,12 @@ async fn complete_before_stop_dispatch(named: bool) {
         .await
         .unwrap();
     let turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
-    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let (_, session) = server
+        .service::<dim_app_server::agents::AgentIndex>()
+        .unwrap()
+        .session(&id)
+        .unwrap();
     let line = session.line(ROOT_BRANCH_ID).unwrap();
-    let ending = Arc::new(Notify::new());
-    let entered = ending.clone();
-    let _watch = dim_agent_runtime::testing::timeline_before(
-        line.timeline(),
-        server.root(),
-        "observe-external-end",
-        &["turn/end"],
-        move |draft| {
-            entered.notify_one();
-            Ok(draft)
-        },
-    )
-    .unwrap();
     let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
         &id,
         ROOT_BRANCH_ID,
@@ -2428,9 +2419,23 @@ async fn complete_before_stop_dispatch(named: bool) {
         assert_eq!(repeated["result"], json!({"stopped":false}));
     }
     release_turn.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), ending.notified())
-        .await
-        .expect("the driver completed before the interrupt could be dispatched");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let held =
+                dim_agent_runtime::TimelineReadSegment::from_timeline(line.timeline(), None, true)
+                    .unwrap();
+            if held.tail.iter().any(|event| {
+                matches!(
+                    &event.kind, dim_agent_types::EventKind::TurnEnd(end) if end.turn_id == turn_id
+                )
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the driver completed before the interrupt could be dispatched");
     gate.release();
     let reply = pending.await.unwrap();
     let sequence = reply["result"]["sequence"].as_u64().unwrap();
