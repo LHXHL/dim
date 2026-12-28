@@ -2283,15 +2283,16 @@ async fn compact_reply_settles_without_a_start_notification() {
 
 #[tokio::test]
 async fn cancellation_waits_for_a_new_manual_compaction_after_the_previous_one_ends() {
-    cancel_across_compactions(false).await;
+    cancel_across_compactions(false, false).await;
+    cancel_across_compactions(false, true).await;
 }
 
 #[tokio::test]
 async fn pending_withdrawal_preserves_compaction_cancellation_across_a_late_end() {
-    cancel_across_compactions(true).await;
+    cancel_across_compactions(true, false).await;
 }
 
-async fn cancel_across_compactions(withdraw: bool) {
+async fn cancel_across_compactions(withdraw: bool, intervening_turn: bool) {
     let (mut h, mut c) = open(false).await;
     c.event("main", compacting(10));
     h.state("running").await;
@@ -2314,12 +2315,21 @@ async fn cancel_across_compactions(withdraw: bool) {
         h.cancel().await;
     }
     assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    if intervening_turn {
+        c.event("main", turn("other", 13, None));
+        c.event("main", turn("other", 14, Some("done")));
+        h.barrier(&mut c, 13).await;
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 14).await.is_empty());
+    }
     c.event("main", compacting(15));
     let stop = c.call("session.stop").await;
     assert_eq!(
         stop["params"],
         json!({"sessionId":"session","branchId":"main"})
     );
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 11).await.is_empty());
     c.event("main", compacted(17, 15, "cancelled"));
     c.ok(&stop, json!({"sequence":17}));
     c.reject(&compact, "compaction_cancelled");
@@ -3494,29 +3504,68 @@ async fn compaction_end_after_redirect_expires_the_pending_stop() {
 #[tokio::test]
 async fn compact_reply_before_notifications_expires_the_pending_stop() {
     for success in [true, false] {
-        let (mut h, mut c) = open(false).await;
-        h.unkeyed(3, "/compact").await;
-        let compact = c.call("session.context.compact").await;
-        h.answer(3).await;
-        h.state("running").await;
-        h.unkeyed(4, "held").await;
-        let held = c.queued("held", 10).await;
-        h.barrier(&mut c, 5).await;
-        h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
-        if success {
-            c.ok(&compact, json!({"status":"completed","sequence":12}));
-        } else {
-            c.reject(&compact, "compaction_cancelled");
-        }
-        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
-        c.ok(&withdraw, json!({"status":"notHeld"}));
-        c.answer("session.input_lookup", accepted("main", held, "released"))
-            .await;
-        assert_eq!(h.answer(4).await["result"]["messageId"], "held");
-        assert!(collect_stops(&mut h, &mut c, 20).await.is_empty());
-        h.finish().await;
+        compact_reply_during_withdrawal(success, None).await;
     }
+}
+
+#[tokio::test]
+async fn compact_reply_drops_only_its_own_stop_after_another_start() {
+    for success in [true, false] {
+        for cancel_again in [false, true] {
+            compact_reply_during_withdrawal(success, Some(cancel_again)).await;
+        }
+    }
+}
+
+async fn compact_reply_during_withdrawal(success: bool, next: Option<bool>) {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    h.unkeyed(4, "held").await;
+    let held = c.queued("held", 10).await;
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    let withdraw = c.call("session.input.withdraw").await;
+    if let Some(cancel_again) = next {
+        c.event("main", compacting(11));
+        let status = if success { "completed" } else { "cancelled" };
+        c.event("main", compacted(12, 11, status));
+        c.event("main", compacting(14));
+        h.barrier(&mut c, 6).await;
+        if cancel_again {
+            h.cancel().await;
+            h.barrier(&mut c, 7).await;
+        }
+    }
+    if success {
+        c.ok(&compact, json!({"status":"completed","sequence":12}));
+    } else {
+        c.reject(&compact, "compaction_cancelled");
+    }
+    if next.is_none() {
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    } else {
+        h.barrier(&mut c, 8).await;
+    }
+    c.ok(&withdraw, json!({"status":"notHeld"}));
+    c.answer("session.input_lookup", accepted("main", held, "released"))
+        .await;
+    assert_eq!(h.answer(4).await["result"]["messageId"], "held");
+    if let Some(cancel_again) = next {
+        let stops = collect_stops(&mut h, &mut c, 18).await;
+        assert_eq!(stops, if cancel_again { vec!["main"] } else { vec![] });
+        let status = if cancel_again {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        c.event("main", compacted(15, 14, status));
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    }
+    assert!(collect_stops(&mut h, &mut c, 20).await.is_empty());
+    h.finish().await;
 }
 
 #[tokio::test]

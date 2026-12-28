@@ -19,26 +19,27 @@ pub(in crate::gateway) struct Activity {
     ended_through: u64,
 }
 
+impl Activity {
+    pub(super) fn manual(&self) -> Option<u64> {
+        self.compacting
+            .iter()
+            .filter_map(|(&start, trigger)| {
+                (*trigger == CompactionTrigger::Manual).then_some(start)
+            })
+            .max()
+    }
+}
+
 impl Session {
     fn finish_compaction(&mut self, start: Option<u64>) -> bool {
         let Some(start) = start else { return false };
         let kind = self.v2.activity.compacting.remove(&start);
         if kind == Some(CompactionTrigger::Manual)
             && let Some(cmd) = self.v2.commands.front_mut()
-            && let Some(ManualCompaction::Pending {
-                branch,
-                observed_end,
-            }) = &mut cmd.compact
-            && *branch == self.projection.branch
+            && let Some(compact) = &mut cmd.compact
+            && compact.branch == self.projection.branch
         {
-            *observed_end = true;
-            if let Some(stop) = self.v2.stops.iter_mut().find(|stop| {
-                stop.branch == self.projection.branch
-                    && matches!(stop.stage, StopStage::Waiting(_))
-                    && stop.target == StopTarget::Manual(start)
-            }) {
-                stop.target = StopTarget::Command(cmd.token);
-            }
+            compact.observed_end = true;
         }
         kind.is_some()
     }
@@ -432,15 +433,6 @@ impl Session {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
             EventContent::CompactionStart(data) => {
-                if data.trigger == CompactionTrigger::Manual
-                    && let Some(local) = self.v2.commands.front()
-                    && let Some(stop) = self.v2.stops.iter_mut().find(|stop| {
-                        stop.branch == projection.branch
-                            && stop.target == StopTarget::Command(local.token)
-                    })
-                {
-                    stop.target = StopTarget::Manual(event.sequence);
-                }
                 activity.compacting.insert(event.sequence, data.trigger);
             }
             EventContent::Compaction(d) => {
