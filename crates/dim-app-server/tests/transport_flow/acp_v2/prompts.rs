@@ -1281,10 +1281,23 @@ async fn cancelling_after_another_client_queued_the_key_withdraws_it_for_both() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn close_after_failed_reattach_preserves_the_other_clients_turn() {
-    other_client_after_reconnect(true).await;
+    other_client_after_reconnect(Disconnect::Idle).await;
 }
 
-async fn other_client_after_reconnect(before_attach: bool) {
+enum Disconnect {
+    Idle,
+    Stop,
+    Submit,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn unconfirmed_cancel_does_not_stop_later_client() {
+    other_client_after_reconnect(Disconnect::Submit).await;
+}
+
+async fn other_client_after_reconnect(disconnect: Disconnect) {
+    let before_attach = matches!(disconnect, Disconnect::Idle);
+    let cut_submit = matches!(disconnect, Disconnect::Submit);
     let store = super::super::deletion::Store::new();
     let (tx, mut calls) = mpsc::unbounded_channel();
     let (server, _) = launch_with_model(
@@ -1305,6 +1318,8 @@ async fn other_client_after_reconnect(before_attach: bool) {
     let (cut_now, mut cut_idle) = oneshot::channel();
     let (attaching, started) = oneshot::channel();
     let mut attaching = Some(attaching);
+    let (checking, checked) = oneshot::channel();
+    let mut checking = Some(checking);
     let proxy = tokio::spawn(async move {
         let mut methods = Vec::new();
         for round in 0..2 {
@@ -1328,7 +1343,8 @@ async fn other_client_after_reconnect(before_attach: bool) {
                         let Ok(Some(line))=request else {break};
                         let frame:Value=serde_json::from_str(&line).unwrap();
                         let name=frame["method"].as_str().unwrap_or_default().to_owned();
-                        if round==0 && name=="session.stop" {cut=Some(frame["id"].clone());}
+                        if round==1 && name=="session.turn.get" && frame["params"]["inputId"].is_string() && let Some(tx) = checking.take() { tx.send(frame["params"]["inputId"].clone()).unwrap(); }
+                        if round==0 && name==if cut_submit {"session.submit"}else{"session.stop"} {cut=Some(frame["id"].clone());}
                         if attaching.is_some() && before_attach && round==1 && name=="session.attach" {
                             methods.push((round,name));
                             let e=json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32000,"message":"reloading","data":{"appError":"service_reloading"}}});
@@ -1375,7 +1391,25 @@ async fn other_client_after_reconnect(before_attach: bool) {
     let id = opened["sessionId"].as_str().unwrap();
     let mut other = Client::new_version(&server, false, 3).await;
     assert_ok(&other.rpc("session.attach", json!({"sessionId":id})).await);
-    if before_attach {
+    let mut unanswered = None;
+    if cut_submit {
+        unanswered = Some(
+            peer.send(
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[{"type":"text","text":"mine"}]}),
+            )
+            .await,
+        );
+        let first = settled("first model", calls.recv()).await.unwrap();
+        settled("cut before submit reply", disconnected)
+            .await
+            .unwrap();
+        peer.notify("session/cancel", json!({"sessionId":id})).await;
+        let fence = peer.send("session/list", json!({})).await;
+        let answer = peer.reply(fence).await;
+        assert_eq!(answer["error"]["code"], -32001);
+        first.send(Ok(())).unwrap();
+    } else if before_attach {
         cut_now.send(()).unwrap();
         settled("disconnect idle session", disconnected)
             .await
@@ -1405,7 +1439,12 @@ async fn other_client_after_reconnect(before_attach: bool) {
         let closed = peer.send("session/close", json!({"sessionId":id})).await;
         assert_eq!(peer.reply(closed).await["result"], json!({}));
     }
-    if !before_attach {
+    if let Some(id) = unanswered {
+        let res = peer.reply(id).await;
+        let input = settled("check original input", checked).await.unwrap();
+        assert_eq!(input, res["result"]["messageId"]);
+        peer.ok("session/list", json!({})).await;
+    } else if !before_attach {
         peer.ended(1).await;
         while peer.updates.last().unwrap()["state"] != "running" {
             let frame = peer.read().await;
@@ -1438,5 +1477,5 @@ async fn other_client_after_reconnect(before_attach: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn disconnected_stop_preserves_the_other_clients_turn() {
-    other_client_after_reconnect(false).await;
+    other_client_after_reconnect(Disconnect::Stop).await;
 }

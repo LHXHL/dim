@@ -4635,7 +4635,7 @@ impl Gateway {
             && (notice.branch_id != session.projection.branch
                 || notice.event.sequence <= session.projection.through)
         {
-            session.v2.event(&notice, &session.projection.branch)?;
+            session.v2.event(&notice)?;
             return self.drive_v2(notice.session_id);
         }
         if notice.branch_id != session.projection.branch {
@@ -4747,7 +4747,7 @@ impl Gateway {
                 session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
             }
             session.delivered_through(notice.event.sequence);
-            session.v2.event(&notice, &session.projection.branch)?;
+            session.v2.event(&notice)?;
             if let Some((input, user)) = image {
                 self.load_image(notice.session_id.clone(), input, user);
             }

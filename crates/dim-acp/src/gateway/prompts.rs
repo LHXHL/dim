@@ -256,7 +256,7 @@ impl State {
             };
         }
     }
-    fn observe(&mut self, i: usize, mut notice: Notice, current: &str) -> Result<(), Error> {
+    fn observe(&mut self, i: usize, mut notice: Notice) -> Result<(), Error> {
         loop {
             let p = &mut self.pending[i];
             let input = p.input.as_mut().unwrap();
@@ -264,7 +264,7 @@ impl State {
                 Notice::Released => {
                     let id = input.id.clone();
                     let branch = input.branch.clone();
-                    return self.release(i, id, branch, current);
+                    return self.release(i, id, branch);
                 }
                 Notice::Deleted(Some(next)) => {
                     input.id = next;
@@ -290,7 +290,7 @@ impl State {
         }
     }
 
-    pub(super) fn event(&mut self, notice: &EventNotice, current: &str) -> Result<(), Error> {
+    pub(super) fn event(&mut self, notice: &EventNotice) -> Result<(), Error> {
         if let EventContent::InputConsumed(d) = &notice.event.content
             && let Some((_, check)) = self.cancelled_inputs.get_mut(&d.input_id)
         {
@@ -357,7 +357,6 @@ impl State {
                         notice.branch_id.clone(),
                         notice.event.id.clone(),
                         Origin::Inserted,
-                        current,
                     )?;
                 }
                 return Ok(());
@@ -367,20 +366,13 @@ impl State {
             _ => return Ok(()),
         };
         if let Some(i) = self.pending.iter().position(|p| p.holds(id)) {
-            self.observe(i, notice, current)
+            self.observe(i, notice)
         } else {
             self.seen.entry(id.clone()).or_insert(notice);
             Ok(())
         }
     }
-    fn bind(
-        &mut self,
-        i: usize,
-        branch: String,
-        id: String,
-        origin: Origin,
-        current: &str,
-    ) -> Result<(), Error> {
+    fn bind(&mut self, i: usize, branch: String, id: String, origin: Origin) -> Result<(), Error> {
         let p = &mut self.pending[i];
         if !p.holds(&id) {
             p.withdraw_failed = None;
@@ -394,24 +386,14 @@ impl State {
         });
         p.stage = Stage::Held;
         if let Some(notice) = early {
-            self.observe(i, notice, current)?;
+            self.observe(i, notice)?;
         }
         Ok(())
     }
-    fn release(
-        &mut self,
-        i: usize,
-        mid: String,
-        branch: String,
-        current: &str,
-    ) -> Result<(), Error> {
+    fn release(&mut self, i: usize, mid: String, branch: String) -> Result<(), Error> {
         if self.pending[i].cancel == Cancellation::Session {
-            if branch == current && self.switching.is_none() {
-                self.stop = self.stop.cancel();
-            } else {
-                self.cancelled_inputs
-                    .insert(mid.clone(), (branch, Check::Needed));
-            }
+            self.cancelled_inputs
+                .insert(mid.clone(), (branch, Check::Needed));
         }
         self.finish(i, Ok(mid))
     }
@@ -516,7 +498,9 @@ impl Session {
 
     pub(super) fn cancel_v2(&mut self) {
         self.v2.cancel();
-        if self.v2.switching.is_some() {
+        if self.v2.switching.is_some()
+            || (!self.v2.activity.released.is_empty() && self.projection.turn.is_none())
+        {
             self.defer_stop();
         }
     }
@@ -786,9 +770,7 @@ impl Gateway {
                 }
             }
             let active = s.projection.turn.is_some() || !v.activity.compacting.is_empty();
-            let stoppable = active
-                || !v.activity.released.is_empty()
-                || v.commands.front().is_some_and(|local| local.server_compact);
+            let stoppable = active || v.commands.front().is_some_and(|local| local.server_compact);
             match &v.stop {
                 Stop::Interrupted(turn) if s.projection.turn.as_ref() == Some(turn) => {
                     v.stop = Stop::Withdraw
@@ -1136,11 +1118,8 @@ impl Gateway {
                                                 .content(std::mem::take(&mut p.blocks)),
                                         ))?;
                                     }
-                                    if p.cancel == Cancellation::Session {
-                                        v.activity.released.insert(mid.clone());
-                                    }
                                 }
-                                v.release(i, mid, r.branch_id, &s.projection.branch)?;
+                                v.release(i, mid, r.branch_id)?;
                             }
                             _ => {
                                 let origin = if r.replaced_by.is_some() {
@@ -1150,7 +1129,7 @@ impl Gateway {
                                 } else {
                                     Origin::Existing
                                 };
-                                v.bind(i, r.branch_id, mid, origin, &s.projection.branch)?
+                                v.bind(i, r.branch_id, mid, origin)?
                             }
                         }
                     }

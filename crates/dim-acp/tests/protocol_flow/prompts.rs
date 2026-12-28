@@ -184,16 +184,8 @@ async fn release_before_submit_reply_wins_request_cancellation_and_stop_without_
     c.ok(&submit, inserted(&submit, event));
     h.cancel().await;
     h.prompt(4, "next").await;
-    let mut stop = timeout_at(c.deadline, c.native.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    if stop["method"] == "session.input.withdraw" {
-        c.ok(&stop, json!({"status":"notHeld"}));
-        stop = c.call("session.stop").await;
-    }
-    assert_eq!(stop["method"], "session.stop");
-    c.ok(&stop, json!({}));
+    let check = c.input_turn("main", "one").await;
+    c.ok(&check, json!({"branchId":"main","through":10,"turn":null}));
     c.unseen().await;
     let next = c.call("session.submit").await;
     let event = input(&next, "two", 11);
@@ -564,8 +556,9 @@ async fn release_while_checking_a_withdrawal_does_not_wait_for_an_absent_turn() 
     );
     assert_eq!(frame["params"]["update"]["messageId"], "one");
     assert_eq!(h.answer(3).await["result"]["messageId"], "one");
+    let check = c.input_turn("main", "one").await;
+    c.ok(&check, json!({"branchId":"main","through":10,"turn":null}));
     h.prompt(4, "later").await;
-    c.answer("session.stop", json!({})).await;
     c.unseen().await;
     let next = c.call("session.submit").await;
     c.event("main", input(&submitted, "one", 9));
@@ -886,6 +879,8 @@ async fn withdrawal_failure_keeps_the_prompt_live_and_stops_a_late_release() {
         if failed_twice {
             c.event("main", terminal("queued", 13, "applied"));
             assert_eq!(h.answer(3).await["result"]["messageId"], "queued");
+            let check = c.input_turn("main", "queued").await;
+            c.ok(&check,json!({"branchId":"main","through":14,"turn":{"turnId":"next","sequence":14,"ended":false}}));
             c.answer("session.stop", json!({})).await;
         }
         h.finish().await;
@@ -1194,10 +1189,12 @@ async fn cancel_stops_while_lookup_or_submit_is_in_flight() {
                 .unwrap();
             if stop["method"] == "session.input.withdraw" {
                 c.ok(&stop, json!({"status":"notHeld"}));
-                stop = c.call("session.stop").await;
+                stop = c.call("session.turn.get").await;
             }
-            assert_eq!(stop["method"], "session.stop");
-            c.ok(&stop, json!({}));
+            assert_eq!(stop["method"], "session.turn.get");
+            assert_eq!(stop["params"]["inputId"], "later");
+            c.ok(&stop,json!({"branchId":"main","through":12,"turn":{"turnId":"next","sequence":12,"ended":false}}));
+            c.answer("session.stop", json!({})).await;
         } else {
             c.reject(&blocked, "operation_interrupted");
             assert!(h.answer(3).await["error"].is_object());

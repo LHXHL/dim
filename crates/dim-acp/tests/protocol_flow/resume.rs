@@ -2630,3 +2630,48 @@ async fn slow_reader_other_session_and_deadline() {
         "after 32s only {early} calls; after draining: {called:?}, replies {responses:?}"
     );
 }
+
+#[tokio::test]
+async fn cancel_unconfirmed_input_during_gap_never_stops_successor() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "hello").await;
+    let submit = c.call("session.submit").await;
+    let msg = input(&submit, "mine", 9);
+    let gap = reconnect_read(&mut c, "fixture", 17).await;
+    h.cancel().await;
+    h.barrier(&mut c, 4).await;
+    c.ok(
+        &gap,
+        page(
+            17,
+            json!([
+                msg.clone(),
+                terminal("mine", 10, "applied"),
+                turn("a", 11, None),
+                terminal("mine", 12, "consumed"),
+                turn("a", 13, Some("done")),
+                message("other", 14),
+                terminal("other", 15, "applied"),
+                turn("b", 16, None),
+                terminal("other", 17, "consumed")
+            ]),
+        ),
+    );
+    h.state("running").await;
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    h.state("running").await;
+    let lookup = c.call("session.input_lookup").await;
+    assert_eq!(
+        submit["params"]["submissionId"],
+        lookup["params"]["submissionId"]
+    );
+    c.ok(&lookup, accepted("main", msg, "released"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "mine");
+    let check = c.input_turn("main", "mine").await;
+    c.ok(
+        &check,
+        json!({"branchId":"main","through":17,"turn":{"turnId":"a","sequence":11,"ended":true}}),
+    );
+    h.barrier(&mut c, 5).await;
+    h.finish().await;
+}
