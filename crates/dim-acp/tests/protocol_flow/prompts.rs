@@ -2180,7 +2180,7 @@ async fn external_close_settles_all_waiters_even_after_shutdown_starts() {
             c.ok(&call, json!({"status":"unknown"}));
         }
         for id in [4, 5] {
-            assert_eq!(h.answer(id).await["result"],json!({}));
+            assert_eq!(h.answer(id).await["result"], json!({}));
         }
         if let Some(call) = close {
             c.reject(&call, "operation_interrupted");
@@ -2316,7 +2316,7 @@ async fn closing_filters_new_work_until_the_native_result() {
             c.frames.send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).unwrap();
             let frame = h.frame().await;
             c.ok(&close, json!({"branches":[]}));
-            h.barrier(&mut c,6).await;
+            h.barrier(&mut c, 6).await;
             assert_eq!(frame["id"], 4, "{frame}");
             assert_eq!(frame["result"], json!({}));
         }

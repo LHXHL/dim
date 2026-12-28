@@ -1073,7 +1073,9 @@ impl Gateway {
                         return;
                     }
                     let update=prompts::loaded_message(&rpc,&id,input,user).await;
-                    if publisher.emit(&id,update,None).await.is_err() && publisher.generation==rpc.generation() {
+                    if publisher.emit(&id,update,None).await.is_err()
+                        && publisher.generation==rpc.generation()
+                    {
                         stop.cancel();
                     }
                 }=>{},
@@ -1302,15 +1304,11 @@ impl Gateway {
             self.dispatch_notice(method, params).await?;
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
-            && s.v2
-                .switching
-                .as_ref()
-                .is_some_and(|switch| switch.token == token)
+            && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
+            && finished.reconnecting()
         {
-            if s.v2.switching.take().unwrap().reconnecting() {
-                for (input, (user, _)) in std::mem::take(&mut s.images.reads) {
-                    self.load_image(id.clone(), input, user);
-                }
+            for (input, (user, _)) in std::mem::take(&mut s.images.reads) {
+                self.load_image(id.clone(), input, user);
             }
         }
         self.questions(&id);
