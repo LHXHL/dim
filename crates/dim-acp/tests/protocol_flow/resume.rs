@@ -2191,3 +2191,42 @@ async fn deletion_waits_for_subscription_and_bounds_the_closed_notice() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn late_private_receipt_is_counted_by_a_second_shared_close() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "hello").await;
+    let submit = c.call("session.submit").await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 5).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert_eq!(h.answer(3).await["error"]["code"], -32001);
+    assert_eq!(h.answer(4).await["error"]["code"], -32001);
+    let e = input(&submit, "mine", 9);
+    c.event("main", e.clone());
+    c.event("main", terminal("mine", 10, "applied"));
+
+    c.event("main", turn("active", 11, None));
+    c.event("main", terminal("mine", 12, "consumed"));
+    c.ok(&submit, inserted(&submit, e));
+    h.state("running").await;
+    h.barrier(&mut c, 6).await;
+    h.request(7, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    c.clients(2).await;
+    c.answer("session.turn.get",json!({"branchId":"main","through":12,"turn":{"turnId":"active","sequence":11,"ended":false}})).await;
+    c.answer(
+        "session.history",
+        page(12, json!([terminal("mine", 12, "consumed")])),
+    )
+    .await;
+    c.answer("session.stop", json!({})).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    h.state("idle").await;
+    assert_eq!(h.answer(7).await["result"], json!({}));
+    h.finish().await;
+}

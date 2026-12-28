@@ -14,7 +14,7 @@ pub(super) struct State {
     pub(super) switching: Option<resume::Switch>,
     pub(super) root_through: u64,
     pub(super) submitted: HashSet<String>,
-    awaiting_receipt: HashMap<Uuid, (bool, String)>,
+    awaiting_receipt: HashMap<Uuid, Outstanding>,
     commands: std::collections::VecDeque<Local>,
     pending: Vec<Pending>,
     done: HashMap<v2::IdempotencyKey, String>,
@@ -66,6 +66,13 @@ enum Cancellation {
 enum Notice {
     Released,
     Deleted(Option<String>),
+}
+
+struct Outstanding {
+    keyed: bool,
+    input: Option<String>,
+    submission: String,
+    timed_out: bool,
 }
 
 struct Pending {
@@ -292,10 +299,24 @@ impl State {
                 if submitted {
                     self.submitted.insert(next.clone());
                 }
-                for (_, id) in self.awaiting_receipt.values_mut() {
-                    if *id == d.input_id {
-                        id.clone_from(next);
+                for receipt in self.awaiting_receipt.values_mut() {
+                    if receipt.input.as_ref() == Some(&d.input_id) {
+                        receipt.input = Some(next.clone());
                     }
+                }
+            }
+        }
+        if let EventContent::Input(d) = &notice.event.content
+            && let Some(sid) = &d.submission_id
+        {
+            for receipt in self
+                .awaiting_receipt
+                .values_mut()
+                .filter(|r| r.submission == *sid && r.input.is_none())
+            {
+                receipt.input = Some(notice.event.id.clone());
+                if !receipt.keyed {
+                    self.submitted.insert(notice.event.id.clone());
                 }
             }
         }
@@ -314,8 +335,15 @@ impl State {
                     if p.key.is_none() {
                         self.submitted.insert(notice.event.id.clone());
                     }
-                    self.awaiting_receipt
-                        .insert(p.token, (p.key.is_some(), notice.event.id.clone()));
+                    self.awaiting_receipt.insert(
+                        p.token,
+                        Outstanding {
+                            keyed: p.key.is_some(),
+                            input: Some(notice.event.id.clone()),
+                            submission: sid.clone(),
+                            timed_out: false,
+                        },
+                    );
                     self.bind(
                         i,
                         notice.branch_id.clone(),
@@ -413,10 +441,23 @@ impl State {
         Ok(())
     }
     pub(super) fn close_timeout(&mut self, id: &str) -> Result<(), Error> {
-        self.awaiting_receipt.clear();
+        for receipt in self.awaiting_receipt.values_mut() {
+            receipt.timed_out = true;
+        }
         for i in (0..self.pending.len()).rev() {
             let p = &self.pending[i];
             if p.operation().is_some() {
+                if matches!(p.stage, Stage::Sending(..)) && p.written() {
+                    self.awaiting_receipt.insert(
+                        p.token,
+                        Outstanding {
+                            keyed: p.key.is_some(),
+                            input: None,
+                            submission: p.sid(id),
+                            timed_out: true,
+                        },
+                    );
+                }
                 self.finish(i, Err(submission_unknown(id, &p.sid(id))))?;
             }
         }
@@ -684,7 +725,7 @@ impl Gateway {
             if s.removing
                 && !self.resumes.contains_key(&id)
                 && self.closing[&id].stage == CloseStage::Waiting
-                && v.awaiting_receipt.is_empty()
+                && v.awaiting_receipt.values().all(|r| r.timed_out)
                 && v.pending.iter().all(|p| p.operation().is_none())
             {
                 if let Some(error) = v
@@ -942,12 +983,14 @@ impl Gateway {
                 });
                 let keyed = early
                     .as_ref()
-                    .map(|(keyed, _)| *keyed)
+                    .map(|r| r.keyed)
                     .or_else(|| sending.map(|p| p.key.is_some()));
                 if let Some(keyed) = keyed {
                     match &result {
                         Ok(Delivery::Submitted(r) | Delivery::Found(r)) if r.inserted || !keyed => {
-                            let input = early.map_or_else(|| r.input().to_owned(), |(_, id)| id);
+                            let input = early
+                                .and_then(|r| r.input)
+                                .unwrap_or_else(|| r.input().to_owned());
                             v.submitted.insert(input);
                         }
                         Ok(Delivery::Found(_) | Delivery::Missing) | Err(_)
