@@ -880,6 +880,7 @@ async fn a_bound_connection_without_an_authorizer_cannot_upload_to_a_readable_se
         "session.delete",
         "approval.respond",
         "session.stop",
+        "session.stop.turnId",
         "session.branch_create",
         "session.branch_end",
         "session.branch_set_default",
@@ -921,6 +922,10 @@ async fn a_bound_connection_without_an_authorizer_cannot_upload_to_a_readable_se
             json!({"cwd":home.0.join("work"),"worktree":{}}),
         ),
         ("session.stop", target.clone()),
+        (
+            "session.stop",
+            json!({"sessionId":session,"branchId":"main","turnId":"absent"}),
+        ),
         ("session.branch_end", target.clone()),
         ("session.delete", json!({"sessionId":session})),
         (

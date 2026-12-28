@@ -465,6 +465,43 @@ async fn another_client_can_settle_both_prompts_without_accepting_a_late_grant()
 }
 
 #[tokio::test]
+async fn cancelling_the_visible_turn_only_withdraws_its_foreground_permission() {
+    let (mut h, mut c, foreground, _) = waiting_permission().await;
+    let mut host = approval("host", "confirm", json!({}));
+    host["source"] = json!({"kind":"host","operation_id":"host"});
+    c.notice("approval.request", host.clone());
+    let background = h.frame().await;
+    assert_eq!(background["method"], PERMISSION);
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","branchId":"main","turnId":"turn"})
+    );
+    h.withdrawn(&foreground).await;
+    c.notice("approval.request", approval("late", "confirm", json!({})));
+    host["requestId"] = json!("late-host");
+    c.notice("approval.request", host);
+    let late = h.frame().await;
+    assert_eq!(late["method"], PERMISSION);
+    assert!(late["params"].get("subject").is_none(), "{late}");
+    c.event("main", turn("turn", 11, Some("cancelled")));
+    assert_eq!(
+        h.frame().await["params"]["update"]["stopReason"],
+        "cancelled"
+    );
+    c.ok(&stop, json!({"stopped":true,"sequence":11}));
+    for (request, id) in [(background, "approval-host"), (late, "late-host")] {
+        h.respond(&request, selected("reject_once")).await;
+        let answer = c.call("approval.respond").await;
+        assert_eq!(answer["params"]["requestId"], id);
+        assert_eq!(answer["params"]["decision"], "deny");
+        c.ok(&answer, json!({}));
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn cancellation_leaves_another_branch_request_open_without_blocking_foreground_work() {
     let (mut h, mut c) = client(true, json!({})).await;
     c.event("main", turn("turn", 9, None));

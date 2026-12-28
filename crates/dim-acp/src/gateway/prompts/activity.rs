@@ -19,8 +19,7 @@ enum ToolActivity {
 
 #[derive(Default)]
 pub(super) struct Activity {
-    pub(super) stop_pending: bool,
-    pub(super) cancelled_turn: Option<String>,
+    interrupted: bool,
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, CompactionTrigger>,
     background: BTreeSet<String>,
@@ -33,18 +32,13 @@ pub(super) struct Activity {
 
 impl Activity {
     pub(super) fn disconnected(&mut self) {
-        self.stop_pending = false;
         for tool in self.tools.values_mut() {
             *tool = ToolActivity::Runnable;
         }
     }
 
     fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        let trigger = start.and_then(|start| self.compacting.remove(&start));
-        if matches!(trigger, None | Some(CompactionTrigger::Manual)) {
-            self.stop_pending = false;
-        }
-        trigger.is_some()
+        start.is_some_and(|start| self.compacting.remove(&start).is_some())
     }
 }
 
@@ -149,7 +143,7 @@ impl Session {
     ) -> Option<Update> {
         let turn = self.projection.turn.as_ref()?;
         let branch = &self.projection.branch;
-        if self.removing || self.cancelling_branch().is_some() {
+        if self.removing || self.cancelling_turn().is_some() {
             return None;
         }
         let resumed = match change {
@@ -243,7 +237,7 @@ impl Session {
         if let Some(tool) = self.v2.activity.tools.get_mut(&id) {
             *tool = ToolActivity::Runnable;
         }
-        if self.removing || self.cancelling_branch().is_some() {
+        if self.removing || self.cancelling_turn().is_some() {
             return None;
         }
         self.waiting_v2(false)
@@ -277,9 +271,8 @@ impl Session {
         self.v2.activity.ended_through = sequence;
         self.v2.activity.tools.clear();
         self.v2.activity.requires_action = false;
-        let activity = &mut self.v2.activity;
-        activity.stop_pending = false;
-        let cancelled = activity.cancelled_turn.take().as_deref() == Some(id);
+        let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
+            && self.projection.turn.as_deref() == Some(id);
         let mut updates = Vec::new();
         if !self.active_v2() {
             self.projection.turn = Some(id.into());
@@ -330,8 +323,9 @@ impl Session {
         if self.projection.turn != turn {
             self.v2.activity.tools.clear();
             self.v2.activity.requires_action = false;
+            self.v2.activity.interrupted = false;
+            self.projection.turn = turn;
         }
-        self.projection.turn = turn;
         let mut updates = Vec::new();
         let mut current = BTreeSet::new();
         for task in tasks {
@@ -355,7 +349,10 @@ impl Session {
     pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
-        self.v2.activity = Activity::default();
+        let previous = std::mem::take(&mut self.v2.activity);
+        if previous.interrupted {
+            return self.settle_v2(Reason::Cancelled);
+        }
         if running {
             return self.settle_v2(failure(
                 "The default branch changed. Work is still running on the previous branch.",
@@ -463,15 +460,24 @@ impl Session {
                     activity.tools.clear();
                     activity.requires_action = false;
                 }
-                activity.stop_pending = false;
+                activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());
+            }
+            EventContent::StopInterrupt if projection.turn.is_some() => {
+                activity.interrupted = true;
             }
             EventContent::TurnEnd(d) => {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
             EventContent::CompactionStart(data) => {
-                if data.trigger == CompactionTrigger::Manual {
-                    activity.stop_pending = false;
+                if data.trigger == CompactionTrigger::Manual
+                    && let Some(local) = self.v2.commands.front()
+                    && let Some(stop) = self.v2.stops.iter_mut().find(|stop| {
+                        stop.branch == projection.branch
+                            && stop.target == StopTarget::Command(local.token)
+                    })
+                {
+                    stop.target = StopTarget::Manual(event.sequence);
                 }
                 activity.compacting.insert(event.sequence, data.trigger);
             }
@@ -549,10 +555,27 @@ pub(in crate::gateway) async fn recover_gap(
         outstanding.remove(&sequence);
     }
     let original = child.events.len();
-    let through = child
+    let gap = child
         .events
         .first()
         .map_or(prepared.through, |e| e.sequence.saturating_sub(1));
+    let through = if prepared.turn.is_some()
+        && DisplayMode::negotiate(|feature| rpc.supports(feature)).is_transcript()
+    {
+        prepared.through
+    } else {
+        child
+            .events
+            .iter()
+            .rev()
+            .take_while(|event| event.sequence > after)
+            .find(|event| {
+                matches!(&event.content, EventContent::TurnEnd(end)
+                if matches!(end.outcome, TurnOutcome::Failed { .. }))
+            })
+            .map_or(gap, |event| event.sequence)
+    };
+    let turn = prepared.turn.as_ref().map(|turn| &turn.turn_id);
     while after < through {
         let query = Page {
             target: Target {
@@ -567,25 +590,17 @@ pub(in crate::gateway) async fn recover_gap(
         let next = page.next(after, Some(through)).map_err(cursor_error)?;
         for raw in page.events {
             let event = decode_native::<Event>(raw)?;
-            let current_turn = prepared
-                .turn
-                .as_ref()
-                .is_some_and(|turn| match &event.content {
-                    EventContent::TurnStart(data) => data.turn_id == turn.turn_id,
-                    EventContent::ToolCall(data) => data.turn_id == turn.turn_id,
-                    EventContent::ToolCompleted(data) => data.turn_id == turn.turn_id,
-                    EventContent::ToolResult(data) => data.turn_id == turn.turn_id,
-                    _ => false,
-                });
-            if current_turn
-                || start(&event).is_some_and(|sequence| outstanding.remove(&sequence))
-                || matches!(&event.content, EventContent::TurnEnd(_))
-                || matches!(
-                    &event.content,
-                    EventContent::ModelEnd(m)
-                        if matches!(&m.outcome, ModelOutputOutcome::Failed { .. })
-                )
-            {
+            let include = match &event.content {
+                EventContent::StopInterrupt => true,
+                _ if event.sequence > gap => false,
+                EventContent::TurnStart(_) | EventContent::TurnEnd(_) => true,
+                EventContent::ToolCall(data) => turn == Some(&data.turn_id),
+                EventContent::ToolCompleted(data) => turn == Some(&data.turn_id),
+                EventContent::ToolResult(data) => turn == Some(&data.turn_id),
+                EventContent::ModelEnd(m) => matches!(m.outcome, ModelOutputOutcome::Failed { .. }),
+                _ => start(&event).is_some_and(|sequence| outstanding.remove(&sequence)),
+            };
+            if include {
                 child.events.push(event);
             }
         }
@@ -594,6 +609,7 @@ pub(in crate::gateway) async fn recover_gap(
     }
     if original != child.events.len() {
         child.events.sort_by_key(|event| event.sequence);
+        child.events.dedup_by_key(|event| event.sequence);
     }
     if same_instance {
         outstanding.clear();

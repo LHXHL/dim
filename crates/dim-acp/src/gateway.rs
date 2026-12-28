@@ -990,19 +990,19 @@ impl Gateway {
                     })
             })
             .flatten();
-        self.interactions.insert(
-            key.clone(),
-            Interaction {
-                session: approval.session_id.clone(),
-                branch: approval.branch_id.clone(),
-                token: token.clone(),
-                member,
-                approval: Some(approval.clone()),
-            },
-        );
-        if self.closing.contains_key(&approval.session_id)
-            || session.cancelling_branch() == Some(approval.branch_id.as_str())
-        {
+        let interaction = Interaction {
+            session: approval.session_id.clone(),
+            branch: approval.branch_id.clone(),
+            token: token.clone(),
+            member,
+            approval: Some(approval.clone()),
+        };
+        let withdraw = self.closing.contains_key(&approval.session_id)
+            || session.cancelling_turn().is_some_and(|(branch, turn)| {
+                interaction.foreground(&approval.session_id, branch, turn)
+            });
+        self.interactions.insert(key.clone(), interaction);
+        if withdraw {
             token.cancel();
             return;
         }
@@ -1276,6 +1276,7 @@ impl Gateway {
                     "session.history",
                     "session.history.latestTurn",
                     "session.input.acrossBranches",
+                    "session.stop.turnId",
                     "session.submit.requireDefault",
                     "session.branches",
                 ]
@@ -2607,10 +2608,10 @@ impl Gateway {
             if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                    s.cancel_v2(!self.recovering && self.rpc.ready());
-                    if let Some(turn) = &s.projection.turn {
+                    s.cancel_v2();
+                    if let Some((branch, turn)) = s.cancelling_turn() {
                         for interaction in self.interactions.values() {
-                            if interaction.foreground(&id, &s.projection.branch, turn) {
+                            if interaction.foreground(&id, branch, turn) {
                                 interaction.token.cancel();
                             }
                         }
@@ -4976,7 +4977,9 @@ impl Gateway {
                 &call.call_id,
             );
             if self.interactions.contains_key(&key)
-                || session.cancelling_branch() == Some(call.branch_id.as_str())
+                || session
+                    .cancelling_turn()
+                    .is_some_and(|(branch, _)| branch == call.branch_id)
             {
                 continue;
             }
