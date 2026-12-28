@@ -40,6 +40,9 @@ pub(super) async fn command(
             if let Err(error) = client.rpc(call.method(), params).await {
                 return match crate::client::app_error(&error) {
                     Some("unknown_method") => Ok(Reply::Unavailable),
+                    Some("no_goal") if call == goal::Call::Resume => {
+                        Ok(Reply::Done(Some(call), None))
+                    }
                     _ => Err(error),
                 };
             }

@@ -1942,7 +1942,17 @@ impl Gateway {
                             sent = true;
                             let change = change_goal(&rpc, &id, &conversation, action,
                                 control.objective);
-                            return change.await.map(Submission::Goal);
+                            return change.await.map(Submission::Goal).map_err(|mut error| {
+                                if action == ActionName::Resume
+                                    && error
+                                        .data
+                                        .as_ref()
+                                        .is_some_and(|data| data["nativeAppError"] == "no_goal")
+                                {
+                                    error.code = agent_client_protocol::ErrorCode::INVALID_PARAMS;
+                                }
+                                error
+                            });
                         }
                         let user = tokio::select! {
                             () = uploading.cancelled() => return Err(Error::new(-32800, "Request cancelled before submission")),
