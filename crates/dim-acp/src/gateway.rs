@@ -2073,7 +2073,8 @@ impl Gateway {
                         if pending.method != method {
                             return reply.respond_with_error(busy());
                         }
-                        let restart = pending.replies.is_empty();
+                        let restart =
+                            pending.replies.is_empty() && pending.stage == CloseStage::Sent;
                         pending.replies.push(reply);
                         if restart {
                             let deadline = self.close_deadline(&id);
@@ -2093,18 +2094,7 @@ impl Gateway {
                         pending.interrupt();
                     }
                     if self.sessions.contains_key(&id) || self.resumes.contains_key(&id) {
-                        let deadline = self.close_deadline(&id);
-                        self.closing.insert(
-                            id.clone(),
-                            Closing {
-                                deadline,
-                                method,
-                                replies: vec![reply],
-                                stage: CloseStage::Waiting,
-                                stop: CancellationToken::new().drop_guard(),
-                                queued: None,
-                            },
-                        );
+                        self.start_closing(&id, method, vec![reply]);
                         return self.drive_v2(id);
                     }
                     if method == "session.close" {
@@ -3400,6 +3390,11 @@ impl Gateway {
                     }
                     if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                         s.v2.close_timeout(&id)?;
+                        if s.v2.switching.as_ref().is_some_and(resume::Switch::closed) {
+                            s.closed_v2()?;
+                            self.sessions.remove(&id);
+                            self.mcp.forget(&id);
+                        }
                     }
                     self.finish_close(&id, Err(error))?;
                     self.drive_v2(id)?;
@@ -3985,6 +3980,20 @@ impl Gateway {
         .await
     }
 
+    fn start_closing(&mut self, id: &str, method: &'static str, replies: Vec<Responder>) {
+        self.closing.insert(
+            id.to_owned(),
+            Closing {
+                deadline: self.close_deadline(id),
+                method,
+                replies,
+                stage: CloseStage::Waiting,
+                stop: CancellationToken::new().drop_guard(),
+                queued: None,
+            },
+        );
+    }
+
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removing = false;
@@ -4038,6 +4047,17 @@ impl Gateway {
             struct Closed {
                 session_id: String,
                 reason: Option<String>,
+            }
+            if let Some(id) = params.get("sessionId").and_then(Value::as_str)
+                && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+                && s.v2.hold_switch(&method, &params)?
+            {
+                s.removing = true;
+                self.release_interactions(id);
+                if !self.closing.contains_key(id) {
+                    self.start_closing(id, "session.close", Vec::new());
+                }
+                return Ok(());
             }
             let closed: Closed = decode_native(params)?;
             if let Some(pending) = self.resumes.remove(&closed.session_id) {

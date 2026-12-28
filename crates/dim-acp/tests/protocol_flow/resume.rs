@@ -2916,3 +2916,67 @@ async fn replay_recognizes_private_input_after_change_away_and_back() {
 
     assert!(stopped);
 }
+
+#[tokio::test]
+async fn external_close_before_last_delivery() {
+    for timeout in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("t", 9, None));
+        h.state("running").await;
+        let mut read = reconnect_read(&mut c, "fixture", 217).await;
+        update(&mut h, "session_info_update").await;
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 4).await;
+        if timeout {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(25)).await;
+            tokio::time::resume();
+        }
+        let part = "a".repeat(65531);
+        for first in (10..=186).step_by(16) {
+            let events = (first..first + 16)
+                .map(|n| delta(n, "text", &format!("{n:05}{part}")))
+                .collect::<Vec<_>>();
+            c.ok(
+                &read,
+                json!({"through":217,"nextAfter":first+15,"done":false,"events":events}),
+            );
+            if first != 186 {
+                read = c.call("session.history").await;
+            }
+        }
+        for _ in 0..1500 {
+            tokio::task::yield_now().await;
+        }
+        assert!(c.native.is_empty());
+        c.frames
+            .send(
+                json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}),
+            )
+            .unwrap();
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        if timeout {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(6)).await;
+            tokio::time::resume();
+            assert_eq!(h.answer(3).await["error"]["code"], -32001);
+            h.request(5, "session/close", json!({"sessionId":"session"}))
+                .await;
+            assert_eq!(h.answer(5).await["result"], json!({}));
+        } else {
+            for n in 10..=201 {
+                let u = update(&mut h, "agent_message_chunk").await;
+                assert_eq!(
+                    &u["content"]["text"].as_str().unwrap()[..5],
+                    format!("{n:05}")
+                );
+            }
+            assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+            assert_eq!(h.answer(3).await["result"], json!({}));
+        }
+        h.finish().await;
+    }
+}

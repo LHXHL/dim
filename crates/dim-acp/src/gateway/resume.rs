@@ -170,6 +170,9 @@ impl Session {
 }
 
 impl Switch {
+    pub(super) fn closed(&self) -> bool {
+        matches!(self.held.notices.back(), Some((method, _)) if method == "session.closed")
+    }
     pub(super) fn reconnecting(&self) -> bool {
         self.reconnect.is_some()
     }
@@ -180,6 +183,16 @@ impl prompts::State {
         let Some(switch) = &mut self.switching else {
             return Ok(false);
         };
+        if switch.closed() {
+            return Ok(true);
+        }
+        if method == "session.closed" && switch.deferred.is_some() {
+            switch
+                .held
+                .notices
+                .push_back((method.into(), params.clone()));
+            return Ok(true);
+        }
         if !matches!(
             method,
             "session.event" | "session.display" | "session.model.progress"
@@ -1284,6 +1297,7 @@ impl Gateway {
                     self.sync(id, None, true);
                     return Ok(());
                 }
+                Ok(SyncResult::Attached(..)) if switch.closed() => {}
                 Ok(SyncResult::Attached(attached, branch, confirmed)) => {
                     s.v2.default_through = s.v2.default_through.max(confirmed);
                     let Some(Reconnect::Attach(same)) = switch.reconnect else {
@@ -1317,7 +1331,7 @@ impl Gateway {
                     return Ok(());
                 }
                 Ok(SyncResult::Live) => {
-                    if switch.stale {
+                    if switch.stale && !switch.closed() {
                         switch.stale = false;
                         switch.reconnect = Some(Reconnect::History(None));
                         self.sync(id, None, false);
@@ -1353,7 +1367,7 @@ impl Gateway {
                     };
                     s.projection.through = next.unwrap_or(through);
                     let switch = s.v2.switching.as_mut().unwrap();
-                    if switch.stale || next.is_some() {
+                    if !switch.closed() && (switch.stale || next.is_some()) {
                         switch.reconnect = Some(Reconnect::History(
                             (!std::mem::take(&mut switch.stale)).then_some(through),
                         ));
@@ -1410,6 +1424,9 @@ impl Gateway {
             let Some((method, params)) = switch.held.notices.pop_front() else {
                 break;
             };
+            if method == "session.closed" {
+                return self.notice(method, params).await;
+            }
             self.dispatch_notice(method, params).await?;
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
