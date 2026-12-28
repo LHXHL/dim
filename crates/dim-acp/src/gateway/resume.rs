@@ -65,9 +65,12 @@ impl Pending {
         }
     }
 
-    pub(super) fn update(&mut self, update: Update) -> Result<(), Error> {
+    pub(super) fn update(&mut self, update: Update, sequence: Option<u64>) -> Result<(), Error> {
         self.held.bytes += size(&update)?;
-        self.held.output.push_back(Output::Update(Box::new(update)));
+        self.held.output.push_back(match (sequence, update) {
+            (Some(seq), Update::ToolCallUpdate(tool)) => Output::Tool(seq, Box::new(tool)),
+            (_, update) => Output::Update(Box::new(update)),
+        });
         Ok(())
     }
 
@@ -106,7 +109,7 @@ impl Pending {
         s.v2.delivery.through = Some(seq);
         self.held.bytes += size(params)?;
         for update in s.activity_v2(&notice.event) {
-            self.update(update)?;
+            self.update(update, Some(seq))?;
         }
         if matches!(
             notice.event.content,
@@ -134,6 +137,7 @@ enum Output {
     Notice(String, Value),
     Image(CancellationToken, Encoded),
     Content(Box<Event>),
+    Tool(u64, Box<v2::ToolCallUpdate>),
     Update(Box<Update>),
 }
 
@@ -1747,6 +1751,11 @@ impl Gateway {
                         } else {
                             self.release_image(id, stop, data);
                         }
+                    }
+                }
+                Output::Tool(sequence, tool) => {
+                    if sequence > s.projection.through {
+                        self.update_v2(id, Update::ToolCallUpdate(*tool))?;
                     }
                 }
                 Output::Update(update) => {

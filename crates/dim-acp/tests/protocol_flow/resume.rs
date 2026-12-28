@@ -3369,3 +3369,59 @@ async fn withdrawal_during_a_branch_switch_cannot_stop_the_old_branch_successor(
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn replay_delivers_background_updates_once_and_keeps_state_changes_across_the_cut() {
+    let events = [
+        json!({"id":"task","sequence":9,"create_at":1,"type":"exec","name":"started",
+            "data":{"turn_id":"a","request_id":"r","call_id":"c","task_id":"job",
+                "description":"command","output_path":"/tmp/out"}}),
+        json!({"id":"end","sequence":10,"create_at":1,"type":"exec","name":"ended",
+            "data":{"task_id":"job","status":"completed","result":{"content":"done"}}}),
+    ];
+    for (early, through) in [(2, 10), (1, 10), (0, 10), (2, 9)] {
+        let (mut h, mut c) = open(false).await;
+        let read = begin(&mut h, &mut c, 3).await;
+        for event in &events[..early] {
+            c.event("main", event.clone());
+        }
+        h.request(4, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 4);
+        let history = if through == 10 {
+            &events[..]
+        } else {
+            &events[..1]
+        };
+        c.ok(&read, page(through, json!(history)));
+        c.directory("main").await;
+        let start = update(&mut h, "tool_call_update").await;
+        assert_eq!(start["status"], "in_progress");
+        let replayed_end = if through == 10 {
+            Some(update(&mut h, "tool_call_update").await)
+        } else {
+            None
+        };
+        update(&mut h, "replay_complete").await;
+        let state = update(&mut h, "state_update").await;
+        assert_eq!(state["background"][0]["toolCallId"], start["toolCallId"]);
+        let end = match replayed_end {
+            Some(end) => end,
+            None => update(&mut h, "tool_call_update").await,
+        };
+        assert_eq!(end["toolCallId"], start["toolCallId"]);
+        assert_eq!(end["status"], "completed");
+        assert_eq!(
+            update(&mut h, "state_update").await["background"],
+            json!([])
+        );
+        assert_eq!(h.frame().await["id"], 3);
+        for event in &events[early..] {
+            c.event("main", event.clone());
+        }
+        h.request(5, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 5);
+        h.finish().await;
+    }
+}

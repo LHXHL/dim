@@ -899,7 +899,7 @@ impl Gateway {
         let v = &mut s.v2;
         let mut notify = |update| {
             if let Some(pending) = self.resumes.get_mut(&id) {
-                return pending.update(update);
+                return pending.update(update, None);
             }
             self.outbox.notify(
                 &self.cx,
