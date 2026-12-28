@@ -312,12 +312,15 @@ impl Session {
     }
 
     pub(in crate::gateway) fn project_v2(&mut self, event: &Event) -> Vec<Update> {
-        let active = self.active_v2();
+        let mut updates = self.content_v2(event);
+        updates.extend(self.activity_v2(event));
+        updates
+    }
+
+    pub(in crate::gateway) fn content_v2(&mut self, event: &Event) -> Vec<Update> {
         let mut updates = Vec::new();
-        let mut settled = None;
         let activity = &mut self.v2.activity;
         let projection = &mut self.projection;
-        activity.model.event(&event.content, None);
         match &event.content {
             EventContent::Input(d) => {
                 if let Some(user) = &d.user {
@@ -372,6 +375,19 @@ impl Session {
                 true,
             )),
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
+            _ => {}
+        }
+        updates
+    }
+
+    pub(in crate::gateway) fn activity_v2(&mut self, event: &Event) -> Vec<Update> {
+        let active = self.active_v2();
+        let mut updates = Vec::new();
+        let mut settled = None;
+        let activity = &mut self.v2.activity;
+        let projection = &mut self.projection;
+        activity.model.event(&event.content, None);
+        match &event.content {
             EventContent::TurnStart(d) => {
                 activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());

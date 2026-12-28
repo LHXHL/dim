@@ -598,7 +598,6 @@ struct Session {
     configuring: bool,
     config_delivery: resume::ConfigDelivery,
     images: resume::Images,
-    switch_dirty: bool,
     policy_revision: u64,
     model_through: u64,
     questions: dim_client::question::Pending,
@@ -2593,7 +2592,7 @@ impl Gateway {
             if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                    s.cancel_v2();
+                    s.cancel_v2(self.rpc.ready());
                     self.release_interactions(&id);
                     return self.drive_v2(id);
                 }
@@ -2763,16 +2762,8 @@ impl Gateway {
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,
             Work::PromptV2(id, action) => {
-                if let Some(pending) = self.resumes.get_mut(&id)
-                    && matches!(
-                        action,
-                        prompts::Action::Command(..) | prompts::Action::Delivered(..)
-                    )
-                {
-                    pending.actions.push(action);
-                } else {
-                    return self.action_v2(id, action);
-                }
+                self.action_v2(id.clone(), action)?;
+                self.check_resume_buffer(&id).await?;
             }
             Work::Suggestion(request, accepted) => self.suggestion(
                 &request.session_id,
@@ -3020,7 +3011,6 @@ impl Gateway {
                             configuring: false,
                             config_delivery: resume::ConfigDelivery::Live,
                             images: Default::default(),
-                            switch_dirty: false,
                             policy_revision: 0,
                             model_through: prepared.model_through,
                             questions: dim_client::question::Pending::default(),
@@ -4020,7 +4010,7 @@ impl Gateway {
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removal = None;
-            if std::mem::take(&mut session.switch_dirty) && result.is_err() {
+            if session.v2.destination.take().is_some() && result.is_err() {
                 session.v2.switching.get_or_insert_default().refresh = true;
                 self.begin_switch(id.to_owned(), None);
             } else if let Some(update) = session.reopen_v2() {
@@ -4139,6 +4129,12 @@ impl Gateway {
         if let Some(id) = id
             && let Some(pending) = self.resumes.get_mut(&id)
         {
+            if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+                && pending.live(s, &method, &params)?
+            {
+                self.check_resume_buffer(&id).await?;
+                return self.drive_v2(id);
+            }
             if pending.held.push(&method, &params)? {
                 return Ok(());
             }
@@ -4384,7 +4380,6 @@ impl Gateway {
     }
 
     fn lost(&mut self) -> Result<(), Error> {
-        self.abort_resumes()?;
         self.recovering = true;
         self.recovering_sessions = 0;
         self.rate_limits = RateLimits::default();
@@ -4433,7 +4428,7 @@ impl Gateway {
                 self.update_v2(&id, update)?;
             }
             session.removal = None;
-            session.switch_dirty = false;
+            session.v2.destination = None;
             session.configuring = false;
             if let Some(command) = session.command.take() {
                 command.cancelled.cancel();
@@ -4643,12 +4638,19 @@ impl Gateway {
                 return Ok(());
             }
             session.v2.default_through = notice.event.sequence;
-            if session.removal.is_some() {
-                session.switch_dirty = true;
-            } else if session.projection.branch != change.branch || session.v2.switching.is_some() {
-                self.begin_switch(notice.session_id, Some(change.branch.clone()));
+            if session.removal.is_some()
+                || session.projection.branch != change.branch
+                || session.v2.switching.is_some()
+            {
+                session.v2.destination = Some(resume::Destination::new(change.branch.clone()));
+                if session.removal.is_none() {
+                    self.begin_switch(notice.session_id, Some(change.branch.clone()));
+                }
             }
             return Ok(());
+        }
+        if let Some(next) = &mut session.v2.destination {
+            next.observe(&notice);
         }
         if self.protocol == ProtocolVersion::V2
             && notice.branch_id == session.projection.branch
@@ -5148,7 +5150,12 @@ impl Gateway {
             {
                 return self.fail_connection();
             }
-            Some(Native::Lost) => self.lost()?,
+            Some(Native::Lost) => {
+                for id in self.resumes.keys().cloned().collect::<Vec<_>>() {
+                    self.disconnect_resume(&id).await?;
+                }
+                self.lost()?;
+            }
             Some(Native::Restored {
                 same_instance,
                 generation,

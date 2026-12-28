@@ -56,7 +56,7 @@ async fn consumed(
     rpc: &Rpc,
     target: &Target<'_>,
     submitted: &HashSet<String>,
-) -> Result<bool, Error> {
+) -> Result<Option<String>, Error> {
     let state: TurnRead = rpc
         .typed("session.turn.get", encode_native(target)?)
         .await?;
@@ -64,11 +64,21 @@ async fn consumed(
         return Err(Error::internal_error());
     }
     let Some(turn) = state.turn.filter(|turn| !turn.ended) else {
-        return Ok(false);
+        return Ok(None);
     };
-    resume::scan(rpc,target.session_id,target.branch_id,turn.sequence,state.through,|event| {
-        matches!(event.content,EventContent::InputConsumed(input) if submitted.contains(&input.input_id))
-    }).await
+    let owned = resume::scan(
+        rpc,
+        target.session_id,
+        target.branch_id,
+        turn.sequence,
+        state.through,
+        |event| match event.content {
+            EventContent::InputConsumed(input) => submitted.contains(&input.input_id),
+            _ => false,
+        },
+    )
+    .await?;
+    Ok(owned.then_some(turn.turn_id))
 }
 
 fn settled<T>(result: Result<T, Error>) -> Result<(), Error> {
@@ -222,9 +232,22 @@ async fn stop(
     for target in &open {
         settled(
             async {
-                if !shared_session || consumed(rpc, target, submitted).await? {
-                    rpc.call("session.stop", encode_native(target)?).await?;
-                }
+                let turn = if shared_session {
+                    let Some(turn) = consumed(rpc, target, submitted).await? else {
+                        return Ok(());
+                    };
+                    Some(turn)
+                } else {
+                    None
+                };
+                let request = prompts::StopRequest {
+                    target: Target {
+                        session_id: id,
+                        branch_id: target.branch_id,
+                    },
+                    turn_id: turn.as_deref(),
+                };
+                rpc.call("session.stop", encode_native(request)?).await?;
                 Ok(())
             }
             .await,

@@ -14,6 +14,7 @@ pub(super) struct State {
     pub(super) switching: Option<resume::Switch>,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
+    pub(super) destination: Option<resume::Destination>,
     pub(super) submitted: HashSet<String>,
     awaiting_receipt: HashMap<Uuid, Outstanding>,
     commands: std::collections::VecDeque<Local>,
@@ -52,11 +53,11 @@ struct Stop {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StopRequest<'a> {
+pub(super) struct StopRequest<'a> {
     #[serde(flatten)]
-    target: Target<'a>,
+    pub(super) target: Target<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    turn_id: Option<&'a str>,
+    pub(super) turn_id: Option<&'a str>,
 }
 
 struct Local {
@@ -500,11 +501,21 @@ impl State {
 }
 
 impl Session {
-    pub(super) fn cancel_v2(&mut self) {
+    pub(super) fn cancel_v2(&mut self, connected: bool) {
         let v = &mut self.v2;
         v.cancel_pending();
+        if !connected {
+            return;
+        }
         let branch = &self.projection.branch;
-        let (branch, target) = if let Some(turn) = &self.projection.turn {
+        let (branch, target) = if let Some(next) = &v.destination {
+            let (Some(branch), Some(turn)) = (&next.branch, &next.turn) else {
+                return;
+            };
+            (branch, StopTarget::Turn(turn.clone()))
+        } else if v.switching.is_some() {
+            return;
+        } else if let Some(turn) = &self.projection.turn {
             (branch, StopTarget::Turn(turn.clone()))
         } else if let Some((&start, _)) = v
             .activity
@@ -690,7 +701,13 @@ impl Gateway {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                 return Ok(());
             };
-            if !rpc.ready() || s.v2.switching.is_some() || s.removal == Some(Removal::Closed) {
+            if !rpc.ready()
+                || s.v2
+                    .switching
+                    .as_ref()
+                    .is_some_and(resume::Switch::reconnecting)
+                || s.removal == Some(Removal::Closed)
+            {
                 return Ok(());
             }
             let v = &mut s.v2;
@@ -761,8 +778,10 @@ impl Gateway {
                 });
                 continue;
             }
+            if v.switching.is_some() || s.config_delivery != resume::ConfigDelivery::Live {
+                return Ok(());
+            }
             if s.removal.is_some()
-                && !self.resumes.contains_key(&id)
                 && self.closing[&id].stage == CloseStage::Waiting
                 && v.awaiting_receipt.values().all(|r| r.timed_out)
                 && v.pending.iter().all(|p| p.operation().is_none())
@@ -786,7 +805,6 @@ impl Gateway {
                 }
             }
             if s.removal.is_some()
-                || self.resumes.contains_key(&id)
                 || v.commands
                     .front()
                     .is_some_and(|local| local.cancel.is_cancelled())
@@ -874,7 +892,10 @@ impl Gateway {
             return Ok(());
         };
         let v = &mut s.v2;
-        let notify = |update| {
+        let mut notify = |update| {
+            if let Some(pending) = self.resumes.get_mut(&id) {
+                return pending.update(update);
+            }
             self.outbox.notify(
                 &self.cx,
                 "session/update",
@@ -918,7 +939,7 @@ impl Gateway {
                 };
                 let idle = s.settle_v2(reason);
                 for update in output.into_iter().chain(idle) {
-                    self.update_v2(&id, update)?;
+                    notify(update)?;
                 }
                 self.start_command(id.clone());
             }
@@ -980,7 +1001,9 @@ impl Gateway {
                         v.finish(i, Err(Error::request_cancelled()))?
                     }
                     Ok(Delivery::Command(..))
-                        if cancelled || s.removal == Some(Removal::Closed) =>
+                        if cancelled
+                            || s.removal == Some(Removal::Closed)
+                            || s.config_delivery != resume::ConfigDelivery::Live =>
                     {
                         p.stage = Stage::Queued
                     }
@@ -1004,7 +1027,7 @@ impl Gateway {
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
                         if !active && let Some(update) = s.snapshot(None) {
-                            self.update_v2(&id, update)?;
+                            notify(update)?;
                         }
                         if first {
                             self.start_command(id.clone());
@@ -1019,7 +1042,11 @@ impl Gateway {
                             && v.switching.is_none()
                             && s.removal.is_none()
                         {
-                            self.begin_switch(id, Some(branch));
+                            if s.config_delivery != resume::ConfigDelivery::Live {
+                                v.destination = Some(resume::Destination::new(branch));
+                            } else {
+                                self.begin_switch(id, Some(branch));
+                            }
                             return Ok(());
                         }
                     }
