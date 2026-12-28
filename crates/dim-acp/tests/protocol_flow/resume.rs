@@ -2646,26 +2646,28 @@ async fn slow_reader_other_session_and_deadline() {
 #[tokio::test]
 async fn cancel_unconfirmed_input_during_gap_never_stops_successor() {
     let (mut h, mut c) = open(false).await;
+    c.event("main", terminal("internal", 9, "applied"));
+    h.barrier(&mut c, 6).await;
     h.unkeyed(3, "hello").await;
     let submit = c.call("session.submit").await;
-    let msg = input(&submit, "mine", 9);
-    let gap = reconnect_read(&mut c, "fixture", 17).await;
+    let msg = input(&submit, "mine", 10);
+    let gap = reconnect_read(&mut c, "fixture", 18).await;
     h.cancel().await;
     h.barrier(&mut c, 4).await;
     c.ok(
         &gap,
         page(
-            17,
+            18,
             json!([
                 msg.clone(),
-                terminal("mine", 10, "applied"),
-                turn("a", 11, None),
-                terminal("mine", 12, "consumed"),
-                turn("a", 13, Some("done")),
-                message("other", 14),
-                terminal("other", 15, "applied"),
-                turn("b", 16, None),
-                terminal("other", 17, "consumed")
+                terminal("mine", 11, "applied"),
+                turn("a", 12, None),
+                terminal("mine", 13, "consumed"),
+                turn("a", 14, Some("done")),
+                message("other", 15),
+                terminal("other", 16, "applied"),
+                turn("b", 17, None),
+                terminal("other", 18, "consumed")
             ]),
         ),
     );
@@ -2682,7 +2684,7 @@ async fn cancel_unconfirmed_input_during_gap_never_stops_successor() {
     let check = c.input_turn("main", "mine").await;
     c.ok(
         &check,
-        json!({"branchId":"main","through":17,"turn":{"turnId":"a","sequence":11,"ended":true}}),
+        json!({"branchId":"main","through":18,"turn":{"turnId":"a","sequence":12,"ended":true}}),
     );
     h.barrier(&mut c, 5).await;
     h.finish().await;

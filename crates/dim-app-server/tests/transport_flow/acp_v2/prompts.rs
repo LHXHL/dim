@@ -1318,8 +1318,7 @@ async fn other_client_after_reconnect(disconnect: Disconnect) {
     let (cut_now, mut cut_idle) = oneshot::channel();
     let (attaching, started) = oneshot::channel();
     let mut attaching = Some(attaching);
-    let (checking, checked) = oneshot::channel();
-    let mut checking = Some(checking);
+    let (checking, mut checked) = mpsc::unbounded_channel();
     let proxy = tokio::spawn(async move {
         let mut methods = Vec::new();
         for round in 0..2 {
@@ -1343,7 +1342,9 @@ async fn other_client_after_reconnect(disconnect: Disconnect) {
                         let Ok(Some(line))=request else {break};
                         let frame:Value=serde_json::from_str(&line).unwrap();
                         let name=frame["method"].as_str().unwrap_or_default().to_owned();
-                        if round==1 && name=="session.turn.get" && frame["params"]["inputId"].is_string() && let Some(tx) = checking.take() { tx.send(frame["params"]["inputId"].clone()).unwrap(); }
+                        if round==1 && name=="session.turn.get" && frame["params"]["inputId"].is_string() {
+                            checking.send(frame["params"]["inputId"].clone()).unwrap();
+                        }
                         if round==0 && name==if cut_submit {"session.submit"}else{"session.stop"} {cut=Some(frame["id"].clone());}
                         if attaching.is_some() && before_attach && round==1 && name=="session.attach" {
                             methods.push((round,name));
@@ -1441,7 +1442,9 @@ async fn other_client_after_reconnect(disconnect: Disconnect) {
     }
     if let Some(id) = unanswered {
         let res = peer.reply(id).await;
-        let input = settled("check original input", checked).await.unwrap();
+        let input = settled("check original input", checked.recv())
+            .await
+            .unwrap();
         assert_eq!(input, res["result"]["messageId"]);
         peer.ok("session/list", json!({})).await;
     } else if !before_attach {
@@ -1465,6 +1468,7 @@ async fn other_client_after_reconnect(disconnect: Disconnect) {
         .collect();
     peer.finish().await;
     let methods = settled("proxy stopped", proxy).await.unwrap();
+    assert_eq!(checked.recv().await, None);
     server.shutdown();
     server.join().await.unwrap();
     assert!(

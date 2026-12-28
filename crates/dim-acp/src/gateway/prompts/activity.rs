@@ -75,7 +75,7 @@ impl State {
         if config.methods.contains("session.input.pending") {
             self.activity.released = inputs
                 .iter()
-                .filter(|i| i.applied)
+                .filter(|i| i.applied && i.user.is_some())
                 .map(|i| i.input_id.clone())
                 .collect();
         }
@@ -359,9 +359,9 @@ impl Session {
                 projection.inputs.remove(&d.input_id);
             }
             EventContent::InputApplied(d) => {
-                activity.released.insert(d.input_id.clone());
                 let user = projection.inputs.remove(&d.input_id);
                 if activity.echoed.remove(&d.input_id) {
+                    activity.released.insert(d.input_id.clone());
                     return updates;
                 }
                 let blocks = self
@@ -376,6 +376,7 @@ impl Session {
                     .map(|p| p.blocks.clone())
                     .or_else(|| user.map(external));
                 if let Some(content) = blocks.filter(|b| !b.is_empty()) {
+                    activity.released.insert(d.input_id.clone());
                     updates.push(Update::UserMessage(
                         v2::UserMessage::new(d.input_id.clone()).content(content),
                     ));
