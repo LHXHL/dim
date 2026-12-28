@@ -4,7 +4,10 @@ use super::*;
 pub(super) use activity::loaded_message;
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 use uuid::Uuid;
 use v2::ContentBlock as Block;
 
@@ -17,7 +20,7 @@ pub(super) struct State {
     pub(super) destination: Option<resume::Destination>,
     pub(super) submitted: HashSet<String>,
     awaiting_receipt: HashMap<Uuid, Outstanding>,
-    known_through: HashMap<String, u64>,
+    known_through: HashMap<String, Arc<AtomicU64>>,
     commands: std::collections::VecDeque<Local>,
     pending: Vec<Pending>,
     done: HashMap<v2::IdempotencyKey, String>,
@@ -260,9 +263,42 @@ impl State {
         });
     }
 
-    pub(super) fn observe_through(&mut self, branch: String, through: u64) {
+    fn observe_through(&mut self, branch: String, through: u64) {
         let known = self.known_through.entry(branch).or_default();
-        *known = (*known).max(through);
+        known.fetch_max(through, Ordering::Relaxed);
+    }
+
+    pub(super) fn observe_replay(&mut self, branch: &str, events: &[Event]) {
+        if !self.known_through.contains_key(branch) {
+            return;
+        }
+        let mut starts: HashSet<_> = self
+            .activity
+            .compacting
+            .iter()
+            .filter_map(|(&seq, command)| command.map(|_| seq))
+            .collect();
+        let mut latest = None;
+        for event in events {
+            let manual = |start: u64| starts.contains(&start);
+            match &event.content {
+                EventContent::CompactionStart(d)
+                    if d.trigger == dim_agent_types::CompactionTrigger::Manual =>
+                {
+                    starts.insert(event.sequence);
+                    continue;
+                }
+                EventContent::TurnStart(_) => {}
+                EventContent::Compaction(d)
+                    if d.command.is_some() || d.start.is_some_and(manual) => {}
+                EventContent::CompactionSummary(d) if d.start.is_some_and(manual) => {}
+                _ => continue,
+            }
+            latest = Some(event.sequence);
+        }
+        if let Some(sequence) = latest {
+            self.observe_through(branch.into(), sequence);
+        }
     }
 
     fn command_cancelled(&self, local: &Local, closing: bool) -> bool {
@@ -291,6 +327,7 @@ impl State {
         &'a mut self,
         session_id: &'a str,
         projection: &Projection,
+        received: u64,
     ) -> Option<(Uuid, StopRequest<'a>)> {
         let switching = self.switching.is_some() || self.destination.is_some();
         let manual = self.activity.manual().or(self.activity.pending_manual);
@@ -319,7 +356,7 @@ impl State {
             || self
                 .known_through
                 .get(&projection.branch)
-                .is_some_and(|&end| end > projection.through);
+                .is_some_and(|end| end.load(Ordering::Relaxed) > received);
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
             _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
@@ -426,8 +463,12 @@ impl State {
         }
     }
 
-    pub(super) fn for_snapshot(&self) -> Self {
+    pub(super) fn for_snapshot(&mut self, replay: Option<&str>) -> Self {
         let mut state = Self::default();
+        if let Some(branch) = replay {
+            let known = self.known_through.entry(branch.into()).or_default();
+            state.known_through.insert(branch.into(), known.clone());
+        }
         state.awaiting_receipt.extend(
             self.awaiting_receipt
                 .iter()
@@ -860,6 +901,7 @@ impl Gateway {
             {
                 return Ok(());
             }
+            let received = s.received_through();
             let v = &mut s.v2;
             for i in (0..v.pending.len()).rev() {
                 let (prior, rest) = v.pending.split_at_mut(i);
@@ -918,7 +960,7 @@ impl Gateway {
                 });
                 continue 'drive;
             }
-            if let Some((token, request)) = v.next_stop(&id, &s.projection) {
+            if let Some((token, request)) = v.next_stop(&id, &s.projection, received) {
                 let args = encode_native(request)?;
                 let session = id.clone();
                 self.spawn(async move {
@@ -1036,6 +1078,7 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
+        let received = s.received_through();
         let v = &mut s.v2;
         let mut notify = |update| {
             if let Some(pending) = self.resumes.get_mut(&id) {
@@ -1241,9 +1284,7 @@ impl Gateway {
                                         ))?;
                                     }
                                     v.discard_compaction_stop(&r.branch_id, |operation| {
-                                        unseen
-                                            || r.event.sequence
-                                                > operation.unwrap_or(s.projection.through)
+                                        unseen || r.event.sequence > operation.unwrap_or(received)
                                     });
                                 }
                                 v.finish(i, Ok(mid))?;

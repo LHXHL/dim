@@ -11,8 +11,6 @@ pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) config_through: u64,
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
-    manual_resolved_through: u64,
-    pub(in crate::gateway) manual_ended_at: u64,
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, Option<u64>>,
     retire_through: Option<u64>,
@@ -35,36 +33,16 @@ impl Activity {
             .chain(self.pending_manual)
             .max();
     }
-
-    fn resolve_manual(&mut self, command: Option<u64>) {
-        if let Some(command) = command {
-            self.manual_resolved_through = self.manual_resolved_through.max(command);
-            self.pending_manual = self
-                .pending_manual
-                .filter(|&id| id > self.manual_resolved_through);
-        }
-    }
-
-    pub(in crate::gateway) fn merge_manual(&mut self, previous: &Self) {
-        self.pending_manual = self.pending_manual.max(previous.pending_manual);
-        self.resolve_manual(Some(previous.manual_resolved_through));
-    }
 }
 
 impl Session {
-    fn finish_compaction(
-        &mut self,
-        sequence: u64,
-        start: Option<u64>,
-        command: Option<u64>,
-    ) -> bool {
+    fn finish_compaction(&mut self, start: Option<u64>, command: Option<u64>) -> bool {
         let activity = &mut self.v2.activity;
         let operation = start.and_then(|id| activity.compacting.remove(&id));
         if command == activity.pending_manual {
             activity.pending_manual = None;
         }
         if command.is_some() || operation.flatten().is_some() {
-            activity.manual_ended_at = sequence;
             self.v2
                 .discard_compaction_stop(&self.projection.branch, |_| true);
         }
@@ -253,19 +231,11 @@ impl Session {
     pub(in crate::gateway) fn retire_compactions(&mut self) -> Option<Update> {
         let activity = &mut self.v2.activity;
         let through = activity.retire_through.take()?;
-        activity.resolve_manual(Some(through));
-        let retired: Vec<_> = activity
-            .compacting
-            .keys()
-            .copied()
-            .filter(|&start| start <= through)
-            .collect();
-        if retired.is_empty() {
+        activity.pending_manual = activity.pending_manual.filter(|&id| id > through);
+        if activity.compacting.is_empty() {
             return None;
         }
-        for start in retired {
-            activity.compacting.remove(&start);
-        }
+        activity.compacting.retain(|&start, _| start > through);
         if !activity.compacting.is_empty() {
             return None;
         }
@@ -470,7 +440,7 @@ impl Session {
                 activity.compacting.insert(event.sequence, manual);
             }
             EventContent::Compaction(d) => {
-                if !self.finish_compaction(event.sequence, d.start, d.command) {
+                if !self.finish_compaction(d.start, d.command) {
                     return updates;
                 }
                 settled = Some(match &d.outcome {
@@ -481,7 +451,7 @@ impl Session {
             }
             EventContent::CompactionSummary(d) => {
                 settled = self
-                    .finish_compaction(event.sequence, d.start, None)
+                    .finish_compaction(d.start, None)
                     .then_some(Reason::EndTurn);
             }
             EventContent::ExecStarted(d) => {
