@@ -1250,7 +1250,7 @@ impl RunnerState {
     fn settle_turn_drafts(
         &self,
         turn_id: &str,
-        drafts: Vec<EventDraft>,
+        mut drafts: Vec<EventDraft>,
     ) -> dim_agent_runtime::Result<()> {
         {
             let mut slot = self.turn.lock().unwrap();
@@ -1261,6 +1261,15 @@ impl RunnerState {
                 return Ok(());
             }
             turn.ending = true;
+            if let Some(reason) = &turn.interrupted
+                && let Some(EventKind::TurnEnd(end)) =
+                    drafts.last_mut().map(|draft| &mut draft.kind)
+                && !matches!(end.outcome, TurnOutcome::Failed { .. })
+            {
+                end.outcome = TurnOutcome::Cancelled {
+                    reason: reason.clone(),
+                };
+            }
         }
         if let Err(error) = self.timeline.append_batch(drafts) {
             if !matches!(
