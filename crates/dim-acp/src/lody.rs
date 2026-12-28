@@ -15,6 +15,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct Declarations {
     pub(crate) lody: bool,
+    pub(crate) usage: bool,
     pub(crate) subagents: bool,
     pub(crate) elicitation: bool,
     pub(crate) history: bool,
@@ -32,6 +33,7 @@ impl Declarations {
         };
         Self {
             lody: lody.is_some(),
+            usage: lody.is_some() && version("usage").is_none_or(|v| v == 1),
             subagents: version("subagentEvents") == Some(&json!(1)),
             elicitation: version("elicitation") == Some(&json!(1))
                 || meta
@@ -323,6 +325,9 @@ pub(crate) fn capabilities(
     goals: bool,
 ) -> Value {
     let mut value = json!({"compaction":{"version":1},"tasks":{"version":1,"background":true},"subagentEvents":{"version":1}});
+    if declarations.usage {
+        value["usage"] = json!({"version":1});
+    }
     if goals {
         let actions = ["set", "pause", "resume", "clear"];
         value[crate::protocol::GOAL] = json!({
@@ -604,6 +609,234 @@ impl crate::outbox::Outbox {
             cx,
             "_lody/session/prompt_suggestion",
             serde_json::to_value(params).map_err(|_| Error::internal_error())?,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_output_tokens: Option<u64>,
+    #[serde(rename = "costUSD", skip_serializing_if = "Option::is_none")]
+    cost_usd: Option<f64>,
+}
+
+impl ModelUsage {
+    fn split(usage: &dim_agent_types::Usage) -> Option<Self> {
+        let read = usage.cache_read_tokens?;
+        let write = usage.cache_write_tokens.unwrap_or_default();
+        let reasoning = usage.reasoning_tokens.unwrap_or_default();
+        if [
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+            read,
+            write,
+            reasoning,
+        ]
+        .into_iter()
+        .any(|n| {
+            n.fract() != 0.0 || !(0.0..=dim_agent_types::JS_MAX_SAFE_INTEGER as f64).contains(&n)
+        }) {
+            return None;
+        }
+        Some(Self {
+            input_tokens: (usage.prompt_tokens as u64).checked_sub(read as u64 + write as u64)?,
+            output_tokens: (usage.completion_tokens as u64).checked_sub(reasoning as u64)?,
+            cache_read_input_tokens: read as u64,
+            cache_creation_input_tokens: usage.cache_write_tokens.map(|n| n as u64),
+            reasoning_output_tokens: usage.reasoning_tokens.map(|n| n as u64),
+            cost_usd: usage.cost.filter(|cost| {
+                cost.is_finite()
+                    && *cost >= 0.0
+                    && usage
+                        .currency
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("USD"))
+            }),
+        })
+    }
+
+    fn plus(self, next: Self) -> Option<Self> {
+        let detail = |a: Option<u64>, b: Option<u64>| {
+            a.or(b)
+                .map(|_| a.unwrap_or_default() + b.unwrap_or_default())
+        };
+        let total = Self {
+            input_tokens: self.input_tokens + next.input_tokens,
+            output_tokens: self.output_tokens + next.output_tokens,
+            cache_read_input_tokens: self.cache_read_input_tokens + next.cache_read_input_tokens,
+            cache_creation_input_tokens: detail(
+                self.cache_creation_input_tokens,
+                next.cache_creation_input_tokens,
+            ),
+            reasoning_output_tokens: detail(
+                self.reasoning_output_tokens,
+                next.reasoning_output_tokens,
+            ),
+            cost_usd: self
+                .cost_usd
+                .zip(next.cost_usd)
+                .map(|(a, b)| a + b)
+                .filter(|n| n.is_finite()),
+        };
+        [
+            total.input_tokens,
+            total.output_tokens,
+            total.cache_read_input_tokens,
+            total.cache_creation_input_tokens.unwrap_or_default(),
+            total.reasoning_output_tokens.unwrap_or_default(),
+        ]
+        .into_iter()
+        .all(|n| n <= dim_agent_types::JS_MAX_SAFE_INTEGER)
+        .then_some(total)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageSnapshot<'a> {
+    usage: ModelUsage,
+    model_usage: &'a BTreeMap<String, ModelUsage>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageUpdate<'a> {
+    session_id: &'a str,
+    #[serde(flatten)]
+    snapshot: UsageSnapshot<'a>,
+    delta: UsageSnapshot<'a>,
+    #[serde(rename = "_meta")]
+    meta: UsageMeta<'a>,
+}
+
+#[derive(Serialize)]
+struct UsageMeta<'a> {
+    lody: UsageScopeMeta<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageScopeMeta<'a> {
+    usage_scope_id: &'a str,
+}
+
+struct PendingUsage {
+    turn: String,
+    request: String,
+    key: String,
+    usage: ModelUsage,
+}
+
+#[derive(Default)]
+struct BranchUsage {
+    through: u64,
+    pending: Option<PendingUsage>,
+}
+
+pub(crate) struct UsageScope {
+    id: String,
+    branches: HashMap<String, BranchUsage>,
+    totals: BTreeMap<String, ModelUsage>,
+}
+
+impl UsageScope {
+    pub(crate) fn new() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            branches: HashMap::new(),
+            totals: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn resume(
+        &mut self,
+        directory: Option<dim_client::wire::BranchDirectory>,
+        branch: &str,
+        through: u64,
+    ) {
+        for state in self.branches.values_mut() {
+            state.pending = None;
+        }
+        for entry in directory.into_iter().flat_map(|d| d.branches) {
+            if entry.branch_id != branch {
+                let state = self.branches.entry(entry.branch_id).or_default();
+                state.through = state.through.max(entry.head);
+            }
+        }
+        let state = self.branches.entry(branch.to_owned()).or_default();
+        state.through = state.through.max(through);
+    }
+
+    pub(crate) fn event(&mut self, notice: &dim_client::wire::EventNotice) -> Option<Value> {
+        let state = self.branches.entry(notice.branch_id.clone()).or_default();
+        if notice.event.sequence <= state.through {
+            return None;
+        }
+        state.through = notice.event.sequence;
+        match &notice.event.content {
+            EventContent::ModelUsage(data) => {
+                state.pending = notice
+                    .usage_source
+                    .as_ref()
+                    .filter(|s| s.checked)
+                    .and_then(|s| {
+                        Some(PendingUsage {
+                            turn: data.turn_id.clone(),
+                            request: data.request_id.clone(),
+                            key: crate::config::v2_value(&s.provider_id, &s.model_id),
+                            usage: ModelUsage::split(&data.usage)?,
+                        })
+                    });
+                return None;
+            }
+            EventContent::ModelStart(_) | EventContent::BranchEnd(_) => {
+                state.pending = None;
+                return None;
+            }
+            EventContent::ModelEnd(data)
+                if state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.turn == data.turn_id && p.request == data.request_id) => {}
+            EventContent::TurnEnd(data)
+                if state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.turn == data.turn_id) => {}
+            _ => return None,
+        }
+        let PendingUsage { key, usage, .. } = state.pending.take()?;
+        let total = match self.totals.get(&key) {
+            Some(previous) => previous.plus(usage)?,
+            None => usage,
+        };
+        self.totals.insert(key.clone(), total);
+        Some(
+            serde_json::to_value(UsageUpdate {
+                session_id: &notice.session_id,
+                snapshot: UsageSnapshot {
+                    usage,
+                    model_usage: &self.totals,
+                },
+                delta: UsageSnapshot {
+                    usage,
+                    model_usage: &BTreeMap::from([(key, usage)]),
+                },
+                meta: UsageMeta {
+                    lody: UsageScopeMeta {
+                        usage_scope_id: &self.id,
+                    },
+                },
+            })
+            .expect("usage contains only finite numbers and string keys"),
         )
     }
 }

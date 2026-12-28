@@ -208,6 +208,7 @@ pub(crate) struct SegmentHistory {
 }
 
 pub(crate) struct Prepared {
+    directory: Option<dim_client::wire::BranchDirectory>,
     goal: Option<GoalRead>,
     branch: String,
     grantable: bool,
@@ -626,6 +627,7 @@ struct Session {
     questions: dim_client::question::Pending,
     question_through: HashMap<String, u64>,
     usage_pending: bool,
+    usage_scope: Option<crate::lody::UsageScope>,
     title_revision: Option<u64>,
     subagents: crate::lody::Subagents,
     stopping: bool,
@@ -1325,6 +1327,7 @@ impl Gateway {
                 }
                 crate::protocol::terminal_auth(&initialize.client_capabilities)
             };
+            self.declarations.usage &= self.rpc.supports(dim_agent_types::USAGE_SOURCE_FEATURE);
             self.initializing = true;
             let rpc = self.rpc.clone();
             let login = self.login.clone();
@@ -2998,6 +3001,13 @@ impl Gateway {
                             questions: dim_client::question::Pending::default(),
                             question_through: HashMap::new(),
                             usage_pending: false,
+                            usage_scope: self.declarations.usage.then(|| {
+                                loading
+                                    .previous
+                                    .as_mut()
+                                    .and_then(|s| s.usage_scope.take())
+                                    .unwrap_or_else(crate::lody::UsageScope::new)
+                            }),
                             title_revision: None,
                             stopping: false,
                             removing: false,
@@ -3011,6 +3021,9 @@ impl Gateway {
                                 .map(|previous| std::mem::take(&mut previous.subagents))
                                 .unwrap_or_default(),
                         };
+                        if let Some(scope) = &mut session.usage_scope {
+                            scope.resume(prepared.directory, &branch, prepared.through);
+                        }
                         let current_turn = prepared.turn.map(|turn| turn.turn_id);
                         let segments = prepared.history;
                         let inherited = segments.len() > 1;
@@ -3683,6 +3696,9 @@ impl Gateway {
                             previous_through
                         };
                         let branch = prepared.branch.clone();
+                        if let Some(scope) = &mut session.usage_scope {
+                            scope.resume(prepared.directory, &branch, prepared.through);
+                        }
                         let moved_idle = if moved && v2 {
                             session.switch_v2()
                         } else {
@@ -3843,6 +3859,7 @@ impl Gateway {
                                 }
                             } else {
                                 self.event_notice(EventNotice {
+                                    usage_source: None,
                                     session_id: id.clone(),
                                     branch_id: branch.clone(),
                                     event,
@@ -4676,6 +4693,12 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) else {
             return Ok(());
         };
+        if let Some(scope) = &mut session.usage_scope
+            && let Some(update) = scope.event(&notice)
+        {
+            self.outbox
+                .notify(&self.cx, "_lody/session/usage_update", update)?;
+        }
         if self.protocol == ProtocolVersion::V2
             && (notice.branch_id != session.projection.branch
                 || notice.event.sequence <= session.projection.through)
@@ -5924,6 +5947,7 @@ async fn read_history(
         None
     };
     Ok(Prepared {
+        directory,
         goal,
         branch: conversation,
         grantable,

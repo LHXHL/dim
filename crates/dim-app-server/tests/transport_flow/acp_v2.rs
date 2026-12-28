@@ -5,6 +5,9 @@ use rutis::host::FiberView;
 use tokio::io::DuplexStream;
 use tokio::sync::oneshot;
 
+#[path = "acp_v2/usage.rs"]
+mod usage;
+
 const BASE: &str = "http://127.0.0.1:1/v1";
 const ROUTE: &str = "http://127.0.0.1:2/routed/v1";
 
@@ -23,21 +26,24 @@ impl Peer {
     }
 
     async fn connect_as(server: &RunningServer, agent_id: Option<String>) -> Self {
-        Self::connect_endpoint(server.unix_path.clone().unwrap(), agent_id).await
+        Self::connect_to(server.unix_path.clone().unwrap(), agent_id).await
     }
 
-    async fn connect_endpoint(endpoint: std::path::PathBuf, agent_id: Option<String>) -> Self {
-        let native = dim_client::Client::connect(&dim_client::ConnectionConfig {
-            endpoint,
-            server: dim_client::Server {
-                program: "unused".into(),
-                embedded: false,
+    async fn connect_to(endpoint: std::path::PathBuf, agent_id: Option<String>) -> Self {
+        let native = dim_client::Client::connect_with_features(
+            &dim_client::ConnectionConfig {
+                endpoint,
+                server: dim_client::Server {
+                    program: "unused".into(),
+                    embedded: false,
+                },
+                profile: None,
+                client_kind: "other",
+                client_name: "AcpGateway",
+                protocol_version: 3,
             },
-            profile: None,
-            client_kind: "other",
-            client_name: "AcpGateway",
-            protocol_version: 3,
-        })
+            &[dim_agent_types::USAGE_SOURCE_FEATURE],
+        )
         .await
         .unwrap();
         Self::mount(native, agent_id).await
@@ -97,6 +103,15 @@ impl Peer {
             .await
             .unwrap();
         self.next_id
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
+        self.stream
+            .get_mut()
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
     }
 
     async fn read(&mut self) -> Value {

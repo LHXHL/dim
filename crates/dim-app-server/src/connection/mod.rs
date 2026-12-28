@@ -982,6 +982,10 @@ impl Connection {
                                                 ]);
                                             }
                                             if params.protocol_version >= 3 {
+                                                let usage = dim_agent_types::USAGE_SOURCE_FEATURE;
+                                                if params.features.iter().any(|f| f == usage) {
+                                                    features.push(usage);
+                                                }
                                                 features.extend([
                                                     "session.create.envs",
                                                     crate::protocol::SESSION_ENV_ON_DEMAND_FEATURE,

@@ -348,3 +348,136 @@ async fn generate_content_counts_tool_input_and_treats_omitted_details_as_zero()
         assert_eq!(usage.total_tokens, f64::from(1257 + thoughts));
     }
 }
+
+#[tokio::test]
+async fn relay_chat_can_recompute_a_consistent_total_without_the_cache() {
+    for (prompt, read, omitted_write, total, actual_input) in [
+        (4000, 0, 0, 4045, 4000),
+        (500, 0, 0, 545, 500),
+        (500, 4000, 0, 545, 4500),
+        (9000, 4500, 0, 9045, 13500),
+        (1024, 1024, 0, 1069, 2048),
+        (500, 0, 4000, 545, 4500),
+        (9000, 4500, 0, 13545, 13500),
+    ] {
+        let frames = chat(json!({
+            "prompt_tokens":prompt,"completion_tokens":45,"total_tokens":total,
+            "prompt_tokens_details":{"cached_tokens":read}
+        }));
+        let usage = streamed_usage(connection(ModelProtocol::OpenaiCompatible), frames)
+            .await
+            .unwrap();
+        assert_eq!(usage.cache_read_tokens, Some(f64::from(read)));
+        assert_eq!(usage.cache_write_tokens, None);
+        assert_eq!(usage.total_tokens, f64::from(prompt + 45));
+        assert_eq!(
+            f64::from(actual_input) - usage.prompt_tokens,
+            f64::from(read + omitted_write)
+        );
+    }
+}
+
+#[tokio::test]
+async fn relay_chat_preserves_inclusive_totals_but_loses_write_breakdowns() {
+    for details in [
+        json!({"cached_tokens":200,"cache_write_tokens":30}),
+        json!({"cached_tokens":200,"cache_creation_tokens":30}),
+        json!({"cached_tokens":200,"cached_creation_tokens":30}),
+        json!({"cached_tokens":200,"cache_creation_input_tokens":30}),
+        json!({"cached_tokens":200,"cached_creation_tokens":30,"cache_write_tokens":30}),
+    ] {
+        let frames = chat(json!({
+            "prompt_tokens":1230,"completion_tokens":45,"total_tokens":1275,
+            "prompt_tokens_details":details,"completion_tokens_details":{"reasoning_tokens":5}
+        }));
+        let usage = streamed_usage(connection(ModelProtocol::OpenaiCompatible), frames)
+            .await
+            .unwrap();
+        assert_eq!(
+            usage,
+            Usage::from_token_counts(1230.0, 45.0, Some(200.0), None, Some(5.0))
+        );
+    }
+}
+
+#[tokio::test]
+async fn relay_messages_cannot_distinguish_inclusive_input_from_a_large_uncached_suffix() {
+    for (input, read, write, normalized) in [
+        (500, 4000, 0, 4500),
+        (4500, 4000, 0, 8500),
+        (9000, 4500, 0, 13500),
+        (1024, 1024, 0, 2048),
+        (530, 4000, 30, 4560),
+        (0, 4500, 0, 4500),
+        (4500, 0, 0, 4500),
+    ] {
+        let frames = messages(
+            json!({"input_tokens":input,"output_tokens":1,
+                "cache_read_input_tokens":read,"cache_creation_input_tokens":write}),
+            json!({"output_tokens":45}),
+        );
+        let usage = streamed_usage(connection(ModelProtocol::Anthropic), frames)
+            .await
+            .unwrap();
+        assert_eq!(usage.prompt_tokens, f64::from(normalized));
+        assert_eq!(usage.cache_read_tokens, Some(f64::from(read)));
+        assert_eq!(usage.cache_write_tokens, Some(f64::from(write)));
+    }
+}
+
+#[tokio::test]
+async fn relay_responses_rebuilds_the_total_from_the_visible_counts() {
+    for (details, read, total) in [
+        (json!({}), None, 196),
+        (json!({"cached_tokens":0}), Some(0.0), 196),
+        (json!({"cached_tokens":94}), Some(94.0), 213),
+    ] {
+        let frames = responses(json!({
+            "input_tokens":194,"output_tokens":2,"total_tokens":total,
+            "input_tokens_details":details,"output_tokens_details":{"reasoning_tokens":1}
+        }));
+        let usage = streamed_usage(connection(ModelProtocol::OpenaiResponses), frames)
+            .await
+            .unwrap();
+        assert_eq!(usage.cache_read_tokens, read);
+        assert_eq!(usage.total_tokens, 196.0);
+    }
+}
+
+#[tokio::test]
+async fn relay_messages_replaces_initial_placeholders_from_the_usage_delta() {
+    let frames = messages(
+        json!({"input_tokens":0,"output_tokens":0,
+            "cache_read_input_tokens":0,"cache_creation_input_tokens":0}),
+        json!({"input_tokens":500,"output_tokens":45,
+            "cache_read_input_tokens":4000,"cache_creation_input_tokens":30}),
+    );
+    let usage = streamed_usage(connection(ModelProtocol::Anthropic), frames)
+        .await
+        .unwrap();
+    assert_eq!(
+        usage,
+        Usage::from_token_counts(4530.0, 45.0, Some(4000.0), Some(30.0), None)
+    );
+}
+
+#[tokio::test]
+async fn relay_chat_write_only_details_do_not_prove_zero_reads() {
+    let frames = chat(json!({
+        "prompt_tokens":309,"completion_tokens":101,"total_tokens":410,
+        "completion_tokens_details":{"reasoning_tokens":71},
+        "prompt_tokens_details":{"cache_write_tokens":256}
+    }));
+    for (protocol, write) in [
+        (ModelProtocol::OpenaiChat, Some(256.0)),
+        (ModelProtocol::OpenaiCompatible, None),
+    ] {
+        let usage = streamed_usage(connection(protocol), frames.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            usage,
+            Usage::from_token_counts(309.0, 101.0, None, write, Some(71.0))
+        );
+    }
+}

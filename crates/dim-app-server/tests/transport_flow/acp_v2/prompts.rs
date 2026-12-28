@@ -44,14 +44,6 @@ fn prompt(id: &str, key: &str) -> Value {
 }
 
 impl Peer {
-    async fn notify(&mut self, method: &str, params: Value) {
-        let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
-        self.stream
-            .get_mut()
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-    }
     async fn ended(&mut self, count: usize) {
         while self
             .updates
@@ -1777,7 +1769,7 @@ async fn reconnect_resumes_a_tool_approved_elsewhere_while_another_still_waits()
         let mut tx = UnixStream::connect(&server).await.unwrap();
         let _ = tokio::io::copy_bidirectional(&mut rx, &mut tx).await;
     });
-    let mut observer = Peer::connect_endpoint(endpoint, None).await;
+    let mut observer = Peer::connect_to(endpoint, None).await;
     pair.observe(&mut observer).await;
     observer.updates.clear();
     cut.send(()).unwrap();
