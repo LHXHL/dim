@@ -42,16 +42,17 @@ impl Pending {
     pub(super) fn cancelled(&self) -> bool {
         self.reply.cancellation().is_cancelled()
     }
+}
 
-    pub(super) fn abort(self, error: Error) -> Result<(), Error> {
-        self.stop.cancel();
-        self.reply.respond_with_error(error)
-    }
+struct HeldImage {
+    after: usize,
+    stop: CancellationToken,
+    data: Encoded,
 }
 
 #[derive(Default)]
 pub(super) struct Held {
-    images: Vec<(CancellationToken, Encoded)>,
+    images: Vec<HeldImage>,
     notices: VecDeque<(String, Value)>,
     bytes: usize,
 }
@@ -109,6 +110,10 @@ impl Held {
         };
         let mut bytes = self.bytes + size(params)?;
         let replace = method == "session.model.progress"
+            && self
+                .images
+                .last()
+                .is_none_or(|image| image.after < self.notices.len())
             && self.notices.back().is_some_and(|(last, prev)| {
                 last == method
                     && ["branchId", "requestId", "textOffset"]
@@ -752,7 +757,7 @@ async fn snapshot(
         title_revision: None,
         subagents: Default::default(),
         stopping: false,
-        removing: false,
+        removal: None,
         approvals: TaskTracker::new(),
         pending_remove: None,
         recovery: None,
@@ -1103,7 +1108,11 @@ impl Gateway {
                         .fits(pending.held.bytes + frame.data.size, false)
                     {
                         pending.held.bytes += frame.data.size;
-                        pending.held.images.push((stop.clone(), frame.data));
+                        pending.held.images.push(HeldImage {
+                            after: pending.held.notices.len(),
+                            stop: stop.clone(),
+                            data: frame.data,
+                        });
                         let _ = frame.ack.send(Ok(None));
                         return Ok(());
                     }
@@ -1143,8 +1152,8 @@ impl Gateway {
         Ok(())
     }
 
-    fn release_images(&self, id: &str, images: Vec<(CancellationToken, Encoded)>) {
-        for (stop, data) in images {
+    fn release_images(&self, id: &str, images: Vec<HeldImage>) {
+        for HeldImage { stop, data, .. } in images {
             if stop.is_cancelled() {
                 continue;
             }
@@ -1165,6 +1174,9 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
+        if s.removal == Some(Removal::Closed) {
+            return;
+        }
         let stop = CancellationToken::new();
         s.images
             .reads
@@ -1329,7 +1341,7 @@ impl Gateway {
                 )
                 .await;
         }
-        if s.removing && !switch.reconnecting() {
+        if s.removal.is_some() && !switch.reconnecting() {
             s.switch_dirty = true;
         } else if switch.stale && !switch.reconnecting() {
             let branch = match result {
@@ -1593,7 +1605,8 @@ impl Gateway {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                 s.config_delivery = ConfigDelivery::Live;
             }
-            pending.abort(rpc::unavailable())?;
+            pending.stop.cancel();
+            pending.reply.respond_with_error(rpc::unavailable())?;
         }
         Ok(())
     }
@@ -1609,6 +1622,34 @@ impl Gateway {
             self.update_configured(id).await?;
         }
         self.release_images(id, held.images);
+        Ok(())
+    }
+
+    pub(super) async fn close_resume(&mut self, id: &str) -> Result<(), Error> {
+        let Some(pending) = self.resumes.remove(id) else {
+            return Ok(());
+        };
+        pending.stop.cancel();
+        pending.reply.respond_with_error(self.missing(id.into()))?;
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            s.removal = Some(Removal::Closed);
+            let mut held = pending.held;
+            let mut delivered = 0;
+            for image in held.images.drain(..) {
+                for (method, params) in held.notices.drain(..image.after - delivered) {
+                    self.deliver_notice(method, params).await?;
+                }
+                delivered = image.after;
+                if !image.stop.is_cancelled() {
+                    self.outbox
+                        .notify(&self.cx, "session/update", image.data.params)?;
+                }
+            }
+            self.release_held(id, held).await?;
+            for action in pending.actions {
+                self.action_v2(id.into(), action)?;
+            }
+        }
         Ok(())
     }
 
@@ -1661,6 +1702,14 @@ impl Gateway {
         {
             return Ok(());
         }
+        if let Err(error) = &result
+            && error
+                .data
+                .as_ref()
+                .is_some_and(|d| d["nativeAppError"] == "session_closed")
+        {
+            return self.session_closed(id, None).await;
+        }
         let mut pending = self.resumes.remove(&id).unwrap();
         pending.stop.cancel();
         let result = if !self.rpc.ready() {
@@ -1682,19 +1731,6 @@ impl Gateway {
         };
         let ready = match result {
             Err(error) => {
-                let closed = error
-                    .data
-                    .as_ref()
-                    .is_some_and(|d| d["nativeAppError"] == "session_closed");
-                if closed {
-                    if let Some(Slot::Ready(mut s)) = self.sessions.remove(&id) {
-                        s.v2.abandon()?;
-                    }
-                    self.release_interactions(&id);
-                    self.mcp.forget(&id);
-                    pending.reply.respond_with_error(self.missing(id.clone()))?;
-                    return self.finish_close(&id, Ok(()));
-                }
                 let rpc = self.rpc.clone();
                 let release = staged.release(&id);
                 let detach = (!self.sessions.contains_key(&id))

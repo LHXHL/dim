@@ -578,6 +578,12 @@ struct RateLimits {
     scheduled: bool,
     again: bool,
 }
+#[derive(PartialEq)]
+enum Removal {
+    Requested,
+    Closed,
+}
+
 struct Session {
     v2: prompts::State,
     suggestion: suggestion::State,
@@ -601,7 +607,7 @@ struct Session {
     title_revision: Option<u64>,
     subagents: crate::lody::Subagents,
     stopping: bool,
-    removing: bool,
+    removal: Option<Removal>,
     approvals: TaskTracker,
     pending_remove: Option<(&'static str, Responder)>,
     recovery: Option<Vec<(String, Value)>>,
@@ -981,7 +987,9 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(&approval.session_id) else {
             return;
         };
-        if self.closing.contains_key(&approval.session_id) {
+        if session.removal == Some(Removal::Closed)
+            || self.closing.contains_key(&approval.session_id)
+        {
             return;
         }
         let active = session.approvals.token();
@@ -1733,7 +1741,7 @@ impl Gateway {
                     Some(Slot::Ready(session)) => {
                         if session.prompt.is_some()
                             || session.command.is_some()
-                            || session.removing
+                            || session.removal.is_some()
                             || session.stopping
                             || session.configuring
                         {
@@ -1913,7 +1921,7 @@ impl Gateway {
                 };
                 if session.prompt.is_some()
                     || session.command.is_some()
-                    || session.removing
+                    || session.removal.is_some()
                     || session.stopping
                 {
                     return reply.respond_with_error(busy());
@@ -2096,7 +2104,7 @@ impl Gateway {
                         if session.configuring {
                             return reply.respond_with_error(busy());
                         }
-                        session.removing = true;
+                        session.removal = Some(Removal::Requested);
                         session.v2.close();
                         self.release_interactions(&id);
                     }
@@ -2132,10 +2140,10 @@ impl Gateway {
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
                     return reply.respond_with_error(crate::protocol::session_not_found(id));
                 };
-                if session.removing || session.configuring {
+                if session.removal.is_some() || session.configuring {
                     return reply.respond_with_error(busy());
                 }
-                session.removing = true;
+                session.removal = Some(Removal::Requested);
                 session.pending_remove = Some((method, reply));
                 self.remove(&id);
             }
@@ -2198,7 +2206,7 @@ impl Gateway {
                 };
                 if session.configuring
                     || session.v2.switching.is_some()
-                    || session.removing
+                    || session.removal.is_some()
                     || session.stopping
                     || session.command.is_some()
                 {
@@ -2368,7 +2376,7 @@ impl Gateway {
                     return reply.respond_with_error(Error::invalid_params());
                 }
                 let session = match self.sessions.get(&id) {
-                    Some(Slot::Ready(session)) if !session.removing => session,
+                    Some(Slot::Ready(session)) if session.removal.is_none() => session,
                     Some(_) => return reply.respond_with_error(busy()),
                     None => {
                         return reply.respond_with_error(crate::protocol::session_not_found(id));
@@ -2435,7 +2443,11 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&args.session_id) else {
             return reply.respond_with_error(crate::protocol::session_not_found(args.session_id));
         };
-        if session.prompt.is_some() || session.configuring || session.removing || session.stopping {
+        if session.prompt.is_some()
+            || session.configuring
+            || session.removal.is_some()
+            || session.stopping
+        {
             return reply.respond_with_error(busy());
         }
         let conversation = session.projection.branch.clone();
@@ -2594,7 +2606,7 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
-        if session.removing || session.stopping {
+        if session.removal.is_some() || session.stopping {
             return Ok(());
         }
         if let Some(command) = &mut session.command {
@@ -3020,7 +3032,7 @@ impl Gateway {
                             usage_pending: false,
                             title_revision: None,
                             stopping: false,
-                            removing: false,
+                            removal: None,
                             approvals: TaskTracker::new(),
                             pending_remove: None,
                             recovery: None,
@@ -3456,7 +3468,7 @@ impl Gateway {
                 }
                 Err(error) => {
                     if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                        session.removing = false;
+                        session.removal = None;
                     }
                     reply.respond_with_error(error)?;
                 }
@@ -4011,7 +4023,7 @@ impl Gateway {
 
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
-            session.removing = false;
+            session.removal = None;
             if std::mem::take(&mut session.switch_dirty) && result.is_err() {
                 session.v2.switching.get_or_insert_default().refresh = true;
                 self.begin_switch(id.to_owned(), None);
@@ -4055,6 +4067,53 @@ impl Gateway {
         }
     }
 
+    async fn session_closed(&mut self, id: String, reason: Option<String>) -> Result<(), Error> {
+        self.close_resume(&id).await?;
+        self.release_interactions(&id);
+        self.mcp.forget(&id);
+        match self.sessions.remove(&id) {
+            Some(Slot::Ready(mut session)) => {
+                if self.protocol == ProtocolVersion::V2
+                    && let Some(idle) = session.closed_v2()?
+                {
+                    self.update_v2(&id, idle)?;
+                }
+                session.cancel_pending(reason)?;
+                if let Some((method, reply)) = session.pending_remove.take() {
+                    if method == "session.close" {
+                        reply.respond(acp::CloseSessionResponse::new())?;
+                    } else {
+                        reply.respond(acp::DeleteSessionResponse::new())?;
+                    }
+                }
+            }
+            Some(Slot::Loading(loading)) => {
+                for waiter in loading.waiters {
+                    waiter
+                        .reply
+                        .respond_with_error(crate::protocol::session_not_found(id.clone()))?;
+                }
+            }
+            None => {}
+        }
+        if let Some(close) = self.closing.get_mut(&id) {
+            match close.stage {
+                CloseStage::Sent if close.method == "session.delete" => {}
+                CloseStage::Waiting if close.method == "session.delete" => {
+                    close.stage = CloseStage::Sent;
+                    let stop = close.stop.token().clone();
+                    let rpc = self.rpc.clone();
+                    self.spawn(async move {
+                        let result = Self::delete_inactive(&rpc, &id).await;
+                        Work::Closed { id, stop, result }
+                    });
+                }
+                _ => self.finish_close(&id, Ok(()))?,
+            }
+        }
+        Ok(())
+    }
+
     async fn notice(&mut self, method: String, params: Value) -> Result<(), Error> {
         if method == "session.closed" {
             #[derive(Deserialize)]
@@ -4067,7 +4126,7 @@ impl Gateway {
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && s.v2.hold_switch(&method, &params)?
             {
-                s.removing = true;
+                s.removal = Some(Removal::Requested);
                 self.release_interactions(id);
                 if !self.closing.contains_key(id) {
                     self.start_closing(id, "session.close", Vec::new());
@@ -4075,55 +4134,7 @@ impl Gateway {
                 return Ok(());
             }
             let closed: Closed = decode_native(params)?;
-            if let Some(pending) = self.resumes.remove(&closed.session_id) {
-                pending.abort(self.missing(closed.session_id.clone()))?;
-            }
-            self.release_interactions(&closed.session_id);
-            self.mcp.forget(&closed.session_id);
-            match self.sessions.remove(&closed.session_id) {
-                Some(Slot::Ready(mut session)) => {
-                    if self.protocol == ProtocolVersion::V2
-                        && let Some(idle) = session.closed_v2()?
-                    {
-                        self.update_v2(&closed.session_id, idle)?;
-                    }
-                    session.cancel_pending(closed.reason)?;
-                    if let Some((method, reply)) = session.pending_remove.take() {
-                        if method == "session.close" {
-                            reply.respond(acp::CloseSessionResponse::new())?;
-                        } else {
-                            reply.respond(acp::DeleteSessionResponse::new())?;
-                        }
-                    }
-                }
-                Some(Slot::Loading(loading)) => {
-                    for waiter in loading.waiters {
-                        waiter
-                            .reply
-                            .respond_with_error(crate::protocol::session_not_found(
-                                closed.session_id.clone(),
-                            ))?;
-                    }
-                }
-                None => {}
-            }
-            let id = closed.session_id;
-            if let Some(close) = self.closing.get_mut(&id) {
-                match close.stage {
-                    CloseStage::Sent if close.method == "session.delete" => {}
-                    CloseStage::Waiting if close.method == "session.delete" => {
-                        close.stage = CloseStage::Sent;
-                        let stop = close.stop.token().clone();
-                        let rpc = self.rpc.clone();
-                        self.spawn(async move {
-                            let result = Self::delete_inactive(&rpc, &id).await;
-                            Work::Closed { id, stop, result }
-                        });
-                    }
-                    _ => self.finish_close(&id, Ok(()))?,
-                }
-            }
-            return Ok(());
+            return self.session_closed(closed.session_id, closed.reason).await;
         }
         let id = params
             .get("sessionId")
@@ -4423,12 +4434,12 @@ impl Gateway {
             }
             session.stopping = false;
             if self.protocol == ProtocolVersion::V2
-                && session.removing
+                && session.removal.is_some()
                 && let Some(update) = session.reopen_v2()
             {
                 self.update_v2(&id, update)?;
             }
-            session.removing = false;
+            session.removal = None;
             session.switch_dirty = false;
             session.configuring = false;
             if let Some(command) = session.command.take() {
@@ -4639,7 +4650,7 @@ impl Gateway {
                 return Ok(());
             }
             session.v2.default_through = notice.event.sequence;
-            if session.removing {
+            if session.removal.is_some() {
                 session.switch_dirty = true;
             } else if session.projection.branch != change.branch || session.v2.switching.is_some() {
                 self.begin_switch(notice.session_id, Some(change.branch.clone()));
@@ -4893,7 +4904,10 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return;
         };
-        if !self.form || !session.config.methods.contains("session.question.respond") {
+        if session.removal == Some(Removal::Closed)
+            || !self.form
+            || !session.config.methods.contains("session.question.respond")
+        {
             return;
         }
         let calls: Vec<_> = session.questions.calls().cloned().collect();

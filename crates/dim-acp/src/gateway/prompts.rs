@@ -499,7 +499,7 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return reply.respond_with_error(self.missing(id));
         };
-        if s.removing {
+        if s.removal.is_some() {
             return reply.respond_with_error(self.missing(id));
         }
         if r.prompt.is_empty() {
@@ -569,6 +569,9 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
             return;
         };
+        if s.removal == Some(Removal::Closed) {
+            return;
+        }
         let Some(local) = s.v2.commands.front() else {
             return;
         };
@@ -598,7 +601,7 @@ impl Gateway {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                 return Ok(());
             };
-            if !rpc.ready() || s.v2.switching.is_some() {
+            if !rpc.ready() || s.v2.switching.is_some() || s.removal == Some(Removal::Closed) {
                 return Ok(());
             }
             let v = &mut s.v2;
@@ -681,7 +684,7 @@ impl Gateway {
                 });
                 return Ok(());
             }
-            if s.removing
+            if s.removal.is_some()
                 && !self.resumes.contains_key(&id)
                 && self.closing[&id].stage == CloseStage::Waiting
                 && v.awaiting_receipt.values().all(|r| r.timed_out)
@@ -705,7 +708,7 @@ impl Gateway {
                     return self.close_v2(id);
                 }
             }
-            if s.removing
+            if s.removal.is_some()
                 || self.resumes.contains_key(&id)
                 || v.commands
                     .front()
@@ -876,7 +879,7 @@ impl Gateway {
                             v.submitted.insert(input);
                         }
                         Ok(Delivery::Found(_) | Delivery::Missing) | Err(_)
-                            if s.removing && keyed =>
+                            if s.removal.is_some() && keyed =>
                         {
                             v.close_error = Some(busy());
                         }
@@ -896,7 +899,11 @@ impl Gateway {
                     Ok(Delivery::Redirect(_)) if cancelled => {
                         v.finish(i, Err(Error::request_cancelled()))?
                     }
-                    Ok(Delivery::Command(..)) if cancelled => p.stage = Stage::Queued,
+                    Ok(Delivery::Command(..))
+                        if cancelled || s.removal == Some(Removal::Closed) =>
+                    {
+                        p.stage = Stage::Queued
+                    }
                     Ok(Delivery::Command(name, words)) => {
                         let token = p.token;
                         let local = Local {
@@ -930,7 +937,10 @@ impl Gateway {
                         p.stage = Stage::Queued;
                         p.redirected = true;
                         p.sent = false;
-                        if branch != s.projection.branch && v.switching.is_none() && !s.removing {
+                        if branch != s.projection.branch
+                            && v.switching.is_none()
+                            && s.removal.is_none()
+                        {
                             self.begin_switch(id, Some(branch));
                             return Ok(());
                         }
@@ -1006,7 +1016,7 @@ impl Gateway {
                             Err(e) if !p.sent => e,
                             _ => submission_unknown(&id, &p.sid(&id)),
                         };
-                        if s.removing {
+                        if s.removal.is_some() {
                             v.close_error = Some(e.clone());
                         }
                         v.finish(i, Err(e))?;

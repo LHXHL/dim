@@ -274,6 +274,79 @@ async fn incomplete_replays_fail_without_a_marker_or_a_leaked_activation() {
 }
 
 #[tokio::test]
+async fn external_close_during_replay_only_drains_an_active_session() {
+    for active in [true, false] {
+        for notice in [true, false] {
+            let (mut h, mut c) = if active {
+                open(false).await
+            } else {
+                initialized().await
+            };
+            if active {
+                c.event("main", turn("t", 9, None));
+                h.state("running").await;
+            }
+            let read = begin(&mut h, &mut c, 3).await;
+            if !active {
+                c.event("main", turn("t", 9, None));
+            }
+            c.event("main", delta(10, "text", "final"));
+            c.event("main", turn("t", 11, Some("done")));
+            h.barrier(&mut c, 4).await;
+            if notice {
+                c.frames
+                    .send(json!({
+                        "jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}
+                    }))
+                    .unwrap();
+            } else {
+                c.reject(&read, "session_closed");
+            }
+            let error = h.frame().await;
+            assert_eq!(error["id"], 3, "{error}");
+            assert_eq!(error["error"]["code"], -32002, "{error}");
+            if active {
+                assert_eq!(
+                    update(&mut h, "agent_message_chunk").await["content"]["text"],
+                    "final"
+                );
+                assert_eq!(
+                    update(&mut h, "state_update").await["stopReason"],
+                    "end_turn"
+                );
+            }
+            h.prompt(5, "after").await;
+            let after = h.frame().await;
+            assert_eq!(after["id"], 5, "{after}");
+            assert_eq!(after["error"]["code"], -32002);
+            h.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_close_during_replay_settles_receipts_without_submitting_queued_messages() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "hello").await;
+    let submit = c.call("session.submit").await;
+    let read = begin(&mut h, &mut c, 4).await;
+    h.unkeyed(5, "queued").await;
+    c.ok(
+        &submit,
+        receipt("main", input(&submit, "released", 9), "released"),
+    );
+    h.barrier(&mut c, 6).await;
+    c.reject(&read, "session_closed");
+    let error = h.frame().await;
+    assert_eq!(error["id"], 4, "{error}");
+    assert_eq!(error["error"]["code"], -32002);
+    assert_eq!(h.answer(3).await["result"]["messageId"], "released");
+    assert_eq!(h.answer(5).await["error"]["code"], -32001);
+    h.barrier(&mut c, 7).await;
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn failed_active_resume_releases_held_output_only_after_the_error() {
     let (mut h, mut c) = open(false).await;
     let first = begin(&mut h, &mut c, 3).await;
@@ -1463,6 +1536,36 @@ async fn held_images(count: u64) -> (Harness, Controls) {
     update(&mut h, "state_update").await;
     assert_eq!(h.frame().await["id"], 2);
     (h, c)
+}
+
+#[tokio::test]
+async fn external_close_during_replay_keeps_completed_image_updates_in_order() {
+    let (mut h, mut c) = held_images(2).await;
+    let image = c.call("attachment.read").await;
+    let read = begin(&mut h, &mut c, 3).await;
+    c.event("main", turn("t", 5, None));
+    h.barrier(&mut c, 4).await;
+    c.reject(&image, "storage_failed");
+    let _unfinished = c.call("attachment.read").await;
+    c.event("main", delta(6, "text", "last"));
+    c.event("main", turn("t", 7, Some("done")));
+    h.barrier(&mut c, 5).await;
+    c.reject(&read, "session_closed");
+    let error = h.frame().await;
+    assert_eq!(error["id"], 3, "{error}");
+    assert_eq!(error["error"]["code"], -32002);
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    let replacement = update(&mut h, "user_message").await;
+    assert_eq!(replacement["messageId"], image["params"]["fileId"]);
+    assert_eq!(
+        update(&mut h, "agent_message_chunk").await["content"]["text"],
+        "last"
+    );
+    assert_eq!(
+        update(&mut h, "state_update").await["stopReason"],
+        "end_turn"
+    );
+    h.finish().await;
 }
 
 #[tokio::test]
