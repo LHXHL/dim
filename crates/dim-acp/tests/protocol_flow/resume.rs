@@ -663,6 +663,13 @@ async fn failed_background_stop_keeps_the_session_attached_for_retry() {
         );
         if id == 3 {
             c.reject(&stop, "exec_task_running");
+            assert_eq!(
+                h.state("idle").await["background"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
             assert_eq!(h.frame().await["error"]["code"], -32001);
             c.event("main", message("attached", 11));
             c.event("main", terminal("attached", 12, "applied"));

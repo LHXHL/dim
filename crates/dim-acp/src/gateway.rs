@@ -4375,7 +4375,10 @@ impl Gateway {
                 self.update_v2(&id, update)?;
             }
             session.stopping = false;
-            if let Some(update) = session.reopen_v2() {
+            if self.protocol == ProtocolVersion::V2
+                && session.removing
+                && let Some(update) = session.reopen_v2()
+            {
                 self.update_v2(&id, update)?;
             }
             session.removing = false;
