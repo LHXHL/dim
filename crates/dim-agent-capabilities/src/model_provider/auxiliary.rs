@@ -23,6 +23,10 @@ pub struct Collected {
 pub async fn collect(mut stream: ModelStream) -> Result<Collected, HostError> {
     let (mut text, mut usage, mut stop_reason) = (String::new(), None, None);
     while let Some(chunk) = stream.next().await {
+        if matches!(&chunk, Err(error) if error.is_context_window_stop()) {
+            stop_reason = Some(ModelStopReason::MaxTokens);
+            break;
+        }
         match chunk? {
             ModelChunk::Text(delta) => text.push_str(&delta),
             ModelChunk::Usage(value) => usage = Some(value),

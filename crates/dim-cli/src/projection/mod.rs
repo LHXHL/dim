@@ -3161,6 +3161,15 @@ pub(crate) fn failure_line(failure: &ModelFailure, incomplete: bool) -> String {
     } else {
         String::new()
     };
+    if failure.kind == ModelFailureKind::OutputLimit
+        && failure.provider_code.as_deref() == Some("model_context_window_exceeded")
+    {
+        return format!(
+            "{prefix}{} {}{attempts}",
+            crate::ui::i18n::t("The context window is full."),
+            crate::ui::i18n::t(ModelFailureKind::ContextTooLong.action())
+        );
+    }
     format!(
         "{prefix}{}. {}{attempts}",
         failure_phrase(failure.kind, failure.reason.as_deref()),
@@ -6211,6 +6220,32 @@ mod tests {
                 .starts_with("The response above is incomplete. The provider reported"),
             "{}",
             row.text
+        );
+    }
+
+    #[test]
+    fn a_full_window_suggests_compaction_after_partial_output() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                step(1, "text", "half an answer"),
+                model_end(
+                    2,
+                    failure_data(serde_json::json!({"failure": {
+                        "kind": "output_limit",
+                        "providerCode": "model_context_window_exceeded",
+                        "attempts": 1,
+                        "waitedMs": 0,
+                    }})),
+                ),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let row = rows.iter().find(|row| row.kind == RowKind::Error).unwrap();
+        assert_eq!(
+            row.text,
+            "The response above is incomplete. The context window is full. Compact the conversation or start a new session."
         );
     }
 

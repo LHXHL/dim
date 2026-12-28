@@ -159,11 +159,11 @@ async fn connect(socket: &std::path::Path) -> Client {
     client
 }
 
-fn startup(endpoint: std::net::SocketAddr) -> Value {
+fn startup(endpoint: std::net::SocketAddr, format: &str) -> Value {
     json!({
         "connection": {
             "baseUrl": format!("http://{endpoint}/v1"),
-            "apiFormat": "openai-compatible",
+            "apiFormat": format,
             "apiKey": "startup-credential"
         },
         "contextWindow": 1_000_000u64,
@@ -176,11 +176,12 @@ async fn create(
     client: &mut Client,
     directory: &std::path::Path,
     endpoint: std::net::SocketAddr,
+    format: &str,
 ) -> String {
     let created = client
         .rpc(
             "session.create",
-            json!({"cwd":directory,"model":{"modelId":"startup-fixture"},"startup":startup(endpoint)}),
+            json!({"cwd":directory,"model":{"modelId":"startup-fixture"},"startup":startup(endpoint, format)}),
         )
         .await;
     assert_ok(&created);
@@ -286,7 +287,7 @@ async fn open_session(
     let server = launch(directory).await;
     let socket = directory.join("ipc/server.sock");
     let mut client = connect(&socket).await;
-    let sid = create(&mut client, directory, endpoint).await;
+    let sid = create(&mut client, directory, endpoint, CHAT).await;
     (server, client, sid)
 }
 
@@ -451,4 +452,437 @@ async fn summary_overflow_during_provider_recovery_splits_before_the_single_rese
     })
     .await
     .unwrap();
+}
+
+const CHAT: &str = "openai-compatible";
+const RESPONSES: &str = "openai-responses";
+const MESSAGES: &str = "anthropic";
+const FULL: &str = "model_context_window_exceeded";
+
+fn stream(frames: &[Value]) -> Response {
+    let mut body = String::new();
+    for frame in frames {
+        if let Some(kind) = frame["type"].as_str() {
+            body.push_str(&format!("event: {kind}\n"));
+        }
+        body.push_str(&format!("data: {frame}\n\n"));
+    }
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn overflow_turn(
+    format: &str,
+    responses: Vec<Response>,
+    input: &str,
+) -> (Vec<Value>, usize, usize) {
+    use axum::http::Uri;
+    let requests = Arc::new(std::sync::Mutex::new((0, 0, responses.into_iter())));
+    let app = Router::new().fallback(post({
+        let requests = requests.clone();
+        move |uri: Uri, Json(body): Json<Value>| {
+            let response = {
+                let (main_requests, summaries, responses) = &mut *requests.lock().unwrap();
+                if body.to_string().contains(SUMMARIZER) {
+                    *summaries += 1;
+                    None
+                } else {
+                    *main_requests += 1;
+                    if *main_requests >= 3 {
+                        responses.next()
+                    } else {
+                        None
+                    }
+                }
+            };
+            async move {
+                response
+                    .unwrap_or_else(|| stream(&super::model_startup::startup_frames(&uri, &body)))
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let temp = directory("dim-overflow-");
+    let mut server = launch(temp.path()).await;
+    let mut client = connect(&temp.path().join("ipc/server.sock")).await;
+    let sid = create(&mut client, temp.path(), endpoint, format).await;
+    for index in 0..2 {
+        turn(&mut client, &sid, &big(index, 8_000.)).await;
+    }
+    turn(&mut client, &sid, input).await;
+    let events = history(&mut client, &sid).await;
+    server.child.kill().await.unwrap();
+    http.abort();
+    let (main_requests, summaries, _) = *requests.lock().unwrap();
+    (events, main_requests, summaries)
+}
+
+async fn assert_recovery(format: &str, response: Response) {
+    let (events, requests, _) = overflow_turn(format, vec![response], &big(2, 8_000.)).await;
+    let failures = failed_outputs(&events);
+    assert_eq!(failures.len(), 1, "{format}: {failures:?}");
+    let data = &failures[0]["data"];
+    assert_eq!(
+        data["failure"]["kind"], "context_too_long",
+        "{format}: {data}"
+    );
+    assert!(!data["budget"].is_null(), "{data}");
+    assert_eq!(compaction_starts(&events).len(), 1);
+    assert_eq!(completed_compactions(&events), 1);
+    assert_eq!(requests, 4);
+    assert_eq!(last_turn_end(&events)["data"]["status"], "completed");
+}
+
+#[tokio::test]
+async fn structured_overflow_rejections_recover_once() {
+    use axum::response::IntoResponse;
+    for (format, body) in [
+        (CHAT, json!({"error":{"code":"1261","message":"rejected"}})),
+        (CHAT, json!({"error":{"code":1261,"message":"rejected"}})),
+        (
+            CHAT,
+            json!({"error":{"code":400,"type":"exceed_context_size_error","message":"rejected","n_prompt_tokens":30001,"n_ctx":30000}}),
+        ),
+        (
+            CHAT,
+            json!({"error":{"code":400,"message":"rejected","metadata":{"error_type":"context_length_exceeded"}}}),
+        ),
+        (
+            MESSAGES,
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"rejected","error_type":"context_length_exceeded"}}),
+        ),
+        (
+            RESPONSES,
+            json!({"error":{"code":"invalid_prompt","type":"invalid_request_error","message":"rejected"},"error_type":"context_length_exceeded"}),
+        ),
+    ] {
+        assert_recovery(
+            format,
+            (StatusCode::BAD_REQUEST, Json(body.clone())).into_response(),
+        )
+        .await;
+        if format == CHAT {
+            assert_recovery(format, stream(&[body])).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn messages_numeric_overflow_recovers_once_before_and_during_streaming() {
+    use axum::response::IntoResponse;
+    let body = json!({"type":"error","error":{"type":"invalid_request_error","code":1261,"message":"rejected"}});
+    assert_recovery(
+        MESSAGES,
+        (StatusCode::BAD_REQUEST, Json(body.clone())).into_response(),
+    )
+    .await;
+    assert_recovery(MESSAGES, stream(&[body])).await;
+}
+
+#[tokio::test]
+async fn messages_stream_overflow_in_error_data_recovers_once() {
+    let frame = json!({"type":"error","error":{"type":"invalid_request_error","message":"rejected","data":{"error_type":"context_length_exceeded"}}});
+    assert_recovery(MESSAGES, stream(&[frame])).await;
+}
+
+#[tokio::test]
+async fn provider_messages_recover_once() {
+    use axum::response::IntoResponse;
+    for (format, body) in [
+        (
+            MESSAGES,
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 209117 tokens > 200000 maximum"}}),
+        ),
+        (
+            "gemini",
+            json!({"error":{
+                "code":400,"status":"INVALID_ARGUMENT",
+                "message":"The input token count (1632254) exceeds the maximum number of tokens allowed (1048576).",
+                "errors":[{"domain":"global","reason":"badRequest",
+                    "message":"The input token count (1632254) exceeds the maximum number of tokens allowed (1048576)."}]
+            }}),
+        ),
+        (
+            CHAT,
+            json!({"error":{"code":"invalid_parameter_error","type":"invalid_request_error","param":null,
+                "message":"<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 983616]"}}),
+        ),
+    ] {
+        assert_recovery(format, stream(std::slice::from_ref(&body))).await;
+        assert_recovery(
+            format,
+            (StatusCode::BAD_REQUEST, Json(body)).into_response(),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn an_upstream_overflow_recovers_once_before_or_during_a_stream() {
+    use axum::response::IntoResponse;
+    let raw = json!({"object":"error","type":"BadRequestError","param":null,"code":400,
+        "message":"Requested token count exceeds the model's maximum context length of 1048576 tokens. You requested a total of 1082013 tokens: 370759 tokens from the input messages and 711254 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit."});
+    let frame = json!({"error":{"message":"Provider returned error","code":400,
+        "metadata":{"raw":raw.to_string(),"provider_name":"Relace","is_byok":false}}});
+    assert_recovery(
+        CHAT,
+        (StatusCode::BAD_REQUEST, Json(frame.clone())).into_response(),
+    )
+    .await;
+    assert_recovery(CHAT, stream(&[frame])).await;
+}
+
+#[tokio::test]
+async fn completion_alone_exceeding_the_window_does_not_start_recovery() {
+    use axum::response::IntoResponse;
+    let body = json!({"object":"error","type":"BadRequestError","param":null,"code":400,
+        "message":"Requested token count exceeds the model's maximum context length of 98304 tokens. You requested a total of 115623 tokens: 10527 tokens from the input messages and 105096 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit."});
+    let response = (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    assert_invalid_request(CHAT, response).await;
+}
+
+async fn assert_invalid_request(format: &str, response: Response) {
+    let (events, requests, summaries) =
+        overflow_turn(format, vec![response], &big(2, 8_000.)).await;
+    assert_eq!(requests, 3, "two setup turns and one rejected request");
+    assert_eq!(summaries, 0);
+    assert!(compaction_starts(&events).is_empty());
+    let failures = failed_outputs(&events);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0]["data"]["failure"]["kind"], "invalid_request");
+    assert_eq!(last_turn_end(&events)["data"]["status"], "failed");
+}
+
+fn anthropic_message_start() -> Value {
+    json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"fixture","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}})
+}
+
+fn anthropic_errors_with_conflicting_data() -> [Value; 4] {
+    [
+        json!({"type":"invalid_request_error","message":"quota exceeded","code":"insufficient_quota"}),
+        json!({"type":"invalid_request_error","message":"quota exceeded"}),
+        json!({"type":"invalid_request_error","message":"prompt is too long","code":"insufficient_quota"}),
+        json!({"type":"invalid_request_error","message":"prompt is too long","statusCode":500}),
+    ].map(|mut error| {
+        error["data"] = json!({"message":"prompt is too long"});
+        json!({"type":"error","error":error})
+    })
+}
+
+#[tokio::test]
+async fn anthropic_first_event_requires_the_original_message_and_type() {
+    for frame in anthropic_errors_with_conflicting_data() {
+        assert_invalid_request(MESSAGES, stream(&[frame])).await;
+    }
+    let frame = json!({"type":"error","error":{"type":"invalid_request_error",
+        "message":"quota exceeded","data":{"type":"invalid_request_error","message":"prompt is too long"}}});
+    assert_invalid_request(MESSAGES, stream(&[frame])).await;
+
+    let mut frame = json!({"type":"error","error":{"type":"invalid_request_error",
+        "message":"prompt is too long"}});
+    assert_recovery(MESSAGES, stream(std::slice::from_ref(&frame))).await;
+    frame["error"]["data"] = json!({"message":"other"});
+    assert_invalid_request(MESSAGES, stream(&[frame])).await;
+}
+
+#[tokio::test]
+async fn anthropic_stream_errors_take_precedence_over_attached_data() {
+    for frame in anthropic_errors_with_conflicting_data() {
+        assert_invalid_request(MESSAGES, stream(&[anthropic_message_start(), frame])).await;
+    }
+    let frame = json!({"type":"error","error":{"type":"invalid_request_error",
+        "message":"prompt is too long","data":{"message":"other"}}});
+    assert_recovery(MESSAGES, stream(&[anthropic_message_start(), frame])).await;
+}
+
+#[tokio::test]
+async fn responses_stream_overflow_without_a_code_recovers_once() {
+    let frame = json!({"type":"response.failed","response":{"status":"failed",
+        "error":{"message":"prompt is too long"}}});
+    assert_recovery(RESPONSES, stream(&[frame])).await;
+}
+
+#[tokio::test]
+async fn an_exact_echo_of_an_overflow_message_can_only_compact_once() {
+    use axum::response::IntoResponse;
+    let input = "prompt is too long";
+    let rejection = || {
+        let echo = json!({"error":{"type":"invalid_request_error","message":input}});
+        (StatusCode::BAD_REQUEST, Json(echo)).into_response()
+    };
+    let (events, requests, _) = overflow_turn(CHAT, vec![rejection(), rejection()], input).await;
+    let failures = failed_outputs(&events);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    for failure in &failures {
+        assert_eq!(failure["data"]["failure"]["kind"], "context_too_long");
+    }
+    assert!(!failures[0]["data"]["budget"].is_null());
+    assert!(failures[1]["data"]["budget"].is_null());
+    assert_eq!(compaction_starts(&events).len(), 1);
+    assert_eq!(completed_compactions(&events), 1);
+    assert_eq!(requests, 4);
+    assert_eq!(last_turn_end(&events)["data"]["status"], "failed");
+}
+
+#[tokio::test]
+async fn responses_stream_overflow_recovers_once() {
+    for mut frame in [
+        json!({"type":"response.failed","response":{"status":"failed","error_type":"context_length_exceeded"}}),
+        json!({"type":"response.failed","response":{"status":"failed"},"error_type":"context_length_exceeded"}),
+    ] {
+        frame["response"]["error"] = json!({"code":"invalid_prompt","message":"rejected"});
+        assert_recovery(RESPONSES, stream(&[frame])).await;
+    }
+}
+
+#[tokio::test]
+async fn a_full_window_without_output_or_usage_recovers_once() {
+    assert_recovery(
+        CHAT,
+        stream(&[json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":FULL}]})]),
+    )
+    .await;
+}
+
+async fn assert_window_stop(format: &str, frames: &[Value], text: &str) {
+    let (events, requests, _) = overflow_turn(format, vec![stream(frames)], &big(2, 8_000.)).await;
+    let end = last_turn_end(&events);
+    assert_eq!(end["data"]["status"], "completed", "{end}");
+    assert_eq!(end["data"]["reason"], "output_limit", "{end}");
+    assert_eq!(requests, 3);
+    assert!(compaction_starts(&events).is_empty());
+    let failures = failed_outputs(&events);
+    assert_eq!(failures.len(), 1);
+    let data = &failures[0]["data"];
+    assert_eq!(data["failure"]["kind"], "output_limit");
+    assert_eq!(
+        data["error"],
+        "The context window is full. Compact the conversation or start a new session."
+    );
+    assert_eq!(data["failure"]["providerCode"], FULL);
+    assert!(data["presentation"].is_null());
+    assert!(data["budget"].is_null());
+    if text.is_empty() {
+        assert!(
+            events.iter().any(|event| is(event, "model/usage")
+                && event["data"]["request_id"] == data["request_id"])
+        );
+    }
+    let reply: String = events
+        .iter()
+        .filter(|event| is(event, "step/text") && event["data"]["request_id"] == data["request_id"])
+        .map(|event| event["data"]["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(reply, text);
+}
+
+#[tokio::test]
+async fn zhipu_keeps_the_reply_when_the_window_fills() {
+    assert_window_stop(CHAT, &[json!({"id":"x","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":FULL}]})], "partial").await;
+}
+
+#[tokio::test]
+async fn usage_alone_prevents_replaying_a_full_window() {
+    assert_window_stop(CHAT, &[json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":FULL}],"usage":{"prompt_tokens":7,"completion_tokens":0,"total_tokens":7}})], "").await;
+}
+
+#[tokio::test]
+async fn anthropic_keeps_the_reply_when_the_window_fills() {
+    assert_window_stop(MESSAGES, &[
+        anthropic_message_start(),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":FULL,"stop_sequence":null},"usage":{"output_tokens":3}}),
+        json!({"type":"message_stop"}),
+    ], "partial").await;
+}
+
+async fn assert_tool_window_stop(arguments: &str, after_recovery: bool) {
+    use axum::response::IntoResponse;
+    let rejection = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"code":"1261","message":"rejected"}})),
+        )
+            .into_response()
+    };
+    let reply = stream(&[
+        json!({"id":"x","choices":[{"index":0,"delta":{"content":"partial"}}]}),
+        json!({"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":"call-read","type":"function",
+            "function":{"name":"read","arguments":arguments}
+        }]}}]}),
+        json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":FULL}]}),
+    ]);
+    let responses = if after_recovery {
+        vec![rejection(), reply, rejection()]
+    } else {
+        vec![reply]
+    };
+    let (events, requests, _) = overflow_turn(CHAT, responses, &big(2, 8_000.)).await;
+    let compactions = usize::from(after_recovery);
+    let failures = failed_outputs(&events);
+    if after_recovery {
+        assert_eq!(failures[0]["data"]["failure"]["kind"], "context_too_long");
+    }
+    let stop = &failures[compactions]["data"];
+    assert_eq!(stop["failure"]["providerCode"], FULL, "{failures:?}");
+    assert_eq!(stop["failure"]["kind"], "output_limit");
+    assert_eq!(stop["failure"]["attempts"], 1 + compactions);
+    assert!(events.iter().any(|event| is(event, "step/text")
+        && event["data"]["request_id"] == stop["request_id"]
+        && event["data"]["delta"] == "partial"));
+    assert!(!events.iter().any(|event| is(event, "step/tool-call")));
+    let results: Vec<_> = events
+        .iter()
+        .filter(|event| is(event, "step/tool-result"))
+        .collect();
+    assert_eq!(results.len(), 1);
+    let closed = &results[0]["data"];
+    assert_eq!(closed["request_id"], stop["request_id"]);
+    assert!(closed["call_event_id"].is_null());
+    assert_eq!(closed["results"].as_array().unwrap().len(), 1);
+    assert_eq!(closed["results"][0]["call_id"], "call-read");
+    let result = &closed["results"][0]["result"];
+    assert_eq!(result["isError"], true, "{result}");
+    let expected = if arguments.ends_with('}') {
+        "Tool was not executed: the model output ended"
+    } else {
+        "Tool was not executed: the model output ended before its arguments were complete"
+    };
+    assert_eq!(result["content"], expected);
+    assert_eq!(
+        compaction_starts(&events).len(),
+        compactions,
+        "{requests} requests"
+    );
+    assert_eq!(completed_compactions(&events), compactions);
+    assert_eq!(
+        requests,
+        3 + compactions,
+        "no continuation after the window fills"
+    );
+    let end = last_turn_end(&events);
+    assert_eq!(end["data"]["status"], "completed");
+    assert_eq!(end["data"]["reason"], "output_limit");
+}
+
+#[tokio::test]
+async fn window_stop_closes_a_cut_call_after_recovery() {
+    assert_tool_window_stop(r#"{"path":"note"#, true).await;
+}
+
+#[tokio::test]
+async fn window_stop_closes_a_cut_call_without_recovery() {
+    assert_tool_window_stop(r#"{"path":"note"#, false).await;
+}
+
+#[tokio::test]
+async fn window_stop_closes_a_complete_call_without_execution() {
+    assert_tool_window_stop(r#"{"path":"note.txt"}"#, false).await;
 }

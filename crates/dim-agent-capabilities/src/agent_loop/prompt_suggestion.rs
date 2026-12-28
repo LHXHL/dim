@@ -1242,6 +1242,7 @@ async fn read_line(
             | Ok(ModelChunk::ToolUse(_))
             | Ok(ModelChunk::ProviderTool(_)) => return Err("failed"),
             Ok(ModelChunk::MessageStop { .. }) => break,
+            Err(error) if error.is_context_window_stop() => break,
             Ok(_) => {}
             Err(_) => return Err("failed"),
         }

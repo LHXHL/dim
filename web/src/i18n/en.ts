@@ -263,6 +263,7 @@ const en = {
   "failure.details.retryAfter": "the provider asked to wait {seconds} s",
   "failure.details.status": "status: {status}",
   "failure.details.tried": "tried {count} times over {seconds} s",
+  "failure.contextWindowFull": "The context window is full.",
   "failure.incomplete": "The response above is incomplete.",
   "failure.seeDetails": "See the details",
   "failure.retryAnnouncement": "Retrying, attempt {attempt} of {max}: {reason}",

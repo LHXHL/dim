@@ -925,6 +925,40 @@ async fn a_cut_tool_call_takes_a_content_filter_queued_behind_it() {
 }
 
 #[tokio::test]
+async fn a_full_window_explains_a_cut_tool_call_without_running_it() {
+    let (stream, _, abort, dropped) = fixture_ending(vec![
+        Ok(start()),
+        Ok(tool_start()),
+        Ok(tool(r#"{"query":"#)),
+        Ok(StreamPart::Finish {
+            finish_reason: FinishReason {
+                unified: FinishReasonUnified::Length,
+                raw: Some("model_context_window_exceeded".into()),
+            },
+            usage: NativeUsage::default(),
+            provider_metadata: None,
+        }),
+    ]);
+    let chunks = stream.collect::<Vec<_>>().await;
+    assert!(
+        matches!(
+            chunks.last(),
+            Some(Err(HostError::Failed { model: Some(facts), .. }))
+                if facts.kind == ModelFailureKind::OutputLimit
+                    && facts.provider_code.as_deref() == Some("model_context_window_exceeded")
+        ),
+        "{chunks:?}"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, Ok(ModelChunk::ToolUse(_))))
+    );
+    assert!(abort.is_aborted());
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn a_stalled_stream_after_a_cut_tool_call_keeps_its_parse_failure() {
     let (mut stream, _, abort, dropped) = fixture(vec![
         Ok(start()),
@@ -1212,7 +1246,51 @@ fn a_failure_kind_follows_one_precedence_rule() {
         HttpResponse as Http, StreamEvent as Event, Transport,
     };
 
-    let cases: [(ApiCallErrorOrigin, Option<u16>, &[&str], ModelFailureKind); 22] = [
+    let cases: [(ApiCallErrorOrigin, Option<u16>, &[&str], ModelFailureKind); 31] = [
+        (Http, Some(400), &["1261"], ModelFailureKind::ContextTooLong),
+        (
+            Http,
+            Some(400),
+            &["exceed_context_size_error"],
+            ModelFailureKind::ContextTooLong,
+        ),
+        (
+            Http,
+            Some(429),
+            &["rate_limit_exceeded"],
+            ModelFailureKind::RateLimited,
+        ),
+        (
+            Http,
+            Some(402),
+            &["payment_required"],
+            ModelFailureKind::QuotaExhausted,
+        ),
+        (
+            Http,
+            Some(413),
+            &["payload_too_large"],
+            ModelFailureKind::InvalidRequest,
+        ),
+        (Http, Some(400), &["1210"], ModelFailureKind::InvalidRequest),
+        (
+            Http,
+            Some(400),
+            &["max_tokens_exceeded"],
+            ModelFailureKind::InvalidRequest,
+        ),
+        (
+            Http,
+            Some(400),
+            &["token_limit_exceeded"],
+            ModelFailureKind::InvalidRequest,
+        ),
+        (
+            Http,
+            Some(400),
+            &["string_too_long"],
+            ModelFailureKind::InvalidRequest,
+        ),
         (
             Http,
             Some(400),
@@ -1648,6 +1726,18 @@ fn call_failure(
         serde_json::json!({}),
     )
     .with_origin(origin);
+    if origin == ApiCallErrorOrigin::StreamEvent
+        && let Some(message) = [
+            "/error/message",
+            "/response/error/message",
+            "/validationException/message",
+            "/message",
+        ]
+        .into_iter()
+        .find_map(|path| data.pointer(path)?.as_str())
+    {
+        detail.message = message.to_owned();
+    }
     detail.status_code = status;
     detail.data = Some(data);
     detail.provider_code = provider_code.map(str::to_owned);
@@ -1664,6 +1754,174 @@ fn classified(failure: AiMuxError) -> (HostErrorKind, ModelFailureFacts) {
         panic!("a classified failure carries facts");
     };
     (kind, *model)
+}
+
+#[test]
+fn provider_messages_identify_context_overflows_without_specific_codes() {
+    use ModelFailureKind::ContextTooLong;
+    use aimux_provider::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event};
+
+    for body in [
+        json!({"error":{"message":"This model's maximum context length is 1048576 tokens. However, you requested 1787370 tokens (1403370 in the messages, 384000 in the completion). Please reduce the length of the messages or completion.","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}),
+        json!({"error":{"type":"invalid_request_error","message":"Input token length too long"}}),
+        json!({"error":{"type":"invalid_request_error","message":"Invalid request: Your request exceeded model token limit: 262144 (requested: 409396)"}}),
+        json!({"error":{"code":"invalid_parameter_error","type":"invalid_request_error","param":null,
+            "message":"<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 202745]"}}),
+        json!({"message":"Input is too long for requested model."}),
+    ] {
+        let (_, facts) = classified(call_failure(Http, Some(400), body.clone(), None));
+        assert_eq!(facts.kind, ContextTooLong, "{body}");
+    }
+    for code in [json!("1210"), json!(1210)] {
+        let body = json!({"error":{"code":code,"message":"API 调用参数有误，请检查文档。Requested token count exceeds the model's maximum context length of 25480 tokens. You requested a total of 25515 tokens: 22515 tokens from the input messages and 3000 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit."}});
+        for (origin, provider_code) in [(Http, None), (Event, Some("1210"))] {
+            let (_, facts) =
+                classified(call_failure(origin, Some(400), body.clone(), provider_code));
+            assert_eq!(facts.kind, ContextTooLong, "{origin:?}: {body}");
+        }
+    }
+    let bedrock = json!({"validationException":{
+        "message":"The model returned the following errors: Input is too long for requested model."
+    }});
+    let (_, facts) = classified(call_failure(
+        Event,
+        Some(400),
+        bedrock,
+        Some("validationException"),
+    ));
+    assert_eq!(facts.kind, ContextTooLong);
+    let frame = json!({"type":"response.failed","response":{"status":"failed",
+        "error":{"message":"prompt is too long"}}});
+    let (_, facts) = classified(call_failure(Event, Some(500), frame, None));
+    assert_eq!(facts.kind, ContextTooLong);
+}
+
+#[test]
+fn specific_codes_and_http_status_take_precedence_over_overflow_messages() {
+    use ModelFailureKind::{
+        ContextTooLong, InvalidRequest, Network, QuotaExhausted, RateLimited, Unknown,
+    };
+    use aimux_provider::ApiCallErrorOrigin::{
+        HttpResponse as Http, StreamEvent as Event, Transport,
+    };
+
+    let message = "prompt is too long: 209375 tokens > 200000 maximum";
+    for (origin, status, code, want) in [
+        (Http, Some(400), None, ContextTooLong),
+        (Event, None, None, ContextTooLong),
+        (Event, Some(401), None, Unknown),
+        (Event, Some(503), None, Unknown),
+        (Event, Some(429), None, Unknown),
+        (Event, Some(413), None, Unknown),
+        (Http, Some(413), None, InvalidRequest),
+        (Http, Some(429), None, RateLimited),
+        (Http, Some(422), None, InvalidRequest),
+        (Transport, Some(400), None, Network),
+        (Http, Some(400), Some("insufficient_quota"), QuotaExhausted),
+        (Http, Some(400), Some("rate_limit_exceeded"), RateLimited),
+        (
+            Http,
+            Some(400),
+            Some("string_above_max_length"),
+            InvalidRequest,
+        ),
+        (Http, Some(400), Some("unrecognized"), InvalidRequest),
+    ] {
+        let body = json!({"error":{"message":message}});
+        let (_, facts) = classified(call_failure(origin, status, body, code));
+        assert_eq!(facts.kind, want, "{origin:?} {status:?} {code:?}");
+    }
+    for text in [
+        "Too many tokens, please wait before trying again.",
+        "Token limit reached: too many tokens per minute",
+    ] {
+        let (_, facts) = classified(call_failure(
+            Http,
+            Some(429),
+            json!({"message":text}),
+            Some("ThrottlingException"),
+        ));
+        assert_eq!(facts.kind, RateLimited);
+    }
+    for (status, want) in [
+        (401, ModelFailureKind::AuthRejected),
+        (429, RateLimited),
+        (500, ModelFailureKind::ServerError),
+        (503, ModelFailureKind::ServerError),
+    ] {
+        let body = json!({"code":status,"message":message});
+        assert_eq!(
+            classified(call_failure(Event, None, body, None)).1.kind,
+            want
+        );
+        for body in [
+            json!({"type":"error","status":status,"error":{"message":message}}),
+            json!({"statusCode":status,"message":message}),
+        ] {
+            let (_, facts) = classified(call_failure(Event, Some(status), body.clone(), None));
+            assert_eq!(facts.kind, Unknown, "{body}");
+        }
+    }
+    let mut failure = call_failure(Http, Some(400), json!({"message":message}), None);
+    let AiMuxError::ApiCall(detail) = &mut failure else {
+        unreachable!()
+    };
+    detail.response_headers = Some(HashMap::from([(
+        "x-amzn-errortype".into(),
+        "ThrottlingException".into(),
+    )]));
+    assert_eq!(classified(failure).1.kind, InvalidRequest);
+}
+
+#[test]
+fn completion_budgets_that_fill_the_window_remain_invalid_requests() {
+    use aimux_provider::ApiCallErrorOrigin::HttpResponse as Http;
+    let raw = json!({"object":"error","type":"BadRequestError","param":null,"code":400,
+        "message":"Requested token count exceeds the model's maximum context length of 98304 tokens. You requested a total of 115623 tokens: 10527 tokens from the input messages and 105096 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit."});
+    for body in [
+        json!({"error":{"message":"Provider returned error","code":400,"metadata":{"raw":raw.to_string()}}}),
+        raw,
+        json!({"error":{"message":"This model's maximum context length is 8192 tokens. However, you requested 8193 tokens (1 in the messages, 8192 in the completion). Please reduce the length of the messages or completion."}}),
+        json!({"error":{"message":"This model's maximum context length is 18446744073709551616 tokens. However, you requested 8193 tokens (8192 in the messages, 1 in the completion). Please reduce the length of the messages or completion."}}),
+    ] {
+        let (_, facts) = classified(call_failure(Http, Some(400), body.clone(), None));
+        assert_eq!(facts.kind, ModelFailureKind::InvalidRequest, "{body}");
+    }
+}
+
+#[test]
+fn quoted_messages_and_unrelated_limits_remain_invalid_requests() {
+    use aimux_provider::ApiCallErrorOrigin::HttpResponse as Http;
+    let message = "prompt is too long: 209375 tokens > 200000 maximum";
+    let raw = json!({"error":{"type":"invalid_request_error","message":message}});
+    for body in [
+        json!({"error":{"code":"1210","message":"API 调用参数有误，请检查文档。"}}),
+        json!({"error":{"code":1210,"message":"API 调用参数有误，请检查文档。"}}),
+        json!({"error":{"code":"string_above_max_length","message":"Invalid 'metadata': string too long. Expected a string with maximum length 64."}}),
+        json!({"error":{"message":"too many tokens"}}),
+        json!({"error":{"message":"token limit exceeded"}}),
+        json!({"error":{"message":"string too long"}}),
+        json!({"error":{"message":"input exceeds the limit of 1000"}}),
+        json!({"error":{"message":"<400> InternalError.Algo.InvalidParameter: Range of max_tokens should be [1, 65536]"}}),
+        json!({"error":{"message":"prompt is too long: x tokens > 200000 maximum"}}),
+        json!({"error":{"message":format!("Invalid value: {message}")}}),
+        json!({"error":{"message":format!("{message} per minute")}}),
+        json!({"error":{"message":"Invalid parameter","param":message},"message":message}),
+        json!({"error":{"code":429,"message":message}}),
+        json!({"type":"rate_limit_error","error":{"message":message}}),
+        json!({"error":{"status_code":429,"message":message}}),
+        json!({"error":{"status":"RESOURCE_EXHAUSTED","message":message}}),
+        json!({"error":{"code":"other","type":"invalid_request_error","message":message}}),
+        json!({"error":{"metadata":{"error_type":"token_limit_exceeded","raw":raw.to_string()}}}),
+        json!({"error":{"metadata":{"provider_code":"quota_exceeded","raw":raw.to_string()}}}),
+        json!({"error":{"metadata":{"raw":json!({"error":{"code":"rate_limit_error","message":message}}).to_string()}}}),
+        json!({"error":{"message":message,"metadata":{"raw":json!({"code":429}).to_string()}}}),
+        json!({"error":{"metadata":{"raw":json!({"details":{"message":message}}).to_string()}}}),
+        json!({"error":{"metadata":{"raw":format!("broken JSON {message}")}}}),
+    ] {
+        let (_, facts) = classified(call_failure(Http, Some(400), body.clone(), None));
+        assert_eq!(facts.kind, ModelFailureKind::InvalidRequest, "{body}");
+    }
 }
 
 #[test]
@@ -1840,6 +2098,34 @@ fn a_stream_event_status_written_as_a_number_is_a_class_label() {
                 code: None,
             },
             "{code}"
+        );
+    }
+}
+
+#[test]
+fn numeric_provider_codes_classify_without_changing_http_details() {
+    use aimux_provider::ApiCallErrorOrigin::{HttpResponse, StreamEvent};
+
+    for (origin, code, expected) in [
+        (HttpResponse, 1210, ModelFailureKind::InvalidRequest),
+        (HttpResponse, 1261, ModelFailureKind::ContextTooLong),
+        (StreamEvent, 1261, ModelFailureKind::ContextTooLong),
+    ] {
+        let (kind, facts) = classified(call_failure(
+            origin,
+            Some(400),
+            json!({"error": {"code": code, "type": "invalid_request_error"}}),
+            None,
+        ));
+        assert_eq!(facts.kind, expected, "{origin:?} {code}");
+        assert_eq!(facts.status, Some(400));
+        assert_eq!(facts.provider_code, None);
+        assert_eq!(
+            kind,
+            HostErrorKind::Http {
+                status: Some(400),
+                code: None
+            }
         );
     }
 }

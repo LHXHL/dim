@@ -352,6 +352,7 @@ mod tests {
             }
             for key in [
                 "The response above is incomplete.",
+                "The context window is full.",
                 "This period's credits are used up.",
                 "Your plan has expired.",
                 "No active plan.",
