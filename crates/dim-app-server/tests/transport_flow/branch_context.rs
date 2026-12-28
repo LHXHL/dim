@@ -121,7 +121,7 @@ fn initial_configuration() -> ConfigureUpdate {
     }
 }
 
-fn context_builder(
+fn context_without_tools(
     initial: Option<ConfigureUpdate>,
     gate: Option<Arc<CompactionGate>>,
 ) -> AgentBuilder {
@@ -145,6 +145,14 @@ fn context_builder(
                 Ok(Box::new(ContextMethodsPlugin::new(names)?))
             }),
         );
+    builder
+}
+
+fn context_builder(
+    initial: Option<ConfigureUpdate>,
+    gate: Option<Arc<CompactionGate>>,
+) -> AgentBuilder {
+    let mut builder = context_without_tools(initial, gate);
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     builder
 }
@@ -409,4 +417,130 @@ async fn a_stored_line_without_configuration_adopts_it_on_resume() {
     server.shutdown();
     server.join().await.unwrap();
     tokio::fs::remove_dir_all(directory).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_changes_match_live_results_after_compaction_and_restart() {
+    use super::deletion::{Store, turn};
+    use dim_agent_capabilities::workspace_tools::{self, WorkspaceToolsConfig};
+
+    async fn changes(client: &mut Client, sid: &str) -> Vec<Value> {
+        let reply = client
+            .rpc(
+                "session.history",
+                json!({"sessionId":sid,"branchId":"main","after":0,"limit":256}),
+            )
+            .await;
+        assert_ok(&reply);
+        assert_eq!(reply["result"]["done"], true);
+        reply["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["name"] == "tool-result")
+            .map(|event| {
+                event["data"]["results"][0]["result"]["structuredContent"]["fileChange"].clone()
+            })
+            .collect()
+    }
+
+    let store = Store::new();
+    let work = store.0.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let gate = Arc::new(CompactionGate::default());
+    let build = || {
+        let mut builder = context_without_tools(Some(initial_configuration()), Some(gate.clone()));
+        workspace_tools::install(
+            &mut builder,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: store.0.join("outputs"),
+            },
+        );
+        builder
+    };
+    let server = serve(build(), store.config()).await.unwrap();
+    let mut client = Client::new_version(&server, true, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":work, "tools":["write","edit"], "permissionPolicy":{"preset":"full-access"},
+                "model":{"provider":"mock","modelId":"initial"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    let mut live = Vec::new();
+    for (tool, input, operation) in [
+        ("write", json!({"path":"note","content":"a\r\nold"}), "add"),
+        (
+            "edit",
+            json!({"path":"note","edits":[{"oldText":"old","newText":"new"}]}),
+            "modify",
+        ),
+    ] {
+        turn(&mut client, sid, &format!("tool:{tool} {input}")).await;
+        loop {
+            let notice = client.notice("session.event").await;
+            let event = &notice["params"]["event"];
+            if event["name"] == "tool-result" {
+                let result = &event["data"]["results"][0]["result"];
+                let change = &result["structuredContent"]["fileChange"];
+                assert_eq!(change["operation"], operation, "{result}");
+                assert_eq!(change["path"], json!(work.join("note")));
+                assert!(
+                    change["hunks"]
+                        .as_str()
+                        .unwrap()
+                        .contains("\\ No newline at end of file")
+                );
+                live.push(change.clone());
+                break;
+            }
+        }
+    }
+    std::fs::remove_file(work.join("note")).unwrap();
+    turn(&mut client, sid, "last turn").await;
+    gate.proceed.notify_one();
+    let compacted = client
+        .rpc(
+            "session.context.compact",
+            json!({"sessionId":sid,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(compacted["result"]["status"], "completed", "{compacted}");
+    assert_eq!(changes(&mut client, sid).await, live);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = serve(build(), store.config()).await.unwrap();
+    let mut client = Client::new_version(&server, true, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    assert_eq!(changes(&mut client, sid).await, live);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[test]
+fn replay_keeps_a_legacy_display_diff_without_synthesizing_file_changes() {
+    let previous = json!({
+        "id":"result", "sequence":2, "create_at":1000, "type":"step", "name":"tool-result",
+        "data":{
+            "turn_id":"turn", "request_id":"request", "call_event_id":"batch",
+            "results":[{"call_id":"write", "result":{
+                "content":"Wrote note",
+                "structuredContent":{
+                    "path":"note", "bytesWritten":3, "revision":"a".repeat(64),
+                    "diff":"--- /dev/null\n+++ note\n@@ -0,0 +1,1 @@\n+old"
+                }
+            }}]
+        }
+    });
+    let event = serde_json::from_value(previous.clone()).unwrap();
+    assert_eq!(v1_events(&[Arc::new(event)], 0), vec![previous]);
 }

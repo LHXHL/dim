@@ -903,6 +903,25 @@ async fn remote_only_session_routes_tools_isolates_local_and_never_falls_back() 
         results[0]
     );
     assert!(!results[1].1, "{:?}", results[1]);
+    for (index, operation) in [(1, "add"), (2, "modify")] {
+        let change = &results[index].3.as_ref().unwrap()["fileChange"];
+        assert_eq!(change["path"], json!(home.worker_a().join("created.txt")));
+        assert_eq!(change["operation"], operation);
+        assert!(change["hunks"].is_string());
+    }
+    {
+        use dim_agent_types::{MessageContent, MessagePart};
+        let captured = requests.lock().unwrap();
+        let messages = &captured.last().unwrap().messages;
+        for result in &results[1..=2] {
+            assert!(messages.iter().any(|message| {
+                matches!(&message.content, MessageContent::Parts(parts)
+                    if parts.iter().any(|part| matches!(part, MessagePart::ToolResult {
+                        content: ToolContent::Text(text), structured_content: None, ..
+                    } if text == &result.2)))
+            }));
+        }
+    }
     assert!(!home.local_dir().join("created.txt").exists());
     assert_eq!(
         std::fs::read_to_string(home.worker_a().join("created.txt")).unwrap(),
