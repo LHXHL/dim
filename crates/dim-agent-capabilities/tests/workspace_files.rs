@@ -1288,7 +1288,13 @@ fn apply_change(workspace: &Workspace, before: Option<&[u8]>, result: &ToolResul
     );
     let output = std::process::Command::new("git")
         .current_dir(&workspace.root)
-        .args(["-c", "core.autocrlf=false", "apply", "change.patch"])
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "apply",
+            "--whitespace=nowarn",
+            "change.patch",
+        ])
         .output()
         .unwrap();
     assert!(
