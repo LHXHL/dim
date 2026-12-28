@@ -170,6 +170,41 @@ fn max_tokens(body: &Value) -> Option<u64> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_agent_can_use_the_configured_model() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let capture = Arc::new(Capture::default());
+        let address = provider(capture.clone()).await;
+        let directory = private_temp_dir("dim-configured-agent");
+        let root = directory.path();
+        let models = models(&models_file(root, &format!("http://{address}/v1")));
+        let server = launch_configured(root, models, None, None).await;
+        assert!(server.agent().is_some());
+        let mut client = Client::new_version(&server, false, 3).await;
+
+        let agent = client.rpc("agent.create", json!({})).await;
+        assert_ok(&agent);
+        let agent_id = agent["result"]["agentId"].as_str().unwrap();
+        let params = json!({"agentId":agent_id,"cwd":root,"tools":[]});
+        let session = client.rpc("session.create", params).await;
+        assert_ok(&session);
+        let id = &session["result"]["sessionId"];
+        let prompt = "Hello from the second agent";
+        let input = json!({"sessionId":id,"branchId":"main","text":prompt});
+        assert_ok(&client.rpc("session.submit", input).await);
+        let branch = json!({"sessionId":id,"branchId":"main"});
+        assert_ok(&client.rpc("session.idle", branch).await);
+        assert!(capture.requests.lock().unwrap().iter().any(|request| {
+            request["model"] == "small" && request["messages"].to_string().contains(prompt)
+        }));
+
+        server.shutdown();
+        server.join().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_configured_profile_provides_and_runs_the_provider_service() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let capture = Arc::new(Capture::default());

@@ -49,7 +49,6 @@ pub fn register_names(builder: &mut AgentBuilder) {
 
 pub fn install(builder: &mut AgentBuilder) {
     register_names(builder);
-    builder.process_value(std::sync::Arc::new(ModelRequestRecording::default()));
     builder.require_feature(
         dim_agent_runtime::Feature::new("ConfiguredModel").session("ConfiguredModel", |names| {
             Ok(Box::new(ConfiguredModelPlugin::new(names)?))
