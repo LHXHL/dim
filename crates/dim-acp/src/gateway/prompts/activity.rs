@@ -29,9 +29,13 @@ pub(in crate::gateway) struct Activity {
     ended_through: u64,
 }
 
-impl Activity {
+impl Session {
     fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        start.is_some_and(|start| self.compacting.remove(&start).is_some())
+        let kind = start.and_then(|id| self.v2.activity.compacting.remove(&id));
+        if let (Some(CompactionTrigger::Manual), Some(cmd)) = (kind, self.v2.commands.front_mut()) {
+            cmd.compact_branch = None;
+        }
+        kind.is_some()
     }
 }
 
@@ -576,7 +580,7 @@ impl Session {
                 activity.compacting.insert(event.sequence, data.trigger);
             }
             EventContent::Compaction(d) => {
-                if !activity.finish_compaction(d.start) {
+                if !self.finish_compaction(d.start) {
                     return updates;
                 }
                 settled = Some(match &d.outcome {
@@ -585,8 +589,8 @@ impl Session {
                     _ => Reason::EndTurn,
                 });
             }
-            EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
-                settled = Some(Reason::EndTurn);
+            EventContent::CompactionSummary(d) => {
+                settled = self.finish_compaction(d.start).then_some(Reason::EndTurn);
             }
             EventContent::ExecStarted(d) => {
                 let id = json!(["background", d.task_id]).to_string();

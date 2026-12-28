@@ -450,7 +450,7 @@ pub(super) struct Read<'a> {
     session_id: &'a str,
     branch_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    through: Option<u64>,
+    pub(super) through: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     after: Option<Value>,
 }
@@ -702,18 +702,18 @@ pub(super) async fn scan(
     mut after: u64,
     through: u64,
     mut visit: impl FnMut(Event) -> bool,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     while after < through {
         let (events, _, next) = step(catch_up(rpc, id, branch, after, Some(through))).await?;
         for event in events {
             if visit(event) {
-                return Ok(true);
+                return Ok(());
             }
         }
         let Some(cursor) = next else { break };
         after = cursor;
     }
-    Ok(false)
+    Ok(())
 }
 
 pub(super) async fn directory(rpc: &Rpc, id: &str) -> Result<BranchDirectory, Error> {
