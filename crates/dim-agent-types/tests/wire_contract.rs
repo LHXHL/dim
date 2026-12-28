@@ -274,6 +274,31 @@ fn failure_chain_roundtrips_and_rejects_invalid_contracts() {
 }
 
 #[test]
+fn usage_totals_include_details_and_distinguish_zero_from_unreported() {
+    let usage = Usage::from_token_counts(
+        100.0 + 20.0 + 5.0,
+        30.0 + 7.0,
+        Some(20.0),
+        Some(5.0),
+        Some(7.0),
+    );
+    equal_json(
+        &serde_json::to_value(usage).unwrap(),
+        &json!({
+            "promptTokens": 125, "completionTokens": 37, "totalTokens": 162,
+            "cacheReadTokens": 20, "cacheWriteTokens": 5, "reasoningTokens": 7
+        }),
+    );
+    let usage = Usage::from_token_counts(100.0, 30.0, Some(0.0), None, None);
+    equal_json(
+        &serde_json::to_value(usage).unwrap(),
+        &json!({
+            "promptTokens": 100, "completionTokens": 30, "totalTokens": 130, "cacheReadTokens": 0
+        }),
+    );
+}
+
+#[test]
 fn reasoning_tokens_are_optional_and_absent_when_unreported() {
     let old = fixture("model/usage", None);
     let old_event: AgentEvent = serde_json::from_value(old.clone()).unwrap();

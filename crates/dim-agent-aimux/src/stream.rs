@@ -653,18 +653,13 @@ fn reasoning_metadata(
 }
 
 fn usage_chunk(usage: NativeUsage) -> Option<Usage> {
-    let prompt_tokens = usage.input_tokens.total?;
-    let completion_tokens = usage.output_tokens.total?;
-    Some(Usage {
-        prompt_tokens: f64::from(prompt_tokens),
-        completion_tokens: f64::from(completion_tokens),
-        total_tokens: (u64::from(prompt_tokens) + u64::from(completion_tokens)) as f64,
-        cache_read_tokens: usage.input_tokens.cache_read.map(f64::from),
-        cache_write_tokens: usage.input_tokens.cache_write.map(f64::from),
-        reasoning_tokens: usage.output_tokens.reasoning.map(f64::from),
-        cost: None,
-        currency: None,
-    })
+    Some(Usage::from_token_counts(
+        f64::from(usage.input_tokens.total?),
+        f64::from(usage.output_tokens.total?),
+        usage.input_tokens.cache_read.map(f64::from),
+        usage.input_tokens.cache_write.map(f64::from),
+        usage.output_tokens.reasoning.map(f64::from),
+    ))
 }
 
 fn reply_failure(kind: ModelFailureKind, reason: &str) -> HostError {
