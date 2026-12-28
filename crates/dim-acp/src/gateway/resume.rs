@@ -1099,7 +1099,9 @@ impl Gateway {
         let token = self.next_preparation;
         let switch = s.v2.switching.get_or_insert_default();
         switch.token = token;
-        switch.refresh |= std::mem::take(&mut switch.stale);
+        if !switch.reconnecting() {
+            switch.refresh |= std::mem::take(&mut switch.stale);
+        }
         let cwd = s.cwd.clone();
         let rpc = self.rpc.clone();
         let reconnect = switch.reconnect;
@@ -1176,7 +1178,7 @@ impl Gateway {
         }
         if s.removing && !switch.reconnecting() {
             s.switch_dirty = true;
-        } else if switch.stale {
+        } else if switch.stale && !switch.reconnecting() {
             let branch = match result {
                 Ok(SyncResult::Snapshot(snapshot)) => snapshot.default,
                 _ => None,
@@ -1237,9 +1239,11 @@ impl Gateway {
                         return Ok(());
                     };
                     s.projection.through = next.unwrap_or(through);
-                    if next.is_some() {
-                        s.v2.switching.as_mut().unwrap().reconnect =
-                            Some(Reconnect::History(Some(through)));
+                    let switch = s.v2.switching.as_mut().unwrap();
+                    if switch.stale || next.is_some() {
+                        switch.reconnect = Some(Reconnect::History(
+                            (!std::mem::take(&mut switch.stale)).then_some(through),
+                        ));
                         self.sync(id, None, false);
                         return Ok(());
                     }

@@ -2271,3 +2271,52 @@ async fn restart_preserves_compaction_started_in_the_gap() {
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn overflow_during_reconnect_continues_from_the_delivered_page() {
+    let (mut h, mut c) = open(false).await;
+    let first = reconnect_read(&mut c, "fixture", 11).await;
+    let part = "z".repeat(65536);
+    for seq in 12..=140 {
+        c.event("main", delta(seq, "text", &part));
+    }
+    c.ok(
+        &first,
+        page(
+            11,
+            json!([
+                message("offline", 9),
+                terminal("offline", 10, "applied"),
+                turn("t", 11, None)
+            ]),
+        ),
+    );
+    let follow = c.call("session.history").await;
+    assert_eq!(follow["params"]["after"], 11);
+    assert!(follow["params"]["through"].is_null());
+    update(&mut h, "session_info_update").await;
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "offline");
+    h.state("running").await;
+    for start in [12, 55, 98] {
+        let current = if start == 12 {
+            follow.clone()
+        } else {
+            c.call("session.history").await
+        };
+        let events = (start..start + 43)
+            .map(|n| delta(n, "text", &part))
+            .collect::<Vec<_>>();
+        c.ok(
+            &current,
+            json!({"through":140,"nextAfter":start+42,"done":start==98,"events":events}),
+        );
+        for _ in 0..43 {
+            assert_eq!(
+                update(&mut h, "agent_message_chunk").await["content"]["text"],
+                part
+            );
+        }
+    }
+    update(&mut h, "config_option_update").await;
+    h.finish().await;
+}
