@@ -1066,7 +1066,7 @@ async fn shared_close_does_not_claim_an_existing_input() {
     }
 }
 
-fn changed(branch: &str, seq: u64) -> Value {
+pub(super) fn changed(branch: &str, seq: u64) -> Value {
     json!({"id":format!("change-{seq}"),"sequence":seq,"create_at":1,"type":"branch","name":"default",
         "data":{"branch":branch,"source":{"kind":"user","operation_id":"op"}}})
 }

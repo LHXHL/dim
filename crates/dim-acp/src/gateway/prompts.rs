@@ -513,6 +513,10 @@ impl State {
 }
 
 impl Session {
+    pub(super) fn stopping_turns(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.v2.stops.iter().filter_map(Stop::turn)
+    }
+
     fn active_turn(&self) -> Option<(&str, &str)> {
         if let Some(next) = &self.v2.destination {
             return Some((next.branch.as_deref()?, next.turn.as_deref()?));
@@ -522,11 +526,7 @@ impl Session {
 
     pub(super) fn cancelling_turn(&self) -> Option<(&str, &str)> {
         let active = self.active_turn()?;
-        self.v2
-            .stops
-            .iter()
-            .filter_map(Stop::turn)
-            .find(|target| *target == active)
+        self.stopping_turns().find(|target| *target == active)
     }
 
     pub(super) fn cancel_v2(&mut self) {
@@ -994,7 +994,6 @@ impl Gateway {
                         && self.rpc.ready()
                         && s.removal.is_none()
                         && let Some((branch, turn)) = stop.turn()
-                        && s.active_turn() == Some((branch, turn))
                     {
                         self.reopen_interactions(&id, |request| {
                             request.foreground(&id, branch, turn)

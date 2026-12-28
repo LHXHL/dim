@@ -1086,9 +1086,9 @@ impl Gateway {
             approval: Some(approval.clone()),
         };
         let withdraw = self.closing.contains_key(&approval.session_id)
-            || session.cancelling_turn().is_some_and(|(branch, turn)| {
-                interaction.foreground(&approval.session_id, branch, turn)
-            });
+            || session
+                .stopping_turns()
+                .any(|(branch, turn)| interaction.foreground(&approval.session_id, branch, turn));
         self.interactions.insert(key.clone(), interaction);
         if withdraw {
             token.cancel();
@@ -2672,7 +2672,7 @@ impl Gateway {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                     s.cancel_v2();
-                    if let Some((branch, turn)) = s.cancelling_turn() {
+                    for (branch, turn) in s.stopping_turns() {
                         for interaction in self.interactions.values() {
                             if interaction.foreground(&id, branch, turn) {
                                 interaction.token.cancel();
@@ -5194,8 +5194,8 @@ impl Gateway {
             );
             if self.interactions.contains_key(&key)
                 || session
-                    .cancelling_turn()
-                    .is_some_and(|(branch, _)| branch == call.branch_id)
+                    .stopping_turns()
+                    .any(|(branch, _)| branch == call.branch_id)
             {
                 continue;
             }
