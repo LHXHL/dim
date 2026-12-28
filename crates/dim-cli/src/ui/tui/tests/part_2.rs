@@ -440,6 +440,7 @@ pub(super) fn a_replaced_composer_still_shows_the_disconnect_and_keyboard_notice
                 tool_name: "exec".into(),
                 tool_input: serde_json::Value::Null,
                 env: None,
+                grant: None,
                 always: None,
             }],
             ..ViewSnapshot::default()
@@ -510,6 +511,7 @@ pub(super) fn a_replaced_composer_keeps_a_narrow_notice_whole() {
                 tool_name: "exec".into(),
                 tool_input: serde_json::Value::Null,
                 env: None,
+                grant: None,
                 always: None,
             }],
             ..ViewSnapshot::default()
@@ -550,6 +552,7 @@ pub(super) fn reconnecting_keeps_draft_and_reconnected_distinguishes_instance_id
                 tool_name: "exec".into(),
                 tool_input: serde_json::Value::Null,
                 env: None,
+                grant: None,
                 always: None,
             }],
             ..ViewSnapshot::default()
@@ -917,6 +920,7 @@ fn scrollback_composer_handles_notices_approvals_questions_retry_disconnect_shel
             reason: "run".into(),
             tool_input: serde_json::json!({"command": "echo hi"}),
             env: None,
+            grant: None,
             always: None,
         }],
         ..ViewSnapshot::default()
@@ -1008,6 +1012,7 @@ fn scrollback_composer_handles_notices_approvals_questions_retry_disconnect_shel
             reason: "run".into(),
             tool_input: serde_json::json!({"command": "echo hi"}),
             env: None,
+            grant: None,
             always: None,
         }],
         ..ViewSnapshot::default()

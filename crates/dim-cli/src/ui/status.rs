@@ -254,6 +254,7 @@ mod tests {
                 tool_input: serde_json::Value::Null,
                 always: None,
                 env: None,
+                grant: None,
             });
             self.publish()
         }

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest"
-import { fileGrant, isVerifiedLocalApproval } from "../approvals"
+import { fileGrant, isVerifiedLocalApproval, resolvedGrantPath } from "../approvals"
 import {
   buildLinkSetRequest,
   buildSandboxDocument,
@@ -71,6 +71,44 @@ it("gates local session file grants on verified local approval provenance", () =
     kind: "file",
     mode: "write",
   })
+
+  expect(resolvedGrantPath(makeApproval({
+    call: { name: "write", input: { path: "./data" } },
+    grant: { path: "/outside/real-secret.txt", kind: "file", mode: "write" },
+  }))).toBe("/outside/real-secret.txt")
+  expect(resolvedGrantPath(makeApproval({
+    call: { name: "write", input: { path: "/outside/same.txt" } },
+    grant: { path: "/outside/same.txt", kind: "file", mode: "write" },
+  }))).toBeUndefined()
+  expect(resolvedGrantPath(makeApproval({
+    call: { name: "request_resource_access", input: { path: "/outside/dir/", kind: "dir", mode: "read", reason: "inspect" } },
+    grant: { path: "/outside/dir", kind: "dir", mode: "read" },
+  }))).toBeUndefined()
+  expect(resolvedGrantPath(makeApproval({
+    call: { name: "write", input: { path: "./data" } },
+    grant: undefined,
+  }))).toBeUndefined()
+})
+
+it.each([
+  ["C:\\work\\note.txt", "\\\\?\\C:\\work\\note.txt", undefined],
+  ["c:/Work/Dir///", "\\\\?\\C:\\work\\dir", undefined],
+  ["\\\\?\\C:\\work\\note.txt", "C:\\work\\note.txt", undefined],
+  ["c:/", "\\\\?\\C:\\", undefined],
+  ["C:", "\\\\?\\C:\\", "C:\\"],
+  ["\\\\SERVER\\Share/dir/", "\\\\?\\UNC\\server\\share\\dir", undefined],
+  ["//server/share/dir", "\\\\?\\UNC\\server\\share\\dir", undefined],
+  ["./link", "\\\\?\\UNC\\server\\share\\Real.txt", "\\\\server\\share\\Real.txt"],
+  ["./link", "\\\\?\\Volume{abc}\\real.txt", "\\\\?\\Volume{abc}\\real.txt"],
+  ["/outside/Same.txt", "/outside/same.txt", "/outside/same.txt"],
+  ["/outside/a\\b", "/outside/a/b", "/outside/a/b"],
+  ["/outside/dir\\", "/outside/dir", "/outside/dir"],
+  ["./link", "/outside/\u0007bad\r\n\t\u001b\u007f\u009b\u202etxt\u2066.rs\u2069", "/outside/bad   txt.rs"],
+])("displays the distinct grant target for %s resolving to %s", (requested, path, expected) => {
+  expect(resolvedGrantPath(makeApproval({
+    call: { name: "write", input: { path: requested } },
+    grant: { path, kind: "file", mode: "write" },
+  }))).toBe(expected)
 })
 
 it("decodes remote links list/install replies and builds link set requests", () => {

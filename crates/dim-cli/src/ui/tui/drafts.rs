@@ -662,7 +662,8 @@ impl App {
                     .with_env(
                         a.env.clone(),
                         self.environments_supported || self.session_envs.is_some(),
-                    );
+                    )
+                    .with_grant(a.grant.clone());
                     prompt.set_member(a.member.clone());
                     Some(Prompt::Permission(prompt))
                 } else {

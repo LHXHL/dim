@@ -180,6 +180,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "main에서 만들어지는 새 멤버는 이 권한을 상속하고, 기존 멤버는 자기 권한을 유지합니다."
         }
         "Subagent tool approval" => "하위 에이전트 도구 승인",
+        "Resolves to: {path}" => "실제 경로: {path}",
         _ => return None,
     })
 }

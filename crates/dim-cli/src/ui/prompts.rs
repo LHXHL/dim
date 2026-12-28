@@ -460,6 +460,7 @@ pub struct PermissionPrompt {
     pub tool_name: String,
     pub input: Value,
     pub env: Option<String>,
+    pub grant: Option<dim_agent_types::grant::SessionGrant>,
     environments_supported: bool,
     pub selected: usize,
     actions: Vec<PermissionAction>,
@@ -509,6 +510,7 @@ impl PermissionPrompt {
             tool_name,
             input,
             env: None,
+            grant: None,
             environments_supported: false,
             selected: 0,
             actions,
@@ -519,6 +521,11 @@ impl PermissionPrompt {
         self.env = env;
         self.environments_supported = environments_supported;
         self.sync_session_grant_action();
+        self
+    }
+
+    pub fn with_grant(mut self, grant: Option<dim_agent_types::grant::SessionGrant>) -> Self {
+        self.grant = grant;
         self
     }
 
@@ -585,6 +592,12 @@ impl PermissionPrompt {
         }
         let hint = self.hint(false, p);
         let target = self.target();
+        let resolved_line = self.resolved_grant_path().map(|path| {
+            tf(
+                "Resolves to: {path}",
+                &[("path", &crate::sanitize::safe_line(&path))],
+            )
+        });
         let heading = match &self.env {
             Some(env) => format!("{} [{env}]", t("Permission required")),
             None => t("Permission required").to_owned(),
@@ -594,7 +607,9 @@ impl PermissionPrompt {
                 width,
                 height,
                 &heading,
-                target.last().map(String::as_str),
+                resolved_line
+                    .as_deref()
+                    .or_else(|| target.last().map(String::as_str)),
                 &hint,
                 p,
             );
@@ -608,7 +623,7 @@ impl PermissionPrompt {
                 ..Paint::default()
             },
         );
-        let target: Vec<String> = target
+        let target_lines: Vec<String> = target
             .into_iter()
             .map(|line| {
                 let text = truncate_cells(&line, inner);
@@ -620,6 +635,14 @@ impl PermissionPrompt {
                 fg(if text.is_empty() { " " } else { &text }, color)
             })
             .collect();
+        let resolved_lines: Vec<String> = resolved_line
+            .map(|line| {
+                wrap_cells(&line, inner)
+                    .into_iter()
+                    .map(|row| fg(if row.is_empty() { " " } else { &row }, &p.text))
+                    .collect()
+            })
+            .unwrap_or_default();
         let branch = (self.branch_id != ROOT_BRANCH_ID).then(|| {
             fg(
                 &truncate_cells(
@@ -636,6 +659,24 @@ impl PermissionPrompt {
         let labels: Vec<String> = self.actions.iter().map(|a| a.label().to_owned()).collect();
         let decision = choices(&labels, self.selected, p);
         let available = height.saturating_sub(2);
+        let max_header = available.saturating_sub(1);
+        let target: Vec<String> = if target_lines.len() + resolved_lines.len() <= max_header {
+            target_lines.into_iter().chain(resolved_lines).collect()
+        } else {
+            let kept_resolved: Vec<String> = if resolved_lines.len() <= max_header {
+                resolved_lines
+            } else {
+                let skip = resolved_lines.len() - max_header;
+                resolved_lines.into_iter().skip(skip).collect()
+            };
+            let remaining = max_header.saturating_sub(kept_resolved.len());
+            let skip = target_lines.len().saturating_sub(remaining);
+            target_lines
+                .into_iter()
+                .skip(skip)
+                .chain(kept_resolved)
+                .collect()
+        };
         let fixed = target.len() + 1;
         let mut framing = [true, branch.is_some(), true, true];
         for drop in [3, 0, 2, 1] {
@@ -941,6 +982,15 @@ impl PermissionPrompt {
         }
         lines.push(format!("$ {}", self.command_preview()));
         lines
+    }
+
+    fn resolved_grant_path(&self) -> Option<String> {
+        let input_path = self
+            .input
+            .get("path")
+            .or_else(|| self.input.get("filePath"))
+            .and_then(Value::as_str);
+        crate::model::view::resolved_grant_path(input_path, self.grant.as_ref())
     }
 
     fn details(&self) -> Vec<String> {
@@ -3010,5 +3060,260 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn permission_prompt_shows_resolved_grant_path_only_when_it_differs() {
+        use dim_agent_types::grant::{GrantKind, GrantMode, SessionGrant};
+        let theme = Theme::system(ColorMode::Ansi16, Appearance::Dark, None);
+        let long_target =
+            "/private/var/folders/3x/9k2l0v8s6w1234567890abcdef0000gn/T/outside/real-secret.txt";
+
+        let symlink_write = PermissionPrompt::new(
+            "req-sym".into(),
+            "main".into(),
+            "PreToolUse hook asked for review".into(),
+            "write".into(),
+            serde_json::json!({ "path": "./data", "content": "x" }),
+            false,
+        )
+        .with_env(Some("local".into()), true)
+        .with_grant(Some(SessionGrant {
+            path: std::path::PathBuf::from(long_target),
+            kind: GrantKind::File,
+            mode: GrantMode::Write,
+        }));
+        let rendered_lines: Vec<String> = symlink_write
+            .render_sized(80, 12, &theme.palette)
+            .iter()
+            .map(|row| strip(row))
+            .collect();
+        let joined_without_borders: String = rendered_lines
+            .iter()
+            .filter_map(|row| row.strip_prefix("│ ").and_then(|s| s.strip_suffix(" │")))
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            joined_without_borders.contains(&format!("Resolves to: {long_target}")),
+            "long resolved path must wrap without dropping the filename: {rendered_lines:#?}"
+        );
+        for height in 0..=12 {
+            let rows = symlink_write.render_sized(80, height, &theme.palette);
+            assert!(
+                rows.len() <= height,
+                "height {height}: rendered {} rows",
+                rows.len()
+            );
+        }
+        let compact = strip(
+            &symlink_write
+                .render_sized(120, 4, &theme.palette)
+                .join("\n"),
+        );
+        assert!(
+            compact.contains(&format!("Resolves to: {long_target}")),
+            "compact height-4 card must preserve the resolved path: {compact}"
+        );
+
+        let auto_review_edit = PermissionPrompt::new(
+            "req-edit".into(),
+            "main".into(),
+            "[medium risk] Modifies file behind symlink".into(),
+            "edit".into(),
+            serde_json::json!({ "path": "./link.rs", "oldText": "a", "newText": "b" }),
+            false,
+        )
+        .with_grant(Some(SessionGrant {
+            path: std::path::PathBuf::from("/outside/real.rs"),
+            kind: GrantKind::File,
+            mode: GrantMode::Write,
+        }));
+        let rendered = strip(
+            &auto_review_edit
+                .render_sized(90, 14, &theme.palette)
+                .join("\n"),
+        );
+        assert!(
+            rendered.contains("Resolves to: /outside/real.rs"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("1 · a → b"), "{rendered}");
+
+        let resource = PermissionPrompt::new(
+            "req-res".into(),
+            "main".into(),
+            "Hook replaced reason".into(),
+            dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL.into(),
+            serde_json::json!({
+                "path": "./data",
+                "kind": "dir",
+                "mode": "read",
+                "reason": "inspect"
+            }),
+            false,
+        )
+        .with_grant(Some(SessionGrant {
+            path: std::path::PathBuf::from("/outside/real-dir"),
+            kind: GrantKind::Dir,
+            mode: GrantMode::Read,
+        }));
+        let rendered = strip(&resource.render_sized(90, 12, &theme.palette).join("\n"));
+        assert!(
+            rendered.contains("Resolves to: /outside/real-dir"),
+            "{rendered}"
+        );
+
+        let sanitized = PermissionPrompt::new(
+            "req-ansi".into(),
+            "main".into(),
+            "Hook replaced reason".into(),
+            "read".into(),
+            serde_json::json!({ "path": "./data" }),
+            false,
+        )
+        .with_grant(Some(SessionGrant {
+            path: std::path::PathBuf::from("/outside/\u{1b}]0;pwn\u{7}secret.txt"),
+            kind: GrantKind::File,
+            mode: GrantMode::Read,
+        }));
+        let rendered = strip(&sanitized.render_sized(90, 12, &theme.palette).join("\n"));
+        assert!(
+            rendered.contains("Resolves to: /outside/secret.txt"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("pwn"), "{rendered}");
+
+        let matching = PermissionPrompt::new(
+            "req-same".into(),
+            "main".into(),
+            "Hook replaced reason".into(),
+            "write".into(),
+            serde_json::json!({ "path": "/outside/same.txt" }),
+            false,
+        )
+        .with_grant(Some(SessionGrant {
+            path: std::path::PathBuf::from("/outside/same.txt"),
+            kind: GrantKind::File,
+            mode: GrantMode::Write,
+        }));
+        let rendered = strip(&matching.render_sized(90, 12, &theme.palette).join("\n"));
+        assert!(!rendered.contains("Resolves to:"), "{rendered}");
+
+        let trailing_slash = PermissionPrompt::new(
+            "req-dir".into(),
+            "main".into(),
+            "Hook replaced reason".into(),
+            dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL.into(),
+            serde_json::json!({
+                "path": "/outside/dir/",
+                "kind": "dir",
+                "mode": "read",
+                "reason": "inspect"
+            }),
+            false,
+        )
+        .with_grant(Some(SessionGrant {
+            path: std::path::PathBuf::from("/outside/dir"),
+            kind: GrantKind::Dir,
+            mode: GrantMode::Read,
+        }));
+        let rendered = strip(
+            &trailing_slash
+                .render_sized(90, 12, &theme.palette)
+                .join("\n"),
+        );
+        assert!(!rendered.contains("Resolves to:"), "{rendered}");
+
+        let absent = PermissionPrompt::new(
+            "req-none".into(),
+            "main".into(),
+            "Remote write".into(),
+            "write".into(),
+            serde_json::json!({ "path": "./data" }),
+            false,
+        )
+        .with_env(Some("e2b-1".into()), true);
+        let rendered = strip(&absent.render_sized(90, 12, &theme.palette).join("\n"));
+        assert!(!rendered.contains("Resolves to:"), "{rendered}");
+
+        for (input, grant_path, expected) in [
+            (r"C:\work\note.txt", r"\\?\C:\work\note.txt", None),
+            (r"C:", r"\\?\C:\", Some(r"C:\")),
+            (r"//server/share/dir", r"\\?\unc\server\share\dir", None),
+            (r"c:/Work/Dir///", r"\\?\C:\work\dir", None),
+            (r"\\?\C:\work\note.txt", r"C:\work\note.txt", None),
+            (r"\\SERVER\Share/dir/", r"\\?\UNC\server\share\dir", None),
+            (
+                r"C:\work\link.txt",
+                r"\\?\C:\outside\Real.txt",
+                Some(r"C:\outside\Real.txt"),
+            ),
+            (
+                r".\link.txt",
+                r"\\?\UNC\server\share\real.txt",
+                Some(r"\\server\share\real.txt"),
+            ),
+            (
+                r".\link.txt",
+                r"\\?\Volume{abc}\real.txt",
+                Some(r"\\?\Volume{abc}\real.txt"),
+            ),
+            (
+                "/outside/Same.txt",
+                "/outside/same.txt",
+                Some("/outside/same.txt"),
+            ),
+            (r"/outside/a\b", "/outside/a/b", Some("/outside/a/b")),
+        ] {
+            let prompt = PermissionPrompt::new(
+                "req-path".into(),
+                "main".into(),
+                "Hook replaced reason".into(),
+                "write".into(),
+                serde_json::json!({ "path": input }),
+                false,
+            )
+            .with_grant(Some(SessionGrant {
+                path: std::path::PathBuf::from(grant_path),
+                kind: GrantKind::File,
+                mode: GrantMode::Write,
+            }));
+            let rendered = strip(&prompt.render_sized(100, 12, &theme.palette).join("\n"));
+            match expected {
+                Some(path) => assert!(
+                    rendered.contains(&format!("Resolves to: {path}")),
+                    "{rendered}"
+                ),
+                None => assert!(!rendered.contains("Resolves to:"), "{rendered}"),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permission_prompt_omits_matching_windows_canonical_path() {
+        use dim_agent_types::grant::{GrantKind, GrantMode, SessionGrant};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "a").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        let input = canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        let prompt = PermissionPrompt::new(
+            "req-win".into(),
+            "main".into(),
+            "Hook replaced reason".into(),
+            "write".into(),
+            serde_json::json!({ "path": input }),
+            false,
+        )
+        .with_grant(Some(SessionGrant {
+            path: canonical,
+            kind: GrantKind::File,
+            mode: GrantMode::Write,
+        }));
+        let theme = Theme::system(ColorMode::Ansi16, Appearance::Dark, None);
+        let rendered = strip(&prompt.render_sized(140, 12, &theme.palette).join("\n"));
+        assert!(!rendered.contains("Resolves to:"), "{rendered}");
     }
 }

@@ -36,6 +36,29 @@ fn an_approval_notice_without_mcp_identity_still_decodes() {
     assert_eq!(notice.call.input["command"], "printf hi");
     let call = serde_json::to_value(&notice.call).expect("the decoded call serializes");
     assert!(call.get("mcp").is_none(), "no mcp was invented: {call}");
+    assert!(notice.grant.is_none());
+}
+
+#[test]
+fn an_approval_notice_decodes_optional_grant() {
+    let notice: ApprovalNotice = serde_json::from_value(json!({
+        "sessionId": "s",
+        "branchId": "main",
+        "requestId": "r",
+        "call": {"name": "write", "input": {"path": "./data"}},
+        "reason": "Hook asks for confirmation",
+        "env": "local",
+        "grant": {"path": "/outside/secret.txt", "kind": "file", "mode": "write"}
+    }))
+    .expect("an approval with grant decodes");
+    assert_eq!(
+        notice.grant,
+        Some(dim_agent_types::grant::SessionGrant {
+            path: std::path::PathBuf::from("/outside/secret.txt"),
+            kind: dim_agent_types::grant::GrantKind::File,
+            mode: dim_agent_types::grant::GrantMode::Write,
+        })
+    );
 }
 
 #[test]
@@ -2147,6 +2170,7 @@ async fn approval_grant_gate_and_cursor_reconnect_env_refresh() {
                 tool_input: json!({"path": "/tmp/target.txt"}),
                 always: None,
                 env: env.map(str::to_owned),
+                grant: None,
             });
     };
 
