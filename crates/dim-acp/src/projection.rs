@@ -221,7 +221,7 @@ fn tool_content(content: &ToolContent) -> Vec<acp::ToolCallContent> {
     }
 }
 
-fn preview(content: &ToolContent) -> String {
+pub(crate) fn preview(content: &ToolContent) -> String {
     let text = match content {
         ToolContent::Text(text) => text.clone(),
         ToolContent::Blocks(blocks) => blocks
@@ -862,18 +862,12 @@ impl Projection {
             EventContent::Text(data) => messages.chunk(
                 acp::SessionUpdate::AgentMessageChunk,
                 &data.request_id,
-                self.texts
-                    .entry(data.request_id.clone())
-                    .or_default()
-                    .committed(&data.delta),
+                self.committed_text(&data.request_id, &data.delta, false),
             ),
             EventContent::Thinking(data) => messages.chunk(
                 acp::SessionUpdate::AgentThoughtChunk,
                 &data.request_id,
-                self.thoughts
-                    .entry(data.request_id.clone())
-                    .or_default()
-                    .committed(&data.delta),
+                self.committed_text(&data.request_id, &data.delta, true),
             ),
             EventContent::ToolUseStart(data) => self.tool(
                 tool_id(&self.branch, &data.request_id, &data.call_id),
@@ -1096,7 +1090,7 @@ impl Projection {
             }
             EventContent::TurnEnd(_) => self.turn = None,
             EventContent::ModelEnd(data) => {
-                self.closed_requests.insert(data.request_id.clone());
+                self.close_output(data.request_id.clone());
             }
             _ => {}
         }
@@ -1104,20 +1098,33 @@ impl Projection {
         messages.updates
     }
 
+    pub(crate) fn committed_text(&mut self, id: &str, delta: &str, thought: bool) -> String {
+        let cursors = if thought {
+            &mut self.thoughts
+        } else {
+            &mut self.texts
+        };
+        cursors.entry(id.to_owned()).or_default().committed(delta)
+    }
+    pub(crate) fn close_output(&mut self, id: String) {
+        self.closed_requests.insert(id);
+    }
+    pub(crate) fn progress_text(&mut self, progress: Progress) -> Option<(String, String)> {
+        let id = progress.request_id?;
+        if self.closed_requests.contains(&id) {
+            return None;
+        }
+        let text = self
+            .texts
+            .entry(id.clone())
+            .or_default()
+            .progress(progress.text_offset, progress.text);
+        Some((id, text))
+    }
     pub(crate) fn progress(&mut self, progress: Progress) -> Vec<acp::SessionUpdate> {
         let mut messages = Messages::new(self.turn.clone());
-        if let Some(id) = progress.request_id {
-            if self.closed_requests.contains(&id) {
-                return messages.updates;
-            }
-            messages.chunk(
-                acp::SessionUpdate::AgentMessageChunk,
-                &id,
-                self.texts
-                    .entry(id.clone())
-                    .or_default()
-                    .progress(progress.text_offset, progress.text),
-            );
+        if let Some((id, text)) = self.progress_text(progress) {
+            messages.chunk(acp::SessionUpdate::AgentMessageChunk, &id, text);
         }
         messages.updates
     }

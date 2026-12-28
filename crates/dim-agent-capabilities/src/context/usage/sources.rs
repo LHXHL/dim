@@ -5,13 +5,6 @@ use dim_agent_runtime::{QueryOrder, QueryOrderKey, TimelineQueryDirection};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-#[derive(Clone)]
-pub(super) struct RequestBase {
-    pub state: Arc<State>,
-    pub source: Key,
-    pub algorithm: String,
-}
-
 fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
     let QueryValue::Value { value } = value else {
         return Err(fault("missing required usage property"));
@@ -111,17 +104,12 @@ impl ContextUsage {
         loop {
             let initial = self.initial_history.lock().unwrap().take();
             if let Some(initial) = initial.filter(|_| machine.needs_history) {
-                machine = self
-                    .initialize(initial.through, machine.state.branches.clone())
-                    .await?;
+                machine = *initial.machine;
                 let counter = machine
                     .model
                     .as_ref()
                     .and_then(|model| model.contribution_counter())
                     .ok_or_else(|| fault("missing initial usage counter"))?;
-                if counter.algorithm() != initial.algorithm {
-                    return Err(fault("initial usage contribution algorithm changed"));
-                }
                 let mut summary = machine.state.summary();
                 summary.join(&initial.summary)?;
                 summary.local = Some(counter.estimate(total(&summary, false)?));
@@ -131,16 +119,14 @@ impl ContextUsage {
                         .append(
                             None,
                             Entry {
-                                at: machine.state.at(initial.through),
+                                at: machine.state.initialized,
                                 summary,
                             },
                         )
                         .await?,
                 );
-                machine.needs_history = false;
-                machine.unavailable = None;
                 self.save(&mut machine).await?;
-                covered = initial.through;
+                covered = machine.source_through;
                 self.publish(&machine, covered);
             }
             let wanted = self.wanted.load(Ordering::SeqCst);
@@ -358,7 +344,7 @@ impl ContextUsage {
                         (Some(Configuration::Ready { .. }), Err(error)) => {
                             unavailable = Some(error.clone());
                         }
-                        (Some(Configuration::Unavailable { .. }), Ok(_)) => {
+                        (Some(_), Ok(_)) => {
                             return Ok(self.uninitialized(through, saved.state.branches, true));
                         }
                         _ => return Err(fault("restored context counter changed its algorithm")),
@@ -620,8 +606,12 @@ impl ContextUsage {
         }
     }
 
-    async fn initialize(&self, through: u64, branches: Vec<String>) -> Result<Machine> {
-        let mut machine = self.uninitialized(through, branches, false);
+    pub(super) async fn initial_machine(
+        &self,
+        through: u64,
+        branches: Vec<String>,
+        model: &dyn ContextModel,
+    ) -> Result<Option<Box<Machine>>> {
         let Some(mut row) = self
             .newest(request(
                 TimelineQueryScope::Chain,
@@ -631,14 +621,22 @@ impl ContextUsage {
             ))
             .await?
         else {
-            return Ok(machine);
+            return Ok(None);
         };
         let id: String = decode(row.remove(0))?;
         let value = self.configuration_request(&id, through).await?;
+        let mut machine = self.uninitialized(through, branches, false);
         let configuration = self.configure(&mut machine, id, value).await?;
-        if matches!(configuration, Configuration::Ready { .. }) {
-            machine.needs_history = true;
-            machine.unavailable = None;
+        let Configuration::Ready { counter } = &configuration else {
+            return Ok(None);
+        };
+        if !matches_model(
+            model,
+            &counter.algorithm,
+            counter.replays_provider_output,
+            &counter.limits,
+        ) {
+            return Ok(None);
         }
         machine.state.current = Some(NumericResult {
             at: machine.state.at(through),
@@ -647,7 +645,7 @@ impl ContextUsage {
                 ..Default::default()
             },
         });
-        Ok(machine)
+        Ok(Some(Box::new(machine)))
     }
 
     async fn record(

@@ -188,6 +188,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Novos membros de main herdam esta política; os membros existentes mantêm a sua."
         }
         "Subagent tool approval" => "Aprovação de ferramenta do subagente",
+        "Resolves to: {path}" => "Aponta para: {path}",
         _ => return None,
     })
 }

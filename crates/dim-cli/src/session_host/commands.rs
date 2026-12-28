@@ -1960,8 +1960,18 @@ impl Worker {
                 if let Some(objective) = crate::model::goal::objective(&request) {
                     write["objective"] = json!(objective);
                 }
-                self.client.rpc(call.method(), write).await?;
-                state = self.client.typed("session.goal.get", params).await?;
+                match self.client.rpc(call.method(), write).await {
+                    Ok(_) => {
+                        state = self.client.typed("session.goal.get", params).await?;
+                    }
+                    Err(error)
+                        if call == crate::model::goal::Call::Resume
+                            && crate::client::app_error(&error) == Some("no_goal") =>
+                    {
+                        state.goal = None;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             let report = crate::model::goal::report(&branch, call, state.goal.as_ref()).join("\n");
             if let Some(projection) = transcript_mut(&mut self.projection, &mut self.lines, &branch)

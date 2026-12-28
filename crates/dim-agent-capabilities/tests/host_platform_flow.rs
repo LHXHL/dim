@@ -2191,8 +2191,11 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
         .unwrap();
     let token = format!("BURST-{}", uuid::Uuid::new_v4().simple());
     std::fs::write(dir.join("burst-token"), &token).unwrap();
+    const PRIVATE_EVENT_LIMIT_KIB: u64 = 1024;
+    const PTY_READ_KIB: u64 = 4;
+    let kib_lines = PRIVATE_EVENT_LIMIT_KIB + 3 * PTY_READ_KIB;
     let burst = format!(
-        "printf '%s%s\\n' '__DIM_START_aaaabbbb_' 'ccccdddd__'; seq 1 400000; printf 'OUTPUT-'; cat '{}'; printf '\\n'; printf '%s%s%d\\n' '__DIM_END_eeeefaff_' '00001111__' 0",
+        "printf '%s%s\\n' '__DIM_START_aaaabbbb_' 'ccccdddd__'; printf '%01023d\\n' $(seq 1 {kib_lines}); printf 'OUTPUT-'; cat '{}'; printf '\\n'; printf '%s%s%d\\n' '__DIM_END_eeeefaff_' '00001111__' 0",
         dir.join("burst-token").display()
     ) + "\n";
     platform
@@ -2221,6 +2224,7 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
             .unwrap();
         last = page.text;
         if last.contains(&token) {
+            assert!(page.total_bytes > PRIVATE_EVENT_LIMIT_KIB * 1024);
             seen = true;
             break;
         }

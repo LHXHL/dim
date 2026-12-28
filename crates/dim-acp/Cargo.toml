@@ -13,6 +13,7 @@ agent-client-protocol = { version = "=5.10.0", features = ["unstable_llm_provide
 dim-client.workspace = true
 dim-agent-types.workspace = true
 rutis.workspace = true
+sha2 = "0.10.9"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

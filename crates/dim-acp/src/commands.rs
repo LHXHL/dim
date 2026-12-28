@@ -13,7 +13,11 @@ pub(crate) fn parse(prompt: &[acp::ContentBlock]) -> Option<(&str, &str)> {
     let [acp::ContentBlock::Text(text)] = prompt else {
         return None;
     };
-    let text = text.text.trim();
+    parse_text(&text.text)
+}
+
+pub(crate) fn parse_text(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim();
     let (name, words) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     matches!(name, "/compact" | "/usage" | "/goal" | "/loop").then(|| (&name[1..], words.trim()))
 }
@@ -184,8 +188,21 @@ async fn goal(
         if cancelled.is_cancelled() {
             return Err(Error::request_cancelled());
         }
-        rpc.call(method, params).await?;
-        read = rpc.typed("session.goal.get", query).await?;
+        match rpc.call(method, params).await {
+            Ok(_) => {
+                read = rpc.typed("session.goal.get", query).await?;
+            }
+            Err(error)
+                if method == "session.goal.resume"
+                    && error
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["nativeAppError"] == "no_goal") =>
+            {
+                read.goal = None;
+            }
+            Err(error) => return Err(error),
+        }
     }
     let Some(goal) = read.goal else {
         return Ok(format!("No goal on {}.\n{GOAL_USAGE}", read.branch_id));

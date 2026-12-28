@@ -3,11 +3,29 @@ use super::*;
 /// Process service `callChannel` for connection-bound notifications and close waiting.
 pub struct CallChannel {
     callers: Arc<Callers>,
+    #[cfg(feature = "testing")]
+    close_registration: tokio::sync::watch::Sender<Option<String>>,
 }
 
 impl CallChannel {
     pub fn new(callers: Arc<Callers>) -> Self {
-        Self { callers }
+        Self {
+            callers,
+            #[cfg(feature = "testing")]
+            close_registration: tokio::sync::watch::Sender::new(None),
+        }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl crate::RunningServer {
+    pub async fn wait_for_close_registration(&self, connection_id: &str) {
+        let channel = self.service::<CallChannel>().expect("call channel");
+        let _ = channel
+            .close_registration
+            .subscribe()
+            .wait_for(|id| id.as_deref() == Some(connection_id))
+            .await;
     }
 }
 
@@ -82,10 +100,14 @@ impl CallChannel {
         caller: &Ctx,
         request: ClosedRequest,
     ) -> Result<(), CallChannelError> {
-        self.callers
+        let closed = self
+            .callers
             .closed(caller.instance(), &request.connection_id)
-            .ok_or_else(|| CallChannelError::gone(&request.connection_id))?
-            .await;
+            .ok_or_else(|| CallChannelError::gone(&request.connection_id))?;
+        #[cfg(feature = "testing")]
+        self.close_registration
+            .send_replace(Some(request.connection_id));
+        closed.await;
         Ok(())
     }
 }

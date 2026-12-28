@@ -58,7 +58,8 @@ impl rutis::host::DynPlugin for CaptureToolRegistry {
 }
 
 #[derive(Default)]
-struct CountingTimelineStore {
+pub(super) struct CountingTimelineStore {
+    pub(super) submission_reads: std::sync::Mutex<Vec<dim_agent_runtime::TimelineReadScope>>,
     memory: dim_agent_runtime::MemoryTimelineStore,
     largest_read: AtomicUsize,
 }
@@ -72,6 +73,18 @@ impl dim_agent_runtime::TimelineStore for CountingTimelineStore {
     ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<dim_agent_runtime::QueryResult>>
     {
         Box::pin(async move {
+            use dim_agent_runtime::{QueryFilter, QueryOperand, QuerySelect};
+            if matches!(query.select, QuerySelect::Events)
+                && let Some(QueryFilter::And { conditions }) = &query.filter
+                && conditions.iter().any(|condition| {
+                    matches!(condition,
+                        QueryFilter::In { value: QueryOperand::Field { path }, .. }
+                            if path == "data.submission_id"
+                    )
+                })
+            {
+                self.submission_reads.lock().unwrap().push(scope.clone());
+            }
             let result = self.memory.query(scope, query, page).await?;
             let count = match &result.result {
                 dim_agent_runtime::QueryOutput::Events { events } => events.len(),

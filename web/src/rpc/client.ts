@@ -3,7 +3,7 @@
  * timeouts, a `daemon.ping` heartbeat, and reconnect with backoff. Replies and
  * notifications are decoded by the readers in `read.ts` before they leave here.
  */
-import { MCP_IDENTITY_FEATURE, PROTOCOL_VERSION, type HelloResult, type Notification } from "./protocol"
+import { APPROVAL_GRANT_FEATURE, MCP_IDENTITY_FEATURE, PROTOCOL_VERSION, type HelloResult, type Notification } from "./protocol"
 import { ProtocolError, readHello, readNotification } from "./read"
 
 export type ConnectionPhase =
@@ -257,7 +257,7 @@ function helloParams(features: boolean): Record<string, unknown> {
     protocolVersion: PROTOCOL_VERSION,
     clientKind: "web",
     clientName: "dim-web",
-    ...(features ? { features: [MCP_IDENTITY_FEATURE] } : {}),
+    ...(features ? { features: [MCP_IDENTITY_FEATURE, APPROVAL_GRANT_FEATURE] } : {}),
   }
 }
 

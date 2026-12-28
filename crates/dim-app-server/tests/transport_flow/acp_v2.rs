@@ -206,13 +206,11 @@ async fn session_configuration_title_listing_close_and_delete() {
     for feature in ["title", "delete", "options"] {
         assert_eq!(capabilities[feature], json!({}), "{init}");
     }
-    for absent in [
-        "resume",
-        "fork",
-        "prompt",
-        "systemPrompt",
-        "additionalDirectories",
-    ] {
+    assert_eq!(
+        capabilities["prompt"],
+        json!({"image":{},"embeddedContext":{}})
+    );
+    for absent in ["resume", "fork", "systemPrompt", "additionalDirectories"] {
         assert!(capabilities.get(absent).is_none(), "{init}");
     }
     assert!(!init.to_string().contains("goalControl"));
@@ -871,6 +869,9 @@ async fn initial_mode_preserves_default_tool_rules() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[path = "acp_v2/prompts.rs"]
+mod prompts;
 
 const ROUTED_MODEL: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
 

@@ -60,6 +60,17 @@ function readMcp(value: unknown, at: string): import("./protocol").McpToolIdenti
   return { serverId: str(source, "serverId", at), toolName: str(source, "toolName", at) }
 }
 
+function readApprovalGrant(value: unknown, at: string): ApprovalRequest["grant"] {
+  if (value === undefined || value === null) return undefined
+  const source = obj(value, at)
+  const path = str(source, "path", at)
+  const kind = str(source, "kind", at)
+  if (kind !== "file" && kind !== "dir") fail(`${at}.kind`, "file or dir")
+  const mode = str(source, "mode", at)
+  if (mode !== "read" && mode !== "write") fail(`${at}.mode`, "read or write")
+  return { path, kind, mode }
+}
+
 function fail(at: string, expected: string): never {
   throw new ProtocolError(`Invalid ${at}: expected ${expected}`)
 }
@@ -1007,6 +1018,7 @@ function readApproval(params: Json): ApprovalRequest {
   const callId = source.kind === "tool" ? str(source, "call_id", `${at}.source`) : undefined
   const env = optStr(params, "env", at)
   const mcp = readMcp(call.mcp, `${at}.call.mcp`)
+  const grant = readApprovalGrant(params.grant, `${at}.grant`)
   return {
     sessionId: str(params, "sessionId", at),
     branchId: str(params, "branchId", at),
@@ -1015,6 +1027,7 @@ function readApproval(params: Json): ApprovalRequest {
     call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`), ...(mcp === undefined ? {} : { mcp }) },
     reason: str(params, "reason", at),
     ...(env === undefined ? {} : { env }),
+    ...(grant === undefined ? {} : { grant }),
   }
 }
 

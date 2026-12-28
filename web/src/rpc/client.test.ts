@@ -48,7 +48,7 @@ test("a hello with features retries once without them for an older daemon", asyn
     socket.open()
     await tick()
     expect(socket.sent[0]!.method).toBe("hello")
-    expect(socket.sent[0]!.params.features).toEqual(["session.mcp.identity"])
+    expect(socket.sent[0]!.params.features).toEqual(["session.mcp.identity", "session.approval.grant"])
     socket.respond({
       jsonrpc: "2.0",
       id: socket.sent[0]!.id,

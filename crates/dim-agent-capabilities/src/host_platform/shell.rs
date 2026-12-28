@@ -9,7 +9,7 @@ use crate::host_platform::output::{OutputPageError, PAGE_CHAR_TRAILING_BYTES, de
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -109,7 +109,7 @@ impl ShellCommand {
             &mut state,
             &crate::host_platform::output::regularize_output(&rest.as_bytes()[..position]),
         );
-        let code = rest[position + self.end_marker.len()..].trim().to_owned();
+        let code = foreground_code(&rest[position + self.end_marker.len()..]);
         state.code = Some(code.clone());
         Some(code)
     }
@@ -238,15 +238,39 @@ impl ShellJob {
     }
 }
 
+const VT_PAD: &str = r"(?:\s|\x1b\[[0-?]*[ -/]*[JKXhlm]|\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\))*";
+
+fn foreground_code(tail: &str) -> String {
+    static ZERO: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(&format!(r"\A{VT_PAD}0{VT_PAD}\z")).unwrap());
+    let code = tail.trim();
+    if code.contains('\x1b') && ZERO.is_match(code) {
+        return "0".to_owned();
+    }
+    code.to_owned()
+}
+
 fn parse_shell_job(line: &str) -> Option<(String, u32)> {
     let (prefix, tail) = last_full_marker(line)?;
     if prefix != "__DIM_END_" {
         return None;
     }
     let mut parts = tail.split_whitespace();
-    let pid = parts.next()?.parse().ok()?;
-    let task_id = parts.next()?;
-    Some((task_id.to_owned(), pid))
+    if let Ok(pid) = parts.next()?.parse()
+        && let Some(task_id) = parts.next()
+        && !task_id.contains(char::is_control)
+    {
+        return Some((task_id.to_owned(), pid));
+    }
+    static REPORT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let end = r"(?:\z|\x1b\[[0-9;]*[A-Hdf])";
+        regex::Regex::new(&format!(
+            r"\A{VT_PAD}([0-9]+){VT_PAD}\s+{VT_PAD}([^\s\p{{Cc}}]+){VT_PAD}{end}"
+        ))
+        .unwrap()
+    });
+    let fields = REPORT.captures(tail)?;
+    Some((fields[2].to_owned(), fields[1].parse().ok()?))
 }
 
 fn last_full_marker(line: &str) -> Option<(&'static str, &str)> {
@@ -1049,7 +1073,114 @@ fn shell_terminal(
 
 #[cfg(test)]
 mod shell_marker_tests {
-    use super::last_full_marker;
+    use super::*;
+    use crate::host_platform::{
+        TaskFailure::{CommandFailed, UnknownExit},
+        TaskStatus::{Exited, Failed},
+    };
+
+    fn test_shell() -> Arc<ShellTask> {
+        Arc::new(ShellTask {
+            pty: AsyncMutex::new(None),
+            capture: Mutex::default(),
+            active_command: Mutex::default(),
+            children: Mutex::default(),
+            kill: CancellationToken::new(),
+            path: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+            edition: ShellEdition::Pwsh,
+        })
+    }
+
+    #[test]
+    fn only_zero_allows_surrounding_terminal_controls() {
+        let start = "__DIM_START_1111aaaa_2222bbbb__";
+        let end = "__DIM_END_3333cccc_4444dddd__";
+        let shell = test_shell();
+        for (tail, status, code, failure) in [
+            ("0\x1b[K\x1b[?25h", Exited, Some(0), None),
+            ("\x1b[?25l0", Exited, Some(0), None),
+            ("0\x1b[5;1H", Failed, None, Some(UnknownExit)),
+            ("1\x1b[?25h", Failed, None, Some(UnknownExit)),
+            ("failed\x1b]0;title\x07", Failed, None, Some(UnknownExit)),
+            ("1\x1b[?25h2", Failed, None, Some(UnknownExit)),
+            ("0\x1b[0m7", Failed, None, Some(UnknownExit)),
+            ("0\x1b[31m?", Failed, None, Some(UnknownExit)),
+            ("0\x1b[", Failed, None, Some(UnknownExit)),
+            ("", Failed, None, Some(UnknownExit)),
+            ("1", Failed, Some(1), Some(CommandFailed)),
+            ("failed", Failed, None, Some(CommandFailed)),
+        ] {
+            let line = format!("{start}\x1b[31mERR\x1b[0{end}{tail}\r\n");
+            let command =
+                ShellCommand::new(shell.clone(), start.into(), end.into(), shell.path.clone());
+            let record = TaskRecord::new("cmd".into(), TaskKind::ShellCommand(Arc::new(command)));
+            shell.set_active_command(Some(record.clone()));
+            classify_line(&line, &shell, &Arc::default());
+            let terminal = record.terminal().expect("missing end marker");
+            drop(record);
+            std::fs::remove_file(&shell.path).unwrap();
+            assert_eq!(terminal.output.preview, "ERR");
+            assert_eq!(
+                (
+                    terminal.status,
+                    terminal.exit_code,
+                    terminal.failure.clone()
+                ),
+                (status, code, failure),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_job_markers_on_one_line_do_not_share_a_decorated_zero() {
+        let shell = test_shell();
+        let first = "__DIM_END_5555eeee_6666ffff__";
+        let second = "__DIM_END_3333cccc_4444dddd__";
+        let jobs = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        std::fs::write(&shell.path, []).unwrap();
+        for marker in [first, second] {
+            let job = Arc::new(ShellJob {
+                shell: Arc::downgrade(&shell),
+                pid: watch::channel(None).0,
+                end_marker: marker.into(),
+                output_path: shell.path.clone(),
+                completion: None,
+            });
+            let record = TaskRecord::new(marker.into(), TaskKind::Job(job));
+            jobs.lock().unwrap().insert(marker.into(), record);
+        }
+        let line = format!("{first}17\x1b[5;1H{second}0\x1b[K\r\n");
+        classify_line(&line, &shell, &jobs);
+        std::fs::remove_file(&shell.path).unwrap();
+        for record in jobs.lock().unwrap().values() {
+            let terminal = record.terminal().expect("missing job completion");
+            assert_eq!(terminal.status, Failed);
+            assert_eq!(terminal.exit_code, None);
+            assert_eq!(terminal.failure, Some(UnknownExit));
+        }
+    }
+
+    #[test]
+    fn job_reports_allow_controls_around_but_not_inside_fields() {
+        let marker = "__DIM_END_aaaabbbb_ccccdddd__";
+        for (tail, expected) in [
+            (
+                "\x1b[?25l42\x1b[K exec-abc\x1b[?25h",
+                Some(("exec-abc".into(), 42)),
+            ),
+            (
+                "42 exec-abc \x1b[5;1HPS C:\\> ",
+                Some(("exec-abc".into(), 42)),
+            ),
+            ("42 exec-abc\x1b[5;1H12", Some(("exec-abc".into(), 42))),
+            ("4\x1b[31m2 exec-abc", None),
+            ("42 exec-\x1b[?25habc", None),
+        ] {
+            let line = format!("{marker}{tail}\r\n");
+            assert_eq!(parse_shell_job(&line), expected, "{line:?}");
+        }
+    }
 
     #[test]
     fn an_echoed_marker_is_not_a_full_marker() {

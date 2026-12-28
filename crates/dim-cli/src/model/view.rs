@@ -255,6 +255,48 @@ pub struct ApprovalView {
     pub tool_input: serde_json::Value,
     pub always: Option<String>,
     pub env: Option<String>,
+    pub grant: Option<dim_agent_types::grant::SessionGrant>,
+}
+
+fn same_display_path(requested: &str, resolved: &str) -> bool {
+    if requested == resolved {
+        return true;
+    }
+    let drive_path = |path: &str| {
+        matches!(
+            path.as_bytes(),
+            [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\' | b'/', ..]
+        )
+    };
+    if resolved.starts_with(r"\\") || drive_path(resolved) {
+        let requested = dim_agent_capabilities::host_platform::strip_windows_verbatim(requested);
+        let normalize = |path: &str| path.replace('\\', "/").to_lowercase();
+        let requested = normalize(&requested);
+        return (requested.starts_with("//") || drive_path(&requested))
+            && std::path::Path::new(&requested) == std::path::Path::new(&normalize(resolved));
+    }
+    let keep = |part: &&str| !part.is_empty() && *part != ".";
+    requested.starts_with('/') == resolved.starts_with('/')
+        && requested
+            .split('/')
+            .filter(keep)
+            .eq(resolved.split('/').filter(keep))
+}
+
+pub(crate) fn resolved_grant_path(
+    input_path: Option<&str>,
+    grant: Option<&dim_agent_types::grant::SessionGrant>,
+) -> Option<String> {
+    let grant = grant?;
+    let raw = grant.path.to_string_lossy();
+    let resolved = dim_agent_capabilities::host_platform::strip_windows_verbatim(&raw);
+    if resolved.is_empty() {
+        return None;
+    }
+    if input_path.is_some_and(|path| same_display_path(path, &resolved)) {
+        return None;
+    }
+    Some(resolved)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1480,6 +1480,7 @@ pub(super) fn a_notification_reaches_the_terminal_through_the_write_path_it_take
                 tool_name: "exec".into(),
                 tool_input: serde_json::Value::Null,
                 env: None,
+                grant: None,
                 always: None,
             }],
             ..ViewSnapshot::default()
@@ -1589,6 +1590,7 @@ pub(super) fn a_long_edit_approval_fits_an_80x24_frame_and_reaches_its_last_entr
                 tool_name: "edit".into(),
                 tool_input: serde_json::json!({"path": "src/lib.rs", "edits": edits}),
                 env: None,
+                grant: None,
                 always: None,
             }],
             ..ViewSnapshot::default()

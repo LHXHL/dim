@@ -23,6 +23,8 @@ const FEATURES: &[&str] = &[
     "session.history",
     "session.history.latestTurn",
     "session.input_lookup",
+    "session.input.acrossBranches",
+    "session.submit.requireDefault",
     "session.stop",
     "provider.routes.list",
     "provider.routes.set",
@@ -40,6 +42,8 @@ enum Daemon {
     Answer,
     V2Auth,
     V2Close,
+    Script,
+    NoAcrossBranches,
     HoldProviders,
     RecordAndReject,
     BeforeFirstPacket {
@@ -53,6 +57,8 @@ enum Daemon {
 }
 
 struct Controls {
+    native: mpsc::UnboundedReceiver<Value>,
+    frames: mpsc::UnboundedSender<Value>,
     release: Option<oneshot::Sender<()>>,
     methods: mpsc::UnboundedReceiver<String>,
     deadline: Instant,
@@ -102,7 +108,25 @@ async fn greeted(
     let mut read = BufReader::new(read);
     let hello = read_frame(&mut read, deadline).await.unwrap();
     let mut features = FEATURES.to_vec();
+    if matches!(
+        daemon,
+        Daemon::V2Close | Daemon::Script | Daemon::V2Auth | Daemon::Answer
+    ) {
+        features.push("session.branches");
+    }
     match daemon {
+        Daemon::NoAcrossBranches => {
+            features.push("session.branches");
+            features.retain(|name| *name != "session.input.acrossBranches");
+        }
+        Daemon::Script => {
+            features.retain(|name| name.starts_with("session."));
+            features.extend([
+                "session.methods",
+                "session.turn.get.inputId",
+                "session.delete",
+            ]);
+        }
         Daemon::V2Auth => {
             features.retain(|name| !name.starts_with("provider.routes."));
             features.extend([
@@ -155,8 +179,34 @@ async fn start_with(
     std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
     let (release, released) = oneshot::channel();
     let (method_sink, methods) = mpsc::unbounded_channel();
+    let (calls, native) = mpsc::unbounded_channel();
+    let (frames, mut responses) = mpsc::unbounded_channel::<Value>();
     let server = tokio::spawn(async move {
         let (mut read, mut write) = greeted(daemon, "fixture", &listener, deadline).await;
+        if daemon == Daemon::Script {
+            let mut lines = read.lines();
+            loop {
+                tokio::select! {
+                    line=lines.next_line()=>{
+                        let Some(line)=line.unwrap() else{return};
+                        let frame:Value=serde_json::from_str(&line).unwrap();
+                        if frame["method"]=="session.methods" {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true}]}})).await;
+                        } else if frame["method"]=="session.detach" {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
+                        } else {calls.send(frame).unwrap();}
+                    }
+                    frame=responses.recv()=>{
+                        let Some(frame)=frame else{return};
+                        if let Some(instance)=frame.as_str(){
+                            drop((lines,write));
+                            (read,write)=greeted(daemon,instance,&listener,deadline).await;
+                            lines=read.lines();
+                        }else{send(&mut write,frame).await;}
+                    }
+                }
+            }
+        }
         if daemon == Daemon::ReconnectStalled {
             drop((read, write));
             let (stream, _) = listener.accept().await.unwrap();
@@ -227,6 +277,7 @@ async fn start_with(
                     if daemon == Daemon::V2Close {
                         let result = match method {
                             "session.create" => json!({"sessionId":"session"}),
+                            "session.branches" => json!({"branches":[]}),
                             "session.attach" => json!({"sequence":8,"model":{"providerId":"test","modelId":"model"}}),
                             "session.history" => json!({"events":[],"through":8,"nextAfter":8,"done":true}),
                             "session.turn.get" => json!({"branchId":"main","through":8,"turn":null,"output":null}),
@@ -254,6 +305,7 @@ async fn start_with(
                         if method == "session.list" && !requested {
                             assert!(binding.is_some());
                             requested = true;
+                            send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":"main","event":{"id":"start","sequence":9,"create_at":1,"type":"turn","name":"start","data":{"turn_id":"turn"}}}})).await;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"approval.request","params":{
                                 "sessionId":"session","branchId":"main","requestId":"approval",
                                 "call":{"name":"exec","input":{"command":"echo test"}},"reason":"Run command?"}})).await;
@@ -261,7 +313,7 @@ async fn start_with(
                             closing = false;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"session.event","params":{
                                 "sessionId":"session","branchId":"main","event":{
-                                    "id":"end","sequence":9,"create_at":1,"type":"turn","name":"end",
+                                    "id":"end","sequence":10,"create_at":1,"type":"turn","name":"end",
                                     "data":{"turn_id":"turn","status":"cancelled","reason":"Session closed"}}}})).await;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).await;
                         }
@@ -387,6 +439,8 @@ async fn start_with(
             _home: home,
         },
         Controls {
+            native,
+            frames,
             release: Some(release),
             methods,
             deadline,
@@ -991,7 +1045,7 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
         );
         assert_eq!(
             reply["result"]["capabilities"],
-            json!({"session":{},"providers":{}}),
+            json!({"session":{"prompt":{"image":{},"embeddedContext":{}}},"providers":{}}),
             "{name}: {reply}"
         );
         assert!(
@@ -1008,7 +1062,6 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
             "session/load",
             "session/set_mode",
             "session/resume",
-            "session/prompt",
             "session/fork",
             "authenticate",
             "auth/login",
@@ -1470,7 +1523,7 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
             .await;
         assert_eq!(
             init["result"]["capabilities"]["session"],
-            json!({"delete":{},"mcp":{"http":{}}})
+            json!({"delete":{},"mcp":{"http":{}},"prompt":{"image":{},"embeddedContext":{}}})
         );
         harness.request(2,"session/new",json!({"cwd":"/tmp","mcpServers":[{"type":"http","name":"fixture","url":"http://127.0.0.1:1/mcp"}]})).await;
         assert_eq!(harness.reply(2).await["result"]["sessionId"], "session");
@@ -1480,14 +1533,28 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
             assert_eq!(harness.reply(3).await["error"]["code"], -32601);
         }
         harness.request(4, "session/list", json!({})).await;
-        let mut permission = harness.frame().await;
-        if permission.get("method").is_none() {
-            assert_eq!(permission["id"], 4);
-            permission = harness.frame().await;
-        } else {
-            assert_eq!(harness.frame().await["id"], 4);
+        let mut permission = None;
+        let mut running = false;
+        let mut listed = false;
+        for _ in 0..3 {
+            let frame = harness.frame().await;
+            match frame["method"].as_str() {
+                Some("session/request_permission") => permission = Some(frame),
+                Some("session/update") => {
+                    assert_eq!(
+                        frame["params"]["update"],
+                        json!({"sessionUpdate":"state_update","state":"running","background":[]})
+                    );
+                    running = true;
+                }
+                _ => {
+                    assert_eq!(frame["id"], 4);
+                    listed = true;
+                }
+            }
         }
-        assert_eq!(permission["method"], "session/request_permission");
+        assert!(running && listed);
+        let permission = permission.unwrap();
         harness.request(5, method, session.clone()).await;
         let cancelled = harness.frame().await;
         assert_eq!(cancelled["method"], "$/cancel_request");
@@ -1504,7 +1571,7 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
                 assert!(!closed);
                 assert_eq!(
                     frame["params"]["update"],
-                    json!({"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"})
+                    json!({"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":[]})
                 );
                 updated = true;
             } else if frame["id"] == 5 {
@@ -1522,3 +1589,6 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
         harness.finish().await;
     }
 }
+
+#[path = "protocol_flow/prompts.rs"]
+mod prompts;

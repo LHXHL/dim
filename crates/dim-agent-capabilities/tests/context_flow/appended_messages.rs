@@ -108,15 +108,19 @@ impl ResolveModelConnection for Local {
 #[derive(Clone, Copy)]
 struct Algorithm {
     name: &'static str,
+    supported: bool,
     window: f64,
     output: f64,
+    threshold: f64,
 }
 impl Algorithm {
     fn new(name: &'static str) -> Self {
         Self {
             name,
+            supported: true,
             window: 100_000.,
             output: 8_000.,
+            threshold: 76_000.,
         }
     }
 }
@@ -128,7 +132,7 @@ impl ContextModel for Algorithm {
         self.output
     }
     fn threshold_tokens(&self) -> f64 {
-        76_000.
+        self.threshold
     }
     fn count_tokens(&self, request: &ModelRequest) -> f64 {
         let fixed = self.fixed(
@@ -152,7 +156,7 @@ impl ContextModel for Algorithm {
         })
     }
     fn contribution_counter(&self) -> Option<&dyn ContextCounter> {
-        Some(self)
+        self.supported.then_some(self)
     }
 }
 impl ContextCounter for Algorithm {
@@ -605,6 +609,12 @@ impl Turn {
             }
         }
         turn
+    }
+    fn assert_local(&self) {
+        assert_eq!(self.ended, Some("completed"), "{self:?}");
+        assert_eq!(self.source(), BaselineSource::FullEstimate);
+        assert_eq!(self.budget.as_ref().unwrap().baseline_prompt_tokens, None);
+        assert_eq!(self.estimate(), self.local.unwrap());
     }
     fn source(&self) -> BaselineSource {
         self.budget
@@ -2633,6 +2643,316 @@ async fn appended_usage_follows_a_counter_change_on_restore() {
     agent.close().await.unwrap();
 }
 
+struct LiveModel(std::sync::Mutex<(Algorithm, f64)>);
+
+impl ResolveContextModel for LiveModel {
+    fn resolve(
+        &self,
+        _: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        let model = self.0.lock().unwrap().0;
+        Box::pin(async move { Ok(Arc::new(model) as Arc<dyn ContextModel>) })
+    }
+}
+
+impl ModelDriver for LiveModel {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let prompt = self.0.lock().unwrap().1;
+        Box::pin(async move { Ok(stream("好", usage(prompt))) })
+    }
+}
+
+fn counter_builder(
+    store: &Arc<super::context_reads::CountContextReads>,
+    resolver: Arc<dyn ResolveContextModel>,
+) -> AgentBuilder {
+    session_builder(
+        Edit::None,
+        resolver,
+        100_000,
+        8_000,
+        Some(store.clone()),
+        None,
+    )
+}
+
+async fn restore_counter(original: Algorithm, changed: Algorithm) {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let model = Arc::new(LiveModel(std::sync::Mutex::new((original, 800.))));
+    let builder = || counter_builder(&store, model.clone());
+    let (agent, session) = start(builder(), model.clone()).await;
+    let id = session.id().to_owned();
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    assert_eq!(fed.feed("seed".into()).await.usage, Some(800.));
+    agent.close().await.unwrap();
+
+    for (counter, report, reuse) in [
+        (changed, 900., false),
+        (changed, 1_000., changed.supported),
+        (original, 1_100., false),
+    ] {
+        *model.0.lock().unwrap() = (counter, report);
+        let agent = start_agent(builder(), model.clone()).await;
+        fed.session = agent
+            .restore_session(id.clone(), Default::default())
+            .await
+            .unwrap();
+        let first = fed.turns.len();
+        let turn = fed.feed("restored".into()).await;
+        assert_eq!(turn.usage, Some(report));
+        if reuse {
+            assert_provider_delta(&fed.turns, first);
+        } else {
+            turn.assert_local();
+        }
+        model.0.lock().unwrap().1 = report + 50.;
+        let next = fed.feed("again".into()).await;
+        assert_eq!(next.usage, Some(report + 50.));
+        if counter.supported {
+            assert_eq!(next.ended, Some("completed"));
+            assert_provider_delta(&fed.turns, first + 1);
+        } else {
+            next.assert_local();
+        }
+        agent.close().await.unwrap();
+    }
+
+    model.0.lock().unwrap().0 = changed;
+    let agent = start_agent(builder(), model).await;
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
+    let prompt = session.line("main").unwrap().service::<Prompt>().unwrap();
+    let mut next = selection(100_000, 8_000, None);
+    next.model_id = "small-b".into();
+    next.capability_snapshot.as_mut().unwrap().target.model_id = next.model_id.clone();
+    let outcome = prompt
+        .configure(PromptConfigure {
+            model: Some(next),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConfigureOutcome::Adopted);
+    branch_turn(&session, "main", 0).await;
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn restore_counter_changed_algorithm() {
+    restore_counter(
+        Algorithm::new("test/counter-a"),
+        Algorithm::new("test/counter-b"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn restore_counter_removed() {
+    let counter = Algorithm::new("test/counter-a");
+    restore_counter(
+        counter,
+        Algorithm {
+            supported: false,
+            ..counter
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn restore_counter_added() {
+    let counter = Algorithm::new("test/counter-a");
+    restore_counter(
+        Algorithm {
+            supported: false,
+            ..counter
+        },
+        counter,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn restore_counter_recounts_child_and_inherited_history() {
+    use dim_agent_capabilities::timeline_tree::{
+        ReplaceLine, ReplaceOutcome, TimelineTree, replace,
+    };
+    use dim_agent_runtime::testing::branch_events;
+
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let builder = |resolver: Arc<dyn ResolveContextModel>| counter_builder(&store, resolver);
+    let (agent, session) = start(builder(Arc::new(Routing)), Doubling::new()).await;
+    let id = session.id().to_owned();
+    branch_turn(&session, "main", 0).await;
+    let cut = session.sequence("main").unwrap();
+    branch_turn(&session, "main", 1).await;
+    let child = fork(&session, "main", cut).await;
+    configure_branch(&session, &child).await;
+    branch_turn(&session, &child, 0).await;
+    let saved = branch_turn(&session, &child, 1).await;
+    assert_eq!(saved.source(), BaselineSource::ProviderBaseline);
+    agent.close().await.unwrap();
+
+    let agent = start_agent(builder(Arc::new(ProductContextModel)), Doubling::new()).await;
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
+    let first = branch_turn(&session, &child, 2).await;
+    first.assert_local();
+    let second = branch_turn(&session, &child, 3).await;
+    assert_provider_delta_from(&first, &second, 3);
+
+    let inherited = fork(&session, "main", cut).await;
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let replacement = replace(
+        &tree,
+        ReplaceLine {
+            parent: "main".into(),
+            at: cut,
+            checked_at: session.sequence("main").unwrap(),
+            from: "main".into(),
+            options: BranchOptions {
+                prompt: "edited".into(),
+                source: BranchSource::User {
+                    operation_id: "edit".into(),
+                },
+                title: None,
+            },
+            creation_key: "edit".into(),
+            input: InputMessageData {
+                submission_id: Some("edit".into()),
+                ..InputMessageData::text("edited", Some(InputMode::Queue))
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let ReplaceOutcome::Created { branch, .. } = replacement else {
+        panic!("expected a new replacement branch");
+    };
+    session.idle(&branch).await.unwrap();
+    for branch in [inherited, branch] {
+        let events = branch_events(&session, &branch, ..).await.unwrap();
+        let opening = Turn::from_with(&events, local_tokens);
+        opening.assert_local();
+        let next = branch_turn(&session, &branch, 4).await;
+        assert_provider_delta_from(&opening, &next, 4);
+    }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn restore_counter_rejects_invalid_saved_growth() {
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let builder = || counter_builder(&store, Arc::new(Routing));
+    let (agent, session) = start(builder(), Doubling::new()).await;
+    let id = session.id().to_owned();
+    branch_turn(&session, "main", 0).await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let mut saved = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::Extension(data) if data.key() == "context-usage/recovered" => {
+                Some(data.data().clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    saved["current"]["totals"]["growth"] = (-1).into();
+    session
+        .line("main")
+        .unwrap()
+        .timeline()
+        .append(
+            EventKind::Extension(ExtensionEvent::new("context-usage", "recovered", saved).unwrap())
+                .into(),
+        )
+        .unwrap();
+    agent.close().await.unwrap();
+
+    let agent = start_agent(builder(), Doubling::new()).await;
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
+    let error = session
+        .submit("again".into(), InputMode::Queue, "main")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("invalid numeric result"),
+        "{error}"
+    );
+    agent.close().await.unwrap_err();
+}
+
+async fn ordinary_override(edit: Edit, changed: Algorithm, report: f64) {
+    let configured = Algorithm::new("test/counter-a");
+    let model = Arc::new(LiveModel(std::sync::Mutex::new((configured, 80.))));
+    let builder = session_builder(edit, model.clone(), 100_000, 8_000, None, None);
+    let (agent, session) = start(builder, model.clone()).await;
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    fed.feed("one".into()).await;
+    *model.0.lock().unwrap() = (changed, report);
+    fed.feed("two".into()).await;
+    *model.0.lock().unwrap() = (configured, 240.);
+    fed.feed("three".into()).await;
+    fed.feed("four".into()).await;
+    agent.close().await.unwrap();
+    printed(&fed.turns);
+    let second = &fed.turns[1];
+    assert_eq!(second.source(), BaselineSource::FullEstimate);
+    assert_eq!(second.estimate(), second.local.unwrap());
+    assert_eq!(second.usage, Some(report));
+    for turn in &fed.turns {
+        assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    }
+    assert_provider_delta_from(&fed.turns[0], &fed.turns[2], 2);
+    assert_provider_delta(&fed.turns, 3);
+}
+
+#[tokio::test]
+async fn ordinary_override_window_preserves_the_baseline() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.window = 140_000.;
+    ordinary_override(Edit::RequestId, model, 180.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_algorithm_preserves_the_baseline() {
+    ordinary_override(Edit::RequestId, Algorithm::new("test/counter-b"), 180.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_high_usage_does_not_block_later_requests() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.window = 140_000.;
+    ordinary_override(Edit::RequestId, model, 120_000.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_without_a_recording_id_preserves_the_baseline() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.window = 140_000.;
+    ordinary_override(Edit::None, model, 180.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_output_limit_preserves_the_baseline() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.output = 12_000.;
+    ordinary_override(Edit::RequestId, model, 180.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_threshold_preserves_the_baseline() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.threshold = 70_000.;
+    ordinary_override(Edit::RequestId, model, 180.).await;
+}
+
 struct LiveWindow(AtomicUsize);
 impl ResolveContextModel for LiveWindow {
     fn resolve(
@@ -2769,4 +3089,124 @@ async fn ordinary_usage_leaves_the_last_appended_sample_intact() {
     assert_eq!(turns[1].usage.unwrap() - turns[1].local.unwrap(), 500.);
     assert_provider_delta_from(&turns[0], &turns[2], 2);
     assert_eq!(turns[2].estimate(), turns[2].local.unwrap() + 1_000.);
+}
+
+enum RequestOverride {
+    First(Algorithm),
+    ImageReference,
+    TextValidation(AtomicUsize),
+}
+
+impl ResolveContextModel for RequestOverride {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        let id = request
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.extensions.get("requestId"))
+            .and_then(|value| value.as_str());
+        let mut model = Algorithm::new("test/counter-a");
+        match self {
+            Self::First(changed) if id == Some("call-0") => model = *changed,
+            Self::ImageReference
+                if id == Some("call-1")
+                    && sent_parts(&request)
+                        .iter()
+                        .any(|part| part.starts_with("img:")) =>
+            {
+                model.window = 140_000.;
+            }
+            Self::TextValidation(calls)
+                if id == Some("call-1") && calls.fetch_add(1, Ordering::SeqCst) > 0 =>
+            {
+                model.window = 140_000.;
+            }
+            _ => {}
+        }
+        Box::pin(async move { Ok(Arc::new(model) as Arc<dyn ContextModel>) })
+    }
+}
+
+async fn first_override(changed: Algorithm) {
+    let resolver = Arc::new(RequestOverride::First(changed));
+    let builder = session_builder(Edit::RequestId, resolver, 100_000, 8_000, None, None);
+    let (agent, session) = start(builder, Doubling::new()).await;
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    let first = fed.feed("one".into()).await;
+    assert_eq!(first.ended, Some("completed"));
+    assert_eq!(first.source(), BaselineSource::FullEstimate);
+    assert_eq!(first.estimate(), first.local.unwrap());
+    fed.assert_usage_not_ready().await;
+    let second = fed.feed("two".into()).await;
+    assert_eq!(second.source(), BaselineSource::FullEstimate);
+    fed.feed("three".into()).await;
+    assert_provider_delta(&fed.turns, 2);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_override_first_algorithm_waits_for_matching_history() {
+    first_override(Algorithm::new("test/counter-b")).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_first_window_waits_for_matching_history() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.window = 140_000.;
+    first_override(model).await;
+}
+
+async fn validation_override(resolver: RequestOverride, input: InputMessageData) {
+    let mut builder = session_builder(
+        Edit::RequestId,
+        Arc::new(resolver),
+        100_000,
+        8_000,
+        None,
+        None,
+    );
+    let files = Arc::new(StoredImages::default());
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
+    let configured = Algorithm::new("test/counter-a");
+    let driver = Arc::new(LiveModel(std::sync::Mutex::new((configured, 80.))));
+    let (agent, session) = start(builder, driver.clone()).await;
+    files
+        .put(
+            session.id().into(),
+            "history.png".into(),
+            vec![1; 3],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    fed.feed("one".into()).await;
+    driver.0.lock().unwrap().1 = 120_000.;
+    fed.feed_input(input).await;
+    driver.0.lock().unwrap().1 = 240.;
+    fed.feed("three".into()).await;
+    fed.feed("four".into()).await;
+    agent.close().await.unwrap();
+    printed(&fed.turns);
+    assert_provider_delta(&fed.turns, 1);
+    assert_eq!(fed.turns[1].usage, Some(120_000.));
+    assert_provider_delta_from(&fed.turns[0], &fed.turns[2], 2);
+    assert_provider_delta(&fed.turns, 3);
+}
+
+#[tokio::test]
+async fn ordinary_override_on_image_validation_preserves_the_baseline() {
+    validation_override(RequestOverride::ImageReference, history_images(30)).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_on_text_validation_preserves_the_baseline() {
+    validation_override(
+        RequestOverride::TextValidation(AtomicUsize::new(0)),
+        InputMessageData::text("two", Some(InputMode::Queue)),
+    )
+    .await;
 }
