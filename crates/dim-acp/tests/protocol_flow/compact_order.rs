@@ -520,3 +520,41 @@ async fn a_fresh_cancel_after_release_can_stop_the_branch_before_the_turn_appear
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn a_released_key_expires_only_older_compaction_stops() {
+    for (sequence, expected) in [(5, 1), (12, 0)] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compact_command(9));
+        c.event("main", compacting(10));
+        h.state("running").await;
+        h.unkeyed(3, "held").await;
+        c.queued("held", 11).await;
+        h.barrier(&mut c, 4).await;
+        h.prompt(5, "shared").await;
+        let lookup = c.call("session.input_lookup").await;
+        h.cancel().await;
+        let withdraw = c.call("session.input.withdraw").await;
+        assert_eq!(withdraw["params"]["inputId"], "held");
+        let message = input(&lookup, "shared-msg", sequence);
+        if sequence == 12 {
+            c.event("main", message.clone());
+        }
+        c.ok(&lookup, accepted("main", message, "released"));
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 5, "{reply}");
+        assert_eq!(reply["result"]["messageId"], "shared-msg");
+        assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+        c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
+        assert_eq!(h.answer(3).await["error"]["code"], -32800);
+        let stops = collect_stops(&mut h, &mut c, 8).await;
+        assert_eq!(
+            stops.len(),
+            expected,
+            "sequence={sequence}, stops={stops:?}"
+        );
+        c.event("main", compacted(14, 10, "completed"));
+        h.state("idle").await;
+        h.finish().await;
+    }
+}

@@ -31,7 +31,8 @@ impl Session {
             activity.pending_manual = None;
         }
         if command.is_some() || operation.flatten().is_some() {
-            self.v2.discard_compaction_stop(&self.projection.branch);
+            self.v2
+                .discard_compaction_stop(&self.projection.branch, |_| true);
         }
         operation.is_some()
     }

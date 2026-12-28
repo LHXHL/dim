@@ -210,11 +210,14 @@ struct SessionId<'a> {
 }
 
 impl State {
-    fn discard_compaction_stop(&mut self, branch: &str) {
+    fn discard_compaction_stop(&mut self, branch: &str, expired: impl Fn(Option<u64>) -> bool) {
         self.stops.retain(|stop| {
             stop.branch != branch
                 || matches!(stop.stage, StopStage::Sent(_))
-                || matches!(stop.target, StopTarget::Turn(_))
+                || match stop.target {
+                    StopTarget::Turn(_) => true,
+                    StopTarget::Compaction { operation, .. } => !expired(operation),
+                }
         });
     }
 
@@ -1032,11 +1035,11 @@ impl Gateway {
                                 v.finish(i, Err(Error::request_cancelled()))?
                             }
                             Some(Disposition::Released) => {
-                                if r.branch_id == s.projection.branch
-                                    && (p.sent || p.input.is_some())
-                                    && !v.seen.contains_key(&mid)
-                                {
-                                    if r.replaced_by.is_none()
+                                if r.branch_id == s.projection.branch {
+                                    let unseen =
+                                        (p.sent || p.input.is_some()) && !v.seen.contains_key(&mid);
+                                    if unseen
+                                        && r.replaced_by.is_none()
                                         && v.activity.echoed.insert(mid.clone())
                                     {
                                         notify(v2::SessionUpdate::UserMessage(
@@ -1044,7 +1047,11 @@ impl Gateway {
                                                 .content(std::mem::take(&mut p.blocks)),
                                         ))?;
                                     }
-                                    v.discard_compaction_stop(&r.branch_id);
+                                    v.discard_compaction_stop(&r.branch_id, |operation| {
+                                        unseen
+                                            || r.event.sequence
+                                                > operation.unwrap_or(s.projection.through)
+                                    });
                                 }
                                 v.finish(i, Ok(mid))?;
                             }
