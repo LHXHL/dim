@@ -336,7 +336,12 @@ async fn only_explicit_form_support_prompts_and_an_unknown_action_declines() {
         json!({"url":{}}),
     ] {
         let (mut h, mut c) = client(true, capability).await;
+        c.event("main", turn("turn", 9, None));
+        h.state("running").await;
         c.event("main", batch(10, json!([ask("ask")])));
+        c.event("main", result(11, "ask"));
+        h.state("requires_action").await;
+        h.state("running").await;
         h.barrier(&mut c, 3).await;
         h.finish().await;
     }
@@ -597,7 +602,67 @@ async fn failed_close_reissues_only_the_requests_still_pending_on_the_server() {
     assert_eq!(answer["params"]["decision"], "deny");
     c.ok(&answer, json!({}));
     c.resolve("approval-call", "deny");
+    c.event("main", result(12, "call"));
     h.state("running").await;
     h.barrier(&mut c, 4).await;
     h.finish().await;
+}
+
+#[tokio::test]
+async fn only_the_current_source_call_can_resume_the_turn_after_permission() {
+    let (mut h, mut c, form, permission) = waiting_pair().await;
+    for (field, value) in [
+        ("turn_id", "old"),
+        ("request_id", "old"),
+        ("call_id", "unknown"),
+    ] {
+        let mut stale = approval("call", "confirm", json!({}));
+        stale["requestId"] = json!(field);
+        stale["source"][field] = json!(value);
+        c.notice("approval.request", stale);
+        let request = h.frame().await;
+        assert_eq!(request["method"], PERMISSION);
+        c.resolve(field, "allow");
+        h.withdrawn(&request).await;
+    }
+    c.resolve("approval-call", "allow");
+    h.withdrawn(&permission).await;
+    c.resolve("approval-call", "deny");
+    c.event("main", result(11, "call"));
+    h.state("running").await;
+    h.state("requires_action").await;
+    c.event("main", result(12, "ask"));
+    h.withdrawn(&form).await;
+    h.state("running").await;
+    h.barrier(&mut c, 3).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn denying_or_withdrawing_the_last_permission_can_end_directly_in_idle() {
+    for denied in [true, false] {
+        let (mut h, mut c) = client(true, json!({})).await;
+        c.event("main", turn("turn", 9, None));
+        h.state("running").await;
+        c.event(
+            "main",
+            batch(10, json!([{"id":"call","name":"confirm","input":{}}])),
+        );
+        c.notice("approval.request", approval("call", "confirm", json!({})));
+        let permission = h.blocked(PERMISSION).await;
+        if denied {
+            c.resolve("approval-call", "deny");
+        } else {
+            c.notice(
+                "approval.cancelled",
+                json!({"sessionId":"session","branchId":"main",
+                "requestId":"approval-call","reason":"cancelled"}),
+            );
+        }
+        c.event("main", turn("turn", 11, Some("cancelled")));
+        h.withdrawn(&permission).await;
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.barrier(&mut c, 3).await;
+        h.finish().await;
+    }
 }

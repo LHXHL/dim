@@ -308,6 +308,7 @@ async fn start_with(
                             send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":"main","event":{"id":"start","sequence":9,"create_at":1,"type":"turn","name":"start","data":{"turn_id":"turn"}}}})).await;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"approval.request","params":{
                                 "sessionId":"session","branchId":"main","requestId":"approval",
+                                "source":{"kind":"tool","turn_id":"turn","request_id":"model","call_id":"command"},
                                 "call":{"name":"exec","input":{"command":"echo test"}},"reason":"Run command?"}})).await;
                         } else if method == "session.list" && closing {
                             closing = false;
