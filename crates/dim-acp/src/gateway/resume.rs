@@ -553,25 +553,6 @@ impl<'a> Read<'a> {
         }
     }
 
-    async fn other_questions(
-        &self,
-        rpc: &Rpc,
-        tree: Option<&BranchDirectory>,
-        pages: &mut Vec<PendingQuestions>,
-    ) -> Result<(), Error> {
-        let Some(tree) = tree else { return Ok(()) };
-        for branch in tree
-            .branches
-            .iter()
-            .filter(|b| b.branch_id != self.branch_id && b.state != "ended")
-        {
-            Read::new(self.session_id, &branch.branch_id)
-                .questions(rpc, pages)
-                .await?;
-        }
-        Ok(())
-    }
-
     async fn pending(
         &mut self,
         rpc: &Rpc,
@@ -1000,6 +981,26 @@ struct Replay {
     delivered: Option<u64>,
 }
 
+async fn open_questions(
+    rpc: &Rpc,
+    session_id: &str,
+    tree: Option<&BranchDirectory>,
+    skip: Option<&str>,
+    pages: &mut Vec<PendingQuestions>,
+) -> Result<(), Error> {
+    let Some(tree) = tree else { return Ok(()) };
+    for branch in tree
+        .branches
+        .iter()
+        .filter(|b| Some(b.branch_id.as_str()) != skip && b.state != "ended")
+    {
+        Read::new(session_id, &branch.branch_id)
+            .questions(rpc, pages)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn snapshot(
     rpc: &Rpc,
     id: &str,
@@ -1056,7 +1057,7 @@ async fn snapshot(
         updates = session.v2.tools.current();
     }
     if session.config.methods.contains("session.question.pending") {
-        read.other_questions(rpc, tree, &mut questions).await?;
+        open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
     }
     let verified = directory(rpc, id).await?;
     session.v2.default_through = default_through(&verified);
@@ -1599,8 +1600,12 @@ impl Gateway {
         let token = self.next_preparation;
         let switch = s.v2.switching.get_or_insert_default();
         switch.token = token;
-        if !switch.reconnecting() {
-            switch.refresh |= std::mem::take(&mut switch.stale);
+        if std::mem::take(&mut switch.stale) {
+            match switch.reconnect {
+                Some(Reconnect::Attach(_)) => {}
+                Some(Reconnect::History(_)) => switch.reconnect = Some(Reconnect::Attach(true)),
+                None => switch.refresh = true,
+            }
         }
         let cwd = s.cwd.clone();
         let rpc = self.rpc.clone();
@@ -1623,9 +1628,8 @@ impl Gateway {
                         let branch = default_branch(tree.as_ref(), &attached).to_owned();
                         let mut pages = Vec::new();
                         if questions {
-                            Read::new(&id, &branch)
-                                .other_questions(&rpc, tree.as_ref(), &mut pages)
-                                .await?;
+                            let skip = (branch == current).then_some(branch.as_str());
+                            open_questions(&rpc, &id, tree.as_ref(), skip, &mut pages).await?;
                         }
                         Ok(SyncResult::Attached(
                             Box::new(attached),
@@ -1720,6 +1724,12 @@ impl Gateway {
                     self.sync(id, None, true);
                     return Ok(());
                 }
+                Ok(SyncResult::Attached(..) | SyncResult::Live)
+                    if switch.stale && !switch.closed() =>
+                {
+                    self.sync(id, None, false);
+                    return Ok(());
+                }
                 Ok(SyncResult::Attached(..)) if switch.closed() => {}
                 Ok(SyncResult::Attached(attached, branch, confirmed, pages)) => {
                     s.v2.default_through = s.v2.default_through.max(confirmed);
@@ -1765,14 +1775,7 @@ impl Gateway {
                     }
                     return Ok(());
                 }
-                Ok(SyncResult::Live) => {
-                    if switch.stale && !switch.closed() {
-                        switch.stale = false;
-                        switch.reconnect = Some(Reconnect::History(None));
-                        self.sync(id, None, false);
-                        return Ok(());
-                    }
-                }
+                Ok(SyncResult::Live) => {}
                 Ok(SyncResult::History(mut events, through, next)) => {
                     let branch = s.projection.branch.clone();
                     while let Some(event) = events.pop_front() {
@@ -1804,9 +1807,7 @@ impl Gateway {
                     s.projection.through = next.unwrap_or(through);
                     let switch = s.v2.switching.as_mut().unwrap();
                     if !switch.closed() && (switch.stale || next.is_some()) {
-                        switch.reconnect = Some(Reconnect::History(
-                            (!std::mem::take(&mut switch.stale)).then_some(through),
-                        ));
+                        switch.reconnect = Some(Reconnect::History(Some(through)));
                         self.sync(id, None, false);
                         return Ok(());
                     }

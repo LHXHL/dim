@@ -36,6 +36,30 @@ async fn questions() -> (Harness, Controls) {
     (h, c)
 }
 
+fn open_branches(default: &str, main: u64, child: u64) -> Value {
+    json!({"defaultBranchId":default,"branches":[
+        {"branchId":"main","state":"open","head":main},
+        {"branchId":"child","state":"open","head":child}]})
+}
+
+async fn pending_on(c: &mut Controls, branch: &str, through: u64, question: Option<(&str, u64)>) {
+    let pending = c.call("session.question.pending").await;
+    assert_eq!(pending["params"]["branchId"], branch);
+    assert!(pending["params"].get("through").is_none());
+    let batches: Vec<_> = question
+        .map(|(id, sequence)| {
+            json!({
+                "eventId":id,"sequence":sequence,"requestId":id,"calls":[call(id,"ask_user")]
+            })
+        })
+        .into_iter()
+        .collect();
+    c.ok(
+        &pending,
+        json!({"branchId":branch,"through":through,"batches":batches}),
+    );
+}
+
 async fn snapshot(c: &mut Controls, pending: Option<&str>) -> Value {
     let read = c.call("session.turn.get").await;
     assert_eq!(read["params"]["branchId"], "child");
@@ -238,6 +262,7 @@ async fn offline_answer_is_not_reopened_when_the_default_moves() {
     dismissed(&mut h, id).await;
     c.answer("session.attach", json!({"sequence":11})).await;
     c.directory("child").await;
+    pending_on(&mut c, "child", 2, None).await;
     update(&mut h, "session_info_update").await;
     let verify = snapshot(&mut c, None).await;
     finish_switch(&mut h, &mut c, &verify, "running", None).await;
@@ -419,6 +444,7 @@ async fn reconnect_to_a_new_default_keeps_questions_newer_than_a_buffered_turn_e
     c.frames.send(json!("replacement")).unwrap();
     c.answer("session.attach", json!({"sequence":12})).await;
     c.directory("child").await;
+    pending_on(&mut c, "child", 9, None).await;
     update(&mut h, "session_info_update").await;
     let read = c.call("session.turn.get").await;
     assert_eq!(read["params"]["branchId"], "child");
@@ -462,18 +488,10 @@ async fn reconnect_keeps_an_open_question_on_the_previous_default_branch() {
     c.frames.send(json!("fixture")).unwrap();
     dismissed(&mut h, original.clone()).await;
     c.answer("session.attach", json!({"sequence":11})).await;
-    let tree = json!({"defaultBranchId":"child","branches":[
-        {"branchId":"main","state":"open","head":11},
-        {"branchId":"child","state":"open","head":2}]});
+    let tree = open_branches("child", 11, 2);
     c.answer("session.branches", tree.clone()).await;
-    let pending = c.call("session.question.pending").await;
-    assert_eq!(pending["params"]["branchId"], "main");
-    c.ok(
-        &pending,
-        json!({"branchId":"main","through":11,"batches":[
-        {"eventId":"still-open","sequence":10,"requestId":"still-open",
-        "calls":[call("still-open","ask_user")]}]}),
-    );
+    pending_on(&mut c, "main", 11, Some(("still-open", 10))).await;
+    pending_on(&mut c, "child", 2, None).await;
     update(&mut h, "session_info_update").await;
     let verify = snapshot(&mut c, None).await;
     c.ok(&verify, tree);
@@ -501,13 +519,8 @@ async fn reconnect_replaces_other_branch_questions_with_the_pending_pages() {
     c.frames.send(json!("fixture")).unwrap();
     dismissed(&mut h, original).await;
     c.answer("session.attach", json!({"sequence":8})).await;
-    c.answer(
-        "session.branches",
-        json!({"defaultBranchId":"main","branches":[
-        {"branchId":"main","state":"open","head":8},
-        {"branchId":"child","state":"open","head":4}]}),
-    )
-    .await;
+    c.answer("session.branches", open_branches("main", 8, 4))
+        .await;
     let pending = c.call("session.question.pending").await;
     assert_eq!(pending["params"]["branchId"], "child");
     let cursor = json!({"sequence":3});
@@ -536,4 +549,111 @@ async fn reconnect_replaces_other_branch_questions_with_the_pending_pages() {
     c.event("main", turn("barrier", 9, None));
     h.state("running").await;
     no_popup(h, c).await;
+}
+
+#[tokio::test]
+async fn switching_back_before_adopting_a_snapshot_keeps_the_other_branch_question() {
+    let (mut h, mut c) = questions().await;
+    c.event("child", turn("busy", 1, None));
+    c.event("child", asked("waiting", 2, "ask_user"));
+    let original = popup(&mut h, "child", "waiting").await;
+    c.frames.send(json!("fixture")).unwrap();
+    dismissed(&mut h, original.clone()).await;
+    c.answer("session.attach", json!({"sequence":9})).await;
+    c.answer("session.branches", open_branches("child", 9, 2))
+        .await;
+    pending_on(&mut c, "main", 9, None).await;
+    pending_on(&mut c, "child", 2, Some(("waiting", 2))).await;
+    update(&mut h, "session_info_update").await;
+    let verify = snapshot(&mut c, Some("waiting")).await;
+    c.event("main", changed("main", 10));
+    let next = c.call("session.turn.get").await;
+    assert_eq!(next["params"]["branchId"], "main");
+    c.ok(&verify, open_branches("main", 10, 2));
+    c.ok(&next, json!({"branchId":"main","through":10,"turn":null}));
+    c.answer(
+        "session.history",
+        page(10, json!([changed("child", 9), changed("main", 10)])),
+    )
+    .await;
+    c.answer(
+        "session.question.pending",
+        json!({"branchId":"main","through":10,"batches":[]}),
+    )
+    .await;
+    c.answer("session.branches", open_branches("main", 10, 2))
+        .await;
+    let retry = popup(&mut h, "child", "waiting").await;
+    assert_ne!(retry, original);
+    c.event("main", turn("barrier", 11, None));
+    h.state("running").await;
+    c.event("child", answered("waiting", 3));
+    dismissed(&mut h, retry).await;
+    no_popup(h, c).await;
+}
+
+#[tokio::test]
+async fn reconnect_overflow_refreshes_other_branches_and_retires_only_old_compaction() {
+    for during_attach in [true, false] {
+        let (mut h, mut c) = questions().await;
+        c.event("main", compacting(9));
+        h.state("running").await;
+        c.frames.send(json!("replacement")).unwrap();
+        c.answer("session.attach", json!({"sequence":9})).await;
+        let mut tree = open_branches("main", 9, 1);
+        tree["branches"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"branchId":"writer","state":"open","head":1}));
+        c.answer("session.branches", tree.clone()).await;
+        pending_on(&mut c, "child", 1, None).await;
+        let writer = c.call("session.question.pending").await;
+        assert_eq!(writer["params"]["branchId"], "writer");
+        let empty = json!({"branchId":"writer","through":1,"batches":[]});
+        let history = if during_attach {
+            None
+        } else {
+            c.ok(&writer, empty.clone());
+            Some(c.call("session.history").await)
+        };
+        c.event("child", asked("missed", 2, "ask_user"));
+        let text = "x".repeat(65536);
+        for seq in 2..=130 {
+            c.event("writer", delta(seq, "text", &text));
+        }
+        let through = if let Some(history) = history {
+            c.ok(&history, page(10, json!([compacting(10)])));
+            10
+        } else {
+            c.ok(&writer, empty);
+            9
+        };
+        c.answer("session.attach", json!({"sequence":through}))
+            .await;
+        tree["branches"][0]["head"] = json!(through);
+        tree["branches"][1]["head"] = json!(2);
+        tree["branches"][2]["head"] = json!(130);
+        c.answer("session.branches", tree).await;
+        pending_on(&mut c, "child", 2, Some(("missed", 2))).await;
+        pending_on(&mut c, "writer", 130, None).await;
+        let follow = c.call("session.history").await;
+        assert_eq!(follow["params"]["branchId"], "main");
+        assert_eq!(follow["params"]["after"], through);
+        c.ok(&follow, page(through, json!([])));
+        update(&mut h, "session_info_update").await;
+        if during_attach {
+            assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        }
+        update(&mut h, "config_option_update").await;
+        let id = popup(&mut h, "child", "missed").await;
+        c.event("child", answered("missed", 3));
+        dismissed(&mut h, id).await;
+        if !during_attach {
+            c.event("main", compacted(11, 10, "completed"));
+            assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+        }
+        c.event("main", turn("barrier", 12, None));
+        h.state("running").await;
+        no_popup(h, c).await;
+    }
 }
