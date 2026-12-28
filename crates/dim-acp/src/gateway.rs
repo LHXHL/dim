@@ -1,5 +1,5 @@
 mod prompts;
-use crate::outbox::{Outbox, Reply as Responder};
+use crate::outbox::{ClientRequest, Outbox, Reply as Responder};
 use crate::{
     config::{Config, Initial, InitialPolicy, SelectedModel},
     goal::{self, Cancel},
@@ -125,6 +125,7 @@ pub(crate) enum Work {
         refreshed: Option<Refreshed>,
     },
     Answer {
+        stop: CancellationToken,
         key: String,
         method: &'static str,
         args: Option<Value>,
@@ -538,10 +539,26 @@ fn submission_unknown(session: &str, submission: &str) -> Error {
 
 struct Interaction {
     session: String,
-    token: CancellationToken,
+    token: ClientRequest,
+    branch: String,
     member: Option<MemberInteraction>,
     approval: Option<crate::interaction::Approval>,
 }
+impl Interaction {
+    fn foreground(&self, id: &str, branch: &str, turn: &str) -> bool {
+        self.session == id
+            && self.branch == branch
+            && self
+                .approval
+                .as_ref()
+                .is_none_or(|approval| match &approval.source {
+                    Some(dim_agent_types::BranchSource::Tool { turn_id, .. }) => turn_id == turn,
+                    Some(_) => false,
+                    None => true,
+                })
+    }
+}
+
 struct MemberInteraction {
     branch: String,
     route: String,
@@ -579,7 +596,6 @@ struct Session {
     subagents: crate::lody::Subagents,
     stopping: bool,
     removing: bool,
-    approvals: TaskTracker,
     pending_remove: Option<(&'static str, Responder)>,
     recovery: Option<Vec<(String, Value)>>,
     chain: Option<Chain>,
@@ -912,10 +928,6 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(&approval.session_id) else {
             return;
         };
-        if self.closing.contains_key(&approval.session_id) {
-            return;
-        }
-        let active = session.approvals.token();
         let (cwd, grantable) = (session.cwd.clone(), session.grantable);
         let key = crate::interaction::approval_key(&approval);
         if self.interactions.contains_key(&key) {
@@ -924,7 +936,7 @@ impl Gateway {
         if let Some((_, error)) = self.refused.get(&key) {
             approval.retry = Some(error.clone());
         }
-        let token = self.work_stop.child_token();
+        let token = ClientRequest::new(self.work_stop.child_token());
         let member = (approval.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW)
             .then(|| {
                 approval
@@ -943,19 +955,26 @@ impl Gateway {
             key.clone(),
             Interaction {
                 session: approval.session_id.clone(),
+                branch: approval.branch_id.clone(),
                 token: token.clone(),
                 member,
                 approval: Some(approval.clone()),
             },
         );
+        if self.closing.contains_key(&approval.session_id)
+            || session.cancelling(&approval.branch_id)
+        {
+            token.cancel();
+            return;
+        }
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
         self.spawn(async move {
-            let _active = active;
             Work::Answer {
+                stop: token.stop.clone(),
                 key,
                 method: "approval.respond",
                 args: crate::interaction::approval(
-                    cx, outbox, token, approval, cwd, grantable, rpc,
+                    cx, outbox, &token, approval, cwd, grantable, rpc,
                 )
                 .await,
             }
@@ -2072,7 +2091,9 @@ impl Gateway {
                         }
                         session.removing = true;
                         session.v2.close();
-                        self.release_interactions(&id);
+                        for interaction in self.interactions.values().filter(|i| i.session == id) {
+                            interaction.token.cancel();
+                        }
                         self.closing.insert(
                             id.clone(),
                             Closing {
@@ -2543,7 +2564,13 @@ impl Gateway {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                     s.cancel_v2(!self.recovering && self.rpc.ready());
-                    self.release_interactions(&id);
+                    if let Some(turn) = &s.projection.turn {
+                        for interaction in self.interactions.values() {
+                            if interaction.foreground(&id, &s.projection.branch, turn) {
+                                interaction.token.cancel();
+                            }
+                        }
+                    }
                     return self.drive_v2(id);
                 }
             }
@@ -2960,7 +2987,6 @@ impl Gateway {
                             title_revision: None,
                             stopping: false,
                             removing: false,
-                            approvals: TaskTracker::new(),
                             pending_remove: None,
                             recovery: None,
                             chain,
@@ -3431,9 +3457,14 @@ impl Gateway {
                 }
                 self.commands(&id)?;
             }
-            Work::Answer { key, method, args } => {
+            Work::Answer {
+                stop,
+                key,
+                method,
+                args,
+            } => {
                 if let Some(interaction) = self.interactions.get(&key)
-                    && !interaction.token.is_cancelled()
+                    && !stop.is_cancelled()
                     && let Some(args) = args
                 {
                     let rpc = self.rpc.clone();
@@ -3460,7 +3491,7 @@ impl Gateway {
                     && let Some(interaction) = self
                         .interactions
                         .get(&key)
-                        .filter(|interaction| !interaction.token.is_cancelled())
+                        .filter(|interaction| !interaction.token.stop.is_cancelled())
                 {
                     let session = interaction.session.clone();
                     self.refused.insert(key, (session.clone(), error.message));
@@ -3956,6 +3987,20 @@ impl Gateway {
             }
         }
         if let Some(close) = self.closing.remove(id) {
+            if result.is_err() && self.rpc.ready() {
+                let mut approvals = Vec::new();
+                self.interactions.retain(|_, interaction| {
+                    if interaction.session != id {
+                        return true;
+                    }
+                    approvals.extend(interaction.approval.take());
+                    false
+                });
+                for approval in approvals {
+                    self.request_approval(approval);
+                }
+                self.questions(id);
+            }
             for reply in close.replies {
                 match &result {
                     Err(error) => reply.respond_with_error(error.clone())?,
@@ -4467,6 +4512,43 @@ impl Gateway {
 
     async fn event_notice(&mut self, notice: EventNotice) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) {
+            let mut completed = None;
+            if self.protocol == ProtocolVersion::V2 {
+                match &notice.event.content {
+                    EventContent::TurnEnd(end)
+                        if notice.event.sequence > session.projection.through
+                            && notice.branch_id == session.projection.branch =>
+                    {
+                        session.questions.clear_branch(&notice.branch_id);
+                        self.interactions.retain(|_, interaction| {
+                            if interaction.foreground(
+                                &notice.session_id,
+                                &notice.branch_id,
+                                &end.turn_id,
+                            ) {
+                                interaction.token.cancel();
+                                return false;
+                            }
+                            true
+                        });
+                    }
+                    EventContent::ToolCompleted(data) => {
+                        completed = session
+                            .questions
+                            .calls()
+                            .find(|call| {
+                                call.branch_id == notice.branch_id
+                                    && call.request_id == data.request_id
+                                    && call.call_id == data.call_id
+                            })
+                            .cloned();
+                        if let Some(call) = &completed {
+                            session.questions.remove(call);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let settled = if notice.event.sequence
                 > session
                     .question_through
@@ -4478,8 +4560,7 @@ impl Gateway {
             } else {
                 Vec::new()
             };
-            for settled in settled {
-                let call = settled.call;
+            for call in settled.into_iter().map(|s| s.call).chain(completed) {
                 let key = crate::interaction::key(
                     "question",
                     &notice.session_id,
@@ -4723,7 +4804,10 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return;
         };
-        if !self.form || !session.config.methods.contains("session.question.respond") {
+        if !self.form
+            || self.closing.contains_key(id)
+            || !session.config.methods.contains("session.question.respond")
+        {
             return;
         }
         let calls: Vec<_> = session.questions.calls().cloned().collect();
@@ -4735,14 +4819,15 @@ impl Gateway {
                 &call.request_id,
                 &call.call_id,
             );
-            if self.interactions.contains_key(&key) {
+            if self.interactions.contains_key(&key) || session.cancelling(&call.branch_id) {
                 continue;
             }
-            let token = self.work_stop.child_token();
+            let token = ClientRequest::new(self.work_stop.child_token());
             self.interactions.insert(
                 key.clone(),
                 Interaction {
                     session: id.to_owned(),
+                    branch: call.branch_id.clone(),
                     token: token.clone(),
                     member: None,
                     approval: None,
@@ -4754,12 +4839,13 @@ impl Gateway {
             let lody_elicitation = self.declarations.elicitation;
             self.spawn(async move {
                 Work::Answer {
+                    stop: token.stop.clone(),
                     key,
                     method: "session.question.respond",
                     args: crate::interaction::question(
                         cx,
                         outbox,
-                        token,
+                        &token,
                         &id,
                         &call,
                         lody_elicitation,

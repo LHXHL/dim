@@ -1,3 +1,4 @@
+use crate::outbox::ClientRequest;
 use crate::projection::{approval_presentation, argument, presentation, tool_id};
 use agent_client_protocol::{Client, ConnectionTo, v1::schema as acp, v2::schema as v2};
 use dim_agent_types::{
@@ -8,7 +9,6 @@ use dim_client::question::{self, Answer, Call};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::path::Path;
-use tokio_util::sync::CancellationToken;
 
 const REQUEST_RESOURCE_ACCESS: &str = "request_resource_access";
 const ALLOW_SESSION: &str = "allow_session";
@@ -130,7 +130,7 @@ pub(crate) fn retryable(error: &agent_client_protocol::Error) -> bool {
 pub(crate) async fn approval(
     cx: ConnectionTo<Client>,
     outbox: crate::outbox::Outbox,
-    stop: CancellationToken,
+    pending: &ClientRequest,
     approval: Approval,
     cwd: String,
     grantable: bool,
@@ -339,8 +339,8 @@ pub(crate) async fn approval(
         }
         .ok()?;
         let result = tokio::select! {
-            () = stop.cancelled() => return None,
-            result = outbox.request(&cx,"session/request_permission",params) => match result {
+            () = pending.stop.cancelled() => return None,
+            result = outbox.request(pending, &cx,"session/request_permission",params) => match result {
                 Ok(result) => result,
                 Err(_) => return member.then(|| args("deny", None)),
             },
@@ -371,7 +371,7 @@ pub(crate) async fn approval(
 pub(crate) async fn question(
     cx: ConnectionTo<Client>,
     outbox: crate::outbox::Outbox,
-    stop: CancellationToken,
+    pending: &ClientRequest,
     session: &str,
     call: &Call,
     lody: bool,
@@ -470,8 +470,8 @@ pub(crate) async fn question(
     }
     params["requestedSchema"]["properties"] = Value::Object(ordered);
     let result: Option<Value> = tokio::select! {
-        () = stop.cancelled() => return None,
-        result = outbox.request(&cx,"elicitation/create",params) => result.ok(),
+        () = pending.stop.cancelled() => return None,
+        result = outbox.request(pending, &cx,"elicitation/create",params) => result.ok(),
     };
     let answers: Option<Vec<_>> = result
         .as_ref()

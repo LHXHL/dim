@@ -306,6 +306,12 @@ impl State {
 }
 
 impl Session {
+    pub(super) fn cancelling(&self, branch: &str) -> bool {
+        branch == self.projection.branch
+            && self.projection.turn.is_some()
+            && self.v2.activity.cancelled_turn == self.projection.turn
+    }
+
     pub(super) fn cancel_v2(&mut self, can_stop: bool) {
         self.v2.cancel_pending(Cancellation::Session);
         if can_stop {
@@ -538,13 +544,11 @@ impl Gateway {
                     s.v2.running_at_close = Some(s.active_v2());
                     close.stage = CloseStage::Sent;
                     let method = close.method;
-                    let approvals = s.approvals.clone();
                     let detach = self.mcp.release(&id);
                     let args = encode_native(SessionId { session_id: &id })?;
                     let session = id.clone();
                     self.spawn(async move {
-                        approvals.close();
-                        tokio::join!(approvals.wait(), detach);
+                        detach.await;
                         let result = rpc.call(method, args).await;
                         Work::Closed {
                             id: session,
