@@ -1502,6 +1502,13 @@ pub(crate) fn is_builtin_notification(name: &str) -> bool {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
+    decode_checked(bytes, None)
+}
+
+pub fn decode_checked(
+    bytes: &[u8],
+    bound_writes: Option<bool>,
+) -> Result<Request, (Option<RequestId>, RpcError)> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| (None, RpcError::wire(-32700, "Invalid JSON")))?;
     let Value::Object(mut obj) = value else {
@@ -1521,10 +1528,15 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             _ => None,
         })
         .ok_or_else(|| (Some(id.clone()), RpcError::wire(-32600, "Expected method")))?;
+    let bound_access = BoundAccess::method(&method);
+    if let Some(writes) = bound_writes
+        && !bound_access.allowed(writes)
+    {
+        return Err((Some(id), RpcError::unknown_method()));
+    }
     let raw_params = obj
         .remove("params")
         .unwrap_or_else(|| Value::Object(Default::default()));
-    let bound_access = BoundAccess::method(&method);
     let result = (|| -> Result<Call, RpcError> {
         Ok(match method.as_str() {
             "hello" => Call::Hello(params(raw_params)?),
@@ -2496,6 +2508,43 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_checked_denies_disallowed_methods_before_param_deserialization() {
+        for (method, writes) in [
+            ("session.stop", false),
+            ("session.stop", true),
+            ("daemon.shutdown", false),
+            ("daemon.shutdown", true),
+            ("session.submit", false),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": method,
+                "params": { "bad": 123 }
+            }))
+            .unwrap();
+            let (id, error) = decode_checked(&bytes, Some(writes)).unwrap_err();
+            assert_eq!(id, Some(RequestId::Number(7.into())), "{method}");
+            assert_eq!(error.code, -32601, "{method}: {error:?}");
+            assert_eq!(
+                error.data.as_ref().map(|data| data.app_error.as_str()),
+                Some("unknown_method"),
+                "{method}: {error:?}"
+            );
+        }
+
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session.stop",
+            "params": { "bad": 123 }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&bytes, None).unwrap_err();
+        assert_eq!(error.code, -32602, "{error:?}");
+    }
 
     #[test]
     fn approval_respond_decodes_with_and_without_reason() {

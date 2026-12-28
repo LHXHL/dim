@@ -213,6 +213,15 @@ async fn prepare_catalog(
                         issues.is_empty(),
                         "the project Skill catalog has issues: {issues:?}"
                     );
+                    let view = catalog.query(Some(&project)).await.unwrap();
+                    for entry in view.entries {
+                        if entry.source == skills::SkillSource::Project {
+                            catalog
+                                .set_enabled(&entry.definition.id, true, Some(&project))
+                                .await
+                                .unwrap();
+                        }
+                    }
                     return;
                 }
                 Err(error @ skills::SkillsError::RootUnreadable { .. }) => {

@@ -5367,6 +5367,21 @@ async fn a_prompt_submit_hook_precedes_a_referenced_skill() {
         "---\nname: second\ndescription: Answers follow-ups\n---\n\nSECOND-BODY\n",
     )
     .unwrap();
+    let work = env.path("work").canonicalize().unwrap();
+    let management = env
+        .agent
+        .root()
+        .get_at(&dim_agent_capabilities::skills::management_key())
+        .unwrap();
+    let catalog = management.query(Some(&work)).await.unwrap();
+    for entry in catalog.entries {
+        if entry.source == dim_agent_capabilities::skills::SkillSource::Project {
+            management
+                .set_enabled(&entry.definition.id, true, Some(&work))
+                .await
+                .unwrap();
+        }
+    }
     let stdin_path = env.path("prompt-stdin.json");
     let script = env.path("prompt-stdin.sh");
     std::fs::write(
