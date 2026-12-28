@@ -18,9 +18,21 @@ pub(super) struct Activity {
 
 impl Session {
     fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        let kind = start.and_then(|id| self.v2.activity.compacting.remove(&id));
-        if let (Some(CompactionTrigger::Manual), Some(cmd)) = (kind, self.v2.commands.front_mut()) {
-            cmd.compact_branch = None;
+        let Some(start) = start else { return false };
+        let kind = self.v2.activity.compacting.remove(&start);
+        if kind == Some(CompactionTrigger::Manual)
+            && let Some(cmd) = self.v2.commands.front_mut()
+            && let Some(compact) = &mut cmd.compact
+            && compact.branch == self.projection.branch
+        {
+            compact.observed_end = true;
+            if let Some(stop) = self.v2.stops.iter_mut().find(|stop| {
+                stop.branch == self.projection.branch
+                    && matches!(stop.stage, StopStage::Waiting(_))
+                    && stop.target == StopTarget::Manual(start)
+            }) {
+                stop.target = StopTarget::Command(cmd.token);
+            }
         }
         kind.is_some()
     }
