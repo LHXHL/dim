@@ -4113,6 +4113,21 @@ impl Gateway {
         );
     }
 
+    fn reopen_interactions(&mut self, id: &str, matches: impl Fn(&Interaction) -> bool) {
+        let mut approvals = Vec::new();
+        self.interactions.retain(|_, interaction| {
+            if interaction.session != id || !matches(interaction) {
+                return true;
+            }
+            approvals.extend(interaction.approval.take());
+            false
+        });
+        for approval in approvals {
+            self.request_approval(approval);
+        }
+        self.questions(id);
+    }
+
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removal = None;
@@ -4125,18 +4140,7 @@ impl Gateway {
         }
         if let Some(close) = self.closing.remove(id) {
             if result.is_err() && self.rpc.ready() {
-                let mut approvals = Vec::new();
-                self.interactions.retain(|_, interaction| {
-                    if interaction.session != id {
-                        return true;
-                    }
-                    approvals.extend(interaction.approval.take());
-                    false
-                });
-                for approval in approvals {
-                    self.request_approval(approval);
-                }
-                self.questions(id);
+                self.reopen_interactions(id, |_| true);
                 self.interaction_state(id)?;
             }
             for reply in close.replies {

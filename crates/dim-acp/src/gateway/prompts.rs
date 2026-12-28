@@ -51,6 +51,15 @@ struct Stop {
     stage: StopStage,
 }
 
+impl Stop {
+    fn turn(&self) -> Option<(&str, &str)> {
+        match &self.target {
+            StopTarget::Turn(turn) => Some((&self.branch, turn)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct StopRequest<'a> {
@@ -177,7 +186,7 @@ impl Pending {
 pub(crate) enum Action {
     Cancel(Uuid),
     Command(Uuid, Result<Option<String>, Error>),
-    Stopped(Uuid),
+    Stopped(Uuid, Result<(), Error>),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
 }
@@ -504,16 +513,20 @@ impl State {
 }
 
 impl Session {
+    fn active_turn(&self) -> Option<(&str, &str)> {
+        if let Some(next) = &self.v2.destination {
+            return Some((next.branch.as_deref()?, next.turn.as_deref()?));
+        }
+        Some((&self.projection.branch, self.projection.turn.as_deref()?))
+    }
+
     pub(super) fn cancelling_turn(&self) -> Option<(&str, &str)> {
-        let turn = self.projection.turn.as_ref()?;
-        let branch = &self.projection.branch;
+        let active = self.active_turn()?;
         self.v2
             .stops
             .iter()
-            .any(|stop| {
-                stop.branch == *branch && matches!(&stop.target, StopTarget::Turn(id) if id == turn)
-            })
-            .then_some((branch.as_str(), turn.as_str()))
+            .filter_map(Stop::turn)
+            .find(|target| *target == active)
     }
 
     pub(super) fn cancel_v2(&mut self) {
@@ -795,8 +808,8 @@ impl Gateway {
                 let args = encode_native(request)?;
                 let session = id.clone();
                 self.spawn(async move {
-                    let _ = rpc.call("session.stop", args).await;
-                    Work::PromptV2(session, Action::Stopped(token))
+                    let result = rpc.call("session.stop", args).await.map(drop);
+                    Work::PromptV2(session, Action::Stopped(token, result))
                 });
                 continue;
             }
@@ -970,9 +983,24 @@ impl Gateway {
                     p.cancel()
                 }
             }
-            Action::Stopped(token) => {
-                v.stops
-                    .retain(|stop| !matches!(stop.stage, StopStage::Sent(id) if id == token));
+            Action::Stopped(token, result) => {
+                if let Some(i) = v
+                    .stops
+                    .iter()
+                    .position(|stop| matches!(stop.stage, StopStage::Sent(id) if id == token))
+                {
+                    let stop = v.stops.remove(i);
+                    if result.is_err()
+                        && self.rpc.ready()
+                        && s.removal.is_none()
+                        && let Some((branch, turn)) = stop.turn()
+                        && s.active_turn() == Some((branch, turn))
+                    {
+                        self.reopen_interactions(&id, |request| {
+                            request.foreground(&id, branch, turn)
+                        });
+                    }
+                }
             }
             Action::Retry(op) => {
                 if let Some(p) = v

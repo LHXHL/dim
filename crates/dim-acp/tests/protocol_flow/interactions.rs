@@ -598,13 +598,7 @@ async fn a_refused_session_grant_is_explained_without_offering_it_again() {
     h.finish().await;
 }
 
-#[tokio::test]
-async fn failed_close_reissues_only_the_requests_still_pending_on_the_server() {
-    let (mut h, mut c, form, permission) = waiting_pair().await;
-    h.request(3, "session/close", json!({"sessionId":"session"}))
-        .await;
-    c.directory("main").await;
-    let close = c.call("session.list").await;
+async fn withdrawn_pair(h: &mut Harness, form: &Value, permission: &Value) {
     let mut withdrawn = Vec::new();
     for _ in 0..2 {
         let f = h.frame().await;
@@ -613,6 +607,16 @@ async fn failed_close_reissues_only_the_requests_still_pending_on_the_server() {
     }
     assert!(withdrawn.contains(&form["id"]));
     assert!(withdrawn.contains(&permission["id"]));
+}
+
+#[tokio::test]
+async fn failed_close_reissues_only_the_requests_still_pending_on_the_server() {
+    let (mut h, mut c, form, permission) = waiting_pair().await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    let close = c.call("session.list").await;
+    withdrawn_pair(&mut h, &form, &permission).await;
     c.event("main", result(11, "ask"));
     h.barrier(&mut c, 5).await;
     c.reject(&close, "busy");
@@ -1243,5 +1247,125 @@ async fn v1_questions_remain_answerable_when_session_deletion_fails() {
     let answer = c.call("session.question.respond").await;
     assert_eq!(answer["params"]["callId"], "ask");
     c.ok(&answer, json!({}));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_stop_reopens_both_pending_requests_and_resume_does_not_duplicate_them() {
+    let (mut h, mut c, form, permission) = waiting_pair().await;
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    withdrawn_pair(&mut h, &form, &permission).await;
+    c.reject(&stop, "connection_busy");
+    let first = h.frame().await;
+    let second = h.frame().await;
+    let (question, retry) = if first["method"] == FORM {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(question["method"], FORM);
+    assert_eq!(retry["method"], PERMISSION);
+    assert_ne!(question["id"], form["id"]);
+    assert_ne!(retry["id"], permission["id"]);
+    h.request(
+        6,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":10,"origin":"acp"}))
+        .await;
+    c.notice("approval.request", approval("call", "confirm", json!({})));
+    c.directory("main").await;
+    h.state("requires_action").await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 6, "{reply}");
+    assert!(reply["result"].is_object());
+    h.respond(&permission, selected("allow_once")).await;
+    h.respond(&form, accepted_form()).await;
+    h.respond(&retry, selected("reject_once")).await;
+    let denial = c.call("approval.respond").await;
+    assert_eq!(denial["params"]["decision"], "deny");
+    c.ok(&denial, json!({}));
+    c.resolve("approval-call", "deny");
+    c.event("main", result(11, "call"));
+    h.respond(&question, accepted_form()).await;
+    c.answer("session.question.respond", json!({})).await;
+    c.event("main", result(12, "ask"));
+    h.state("running").await;
+    assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn stopped_false_does_not_reopen_a_withdrawn_permission() {
+    let (mut h, mut c, request, _) = waiting_permission().await;
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    h.withdrawn(&request).await;
+    c.ok(&stop, json!({"stopped":false}));
+    assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+    c.event("main", turn("turn", 11, Some("done")));
+    h.state("idle").await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn disconnect_during_stop_reissues_permission_only_once_on_reconnect() {
+    let (mut h, mut c, request, _) = waiting_permission().await;
+    h.cancel().await;
+    c.call("session.stop").await;
+    h.withdrawn(&request).await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer("session.attach", json!({"sequence":10,"origin":"acp"}))
+        .await;
+    c.notice("approval.request", approval("call", "confirm", json!({})));
+    c.directory("main").await;
+    c.answer("session.history", page(10, json!([]))).await;
+    let retry = h.interaction(PERMISSION).await;
+    assert_ne!(retry["id"], request["id"]);
+    h.respond(&retry, selected("reject_once")).await;
+    let answer = c.call("approval.respond").await;
+    assert_eq!(answer["params"]["decision"], "deny");
+    c.ok(&answer, json!({}));
+    updates_until_list(&mut h, &mut c).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_during_a_switch_withdraws_and_suppresses_the_destination_turn_permissions() {
+    let (mut h, mut c) = client(true, json!({"form":{}})).await;
+    c.event(
+        "main",
+        json!({"id":"change","sequence":9,"create_at":1,"type":"branch","name":"default",
+        "data":{"branch":"child","source":{"kind":"user","operation_id":"op"}}}),
+    );
+    let snapshot = c.call("session.turn.get").await;
+    assert_eq!(snapshot["params"]["branchId"], "child");
+    c.event("child", turn("turn", 1, None));
+    c.event(
+        "child",
+        batch(
+            2,
+            json!([{"id":"a","name":"confirm","input":{}},{"id":"b","name":"confirm","input":{}}]),
+        ),
+    );
+    let mut first = approval("a", "confirm", json!({}));
+    first["branchId"] = json!("child");
+    c.notice("approval.request", first);
+    let shown = h.interaction(PERMISSION).await;
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","branchId":"child","turnId":"turn"})
+    );
+    let mut second = approval("b", "confirm", json!({}));
+    second["branchId"] = json!("child");
+    c.notice("approval.request", second);
+    h.withdrawn(&shown).await;
+    assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+    c.ok(&stop, json!({"stopped":true,"sequence":3}));
     h.finish().await;
 }
