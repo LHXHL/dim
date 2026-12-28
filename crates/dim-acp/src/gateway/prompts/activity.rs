@@ -1,10 +1,15 @@
 use super::*;
-use crate::projection::tool_id;
+use crate::{interaction::Approval, projection::tool_id};
 use dim_agent_types::{
-    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
+    ApprovalDecision, CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
 };
 use std::collections::BTreeSet;
 use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
+
+enum ToolActivity {
+    Runnable,
+    AwaitingPermission,
+}
 
 #[derive(Default)]
 pub(super) struct Activity {
@@ -13,7 +18,7 @@ pub(super) struct Activity {
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, CompactionTrigger>,
     background: BTreeSet<String>,
-    independent_tools: HashSet<String>,
+    tools: HashMap<String, ToolActivity>,
     requires_action: bool,
     model: LastModel,
     deferred: Option<Reason>,
@@ -80,7 +85,7 @@ impl Gateway {
     pub(in crate::gateway) fn interaction_state(&mut self, id: &str) -> Result<(), Error> {
         if self.protocol == ProtocolVersion::V2
             && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
-            && let Some(update) = s.interaction_update(id, &self.interactions)
+            && let Some(update) = s.interaction_update(id, &self.interactions, None)
         {
             self.update_v2(id, update)?;
         }
@@ -93,25 +98,46 @@ impl Session {
         &mut self,
         id: &str,
         interactions: &HashMap<String, Interaction>,
+        event: Option<&EventContent>,
     ) -> Option<Update> {
         let turn = self.projection.turn.as_ref()?;
         let branch = &self.projection.branch;
         if self.removing || self.recovery.is_some() || self.cancelling_branch().is_some() {
             return None;
         }
-        let waiting = self.v2.commands.is_empty()
-            && self.v2.activity.compacting.is_empty()
-            && self.v2.activity.independent_tools.is_empty()
-            && ((self.config.methods.contains("session.question.respond")
-                && self.questions.calls().any(|call| call.branch_id == *branch))
-                || interactions.values().any(|request| {
-                    request
-                        .approval
-                        .as_ref()
-                        .is_some_and(|approval| approval.source.is_some())
-                        && request.foreground(id, branch, turn)
-                }));
-        self.waiting_v2(waiting)
+        if !self.v2.commands.is_empty()
+            || !self.v2.activity.compacting.is_empty()
+            || self
+                .v2
+                .activity
+                .tools
+                .values()
+                .any(|tool| matches!(tool, ToolActivity::Runnable))
+        {
+            return self.waiting_v2(false);
+        }
+        let question = self.config.methods.contains("session.question.respond")
+            && self.questions.calls().any(|call| call.branch_id == *branch);
+        let permission = interactions.values().any(|request| {
+            request
+                .approval
+                .as_ref()
+                .is_some_and(|approval| approval.source.is_some())
+                && request.foreground(id, branch, turn)
+        });
+        if question || permission {
+            return self.waiting_v2(true);
+        }
+        let resumed_turn = match event? {
+            EventContent::ToolResult(data) => &data.turn_id,
+            EventContent::ModelStart(data) => &data.turn_id,
+            EventContent::Text(data) | EventContent::Thinking(data) => &data.turn_id,
+            _ => return None,
+        };
+        if resumed_turn != turn {
+            return None;
+        }
+        self.waiting_v2(false)
     }
 
     pub(super) fn waiting_v2(&mut self, waiting: bool) -> Option<Update> {
@@ -122,14 +148,36 @@ impl Session {
         self.snapshot(None)
     }
 
-    pub(in crate::gateway) fn awaiting_permission(
-        &mut self,
-        approval: &crate::interaction::Approval,
-    ) {
-        if let Some((turn, id)) = approval.source_tool()
-            && self.projection.turn.as_deref() == Some(turn)
+    fn permission_call(&self, approval: &Approval) -> Option<String> {
+        let (turn, id) = approval.source_tool()?;
+        (self.projection.turn.as_deref() == Some(turn)
+            && self.projection.branch == approval.branch_id)
+            .then_some(id)
+    }
+
+    pub(in crate::gateway) fn awaiting_permission(&mut self, approval: &Approval) {
+        if let Some(id) = self.permission_call(approval)
+            && let Some(tool) = self.v2.activity.tools.get_mut(&id)
         {
-            self.v2.activity.independent_tools.remove(&id);
+            *tool = ToolActivity::AwaitingPermission;
+        }
+    }
+
+    pub(in crate::gateway) fn permission_ended(
+        &mut self,
+        approval: &Approval,
+        decision: Option<ApprovalDecision>,
+    ) {
+        if let Some(id) = self.permission_call(approval)
+            && let Some(tool @ ToolActivity::AwaitingPermission) =
+                self.v2.activity.tools.get_mut(&id)
+        {
+            match decision {
+                Some(ApprovalDecision::Allow) => *tool = ToolActivity::Runnable,
+                Some(ApprovalDecision::Deny) | None => {
+                    self.v2.activity.tools.remove(&id);
+                }
+            }
         }
     }
 
@@ -159,7 +207,7 @@ impl Session {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
-        self.v2.activity.independent_tools.clear();
+        self.v2.activity.tools.clear();
         self.v2.activity.requires_action = false;
         let activity = &mut self.v2.activity;
         activity.stop_pending = false;
@@ -212,7 +260,7 @@ impl Session {
     ) -> Vec<Update> {
         let active = self.active_v2();
         if self.projection.turn != turn {
-            self.v2.activity.independent_tools.clear();
+            self.v2.activity.tools.clear();
             self.v2.activity.requires_action = false;
         }
         self.projection.turn = turn;
@@ -338,6 +386,10 @@ impl Session {
             )),
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
             EventContent::TurnStart(d) => {
+                if projection.turn.as_ref() != Some(&d.turn_id) {
+                    activity.tools.clear();
+                    activity.requires_action = false;
+                }
                 activity.stop_pending = false;
                 projection.turn = Some(d.turn_id.clone());
             }
@@ -363,34 +415,24 @@ impl Session {
             EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
                 settled = Some(Reason::EndTurn);
             }
-            EventContent::ToolCall(batch) => {
-                if let Some(parent) = &event.parent_call_id {
-                    activity.independent_tools.remove(&tool_id(
-                        &projection.branch,
-                        &batch.request_id,
-                        parent,
-                    ));
-                }
+            EventContent::ToolCall(batch) if projection.turn.as_ref() == Some(&batch.turn_id) => {
                 for call in &batch.calls {
                     if call.name != dim_client::question::TOOL {
-                        activity.independent_tools.insert(tool_id(
-                            &projection.branch,
-                            &batch.request_id,
-                            &call.id,
-                        ));
+                        activity.tools.insert(
+                            tool_id(&projection.branch, &batch.request_id, &call.id),
+                            ToolActivity::Runnable,
+                        );
                     }
                 }
             }
-            EventContent::ToolCompleted(d) => {
-                activity.independent_tools.remove(&tool_id(
-                    &projection.branch,
-                    &d.request_id,
-                    &d.call_id,
-                ));
+            EventContent::ToolCompleted(d) if projection.turn.as_ref() == Some(&d.turn_id) => {
+                activity
+                    .tools
+                    .remove(&tool_id(&projection.branch, &d.request_id, &d.call_id));
             }
-            EventContent::ToolResult(d) => {
+            EventContent::ToolResult(d) if projection.turn.as_ref() == Some(&d.turn_id) => {
                 for result in &d.results {
-                    activity.independent_tools.remove(&tool_id(
+                    activity.tools.remove(&tool_id(
                         &projection.branch,
                         &d.request_id,
                         &result.call_id,

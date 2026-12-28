@@ -4152,19 +4152,37 @@ impl Gateway {
                     branch_id: String,
                     request_id: String,
                 }
-                let settled: Settled = decode_native(params)?;
-                let key = crate::interaction::key(
-                    "approval",
-                    &settled.session_id,
-                    &settled.branch_id,
-                    &settled.request_id,
-                    "",
-                );
+                let (session_id, branch_id, request_id, decision) =
+                    if self.protocol == ProtocolVersion::V2 && method == "approval.resolved" {
+                        let resolved: dim_client::wire::ApprovalResolved = decode_native(params)?;
+                        (
+                            resolved.session_id,
+                            resolved.branch_id,
+                            resolved.request_id,
+                            Some(resolved.decision),
+                        )
+                    } else {
+                        let settled: Settled = decode_native(params)?;
+                        (
+                            settled.session_id,
+                            settled.branch_id,
+                            settled.request_id,
+                            None,
+                        )
+                    };
+                let key =
+                    crate::interaction::key("approval", &session_id, &branch_id, &request_id, "");
                 if let Some(interaction) = self.interactions.remove(&key) {
                     interaction.token.cancel();
+                    if self.protocol == ProtocolVersion::V2
+                        && let Some(approval) = &interaction.approval
+                        && let Some(Slot::Ready(session)) = self.sessions.get_mut(&session_id)
+                    {
+                        session.permission_ended(approval, decision);
+                    }
                 }
                 self.refused.remove(&key);
-                self.interaction_state(&settled.session_id)?;
+                self.interaction_state(&session_id)?;
             }
             "session.notice" => {
                 #[derive(Deserialize)]
@@ -4702,7 +4720,11 @@ impl Gateway {
                 return self.update_configured(&notice.session_id).await;
             }
             let updates = session.project_v2(&notice.event);
-            let state = session.interaction_update(&notice.session_id, &self.interactions);
+            let state = session.interaction_update(
+                &notice.session_id,
+                &self.interactions,
+                Some(&notice.event.content),
+            );
             for update in state.into_iter().chain(updates) {
                 self.outbox.notify(
                     &self.cx,
