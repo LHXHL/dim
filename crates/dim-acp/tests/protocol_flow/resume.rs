@@ -2377,9 +2377,9 @@ async fn reconnect_keeps_each_page_across_read_failure_and_another_disconnect() 
     }
 }
 
-async fn cancel_offline_during_replay(h: &mut Harness, c: &mut Controls) {
+async fn cancel_offline_during_replay(h: &mut Harness, c: &mut Controls, active: Value) {
     let _read = begin(h, c, 5).await;
-    c.event("main", turn("active", 10, None));
+    c.event("main", active);
     h.barrier(c, 6).await;
     let clock = freeze_backlog_time();
     c.frames.send(json!("fixture")).unwrap();
@@ -2406,7 +2406,7 @@ async fn offline_cancel_stops_the_visible_turn_once_after_withdrawal() {
     h.unkeyed(3, "held").await;
     c.queued("held", 9).await;
     h.barrier(&mut c, 4).await;
-    cancel_offline_during_replay(&mut h, &mut c).await;
+    cancel_offline_during_replay(&mut h, &mut c, turn("active", 10, None)).await;
     let read = c.call("session.history").await;
     assert_eq!(read["params"]["after"], 10);
     c.ok(&read, page(12, json!([])));
@@ -2431,7 +2431,7 @@ async fn offline_cancel_stops_the_visible_turn_once_after_withdrawal() {
 #[tokio::test]
 async fn offline_cancel_cannot_follow_a_successor_found_during_recovery() {
     let (mut h, mut c) = open(false).await;
-    cancel_offline_during_replay(&mut h, &mut c).await;
+    cancel_offline_during_replay(&mut h, &mut c, turn("active", 10, None)).await;
     c.answer(
         "session.history",
         page(
@@ -2459,6 +2459,22 @@ async fn offline_cancel_cannot_follow_a_successor_found_during_recovery() {
     c.event("main", turn("new", 14, Some("done")));
     assert_eq!(h.state("idle").await["stopReason"], "end_turn");
     assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn offline_compaction_cancel_is_discarded_when_recovery_finds_a_running_turn() {
+    let (mut h, mut c) = open(false).await;
+    cancel_offline_during_replay(&mut h, &mut c, compacting(10)).await;
+    let read = c.call("session.history").await;
+    assert_eq!(read["params"]["after"], 10);
+    c.ok(&read, page(12, json!([turn("other", 12, None)])));
+    h.barrier(&mut c, 8).await;
+    assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+    c.event("main", turn("other", 13, Some("done")));
+    assert!(collect_stops(&mut h, &mut c, 11).await.is_empty());
+    c.event("main", compacted(14, 10, "completed"));
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
     h.finish().await;
 }
 
@@ -3552,8 +3568,7 @@ async fn replay_cancellation_follows_announced_turns_on_the_new_default() {
     h.finish().await;
 }
 
-#[tokio::test]
-async fn replay_defers_cancellation_until_the_new_manual_compaction_starts() {
+async fn defer_compaction_stop_during_replay() -> (Harness, Controls, Value, Value) {
     let (mut h, mut c) = open(false).await;
     c.event("main", compacting(9));
     h.state("running").await;
@@ -3565,6 +3580,38 @@ async fn replay_defers_cancellation_until_the_new_manual_compaction_starts() {
     h.barrier(&mut c, 5).await;
     h.cancel().await;
     assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+    (h, c, compact, read)
+}
+
+#[tokio::test]
+async fn replay_discards_a_deferred_compaction_stop_when_another_turn_starts() {
+    let (mut h, mut c, compact, read) = defer_compaction_stop_during_replay().await;
+    c.event("main", turn("other", 11, None));
+    let mut start = compacting(13);
+    start["data"]["turn_id"] = json!("other");
+    c.event("main", start);
+    assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
+    c.ok(&read, page(9, json!([compacting(9)])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    h.state("running").await;
+    assert!(h.answer(4).await["result"].is_object());
+    h.unkeyed(10, "next").await;
+    c.queued("next", 14).await;
+    c.event("main", compacted(15, 13, "completed"));
+    c.ok(&compact, json!({"status":"completed","sequence":15}));
+    h.barrier(&mut c, 11).await;
+    c.event("main", turn("other", 16, Some("done")));
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    assert!(collect_stops(&mut h, &mut c, 12).await.is_empty());
+    c.event("main", terminal("next", 17, "applied"));
+    assert_eq!(h.answer(10).await["result"]["messageId"], "next");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_defers_cancellation_until_the_new_manual_compaction_starts() {
+    let (mut h, mut c, compact, read) = defer_compaction_stop_during_replay().await;
     c.event("main", compacting(12));
     let stop = c.call("session.stop").await;
     assert_eq!(
