@@ -41,7 +41,7 @@ impl ResolveContextModel for Window {
 #[derive(Default)]
 pub(super) struct CompactionGate {
     pub hold_resolution: AtomicBool,
-    tools: Option<super::collaboration::GateTools>,
+    pub(super) tools: Option<super::collaboration::GateTools>,
     pub ready: tokio::sync::Notify,
     pub proceed: tokio::sync::Notify,
 }
