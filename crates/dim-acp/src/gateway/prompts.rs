@@ -592,7 +592,9 @@ impl Gateway {
             };
             if !rpc.ready()
                 || s.v2.switching.as_ref().is_some_and(|sync| {
-                    !sync.reconnecting() || !s.removing && s.v2.stop == Stop::None
+                    sync.attaching()
+                        || !sync.reconnecting()
+                        || !s.removing && s.v2.stop == Stop::None
                 })
             {
                 return Ok(());

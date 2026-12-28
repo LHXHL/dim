@@ -1278,3 +1278,160 @@ async fn cancelling_after_another_client_queued_the_key_withdraws_it_for_both() 
     other.finish().await;
     f.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn close_after_failed_reattach_preserves_the_other_clients_turn() {
+    other_client_after_reconnect(true).await;
+}
+
+async fn other_client_after_reconnect(before_attach: bool) {
+    let store = super::super::deletion::Store::new();
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let (server, _) = launch_with_model(
+        Arc::new(MockTools),
+        Arc::new(Model(tx, AtomicBool::new(true))),
+        store.config(),
+    )
+    .await;
+    let dir = private_temp_dir("reconnect");
+    let endpoint = dir.path().join("fixture.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let path = server.unix_path.clone().unwrap();
+    let (allow, mut go) = oneshot::channel();
+    let (lost, disconnected) = oneshot::channel();
+    let mut lost = Some(lost);
+    let (cut_now, mut cut_idle) = oneshot::channel();
+    let (attaching, started) = oneshot::channel();
+    let mut attaching = Some(attaching);
+    let proxy = tokio::spawn(async move {
+        let mut methods = Vec::new();
+        for round in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            if round == 1 {
+                (&mut go).await.unwrap();
+            }
+            let upstream = UnixStream::connect(&path).await.unwrap();
+            let (read, mut write) = upstream.into_split();
+            let (requests, mut replies) = socket.into_split();
+            let mut requests = BufReader::new(requests).lines();
+            let mut responses = BufReader::new(read).lines();
+            let mut cut = None;
+            loop {
+                tokio::select! {
+                    _=&mut cut_idle, if round==0 && before_attach=>{
+                        lost.take().unwrap().send(()).unwrap();
+                        break;
+                    }
+                    request=requests.next_line()=>{
+                        let Ok(Some(line))=request else {break};
+                        let frame:Value=serde_json::from_str(&line).unwrap();
+                        let name=frame["method"].as_str().unwrap_or_default().to_owned();
+                        if round==0 && name=="session.stop" {cut=Some(frame["id"].clone());}
+                        if attaching.is_some() && before_attach && round==1 && name=="session.attach" {
+                            methods.push((round,name));
+                            let e=json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32000,"message":"reloading","data":{"appError":"service_reloading"}}});
+                            replies.write_all(format!("{e}\n").as_bytes()).await.unwrap();
+                            if let Some(tx)=attaching.take() {tx.send(()).unwrap();}
+                            continue;
+                        }
+                        methods.push((round,name));
+                        write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                    }
+                    response=responses.next_line()=>{
+                        let Ok(Some(line))=response else {break};
+                        if let Some(id)=cut.as_ref() {
+                            let frame:Value=serde_json::from_str(&line).unwrap();
+                            if frame.get("id")==Some(id) {
+                                lost.take().unwrap().send(()).unwrap();
+                                break;
+                            }
+                            continue;
+                        }
+                        if replies.write_all(format!("{line}\n").as_bytes()).await.is_err() {break;}
+                    }
+                }
+            }
+        }
+        methods
+    });
+    let client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+        endpoint,
+        server: dim_client::Server {
+            program: "unused".into(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "other",
+        client_name: "AcpGateway",
+        protocol_version: 3,
+    })
+    .await
+    .unwrap();
+    let mut peer = Peer::mount(client, None).await;
+    peer.initialize().await;
+    let opened = peer.ok("session/new", json!({"cwd":store.0})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    let mut other = Client::new_version(&server, false, 3).await;
+    assert_ok(&other.rpc("session.attach", json!({"sessionId":id})).await);
+    if before_attach {
+        cut_now.send(()).unwrap();
+        settled("disconnect idle session", disconnected)
+            .await
+            .unwrap();
+    } else {
+        peer.ok("session/prompt", prompt(id, "mine")).await;
+        let mut first = settled("first model", calls.recv()).await.unwrap();
+        peer.wait_update(|u| u["state"] == "running").await;
+        peer.notify("session/cancel", json!({"sessionId":id})).await;
+        settled("cut after stop", disconnected).await.unwrap();
+        settled("old cancelled", first.closed()).await;
+    }
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    session.idle("main").await.unwrap();
+    assert_ok(
+        &other
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"other client"}),
+            )
+            .await,
+    );
+    let second = settled("second model", calls.recv()).await.unwrap();
+    allow.send(()).unwrap();
+    if before_attach {
+        settled("attempted to reattach", started).await.unwrap();
+        let closed = peer.send("session/close", json!({"sessionId":id})).await;
+        assert_eq!(peer.reply(closed).await["result"], json!({}));
+    }
+    if !before_attach {
+        peer.ended(1).await;
+        while peer.updates.last().unwrap()["state"] != "running" {
+            let frame = peer.read().await;
+            peer.update(frame);
+        }
+        peer.ok("session/list", json!({})).await;
+    }
+    second.send(Ok(())).expect("other client still running");
+    session.idle("main").await.unwrap();
+    drop((other, session));
+    if !before_attach {
+        peer.ended(2).await;
+    }
+    let reasons: Vec<_> = peer
+        .updates
+        .iter()
+        .filter_map(|u| u["stopReason"].as_str().map(str::to_owned))
+        .collect();
+    peer.finish().await;
+    let methods = settled("proxy stopped", proxy).await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        !methods
+            .iter()
+            .any(|(round, name)| *round == 1 && name == "session.stop"),
+        "other client's model was cancelled, reasons={reasons:?}, calls={methods:?}"
+    );
+}

@@ -2110,3 +2110,20 @@ async fn a_private_input_is_still_owned_after_losing_its_submit_reply() {
     assert_eq!(h.answer(4).await["result"], json!({}));
     h.finish().await;
 }
+
+#[tokio::test]
+async fn close_waits_for_a_failed_reattach_to_succeed() {
+    let (mut h, mut c) = open(false).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    let attach = c.call("session.attach").await;
+    c.reject(&attach, "service_reloading");
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.attach("main").await;
+    c.directory("main").await;
+    c.clients(2).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert_eq!(h.answer(3).await["result"], json!({}));
+    h.finish().await;
+}
