@@ -431,7 +431,10 @@ fn default_changed(method: &str, params: &Value) -> bool {
 }
 
 impl Session {
-    fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
+    fn adopt(&mut self, mut session: Session, questions: Vec<PendingQuestions>) {
+        if self.projection.branch == session.projection.branch {
+            session.v2.activity.merge_manual(&self.v2.activity);
+        }
         self.v2.activity = session.v2.activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
@@ -626,6 +629,7 @@ impl<'a> Read<'a> {
                 if matches!(
                     &event.content,
                     EventContent::StopInterrupt
+                        | EventContent::Compact
                         | EventContent::CompactionStart(_)
                         | EventContent::Compaction(_)
                         | EventContent::CompactionSummary(_)
@@ -1726,8 +1730,7 @@ impl Gateway {
                     }
                     s.merge_questions(pages);
                     if !same && !moved {
-                        let activity = &mut s.v2.activity;
-                        activity.retire_through = activity.compacting.keys().copied().max();
+                        s.v2.activity.mark_compactions_for_retirement();
                     }
                     self.title(
                         &id,

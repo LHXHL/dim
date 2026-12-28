@@ -1344,6 +1344,51 @@ async fn close_during_manual_compaction_reports_a_single_cancelled_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_stops_manual_compaction_before_start() {
+    let gate = Arc::new(super::super::branch_context::CompactionGate::default());
+    let server = super::super::branch_context::launch_context(Some(gate.clone())).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let home = temp_dir("acp-compact-");
+    let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    peer.ok("session/prompt", prompt(id, "hello")).await;
+    peer.ended(1).await;
+    peer.updates.clear();
+    gate.hold_resolution.store(true, Ordering::SeqCst);
+    peer.ok("session/prompt", prompt(id, "/compact")).await;
+    settled("resolving the compaction model", gate.ready.notified()).await;
+    peer.notify("session/cancel", json!({"sessionId":id})).await;
+    peer.ended(1).await;
+    assert_eq!(peer.updates.last().unwrap()["stopReason"], "cancelled");
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let mut relevant = events.iter().filter(|e| {
+        matches!(
+            e.kind,
+            EventKind::ContextCompact(_)
+                | EventKind::ContextCompactionStart(_)
+                | EventKind::StopInterrupt(_)
+                | EventKind::ContextCompaction(_)
+        )
+    });
+    let command = relevant.next().unwrap();
+    assert!(matches!(command.kind, EventKind::ContextCompact(_)));
+    assert!(matches!(
+        relevant.next().unwrap().kind,
+        EventKind::StopInterrupt(_)
+    ));
+    assert!(matches!(&relevant.next().unwrap().kind,
+        EventKind::ContextCompaction(end)
+        if end.command == Some(command.sequence) && end.start.is_none()
+            && matches!(end.outcome, dim_agent_types::ContextCompactionResult::Cancelled { .. })));
+    assert!(relevant.next().is_none());
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_stops_manual_compaction_without_a_turn() {
     finish_manual_compaction(false).await;
 }

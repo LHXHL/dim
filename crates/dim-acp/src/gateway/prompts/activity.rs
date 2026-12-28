@@ -17,9 +17,11 @@ pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) reported: bool,
     pub(in crate::gateway) config_through: u64,
     interrupted: bool,
+    pub(super) pending_manual: Option<u64>,
+    manual_resolved_through: u64,
     pub(super) echoed: HashSet<String>,
-    pub(in crate::gateway) compacting: HashMap<u64, CompactionTrigger>,
-    pub(in crate::gateway) retire_through: Option<u64>,
+    pub(super) compacting: HashMap<u64, CompactionTrigger>,
+    retire_through: Option<u64>,
     tools: HashSet<String>,
     requires_action: bool,
     model: LastModel,
@@ -36,20 +38,32 @@ impl Activity {
             })
             .max()
     }
-}
 
-impl Session {
-    fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        let Some(start) = start else { return false };
-        let kind = self.v2.activity.compacting.remove(&start);
-        if kind == Some(CompactionTrigger::Manual)
-            && let Some(cmd) = self.v2.commands.front_mut()
-            && let Some(compact) = &mut cmd.compact
-            && compact.branch == self.projection.branch
-        {
-            compact.observed_end = true;
+    pub(in crate::gateway) fn mark_compactions_for_retirement(&mut self) {
+        self.retire_through = self
+            .compacting
+            .keys()
+            .copied()
+            .chain(self.pending_manual)
+            .max();
+    }
+
+    fn resolve_manual(&mut self, command: Option<u64>) {
+        if let Some(command) = command {
+            self.manual_resolved_through = self.manual_resolved_through.max(command);
+            self.pending_manual = self
+                .pending_manual
+                .filter(|&id| id > self.manual_resolved_through);
         }
-        kind.is_some()
+    }
+
+    pub(in crate::gateway) fn merge_manual(&mut self, previous: &Self) {
+        self.pending_manual = self.pending_manual.max(previous.pending_manual);
+        self.resolve_manual(Some(previous.manual_resolved_through));
+    }
+
+    fn finish_compaction(&mut self, start: Option<u64>) -> bool {
+        start.is_some_and(|id| self.compacting.remove(&id).is_some())
     }
 }
 
@@ -375,6 +389,7 @@ impl Session {
     pub(in crate::gateway) fn retire_compactions(&mut self) -> Option<Update> {
         let activity = &mut self.v2.activity;
         let through = activity.retire_through.take()?;
+        activity.resolve_manual(Some(through));
         let retired: Vec<_> = activity
             .compacting
             .keys()
@@ -385,9 +400,9 @@ impl Session {
             return None;
         }
         for start in retired {
-            self.finish_compaction(Some(start));
+            activity.finish_compaction(Some(start));
         }
-        if !self.v2.activity.compacting.is_empty() {
+        if !activity.compacting.is_empty() {
             return None;
         }
         self.settle_v2(Reason::Cancelled)
@@ -574,11 +589,14 @@ impl Session {
             EventContent::TurnEnd(d) => {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
+            EventContent::Compact => activity.pending_manual = Some(event.sequence),
             EventContent::CompactionStart(data) => {
+                activity.resolve_manual(data.command);
                 activity.compacting.insert(event.sequence, data.trigger);
             }
             EventContent::Compaction(d) => {
-                if !self.finish_compaction(d.start) {
+                activity.resolve_manual(d.command);
+                if !activity.finish_compaction(d.start) {
                     return updates;
                 }
                 settled = Some(match &d.outcome {
@@ -588,7 +606,9 @@ impl Session {
                 });
             }
             EventContent::CompactionSummary(d) => {
-                settled = self.finish_compaction(d.start).then_some(Reason::EndTurn);
+                settled = activity
+                    .finish_compaction(d.start)
+                    .then_some(Reason::EndTurn);
             }
             _ => {
                 return self.tool_updates(event, tools::View::Current, images);
