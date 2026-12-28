@@ -184,8 +184,21 @@ async fn goal(
         if cancelled.is_cancelled() {
             return Err(Error::request_cancelled());
         }
-        rpc.call(method, params).await?;
-        read = rpc.typed("session.goal.get", query).await?;
+        match rpc.call(method, params).await {
+            Ok(_) => {
+                read = rpc.typed("session.goal.get", query).await?;
+            }
+            Err(error)
+                if method == "session.goal.resume"
+                    && error
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["nativeAppError"] == "no_goal") =>
+            {
+                read.goal = None;
+            }
+            Err(error) => return Err(error),
+        }
     }
     let Some(goal) = read.goal else {
         return Ok(format!("No goal on {}.\n{GOAL_USAGE}", read.branch_id));

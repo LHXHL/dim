@@ -2234,3 +2234,62 @@ async fn wait_turn_start_after(session: &Session, after: u64) {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goal_resume_without_a_goal_fails_without_starting_a_turn() {
+    let mut fixture = Fixture::start().await;
+    let id = fixture.new_session(&["goal_update"]).await;
+    let session = fixture.agent.get_session(&id).unwrap();
+
+    let error = fixture
+        .goal_on(&id, "resume", json!({}))
+        .await
+        .expect_err("resuming without a goal fails");
+    assert_eq!(dim_client::app_error(&error), Some("no_goal"));
+    assert!(error.to_string().contains("No goal on main."), "{error}");
+    fixture.idle_on(&id, "main").await;
+    assert!(goal_writes(&session, "main").await.is_empty());
+    assert!(
+        branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .all(|event| !matches!(event.kind, EventKind::TurnStart(_))),
+        "resuming without a goal must not start a turn"
+    );
+
+    fixture
+        .goal_on(&id, "set", json!({"objective": "ship it"}))
+        .await
+        .unwrap();
+    fixture.idle_on(&id, "main").await;
+    fixture.goal_on(&id, "clear", json!({})).await.unwrap();
+    fixture.idle_on(&id, "main").await;
+    let before = branch_events(&session, "main", ..).await.unwrap();
+    let turns_before = before
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+
+    let error = fixture
+        .goal_on(&id, "resume", json!({}))
+        .await
+        .expect_err("resuming a cleared goal fails");
+    assert_eq!(dim_client::app_error(&error), Some("no_goal"));
+    fixture.idle_on(&id, "main").await;
+    let after = branch_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "failed resume writes no timeline events"
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+            .count(),
+        turns_before,
+        "failed resume starts no model turn"
+    );
+    fixture.close().await;
+}

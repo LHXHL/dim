@@ -117,6 +117,7 @@ pub struct GoalLine {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum GoalLineFailure {
     InvalidInput(String),
+    NoGoal(String),
     InUse(String),
     Closed(String),
     UnknownBranch(String),
@@ -146,7 +147,7 @@ pub enum GoalLineFailure {
 }
 
 impl GoalLineFailure {
-    fn of(error: AgentError) -> Self {
+    pub(crate) fn of(error: AgentError) -> Self {
         match error {
             AgentError::InvalidInput(message) => Self::InvalidInput(message),
             AgentError::InUse(message) => Self::InUse(message),
@@ -193,6 +194,7 @@ impl GoalLineFailure {
     pub(crate) fn into_agent(self) -> AgentError {
         match self {
             Self::InvalidInput(message) => AgentError::InvalidInput(message),
+            Self::NoGoal(branch) => AgentError::InvalidInput(format!("No goal on {branch}.")),
             Self::InUse(message) => AgentError::InUse(message),
             Self::Closed(message) => AgentError::Closed(message),
             Self::UnknownBranch(message) => AgentError::UnknownBranch(message),
@@ -223,9 +225,18 @@ impl GoalLineFailure {
     }
 }
 
+impl From<AgentError> for GoalLineFailure {
+    fn from(error: AgentError) -> Self {
+        Self::of(error)
+    }
+}
+
 impl std::fmt::Display for GoalLineFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.clone().into_agent(), f)
+        match self {
+            Self::NoGoal(branch) => write!(f, "No goal on {branch}."),
+            other => std::fmt::Display::fmt(&other.clone().into_agent(), f),
+        }
     }
 }
 
@@ -235,7 +246,7 @@ impl GoalLine {
         self.owner.current().await.map_err(GoalLineFailure::of)
     }
     pub async fn change(&self, change: Change) -> Result<u64, GoalLineFailure> {
-        self.owner.change(change).await.map_err(GoalLineFailure::of)
+        self.owner.change(change).await
     }
 }
 
@@ -645,9 +656,9 @@ impl Owner {
         }
     }
 
-    async fn change(self: &Arc<Self>, change: Change) -> Result<u64, AgentError> {
+    async fn change(self: &Arc<Self>, change: Change) -> Result<u64, GoalLineFailure> {
         if let Some(error) = change.invalid() {
-            return Err(AgentError::InvalidInput(error.to_string()));
+            return Err(GoalLineFailure::InvalidInput(error.to_string()));
         }
         let (reply, result) = tokio::sync::oneshot::channel();
         let owner = self.clone();
@@ -656,15 +667,15 @@ impl Owner {
         });
         result
             .await
-            .map_err(|_| AgentError::Closed("Goal".into()))?
+            .map_err(|_| GoalLineFailure::Closed("Goal".into()))?
     }
 
-    async fn change_inner(self: &Arc<Self>, change: Change) -> Result<u64, AgentError> {
+    async fn change_inner(self: &Arc<Self>, change: Change) -> Result<u64, GoalLineFailure> {
         if self.stopped() {
-            return Err(AgentError::Closed(self.branch_id.clone()));
+            return Err(GoalLineFailure::Closed(self.branch_id.clone()));
         }
         let _write = self.write_guard().await?;
-        let result = async {
+        let result: Result<u64, GoalLineFailure> = async {
             self.settle_decisions().await?;
             #[cfg(feature = "testing")]
             crate::testing::stage_held(
@@ -700,6 +711,12 @@ impl Owner {
                         lock.decisions.clone(),
                     )
                 };
+                if decisions.is_cancelled() {
+                    return Err(GoalLineFailure::Cancelled("Goal command superseded".into()));
+                }
+                if matches!(change, Change::Resume) && objective.is_none() {
+                    return Err(GoalLineFailure::NoGoal(self.branch_id.clone()));
+                }
                 let trigger_id = trigger
                     .submission_id
                     .clone()
@@ -726,9 +743,6 @@ impl Owner {
                     live,
                     &self.texts,
                 );
-                if decisions.is_cancelled() {
-                    return Err(AgentError::Cancelled("Goal command superseded".into()));
-                }
                 #[cfg(feature = "testing")]
                 crate::testing::stage_held(
                     &self.session_id,

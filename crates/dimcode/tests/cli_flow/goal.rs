@@ -1228,3 +1228,68 @@ fn line_goal_reads_an_absent_goal() {
     assert!(terminal.wait().success());
     daemon.join().unwrap();
 }
+
+#[test]
+fn line_and_tui_goal_resume_without_a_goal_show_no_goal() {
+    let no_goal = |wire: &mut Wire, request: &Value| {
+        wire.send(json!({
+            "jsonrpc":"2.0","id":request["id"],
+            "error":{"code":-32000,"message":"No goal on main.","data":{"appError":"no_goal"}}
+        }));
+    };
+
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&["session.methods"]);
+        wire.created();
+        wire.attached();
+        let read = wire.read("session.methods");
+        wire.reply(&read, methods(true));
+        let history = wire.read("session.goal.get");
+        wire.reply(&history, json!({"branchId":"main","through":8,"goal":null}));
+        let write = wire.read("session.goal.resume");
+        no_goal(wire, &write);
+        wire.detach();
+    });
+    let mut terminal = Terminal::launch(home.command());
+    terminal.until("\n> ");
+    terminal.write(b"/goal resume\n");
+    terminal.until("No goal on main.");
+    terminal.until("\n> ");
+    terminal.write(b"/exit\n");
+    assert!(terminal.wait().success());
+    daemon.join().unwrap();
+
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&["session.methods"]);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let table = wire.read("session.methods");
+        wire.reply(&table, methods(true));
+        let history = wire.read("session.history");
+        wire.reply(&history, page(8, vec![]));
+        let initial = until_request(wire, "session.goal.get");
+        wire.reply(&initial, json!({"branchId":"main","through":8,"goal":null}));
+        let table = until_request(wire, "session.methods");
+        wire.reply(&table, methods(true));
+        let read = until_request(wire, "session.goal.get");
+        wire.reply(&read, json!({"branchId":"main","through":8,"goal":null}));
+        let write = wire.read("session.goal.resume");
+        no_goal(wire, &write);
+        drained(wire);
+    });
+    let mut command = home.command();
+    command.arg("--scrollback");
+    sized(&mut command, 100, 32);
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("test / model");
+    terminal.until("⏵⏵ Workspace write");
+    terminal.write(b"/goal resume\r");
+    terminal.until("No goal on main.");
+    terminal.write(b"/exit\r");
+    terminal.until("Bye!");
+    assert!(terminal.wait().success());
+    daemon.join().unwrap();
+}
