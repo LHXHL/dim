@@ -59,6 +59,7 @@ async fn read(h: &mut Harness) -> Value {
 async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize, loaded: bool) {
     let id = json!(["main", "request", "a"]).to_string();
     let (status, text) = outcome(events);
+    let sentinel_id = json!(["child", "request", "sentinel"]).to_string();
     let mut sentinel = false;
     let mut listed = group == 4;
     let mut reply = (group == 5).then_some(-32002);
@@ -102,8 +103,7 @@ async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize
         let u = &f["params"]["update"];
         match u["sessionUpdate"].as_str().unwrap() {
             "tool_call_update" => {
-                if loaded && u["toolCallId"] == json!(["child", "request", "sentinel"]).to_string()
-                {
+                if loaded && u["toolCallId"] == sentinel_id {
                     assert!(done && !sentinel);
                     assert_eq!(u["status"], "completed");
                     sentinel = true;
