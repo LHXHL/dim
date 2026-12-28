@@ -4324,16 +4324,6 @@ impl Gateway {
 
     fn lost(&mut self) -> Result<(), Error> {
         self.abort_resumes()?;
-        for (_, closing) in self.closing.drain() {
-            for reply in closing
-                .replies
-                .into_iter()
-                .chain(closing.queued.map(|(_, reply)| reply))
-            {
-                reply.respond_with_error(rpc::unavailable())?;
-            }
-        }
-
         self.recovering = true;
         self.recovering_sessions = 0;
         self.rate_limits = RateLimits::default();
@@ -4403,6 +4393,16 @@ impl Gateway {
             }
             self.sessions.insert(id, Slot::Ready(session));
         }
+        for (_, closing) in self.closing.drain() {
+            for reply in closing
+                .replies
+                .into_iter()
+                .chain(closing.queued.map(|(_, reply)| reply))
+            {
+                reply.respond_with_error(rpc::unavailable())?;
+            }
+        }
+
         Ok(())
     }
 
