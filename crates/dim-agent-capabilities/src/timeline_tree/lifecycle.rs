@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone)]
+struct SettledExec {
+    is_error: bool,
+    exit_code: Option<i32>,
+    signal: Option<String>,
+}
+
 impl TimelineTree {
     pub(super) fn create_failed(
         info: &TimelineInfo,
@@ -2264,22 +2271,195 @@ impl TimelineTree {
             }
         }
         recorded.sort_by_key(|(sequence, ..)| *sequence);
+        let has_unresolved_command = recorded.iter().any(|(_, _, _, is_error, effects)| {
+            !*is_error
+                && effects.as_ref().is_some_and(|effects| {
+                    effects.iter().any(|effect| {
+                        matches!(
+                            effect,
+                            ToolEffect::CommandRun {
+                                exit_code: None,
+                                signal: None,
+                                ..
+                            }
+                        )
+                    })
+                })
+        });
+        let settled_execs = if has_unresolved_command {
+            self.settled_background_execs(line, child_timeline, child_head)
+                .await?
+        } else {
+            BTreeMap::new()
+        };
         let mut entries = Vec::new();
         for (_, request_id, call_id, is_error, effects) in recorded {
-            let name = names
-                .get(&(request_id, call_id))
-                .map(String::as_str)
-                .unwrap_or("unknown");
+            let key = (request_id, call_id);
+            let settled = settled_execs.get(&key);
+            let name = names.get(&key).map(String::as_str).unwrap_or("unknown");
             match effects {
                 Some(effects) => {
-                    for effect in effects {
-                        entries.push(final_activity_entry(name, is_error, Some(&effect)));
+                    for mut effect in effects {
+                        let mut entry_error = is_error;
+                        if !is_error
+                            && let (
+                                Some(settled),
+                                ToolEffect::CommandRun {
+                                    exit_code, signal, ..
+                                },
+                            ) = (settled, &mut effect)
+                            && exit_code.is_none()
+                            && signal.is_none()
+                        {
+                            entry_error = settled.is_error;
+                            *exit_code = settled.exit_code;
+                            *signal = settled.signal.clone();
+                        }
+                        entries.push(final_activity_entry(name, entry_error, Some(&effect)));
                     }
                 }
                 None => entries.push(final_activity_entry(name, is_error, None)),
             }
         }
         Ok(format_final_activity_block(line, &entries))
+    }
+    async fn settled_background_execs(
+        &self,
+        line: &str,
+        child_timeline: Option<&Timeline>,
+        child_head: u64,
+    ) -> Result<BTreeMap<(String, String), SettledExec>> {
+        let started_rows = self
+            .query_branch_rows(
+                line,
+                child_timeline,
+                child_head,
+                QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: vec![serde_json::json!("exec/started")],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: ["data.request_id", "data.call_id", "data.task_id"]
+                            .map(String::from)
+                            .to_vec(),
+                    },
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+            )
+            .await?;
+        if started_rows.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut started = Vec::with_capacity(started_rows.len());
+        for row in started_rows {
+            let [
+                QueryValue::Value {
+                    value: serde_json::Value::String(request_id),
+                },
+                QueryValue::Value {
+                    value: serde_json::Value::String(call_id),
+                },
+                QueryValue::Value {
+                    value: serde_json::Value::String(task_id),
+                },
+            ] = row.values.as_slice()
+            else {
+                unreachable!("exec started activity projection")
+            };
+            started.push((request_id.clone(), call_id.clone(), task_id.clone()));
+        }
+        let ended_rows = self
+            .query_branch_rows(
+                line,
+                child_timeline,
+                child_head,
+                QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: vec![serde_json::json!("exec/ended")],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: [
+                            "data.task_id",
+                            "data.status",
+                            "data.result.isError",
+                            "data.result.structuredContent.exitCode",
+                            "data.result.structuredContent.signal",
+                        ]
+                        .map(String::from)
+                        .to_vec(),
+                    },
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+            )
+            .await?;
+        let mut ended = BTreeMap::new();
+        for row in ended_rows {
+            let [
+                QueryValue::Value {
+                    value: serde_json::Value::String(task_id),
+                },
+                QueryValue::Value { value: status },
+                result_is_error,
+                exit_code,
+                signal,
+            ] = row.values.as_slice()
+            else {
+                unreachable!("exec ended activity projection")
+            };
+            let status: ExecStatus = serde_json::from_value(status.clone()).expect("exec status");
+            let result_is_error = match result_is_error {
+                QueryValue::Value {
+                    value: serde_json::Value::Bool(error),
+                } => *error,
+                QueryValue::Missing
+                | QueryValue::Value {
+                    value: serde_json::Value::Null,
+                } => false,
+                _ => unreachable!("exec result error flag"),
+            };
+            let is_error = status != ExecStatus::Completed || result_is_error;
+            let raw_exit_code = match exit_code {
+                QueryValue::Value { value } => {
+                    value.as_i64().and_then(|code| i32::try_from(code).ok())
+                }
+                _ => None,
+            };
+            let signal = match signal {
+                QueryValue::Value {
+                    value: serde_json::Value::String(signal),
+                } if !signal.is_empty() => Some(signal.clone()),
+                _ => None,
+            };
+            let exit_code = if is_error && raw_exit_code == Some(0) && signal.is_none() {
+                None
+            } else {
+                raw_exit_code
+            };
+            ended.entry(task_id.clone()).or_insert(SettledExec {
+                is_error,
+                exit_code,
+                signal,
+            });
+        }
+        let mut settled = BTreeMap::new();
+        for (request_id, call_id, task_id) in started {
+            if let Some(outcome) = ended.get(&task_id) {
+                settled
+                    .entry((request_id, call_id))
+                    .or_insert_with(|| outcome.clone());
+            }
+        }
+        Ok(settled)
     }
     pub(super) fn find_creation(
         state: &TreeState,
