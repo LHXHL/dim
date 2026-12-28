@@ -568,6 +568,9 @@ impl Session {
 
     pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
         let mut updates = self.closing_recovery()?;
+        let background = self.v2.tools.release();
+        let announced = !background.is_empty();
+        updates.extend(background);
         updates.extend(self.closing_tools());
         let report = self.v2.close_report.take();
         let running = report
@@ -578,7 +581,7 @@ impl Session {
         self.v2.activity.compacting.clear();
         updates.extend(if running {
             self.snapshot(Some(v2::StopReason::Cancelled))
-        } else if report == Some(CloseReport::BackgroundChanged) {
+        } else if announced || report == Some(CloseReport::BackgroundChanged) {
             self.snapshot(None)
         } else {
             None

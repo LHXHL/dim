@@ -613,3 +613,48 @@ async fn release_large_images(cancel: bool, size: usize) {
 async fn cancelled_replay_waits_for_image_capacity() {
     release_large_images(true, 3584 * 1024).await;
 }
+
+async fn close_at_handoff(shared: Option<bool>, handoff: bool) {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    let switch = c.call("session.turn.get").await;
+    c.event("main", started(12));
+    if handoff {
+        c.event("main", result(13, json!("background"), false));
+    }
+    if let Some(shared) = shared {
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 4).await;
+        c.reject(&switch, "busy");
+        if shared {
+            c.directory("child").await;
+            c.clients(2).await;
+            assert_eq!(c.next_method().await, "session.detach");
+        } else {
+            c.close_alone().await;
+        }
+    } else {
+        close_externally(&c);
+    }
+    let command = update(&mut h, "tool_call_update").await;
+    assert_eq!(command["toolCallId"], id);
+    assert_eq!(command["status"], "in_progress");
+    if handoff {
+        assert_eq!(command["content"][0]["content"]["text"], "background");
+    }
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["background"][0]["toolCallId"], id);
+    if shared.is_some() {
+        assert_eq!(h.frame().await["id"], 3);
+    }
+    h.barrier(&mut c, 5).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn close_during_switch_reports_deferred_background_calls() {
+    close_at_handoff(Some(true), true).await;
+}
