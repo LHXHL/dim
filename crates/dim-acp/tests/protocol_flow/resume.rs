@@ -3425,3 +3425,99 @@ async fn replay_delivers_background_updates_once_and_keeps_state_changes_across_
         h.finish().await;
     }
 }
+
+async fn metered_session(new: bool) -> (Harness, Controls) {
+    let (mut h, mut c) = start_with(Daemon::Script, true, 64 * 1024, String::new()).await;
+    let init = h
+        .initialize(
+            1,
+            json!({"protocolVersion":2,"info":{"name":"client","version":"1"},
+        "capabilities":{"_meta":{"lody":{"usage":{"version":1}}}}}),
+        )
+        .await;
+    assert_eq!(
+        init["result"]["capabilities"]["_meta"]["lody"]["usage"]["version"],
+        1
+    );
+    if new {
+        h.request(2, "session/new", json!({"cwd":"/tmp"})).await;
+        c.answer("session.create", json!({"sessionId":"session"}))
+            .await;
+        c.attach("main").await;
+    } else {
+        let read = begin(&mut h, &mut c, 2).await;
+        c.ok(&read, page(8, json!([])));
+        c.directory("main").await;
+        update(&mut h, "replay_complete").await;
+    }
+    assert!(h.answer(2).await["result"].is_object());
+    (h, c)
+}
+
+fn metered_request(c: &Controls, branch: &str, seq: u64) -> [Value; 2] {
+    let usage = json!({"id":format!("u{seq}"),"sequence":seq,"create_at":1,"type":"model","name":"usage",
+        "data":{"turn_id":"t","request_id":seq.to_string(),
+        "usage":{"promptTokens":7,"completionTokens":2,"totalTokens":9,"cacheReadTokens":1}}});
+    let end = json!({"id":format!("e{seq}"),"sequence":seq+1,"create_at":1,"type":"step","name":"model-output-end",
+        "data":{"turn_id":"t","request_id":seq.to_string(),"status":"completed","finish_reason":"end_turn"}});
+    c.frames.send(json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session",
+        "branchId":branch,"event":usage,"usageSource":{"providerId":"p","modelId":"m","checked":true}}})).unwrap();
+    c.event(branch, end.clone());
+    [usage, end]
+}
+
+async fn usage_scope(h: &mut Harness, count: u64) -> String {
+    let frame = h.frame().await;
+    assert_eq!(frame["method"], "_lody/session/usage_update", "{frame}");
+    let params = &frame["params"];
+    assert_eq!(params["delta"]["modelUsage"]["p/m"]["inputTokens"], 6);
+    assert_eq!(
+        params["modelUsage"]["p/m"],
+        json!({"inputTokens":6*count,
+        "outputTokens":2*count,"cacheReadInputTokens":count})
+    );
+    params["_meta"]["lody"]["usageScopeId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn replay_holds_live_usage_until_the_marker_and_counts_it_once() {
+    let (mut h, mut c) = metered_session(false).await;
+    let read = begin(&mut h, &mut c, 3).await;
+    let events = metered_request(&c, "main", 9);
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    c.ok(&read, page(10, json!(events)));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    let scope = usage_scope(&mut h, 1).await;
+    update(&mut h, "state_update").await;
+    assert_eq!(h.frame().await["id"], 3);
+    metered_request(&c, "main", 9);
+    metered_request(&c, "main", 11);
+    assert_eq!(usage_scope(&mut h, 2).await, scope);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_and_default_branch_switch_preserve_the_usage_scope() {
+    let (mut h, mut c) = metered_session(true).await;
+    let events = metered_request(&c, "main", 9);
+    let scope = usage_scope(&mut h, 1).await;
+    let read = begin(&mut h, &mut c, 3).await;
+    c.ok(&read, page(10, json!(events)));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    update(&mut h, "state_update").await;
+    assert_eq!(h.frame().await["id"], 3);
+    metered_request(&c, "main", 11);
+    assert_eq!(usage_scope(&mut h, 2).await, scope);
+    c.event("main", changed("child", 13));
+    c.switched("child").await;
+    metered_request(&c, "child", 9);
+    assert_eq!(usage_scope(&mut h, 3).await, scope);
+    h.finish().await;
+}

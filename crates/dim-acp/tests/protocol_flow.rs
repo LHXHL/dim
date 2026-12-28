@@ -137,6 +137,9 @@ async fn greeted(
         | Daemon::CloseCommands
         | Daemon::Questions => {
             features.retain(|name| name.starts_with("session."));
+            if daemon == Daemon::Script {
+                features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
+            }
             features.push("mcp.temporary.capabilities");
             features.extend([
                 "session.methods",

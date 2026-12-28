@@ -99,6 +99,12 @@ impl Pending {
             | EventContent::ToolResult(_) => return Ok(false),
             _ => {}
         }
+        if let Some(scope) = &mut s.usage_scope
+            && let Some(update) = scope.event(&notice)
+        {
+            self.held.bytes += size(&update)?;
+            self.held.output.push_back(Output::Usage(update));
+        }
         if let Some(next) = &mut s.v2.destination {
             next.observe(&notice);
         }
@@ -137,6 +143,7 @@ enum Output {
     Notice(String, Value),
     Image(CancellationToken, Encoded),
     Content(Box<Event>),
+    Usage(Value),
     Tool(u64, Box<v2::ToolCallUpdate>),
     Update(Box<Update>),
 }
@@ -839,6 +846,7 @@ async fn snapshot(
         questions: Default::default(),
         question_through: HashMap::new(),
         usage_pending: false,
+        usage_scope: None,
         title_revision: None,
         subagents: Default::default(),
         stopping: false,
@@ -1311,6 +1319,9 @@ impl Gateway {
 
     pub(super) fn reconnect(&mut self, id: String, same_instance: bool) {
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            if let Some(scope) = &mut s.usage_scope {
+                scope.resume(None, &s.projection.branch, s.projection.through);
+            }
             s.v2.switching.get_or_insert_default().reconnect =
                 Some(Reconnect::Attach(same_instance));
             self.sync(id, None, false);
@@ -1496,7 +1507,8 @@ impl Gateway {
                 Ok(SyncResult::History(mut events, through, next)) => {
                     let branch = s.projection.branch.clone();
                     while let Some(event) = events.pop_front() {
-                        self.event_notice(EventNotice {
+                        self.project_event(EventNotice {
+                            usage_source: None,
                             session_id: id.clone(),
                             branch_id: branch.clone(),
                             event,
@@ -1753,6 +1765,10 @@ impl Gateway {
                         }
                     }
                 }
+                Output::Usage(update) => {
+                    self.outbox
+                        .notify(&self.cx, "_lody/session/usage_update", update)?
+                }
                 Output::Tool(sequence, tool) => {
                     if sequence > s.projection.through {
                         self.update_v2(id, Update::ToolCallUpdate(*tool))?;
@@ -1998,6 +2014,8 @@ impl Gateway {
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {
+                    session.usage_scope =
+                        self.declarations.usage.then(crate::lody::UsageScope::new);
                     session.merge_questions(questions);
                     session.config_delivery = ConfigDelivery::Held;
                     self.sessions.insert(id.clone(), Slot::Ready(session));
