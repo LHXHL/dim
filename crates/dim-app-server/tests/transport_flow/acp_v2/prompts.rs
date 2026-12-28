@@ -1166,3 +1166,118 @@ async fn idle_cancel_after_append_preserves_the_next_model_error() {
     assert_eq!(idle["error"]["message"], "unexpected real error");
     f.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_permission_and_form_answers_reach_the_tool_and_the_next_model_request() {
+    let store = super::super::deletion::Store::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (server, _) = launch_with(
+        Arc::new(ConfirmTool {
+            calls: calls.clone(),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        }),
+        store.config(),
+        dim_agent_questions::install,
+    )
+    .await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let mut create = create(json!(["confirm", "ask_user"]));
+    create["cwd"] = json!(store.0);
+    create["interactive"] = json!(true);
+    create["permissionPolicy"] = json!({"preset":"workspace-write","allowedTools":["ask_user"]});
+    let created = native.rpc("session.create", create).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let mut peer = Peer::connect(&server).await;
+    peer.ok(
+        "initialize",
+        json!({"protocolVersion":2,"info":{"name":"test","version":"1"},
+        "capabilities":{"elicitation":{"form":{}}}}),
+    )
+    .await;
+    peer.ok("_test/attach", json!({"sessionId":id,"cwd":store.0}))
+        .await;
+    let questions = json!({"questions":[
+        {"question":"One?","options":[{"label":"A"},{"label":"B"}],"allowCustom":false},
+        {"question":"Many?","multiSelect":true,"options":[{"label":"C"},{"label":"D"}]},
+        {"question":"Other?","options":[{"label":"E"},{"label":"F"}]}
+    ]});
+    for (text, method, result, expected) in [
+        (
+            "tool:confirm {}".to_owned(),
+            "session/request_permission",
+            json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+            "confirmed",
+        ),
+        (
+            format!("tool:ask_user {questions}"),
+            "elicitation/create",
+            json!({"action":"accept","content":{"q0":"B","q1":["C","D"],"custom2":"typed"}}),
+            "User answered:\n1. One?\n   -> B\n2. Many?\n   -> C, D\n3. Other?\n   -> (custom) typed",
+        ),
+    ] {
+        peer.updates.clear();
+        let prompt_id = peer.send("session/prompt", prompt(id, &text)).await;
+        let mut accepted = false;
+        let mut interaction = None;
+        while !accepted || interaction.is_none() {
+            let frame = peer.read().await;
+            if frame["method"] == method {
+                assert_eq!(frame["params"]["sessionId"], id);
+                assert!(interaction.replace(frame).is_none());
+            } else if frame.get("method").is_none() {
+                assert_eq!(frame["id"], prompt_id);
+                assert!(frame["result"]["messageId"].is_string(), "{frame}");
+                accepted = true;
+            } else {
+                peer.update(frame);
+            }
+        }
+        let interaction = interaction.unwrap();
+        peer.wait_update(|u| u["state"] == "requires_action").await;
+        let session = server.agent().unwrap().get_session(id).unwrap();
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        let call = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::ToolCall(batch) => {
+                    Some(json!(["main", batch.request_id, batch.calls[0].id]).to_string())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let params = &interaction["params"];
+        if method == "session/request_permission" {
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(params["subject"]["toolCall"]["toolCallId"], call);
+        } else {
+            assert_eq!(params["toolCallId"], call);
+        }
+        let response = json!({"jsonrpc":"2.0","id":interaction["id"],"result":result});
+        peer.stream
+            .get_mut()
+            .write_all(format!("{response}\n").as_bytes())
+            .await
+            .unwrap();
+        peer.ended(1).await;
+        let states: Vec<_> = peer
+            .updates
+            .iter()
+            .filter_map(|u| u["state"].as_str())
+            .collect();
+        assert_eq!(states, ["running", "requires_action", "running", "idle"]);
+        let output: String = peer
+            .updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|u| u["content"]["text"].as_str())
+            .collect();
+        assert!(output.contains(expected), "{output:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
