@@ -1698,12 +1698,16 @@ async fn file_changes_use_execution_side_paths_and_omit_absent_patches() {
             json!([{"path":path,"operation":"modify"}])
         );
         assert!(plain.get("patch").is_none());
-        change["hunks"] = json!("@@ -1 +1 @@\n-x\n+y\n");
+        let hunks = "@@ -1 +1 @@\n-x\n+y\n";
+        change["hunks"] = json!(hunks);
         let diff = file_result("edit", change).await;
         assert_eq!(diff["changes"], plain["changes"]);
         let quoted = serde_json::to_string(path).unwrap();
-        let header = format!("diff --git {quoted} {quoted}\n--- {quoted}\n+++ {quoted}\n");
-        assert!(diff["patch"]["text"].as_str().unwrap().starts_with(&header));
+        let tab = if path.contains(' ') { "\t" } else { "" };
+        assert_eq!(
+            diff["patch"]["text"],
+            format!("diff --git {quoted} {quoted}\n--- {quoted}{tab}\n+++ {quoted}{tab}\n{hunks}")
+        );
     }
     for change in [
         json!({"path":"relative","operation":"add"}),
