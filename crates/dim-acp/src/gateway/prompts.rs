@@ -1033,14 +1033,17 @@ impl Gateway {
                     .position(|stop| matches!(stop.stage, StopStage::Sent(id) if id == token))
                 {
                     let stop = v.stops.remove(i);
-                    if result.is_err()
-                        && self.rpc.ready()
+                    if self.rpc.ready()
                         && s.removal.is_none()
                         && let Some((branch, turn)) = stop.turn()
                     {
-                        self.reopen_interactions(&id, |request| {
-                            request.foreground(&id, branch, turn)
-                        });
+                        if result.is_err() {
+                            self.reopen_interactions(&id, |request| {
+                                request.foreground(&id, branch, turn)
+                            });
+                        } else if s.active_turn() != Some((branch, turn)) {
+                            self.questions(&id);
+                        }
                     }
                 }
             }

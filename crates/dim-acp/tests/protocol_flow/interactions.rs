@@ -1527,18 +1527,76 @@ async fn a_late_stop_error_leaves_settled_requests_on_the_previous_branch_closed
 }
 
 #[tokio::test]
-async fn a_late_stop_reply_leaves_the_next_turns_permission_answerable() {
-    for success in [false, true] {
+async fn a_stop_reply_keeps_the_stopped_turns_late_question_hidden() {
+    for reply in [
+        json!({"stopped":true,"sequence":12}),
+        json!({"stopped":false}),
+    ] {
         let (mut h, mut c, permission, _) = waiting_permission().await;
         h.cancel().await;
         let stop = c.call("session.stop").await;
         h.withdrawn(&permission).await;
-        c.resolve("approval-call", "deny");
-        c.event("main", result(11, "call"));
+        c.event("main", batch(11, json!([ask("late")])));
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+        c.ok(&stop, reply);
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
         c.event("main", turn("turn", 12, Some("cancelled")));
         h.state("idle").await;
-        c.event("main", turn("new", 13, None));
-        h.state("running").await;
+        h.finish().await;
+    }
+}
+
+async fn next_turn_before_stop_reply() -> (Harness, Controls, Value) {
+    let (mut h, mut c, permission, _) = waiting_permission().await;
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    h.withdrawn(&permission).await;
+    c.resolve("approval-call", "deny");
+    c.event("main", result(11, "call"));
+    c.event("main", turn("turn", 12, Some("cancelled")));
+    h.state("idle").await;
+    c.event("main", turn("new", 13, None));
+    h.state("running").await;
+    (h, c, stop)
+}
+
+#[tokio::test]
+async fn a_late_stop_reply_releases_the_next_turns_question_once() {
+    for reply in [
+        Some(json!({"stopped":true,"sequence":12})),
+        Some(json!({"stopped":false})),
+        None,
+    ] {
+        let (mut h, mut c, stop) = next_turn_before_stop_reply().await;
+        let mut calls = batch(14, json!([ask("next")]));
+        calls["data"]["turn_id"] = json!("new");
+        calls["data"]["request_id"] = json!("new-model");
+        c.event("main", calls);
+        h.state("requires_action").await;
+        if let Some(reply) = reply {
+            c.ok(&stop, reply);
+        } else {
+            c.reject(&stop, "connection_busy");
+        }
+        let form = h.interaction(FORM).await;
+        assert_eq!(
+            form["params"]["toolCallId"],
+            json!(["main", "new-model", "next"]).to_string()
+        );
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+        h.respond(&form, accepted_form()).await;
+        let answer = c.call("session.question.respond").await;
+        assert_eq!(answer["params"]["callId"], "next");
+        c.ok(&answer, json!({}));
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_stop_reply_leaves_the_next_turns_permission_answerable() {
+    for success in [false, true] {
+        let (mut h, mut c, stop) = next_turn_before_stop_reply().await;
         let mut calls = batch(14, json!([{"id":"next","name":"confirm","input":{}}]));
         calls["data"]["turn_id"] = json!("new");
         calls["data"]["request_id"] = json!("new-model");
