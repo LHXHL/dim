@@ -2767,3 +2767,34 @@ async fn cancel_during_switch_checks_the_original_compaction() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn change_after_directory_in_first_page() {
+    for during_page in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        let read = reconnect_read(&mut c, "fixture", 8).await;
+        let change = changed("child", 9);
+        c.event("main", change.clone());
+        h.barrier(&mut c, 3).await;
+        c.ok(
+            &read,
+            if during_page {
+                page(9, json!([change]))
+            } else {
+                page(8, json!([]))
+            },
+        );
+        let snapshot = c.call("session.turn.get").await;
+        assert_eq!(snapshot["params"]["branchId"], "child");
+        c.ok(&snapshot,json!({"branchId":"child","through":8,"turn":{"turnId":"child-run","sequence":8,"ended":false}}));
+        c.directory("child").await;
+        h.state("running").await;
+        c.event("child", delta(9, "text", "from-child"));
+        assert_eq!(
+            update(&mut h, "agent_message_chunk").await["content"]["text"],
+            "from-child"
+        );
+        h.barrier(&mut c, 4).await;
+        h.finish().await;
+    }
+}

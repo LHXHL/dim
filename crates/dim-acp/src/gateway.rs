@@ -4596,11 +4596,11 @@ impl Gateway {
         if self.protocol == ProtocolVersion::V2
             && notice.branch_id == ROOT_BRANCH_ID
             && let EventContent::BranchDefault(change) = &notice.event.content
-            && notice.event.sequence > session.v2.root_through
-            && (session.projection.branch != ROOT_BRANCH_ID
-                || notice.event.sequence > session.projection.through)
         {
-            session.v2.root_through = notice.event.sequence;
+            if notice.event.sequence <= session.v2.default_through {
+                return Ok(());
+            }
+            session.v2.default_through = notice.event.sequence;
             if session.removing {
                 session.switch_dirty = true;
             } else if session.projection.branch != change.branch || session.v2.switching.is_some() {

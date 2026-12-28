@@ -106,7 +106,7 @@ enum Reconnect {
 }
 
 pub(crate) enum SyncResult {
-    Attached(Box<Attached>, String),
+    Attached(Box<Attached>, String, u64),
     History(VecDeque<Event>, u64, Option<u64>),
     Live,
     Snapshot(Snapshot),
@@ -239,7 +239,7 @@ fn default_changed(method: &str, params: &Value) -> bool {
 impl Session {
     fn adopt(&mut self, session: Session, questions: Vec<PendingQuestionBatch>) {
         self.v2.activity = session.v2.activity;
-        self.v2.root_through = self.v2.root_through.max(session.v2.root_through);
+        self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
         self.images = session.images;
         self.config = session.config;
@@ -489,6 +489,13 @@ pub(super) async fn directory(rpc: &Rpc, id: &str) -> Result<BranchDirectory, Er
     .await
 }
 
+fn default_through(tree: &BranchDirectory) -> u64 {
+    tree.branches
+        .iter()
+        .find(|b| b.branch_id == ROOT_BRANCH_ID)
+        .map_or(0, |b| b.head)
+}
+
 pub(super) fn default_branch<'a>(
     tree: Option<&'a BranchDirectory>,
     attached: &'a Attached,
@@ -700,13 +707,7 @@ async fn snapshot(
     session.model_through = cut;
     let (updates, questions) = read.pending(rpc, &mut session).await?;
     let verified = directory(rpc, id).await?;
-    if let Some(root) = verified
-        .branches
-        .iter()
-        .find(|b| b.branch_id == ROOT_BRANCH_ID)
-    {
-        session.v2.root_through = root.head;
-    }
+    session.v2.default_through = default_through(&verified);
     Ok(Snapshot {
         session,
         updates,
@@ -1180,7 +1181,11 @@ impl Gateway {
                             step(attach_history(&rpc, &id, Some(cwd), None, None)).await?;
                         step(mcp.ensure(&id)).await?;
                         let branch = default_branch(tree.as_ref(), &attached).to_owned();
-                        Ok(SyncResult::Attached(Box::new(attached), branch))
+                        Ok(SyncResult::Attached(
+                            Box::new(attached),
+                            branch,
+                            tree.as_ref().map_or(0, default_through),
+                        ))
                     }
                     Some(Reconnect::History(through)) => {
                         let (page, next) =
@@ -1266,7 +1271,8 @@ impl Gateway {
                     self.sync(id, None, true);
                     return Ok(());
                 }
-                Ok(SyncResult::Attached(attached, branch)) => {
+                Ok(SyncResult::Attached(attached, branch, confirmed)) => {
+                    s.v2.default_through = s.v2.default_through.max(confirmed);
                     let Some(Reconnect::Attach(same)) = switch.reconnect else {
                         unreachable!()
                     };
@@ -1307,9 +1313,6 @@ impl Gateway {
                 }
                 Ok(SyncResult::History(mut events, through, next)) => {
                     let branch = s.projection.branch.clone();
-                    if branch == ROOT_BRANCH_ID {
-                        s.v2.root_through = s.v2.root_through.max(through);
-                    }
                     while let Some(event) = events.pop_front() {
                         self.event_notice(EventNotice {
                             session_id: id.clone(),
@@ -1317,9 +1320,13 @@ impl Gateway {
                             event,
                         })
                         .await?;
-                        if let Some(Slot::Ready(s)) = self.sessions.get(&id)
-                            && !s.v2.delivery.frames.is_empty()
-                        {
+                        let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
+                            return Ok(());
+                        };
+                        if s.v2.switching.as_ref().is_none_or(|sw| sw.token != token) {
+                            return Ok(());
+                        }
+                        if !s.v2.delivery.frames.is_empty() {
                             self.wait_for_delivery(
                                 id,
                                 token,
