@@ -171,9 +171,7 @@ async fn rejoin(f: &Fixture, listener: &UnixListener) -> tokio::task::JoinHandle
 
 async fn hold_prepared(f: &mut Fixture) -> Reply {
     let session = f.session();
-    let line = session.line("main").unwrap();
-    let through = line.sequence();
-    line.reached(through).await.unwrap();
+    let through = session.idle("main").await.unwrap();
     assert!(crate::host_config::prepared(&session, "main", through).await);
     f.call().await
 }
