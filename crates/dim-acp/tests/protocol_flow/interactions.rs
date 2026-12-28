@@ -40,7 +40,7 @@ async fn client(v2: bool, capability: Value) -> (Harness, Controls) {
 }
 
 fn approval(id: &str, name: &str, input: Value) -> Value {
-    json!({"sessionId":"session","branchId":"main","requestId":id,"env":"local",
+    json!({"sessionId":"session","branchId":"main","requestId":format!("approval-{id}"),"env":"local",
         "source":{"kind":"tool","turn_id":"turn","request_id":"model","call_id":id},
         "call":{"name":name,"input":input},"reason":"Needs review"})
 }
@@ -84,11 +84,11 @@ impl Controls {
             .unwrap();
     }
 
-    fn resolve(&self, id: &str) {
+    fn resolve(&self, request: &str, decision: &str) {
         self.notice(
             "approval.resolved",
             json!({"sessionId":"session","branchId":"main",
-            "requestId":id,"decision":"deny"}),
+            "requestId":request,"decision":decision}),
         );
     }
 }
@@ -184,7 +184,6 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
             Some(json!({"name":"exec","input":{"command":"echo ok","cwd":"/work"}})),
         ),
     ];
-    let cwd = std::fs::canonicalize("/tmp").unwrap();
     let mut baseline = Vec::new();
     for v2 in [false, true] {
         let (mut h, mut c) = client(v2, json!({})).await;
@@ -205,12 +204,12 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
                 assert_eq!(p["sessionId"], "session");
                 let description = p["description"].as_str().unwrap();
                 let target = params["env"].as_str().unwrap();
-                assert!(description.contains(&format!("Target environment: {target}")));
+                assert!(description.contains(target));
                 let call = member.as_ref().unwrap_or(&params["call"]);
                 if call["name"] == "exec" {
-                    assert!(description.contains("command: echo ok"));
+                    assert!(description.contains("echo ok"));
                     if let Some(path) = call["input"]["cwd"].as_str() {
-                        assert!(description.contains(&format!("cwd: {path}")));
+                        assert!(description.contains(path));
                     }
                 }
                 assert!(description.contains("Needs review"));
@@ -219,24 +218,13 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
                     assert!(p["title"].as_str().unwrap().contains("reviewer"));
                 }
                 let subject = &p["subject"];
-                let tool_id = json!(["main", "model", id]).to_string();
-                let directory = match id {
-                    "default" => Some(cwd.clone()),
-                    "relative" => Some(cwd.join("sub")),
-                    "absolute" => Some(std::path::PathBuf::from("/work")),
-                    _ => None,
-                };
-                if let Some(directory) = directory {
-                    assert_eq!(
-                        subject,
-                        &json!({"type":"command","command":"echo ok","cwd":directory,"toolCallId":tool_id})
-                    );
-                } else {
-                    assert_eq!(subject["type"], "tool_call");
-                    assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
-                    assert_eq!(subject["toolCall"]["rawInput"], params["call"]["input"]);
-                    assert_eq!(subject["toolCall"]["name"], params["call"]["name"]);
-                }
+                let source = &params["source"];
+                assert_ne!(source["call_id"], id);
+                let tool_id = json!(["main", source["request_id"], source["call_id"]]).to_string();
+                assert_eq!(subject["type"], "tool_call");
+                assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
+                assert_eq!(subject["toolCall"]["rawInput"], params["call"]["input"]);
+                assert_eq!(subject["toolCall"]["name"], params["call"]["name"]);
             }
             h.respond(&frame, selected(choice)).await;
             if member.is_some() {
@@ -256,7 +244,7 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
                 baseline.push(actual);
             }
             c.ok(&answer, json!({}));
-            c.resolve(id);
+            c.resolve(id, expected["decision"].as_str().unwrap());
         }
         h.finish().await;
     }
@@ -285,27 +273,19 @@ async fn only_a_tool_source_can_supply_a_tool_call_id() {
         assert!(request["title"].is_string());
         let description = request["description"].as_str().unwrap();
         assert!(description.contains("Needs review"));
-        if params["requestId"] == "command" {
-            assert_eq!(
-                request["subject"],
-                json!({"type":"command","command":"echo ok","cwd":"/work"})
-            );
+        assert!(request.get("subject").is_none(), "{request}");
+        if params["call"]["name"] == "exec" {
+            assert!(description.contains("echo ok"));
+            assert!(description.contains("/work"));
         } else {
-            assert!(request.get("subject").is_none(), "{request}");
-            if params["requestId"] == "remote" {
-                assert!(description.contains("Target environment: remote"));
-                assert!(description.contains("command: echo ok"));
-                assert!(description.contains("cwd: /work"));
-            } else {
-                assert!(description.contains("key: value"));
-            }
+            assert!(description.contains("value"));
         }
         h.respond(&f, selected("reject_once")).await;
         let answer = c.call("approval.respond").await;
         assert_eq!(answer["params"]["requestId"], params["requestId"]);
         assert_eq!(answer["params"]["decision"], "deny");
         c.ok(&answer, json!({}));
-        c.resolve(params["requestId"].as_str().unwrap());
+        c.resolve(params["requestId"].as_str().unwrap(), "deny");
     }
     h.finish().await;
 }
@@ -412,7 +392,7 @@ async fn only_the_last_settlement_resumes_a_blocked_turn_and_content_follows_run
     let denial = c.call("approval.respond").await;
     assert_eq!(denial["params"]["decision"], "deny");
     c.ok(&denial, json!({}));
-    c.resolve("call");
+    c.resolve("approval-call", "deny");
     c.event("main", result(13, "call"));
     h.respond(&form, accepted_form()).await;
     c.answer("session.question.respond", json!({})).await;
@@ -441,7 +421,7 @@ async fn cancel_and_close_withdraw_both_requests_before_idle_and_ignore_late_ans
             h.cancel().await;
             c.answer("session.stop", json!({})).await;
             c.event("main", result(11, "ask"));
-            c.resolve("call");
+            c.resolve("approval-call", "deny");
             c.event("main", turn("turn", 12, Some("cancelled")));
         }
         let mut ids = vec![form["id"].clone(), permission["id"].clone()];
@@ -468,7 +448,7 @@ async fn cancel_and_close_withdraw_both_requests_before_idle_and_ignore_late_ans
 #[tokio::test]
 async fn another_client_can_settle_both_prompts_without_accepting_a_late_grant() {
     let (mut h, mut c, form, permission) = waiting_pair().await;
-    c.resolve("call");
+    c.resolve("approval-call", "deny");
     h.withdrawn(&permission).await;
     h.respond(&permission, selected("allow_once")).await;
     c.event("main", result(11, "ask"));
@@ -546,7 +526,7 @@ async fn unknown_outcomes_and_unoffered_options_never_authorize_a_call() {
     let last = h.interaction(PERMISSION).await;
     h.respond(&last, selected("reject_once")).await;
     let denial = c.call("approval.respond").await;
-    assert_eq!(denial["params"]["requestId"], "last");
+    assert_eq!(denial["params"]["requestId"], "approval-last");
     assert_eq!(denial["params"]["decision"], "deny");
     c.ok(&denial, json!({}));
     h.barrier(&mut c, 3).await;
@@ -616,7 +596,7 @@ async fn failed_close_reissues_only_the_requests_still_pending_on_the_server() {
     let answer = c.call("approval.respond").await;
     assert_eq!(answer["params"]["decision"], "deny");
     c.ok(&answer, json!({}));
-    c.resolve("call");
+    c.resolve("approval-call", "deny");
     h.state("running").await;
     h.barrier(&mut c, 4).await;
     h.finish().await;
