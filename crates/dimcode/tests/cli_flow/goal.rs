@@ -1263,7 +1263,6 @@ fn line_and_tui_goal_resume_without_a_goal_show_no_goal() {
     let home = Home::new();
     let daemon = home.daemon(move |wire| {
         wire.hello(&["session.methods"]);
-        wire.created();
         let attach = wire.read("session.attach");
         wire.reply(&attach, attach_record(&attach));
         let table = wire.read("session.methods");
