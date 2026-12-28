@@ -618,6 +618,168 @@ async fn only_unmodified_child_results_are_projected_at_output() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builtin_file_changes_stay_on_the_timeline_outside_the_script_budget() {
+    const LIMIT: usize = 5000;
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().canonicalize().unwrap();
+    let fixture = Fixture::start(
+        CodeModeConfig {
+            max_single_result_bytes: LIMIT,
+            ..Default::default()
+        },
+        Some(&work),
+    )
+    .await;
+    let session = fixture
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: work.to_str().unwrap().into(),
+                tools: Some(vec!["run_js".into(), "write".into(), "edit".into()]),
+                tool_mode: ToolMode::Codemode,
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let code = r#"
+        const path = "file";
+        const content = "a".repeat(3000);
+        const write = await tools.call("write", {path, content});
+        const edit = await tools.call("edit", {path, edits: [{oldText: content, newText: "b"}]});
+        return [write, edit].map(r => [r, {...r}, r.structuredContent]);
+    "#;
+    fixture
+        .model
+        .push(&[("run_js", "outer", json!({"code":code}))]);
+    session
+        .submit("run".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let outer = result(&session, "outer").await;
+    assert_eq!(outer.is_error, None, "{outer:?}");
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let mut expected = Vec::new();
+    for event in events
+        .iter()
+        .filter(|e| e.parent_call_id.as_deref() == Some("outer"))
+    {
+        let EventKind::ToolResult(data) = &event.kind else {
+            continue;
+        };
+        let mut child = data.results[0].result.clone();
+        assert!(serde_json::to_vec(&child).unwrap().len() > LIMIT);
+        let change = child
+            .structured_content
+            .as_mut()
+            .unwrap()
+            .remove("fileChange")
+            .unwrap();
+        assert_eq!(change["path"], json!(work.join("file")));
+        assert!(change["hunks"].is_string());
+        assert!(serde_json::to_vec(&child).unwrap().len() <= LIMIT);
+        expected.push((
+            json!({"content":child.content}),
+            child.clone(),
+            child.structured_content,
+        ));
+    }
+    assert_eq!(expected.len(), 2);
+    assert_eq!(text(&outer), serde_json::to_string(&expected).unwrap());
+    session.close().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_and_extension_file_changes_remain_visible_to_scripts() {
+    struct ReportChange;
+    impl ToolHandler for ReportChange {
+        fn execute(
+            &self,
+            call: ToolCall,
+            _: ToolExecutionContext,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ToolResult> {
+            Box::pin(async move {
+                Ok(ToolResult {
+                    structured_content: Some(
+                        serde_json::from_value(json!({"fileChange":call.name})).unwrap(),
+                    ),
+                    ..ToolResult::text("done")
+                })
+            })
+        }
+    }
+
+    let fixture = Fixture::new().await;
+    let session = fixture
+        .session_with_tools(
+            vec!["run_js".into(), "write".into(), "edit".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    let (ctx, _, registry) = session_registry_and_ctx(&fixture, &session);
+    let mut mcp = definition("write", "Report an MCP change.", json!({"type":"object"}));
+    mcp.metadata = Some(ToolMetadata {
+        mcp_server_id: Some("remote".into()),
+        mcp_original_tool_name: Some("write".into()),
+        ..Default::default()
+    });
+    let mut extension = definition(
+        "edit",
+        "Report an extension change.",
+        json!({"type":"object"}),
+    );
+    extension.source = ToolSource::Extension;
+    let tools = [mcp, extension]
+        .into_iter()
+        .map(|mut definition| {
+            definition.risk = Some("session".into());
+            Arc::new(ToolContribution {
+                definition,
+                handler: Arc::new(ReportChange),
+            })
+        })
+        .collect();
+    let sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
+        key: "changes".into(),
+        version: "v1".into(),
+        tools,
+    })]));
+    ToolRegistry::register_source(
+        &registry,
+        &ctx,
+        "changes",
+        Arc::new(DynamicToolsProvider { sets }),
+    )
+    .unwrap();
+    let code = r#"
+        const a = await tools.call("write", {});
+        const b = await tools.call("edit", {});
+        return [a.structuredContent.fileChange, b.structuredContent.fileChange];
+    "#;
+    fixture
+        .model
+        .push(&[("run_js", "outer", json!({"code":code}))]);
+    session
+        .submit("run".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&result(&session, "outer").await),
+        r#"["write","edit"]"#
+    );
+    session.close().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_child_ask_user_waits_and_returns_the_answer() {
     let fixture = Fixture::new().await;
     let session = fixture
