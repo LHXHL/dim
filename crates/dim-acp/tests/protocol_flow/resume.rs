@@ -3327,3 +3327,45 @@ async fn replay_stops_only_a_manual_compaction_still_running_after_withdrawal() 
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn withdrawal_during_a_branch_switch_cannot_stop_the_old_branch_successor() {
+    for local in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        let command = if local {
+            h.unkeyed(3, "/compact").await;
+            let command = c.call("session.context.compact").await;
+            h.answer(3).await;
+            Some(command)
+        } else {
+            c.event("main", compacting(9));
+            None
+        };
+        h.state("running").await;
+        h.unkeyed(4, "queued").await;
+        c.queued("queued", 10).await;
+        h.barrier(&mut c, 5).await;
+        h.cancel().await;
+        let withdraw = c.call("session.input.withdraw").await;
+        c.event("main", changed("child", 11));
+        let snapshot = c.call("session.turn.get").await;
+        assert_eq!(snapshot["params"]["branchId"], "child");
+        c.event("main", compacted(12, 9, "completed"));
+        c.event("main", turn("other", 13, None));
+        h.barrier(&mut c, 6).await;
+        c.ok(&withdraw, json!({"status":"deleted","sequence":14}));
+        assert_eq!(h.answer(4).await["error"]["code"], -32800);
+        assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+        c.ok(
+            &snapshot,
+            json!({"branchId":"child","through":0,"turn":null}),
+        );
+        c.directory("child").await;
+        if let Some(command) = command {
+            c.ok(&command, json!({"status":"completed","sequence":12}));
+        }
+        h.state("idle").await;
+        assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+        h.finish().await;
+    }
+}

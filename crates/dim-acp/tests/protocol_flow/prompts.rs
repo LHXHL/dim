@@ -3371,7 +3371,7 @@ async fn reconnect_keeps_a_live_interrupt_through_the_first_failure() {
 }
 
 #[tokio::test]
-async fn cancelling_an_unannounced_compaction_uses_the_command_branch_after_redirect() {
+async fn cancelling_an_unannounced_compaction_skips_the_old_branch_after_redirect() {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
@@ -3385,12 +3385,7 @@ async fn cancelling_an_unannounced_compaction_uses_the_command_branch_after_redi
     let retry = c.call("session.submit").await;
     assert_eq!(retry["params"]["branchId"], "other");
     h.cancel().await;
-    let stop = c.call("session.stop").await;
-    assert_eq!(
-        stop["params"],
-        json!({"sessionId":"session","branchId":"main"})
-    );
-    c.ok(&stop, json!({"sequence":10}));
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
     c.reject(&compact, "compaction_cancelled");
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     c.reject(&retry, "input_blocked");

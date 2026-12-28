@@ -229,22 +229,25 @@ impl State {
             matches!(stop.stage, StopStage::Sent(_))
                 || match &stop.target {
                     StopTarget::Turn(_) => true,
-                    StopTarget::Manual(start) => {
-                        stop.branch == branch && self.activity.compacting.contains_key(start)
-                    }
+                    _ if stop.branch != branch => false,
+                    StopTarget::Manual(start) => self.activity.compacting.contains_key(start),
                     StopTarget::Command(token) => self
                         .commands
                         .front()
                         .is_some_and(|local| local.token == *token),
                 }
         });
-        let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
-            StopStage::Sent(_) => false,
-            StopStage::Waiting(waiting) => !self.pending.iter().any(|p| {
-                waiting.contains(&p.token)
-                    && p.withdraw_failed.is_none()
-                    && p.queued_on(&stop.branch)
-            }),
+        let switching = self.switching.is_some() || self.destination.is_some();
+        let stop = self.stops.iter_mut().find(|stop| {
+            let StopStage::Waiting(waiting) = &stop.stage else {
+                return false;
+            };
+            (!switching || matches!(stop.target, StopTarget::Turn(_)))
+                && !self.pending.iter().any(|p| {
+                    waiting.contains(&p.token)
+                        && p.withdraw_failed.is_none()
+                        && p.queued_on(&stop.branch)
+                })
         })?;
         let token = Uuid::new_v4();
         stop.stage = StopStage::Sent(token);
