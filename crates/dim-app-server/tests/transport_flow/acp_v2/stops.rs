@@ -237,3 +237,72 @@ async fn a_failure_before_stop_arrives_stays_an_error() {
     f.finish().await;
     relay.forward.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_stop_respects_an_undispatched_native_branch_stop() {
+    let mut f = Fixture::start().await;
+    let _call = f.hold().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    let session = f.session();
+    let turn = session.state("main").unwrap().turn_id.unwrap();
+    let mut legacy = Client::new_version(f.server(), false, 3).await;
+    let mut targeted = Client::new_version(f.server(), false, 3).await;
+    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+        &f.id,
+        "main",
+        "stop/interrupt",
+    );
+    let first = legacy
+        .send(
+            "session.stop",
+            json!({"sessionId":f.id,"branchId":"main","reason":"first stop"}),
+        )
+        .await;
+    settled("branch stop committed", gate.arrived()).await;
+    let repeated = targeted
+        .rpc(
+            "session.stop",
+            json!({"sessionId":f.id,"branchId":"main","turnId":turn,"reason":"late"}),
+        )
+        .await;
+    assert_eq!(repeated["result"], json!({"stopped":false}));
+    gate.release();
+    let reply = legacy.response(first).await;
+    let sequence = reply["result"]["sequence"].as_u64().unwrap();
+    assert_eq!(reply["result"], json!({"sequence":sequence}));
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let reasons: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::StopInterrupt(stop) => Some(stop.reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, ["first stop"]);
+    let end = events.iter().find_map(|event| match &event.kind {
+        EventKind::TurnEnd(end) if end.turn_id == turn => Some(&end.outcome),
+        _ => None,
+    });
+    assert_eq!(
+        end,
+        Some(&dim_agent_types::TurnOutcome::Cancelled {
+            reason: "first stop".into(),
+        })
+    );
+    f.peer.ended(1).await;
+
+    let next = f.send("next").await;
+    f.peer.accepted(next).await;
+    let _next = f.call().await;
+    let next_turn = session.state("main").unwrap().turn_id.unwrap();
+    assert_ne!(turn, next_turn);
+    let reply = targeted
+        .rpc(
+            "session.stop",
+            json!({"sessionId":f.id,"branchId":"main","turnId":next_turn}),
+        )
+        .await;
+    assert_eq!(reply["result"]["stopped"], true);
+    f.peer.ended(2).await;
+    f.finish().await;
+}

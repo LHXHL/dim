@@ -2351,6 +2351,15 @@ async fn named_stop_rechecks_the_external_turn_before_writing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn named_stop_wins_over_an_external_completion_before_dispatch() {
+    complete_before_stop_dispatch(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_stop_respects_an_undispatched_external_branch_stop() {
+    complete_before_stop_dispatch(false).await;
+}
+
+async fn complete_before_stop_dispatch(named: bool) {
     let (dir, server) = start_server(false).await;
     let mut client = RpcClient::connect_local(&server).await;
     let mut stopper = RpcClient::connect_local(&server).await;
@@ -2399,20 +2408,37 @@ async fn named_stop_wins_over_an_external_completion_before_dispatch() {
         ROOT_BRANCH_ID,
         "stop/interrupt",
     );
-    let target = json!({
-        "sessionId":id,"branchId":ROOT_BRANCH_ID,"turnId":turn_id,"reason":"first stop"
-    });
+    let mut target = json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"reason":"first stop"});
+    if named {
+        target["turnId"] = json!(turn_id);
+    }
     let pending = tokio::spawn(async move { stopper.rpc("session.stop", target).await });
     tokio::time::timeout(Duration::from_secs(5), gate.arrived())
         .await
         .unwrap();
+    if !named {
+        let repeated = client
+            .rpc_timeout(
+                "session.stop",
+                json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"turnId":turn_id,"reason":"late"}),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("a duplicate must return before publication");
+        assert_eq!(repeated["result"], json!({"stopped":false}));
+    }
     release_turn.notify_one();
     tokio::time::timeout(Duration::from_secs(5), ending.notified())
         .await
         .expect("the driver completed before the interrupt could be dispatched");
     gate.release();
     let reply = pending.await.unwrap();
-    assert_eq!(reply["result"]["stopped"], true, "{reply}");
+    let sequence = reply["result"]["sequence"].as_u64().unwrap();
+    if named {
+        assert_eq!(reply["result"], json!({"stopped":true,"sequence":sequence}));
+    } else {
+        assert_eq!(reply["result"], json!({"sequence":sequence}));
+    }
     let history = client
         .rpc(
             "session.history",
@@ -2420,6 +2446,7 @@ async fn named_stop_wins_over_an_external_completion_before_dispatch() {
         )
         .await;
     let events = history["result"]["events"].as_array().unwrap();
+    assert_eq!(events.iter().filter(|e| e["type"] == "stop").count(), 1);
     let end = events
         .iter()
         .find(|e| e["type"] == "turn" && e["name"] == "end")

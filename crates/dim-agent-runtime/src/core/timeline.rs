@@ -6,8 +6,8 @@ use crate::{
     TimelineQueryScope, TimelineStore,
 };
 use dim_agent_types::{
-    AgentEvent, EventDraft, EventKind, InputMessageData, ProjectionCheckpoint, RecoverySnapshot,
-    TimelinePosition,
+    AgentEvent, EventDraft, EventKind, InputMessageData, InterruptScope, ProjectionCheckpoint,
+    RecoverySnapshot, StopInterruptData, TimelinePosition, TurnEndData, TurnOutcome,
 };
 use rutis::host::{CtxHost, InstanceId};
 use rutis::service;
@@ -41,6 +41,16 @@ where
 
 pub fn current_parent_call_id() -> Option<String> {
     PARENT_CALL_ID.try_with(Clone::clone).ok()
+}
+
+fn inherit_parent(drafts: &mut [EventDraft]) {
+    if let Some(parent) = current_parent_call_id() {
+        for draft in drafts {
+            if draft.parent_call_id.is_none() {
+                draft.parent_call_id = Some(parent.clone());
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,6 +139,18 @@ struct Data {
 impl Data {
     fn accepts_appends(&self) -> bool {
         !self.closing && self.failure.is_none() && self.allocated == self.published
+    }
+
+    fn pending_turn_interrupt(&self) -> Option<&str> {
+        let mut reason = None;
+        for record in self.hot.iter().rev() {
+            match &record.event.kind {
+                EventKind::TurnStart(_) | EventKind::TurnEnd(_) => break,
+                EventKind::StopInterrupt(stop) => reason = Some(stop.reason.as_str()),
+                _ => {}
+            }
+        }
+        reason
     }
 
     fn hot_get(&self, sequence: u64) -> Option<&StoredEvent> {
@@ -286,13 +308,7 @@ impl Timeline {
         create_at: Option<u64>,
         register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<G>,
     ) -> Result<Vec<Arc<AgentEvent>>> {
-        if let Ok(parent) = PARENT_CALL_ID.try_with(Clone::clone) {
-            for draft in &mut originals {
-                if draft.parent_call_id.is_none() {
-                    draft.parent_call_id = Some(parent.clone());
-                }
-            }
-        }
+        inherit_parent(&mut originals);
         let _append = AppendGuard::enter()?;
         let _commit = self.0.commit.lock().unwrap();
         self.commit(originals, create_at, register)
@@ -1205,6 +1221,47 @@ impl crate::TimelineReadSegment {
 }
 
 impl Timeline {
+    pub fn try_interrupt_turn(&self, reason: &str) -> Result<Option<u64>> {
+        let _append = AppendGuard::enter()?;
+        let _commit = self.0.commit.lock().unwrap();
+        let data = self.0.data.lock().unwrap();
+        if data.pending_turn_interrupt().is_some() {
+            return Ok(None);
+        }
+        drop(data);
+        let mut drafts = vec![
+            EventKind::StopInterrupt(StopInterruptData {
+                reason: reason.to_owned(),
+                scope: InterruptScope::Turn,
+            })
+            .into(),
+        ];
+        inherit_parent(&mut drafts);
+        Ok(Some(self.commit(drafts, None, |_| Ok(()))?[0].sequence))
+    }
+
+    pub fn append_turn_end(
+        &self,
+        mut drafts: Vec<EventDraft>,
+        mut end: TurnEndData,
+        interrupted: Option<&str>,
+    ) -> Result<()> {
+        let _append = AppendGuard::enter()?;
+        let _commit = self.0.commit.lock().unwrap();
+        if !matches!(end.outcome, TurnOutcome::Failed { .. }) {
+            let data = self.0.data.lock().unwrap();
+            if let Some(reason) = interrupted.or_else(|| data.pending_turn_interrupt()) {
+                end.outcome = TurnOutcome::Cancelled {
+                    reason: reason.to_owned(),
+                };
+            }
+        }
+        drafts.push(EventKind::TurnEnd(end).into());
+        inherit_parent(&mut drafts);
+        self.commit(drafts, None, |_| Ok(()))?;
+        Ok(())
+    }
+
     pub async fn restore(
         ctx: Ctx,
         key: TimelineKey,

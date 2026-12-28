@@ -603,16 +603,12 @@ impl NativeAgentLoop {
         else {
             return Ok(None);
         };
-        let interrupt = self.timeline.append(
-            EventKind::StopInterrupt(StopInterruptData {
-                reason: reason.clone(),
-                scope: InterruptScope::Turn,
-            })
-            .into(),
-        )?;
+        let Some(sequence) = self.timeline.try_interrupt_turn(&reason)? else {
+            return Ok(None);
+        };
         turn.interrupted = Some(reason);
-        turn.named_stop_sequence = Some(interrupt.sequence);
-        Ok(Some(interrupt.sequence))
+        turn.named_stop_sequence = Some(sequence);
+        Ok(Some(sequence))
     }
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
         if slot.is_some()
@@ -694,15 +690,14 @@ impl NativeAgentLoop {
                 .into(),
             );
         }
-        events.push(
-            EventKind::TurnEnd(TurnEndData {
+        self.timeline.append_turn_end(
+            events,
+            TurnEndData {
                 turn_id: turn.id.clone(),
                 outcome,
-            })
-            .into(),
-        );
-        self.timeline.append_batch(events)?;
-        Ok(())
+            },
+            turn.interrupted.as_deref(),
+        )
     }
     fn next_model(
         self: &Arc<Self>,
@@ -1981,7 +1976,7 @@ impl NativeAgentLoop {
                     }
                 }
                 if let Some(turn) = slot.as_mut() {
-                    turn.interrupted = Some(data.reason.clone());
+                    turn.interrupted.get_or_insert_with(|| data.reason.clone());
                     if named && turn.request.is_none() && !turn.ending {
                         self.end(
                             turn,
