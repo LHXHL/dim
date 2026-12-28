@@ -615,57 +615,74 @@ impl<'a> Read<'a> {
         s.projection.through = state.through;
         let after = state.turn.as_ref().map_or(0, |turn| turn.sequence);
         let (id, branch) = (self.session_id, self.branch_id);
-        let from = if state.turn.as_ref().is_some_and(|turn| turn.ended) {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct LatestTurn {
-                turn_start: u64,
-            }
-            let args = DisplayMode::Legacy.page_params(id, branch, None, self.through, 1);
-            let latest: LatestTurn = step(rpc.typed("session.history", args)).await?;
-            latest.turn_start
-        } else {
-            after
-        };
+        let mut reading_previous = state.turn.as_ref().is_some_and(|turn| turn.ended);
         s.projection.turn = state
             .turn
             .filter(|turn| !turn.ended)
             .map(|turn| turn.turn_id);
-        scan(rpc, id, branch, from, state.through, |event| {
-            let current = event.sequence > after;
-            if current {
-                s.v2.observe_submission(&event);
+        loop {
+            let result = async {
+                let from = if reading_previous {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct LatestTurn {
+                        turn_start: u64,
+                    }
+                    let args = DisplayMode::Legacy.page_params(id, branch, None, self.through, 1);
+                    let latest: LatestTurn = step(rpc.typed("session.history", args)).await?;
+                    latest.turn_start
+                } else {
+                    after
+                };
+                scan(rpc, id, branch, from, state.through, |event| {
+                    reading_previous &= event.sequence < after;
+                    let current = event.sequence > after;
+                    if current {
+                        s.v2.observe_submission(&event);
+                    }
+                    let relevant = match &event.content {
+                        EventContent::Compact
+                        | EventContent::Compaction(_)
+                        | EventContent::CompactionSummary(_) => true,
+                        EventContent::CompactionStart(start) => {
+                            current || start.trigger == dim_agent_types::CompactionTrigger::Manual
+                        }
+                        EventContent::StopInterrupt
+                        | EventContent::ToolCall(_)
+                        | EventContent::ToolCompleted(_)
+                        | EventContent::ToolResult(_)
+                        | EventContent::ModelStart(_)
+                        | EventContent::ModelEnd(_) => current,
+                        _ => false,
+                    };
+                    if relevant {
+                        let _ = s.project_v2(&event, &mut Vec::new());
+                    } else if current {
+                        s.v2.tools.event(
+                            branch,
+                            &s.cwd,
+                            &event.content,
+                            event.sequence,
+                            prompts::tools::View::Current,
+                            &mut Vec::new(),
+                        );
+                    }
+                    false
+                })
+                .await
             }
-            let relevant = match &event.content {
-                EventContent::Compact
-                | EventContent::Compaction(_)
-                | EventContent::CompactionSummary(_) => true,
-                EventContent::CompactionStart(start) => {
-                    current || start.trigger == dim_agent_types::CompactionTrigger::Manual
-                }
-                EventContent::StopInterrupt
-                | EventContent::ToolCall(_)
-                | EventContent::ToolCompleted(_)
-                | EventContent::ToolResult(_)
-                | EventContent::ModelStart(_)
-                | EventContent::ModelEnd(_) => current,
-                _ => false,
-            };
-            if relevant {
-                let _ = s.project_v2(&event, &mut Vec::new());
-            } else if current {
-                s.v2.tools.event(
-                    branch,
-                    &s.cwd,
-                    &event.content,
-                    event.sequence,
-                    prompts::tools::View::Current,
-                    &mut Vec::new(),
-                );
+            .await;
+            let Err(error) = result else { break };
+            let oversized = error
+                .data
+                .as_ref()
+                .is_some_and(|d| d["nativeAppError"] == "history_too_large");
+            if !reading_previous || !oversized {
+                return Err(error);
             }
-            false
-        })
-        .await?;
+            s.v2.activity = Default::default();
+            reading_previous = false;
+        }
         if let Some(active) = state.output {
             s.projection.active_output(&active);
         }

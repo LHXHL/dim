@@ -40,6 +40,7 @@ impl ResolveContextModel for Window {
 
 #[derive(Default)]
 pub(super) struct CompactionGate {
+    pub(super) model: Option<Arc<dyn ModelDriver>>,
     pub hold_resolution: AtomicBool,
     pub(super) tools: Option<super::collaboration::GateTools>,
     pub ready: tokio::sync::Notify,
@@ -143,10 +144,14 @@ fn context_builder(
         Some(tools) => Arc::new(tools),
         None => Arc::new(MockTools),
     };
+    let model = gate
+        .as_ref()
+        .and_then(|g| g.model.clone())
+        .unwrap_or_else(|| Arc::new(EchoModel));
     defaults::install_with_prompt(&mut builder, Arc::new(InitialSource), initial);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
-        .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        .process_value(Arc::new(ModelHost(model)))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Window(
             gate.clone(),
