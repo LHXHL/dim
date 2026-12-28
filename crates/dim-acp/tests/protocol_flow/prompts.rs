@@ -1527,6 +1527,116 @@ async fn reconnect_replays_text_and_every_end_across_pages() {
     h.finish().await;
 }
 
+#[tokio::test]
+async fn unsent_compact_cannot_stop_the_branch() {
+    cancel_before_compact_dispatch("unsent", false).await;
+}
+
+#[tokio::test]
+async fn queued_unsent_compact_cannot_stop_the_branch_again() {
+    cancel_before_compact_dispatch("backlog", true).await;
+}
+
+async fn cancel_before_compact_dispatch(id: &str, queued: bool) {
+    let (mut h, mut c) = open_session(false, id).await;
+    let prompt = json!({"sessionId":id,"prompt":[{"type":"text","text":"/compact"}]});
+    let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}});
+    let first = if queued {
+        h.request(3, "session/prompt", prompt.clone()).await;
+        let call = c.call("session.context.compact").await;
+        h.answer(3).await;
+        h.state("running").await;
+        Some(call)
+    } else {
+        None
+    };
+    let (paused, release) = dim_acp::lookup_gate::install(format!("compact:{id}"));
+    h.request(4, "session/prompt", prompt).await;
+    assert!(h.answer(4).await["result"]["messageId"].is_string());
+    let stop = if let Some(first) = first {
+        send(&mut h.writer, cancel.clone()).await;
+        let stop = c.call("session.stop").await;
+        c.reject(&first, "compaction_cancelled");
+        Some(stop)
+    } else {
+        h.state("running").await;
+        None
+    };
+    timeout_at(c.deadline, paused).await.unwrap().unwrap();
+    send(&mut h.writer, cancel).await;
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+    release.send(()).unwrap();
+    tokio::select! {
+        frame = c.native.recv() => panic!("cancelled command sent {frame:?}"),
+        idle = h.state("idle") => assert_eq!(idle["stopReason"], "cancelled"),
+    }
+    if let Some(stop) = stop {
+        c.ok(&stop, json!({}));
+    }
+    assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn repeat_cancel_waits_for_newly_queued_inputs_before_stopping_a_turn() {
+    cancel_after_second_submission(true).await;
+}
+
+#[tokio::test]
+async fn repeat_cancel_waits_for_newly_queued_inputs_before_stopping_compaction() {
+    cancel_after_second_submission(false).await;
+}
+
+async fn cancel_after_second_submission(named: bool) {
+    let (mut h, mut c) = open(false).await;
+    let compact = if named {
+        c.event("main", turn("active", 9, None));
+        None
+    } else {
+        h.unkeyed(3, "/compact").await;
+        let call = c.call("session.context.compact").await;
+        h.answer(3).await;
+        Some(call)
+    };
+    h.state("running").await;
+    h.unkeyed(4, "first").await;
+    c.queued("first", 10).await;
+    h.barrier(&mut c, 5).await;
+    h.unkeyed(6, "second").await;
+    let submit = c.call("session.submit").await;
+    h.cancel().await;
+    let first = c.call("session.input.withdraw").await;
+    assert_eq!(first["params"]["inputId"], "first");
+    let event = input(&submit, "second", 11);
+    c.event("main", event.clone());
+    c.ok(&submit, inserted(&submit, event));
+    let second = c.call("session.input.withdraw").await;
+    assert_eq!(second["params"]["inputId"], "second");
+    if !named {
+        c.event("main", compacting(12));
+    }
+    h.barrier(&mut c, 7).await;
+    h.cancel().await;
+    h.barrier(&mut c, 8).await;
+    c.ok(&first, json!({"status":"deleted","sequence":13}));
+    assert_eq!(h.answer(4).await["error"]["code"], -32800);
+    assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+    c.ok(&second, json!({"status":"deleted","sequence":14}));
+    assert_eq!(h.answer(6).await["error"]["code"], -32800);
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["turnId"].as_str(), named.then_some("active"));
+    if let Some(compact) = compact {
+        c.event("main", compacted(15, 12, "cancelled"));
+        c.reject(&compact, "compaction_cancelled");
+    } else {
+        c.event("main", turn("active", 15, Some("cancelled")));
+    }
+    c.ok(&stop, json!({"sequence":15}));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 11).await.is_empty());
+    h.finish().await;
+}
+
 async fn cancel_before_manual_start() -> (Harness, Controls, Value, Value) {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;

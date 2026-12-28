@@ -3539,6 +3539,96 @@ async fn replay_withdrawal_stops_the_turn_visible_at_keypress_before_releasing_u
 }
 
 #[tokio::test]
+async fn replay_cannot_stop_an_unsent_compact() {
+    let id = "replay-unsent";
+    let (mut h, mut c) = open_session(false, id).await;
+    let (paused, release) = dim_acp::lookup_gate::install(format!("compact:{id}"));
+    h.request(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"/compact"}]}),
+    )
+    .await;
+    h.answer(3).await;
+    h.state("running").await;
+    timeout_at(c.deadline, paused).await.unwrap().unwrap();
+    let mut params = replay();
+    params["sessionId"] = json!(id);
+    h.request(4, "session/resume", params).await;
+    c.answer("session.attach", json!({"sequence":1})).await;
+    c.directory("main").await;
+    let read = c.call("session.history").await;
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}),
+    )
+    .await;
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+    c.ok(&read, page(8, json!([])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    h.state("running").await;
+    assert!(h.answer(4).await["result"].is_object());
+    release.send(()).unwrap();
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn repeat_cancel_during_switch_waits_only_for_inputs_on_the_destination() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "old").await;
+    c.queued("old", 9).await;
+    h.prompt(4, "first").await;
+    let lookup = c.call("session.input_lookup").await;
+    c.ok(
+        &lookup,
+        accepted("child", input(&lookup, "first", 4), "queued"),
+    );
+    h.prompt(5, "second").await;
+    let late = c.call("session.input_lookup").await;
+    c.event("main", changed("child", 10));
+    let snapshot = c.call("session.turn.get").await;
+    c.event("child", turn("other", 6, None));
+    h.barrier(&mut c, 6).await;
+    h.cancel().await;
+    let mut first = c.call("session.input.withdraw").await;
+    let mut old = c.call("session.input.withdraw").await;
+    if first["params"]["branchId"] == "main" {
+        std::mem::swap(&mut first, &mut old);
+    }
+    assert_eq!(first["params"]["inputId"], "first");
+    assert_eq!(old["params"]["inputId"], "old");
+    c.ok(
+        &late,
+        accepted("child", input(&late, "second", 5), "queued"),
+    );
+    let second = c.call("session.input.withdraw").await;
+    assert_eq!(second["params"]["inputId"], "second");
+    h.cancel().await;
+    h.barrier(&mut c, 7).await;
+    c.ok(&first, json!({"status":"deleted","sequence":7}));
+    assert_eq!(h.answer(4).await["error"]["code"], -32800);
+    assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
+    c.ok(&second, json!({"status":"deleted","sequence":8}));
+    assert_eq!(h.answer(5).await["error"]["code"], -32800);
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["branchId"], "child");
+    assert_eq!(stop["params"]["turnId"], "other");
+    c.ok(&stop, json!({"stopped":false}));
+    c.ok(&old, json!({"status":"deleted","sequence":11}));
+    assert_eq!(h.answer(3).await["error"]["code"], -32800);
+    c.ok(
+        &snapshot,
+        json!({"branchId":"child","through":9,"turn":{"turnId":"other","sequence":9,"ended":true}}),
+    );
+    c.directory("child").await;
+    assert!(collect_stops(&mut h, &mut c, 10).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn replay_cancellation_follows_announced_turns_on_the_new_default() {
     let (mut h, mut c) = open(false).await;
     c.event("main", turn("a", 9, None));

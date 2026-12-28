@@ -46,8 +46,7 @@ impl Session {
         let kind = self.v2.activity.compacting.remove(&start);
         if kind == Some(CompactionTrigger::Manual)
             && let Some(cmd) = self.v2.commands.front_mut()
-            && let Some(compact) = &mut cmd.compact
-            && compact.branch == self.projection.branch
+            && let Some((_, compact)) = cmd.sent_compaction(&self.projection.branch)
         {
             compact.observed_end = true;
         }

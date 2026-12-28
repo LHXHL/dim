@@ -86,9 +86,24 @@ impl Local {
 }
 
 struct ManualCompaction {
+    sent: Arc<OnceLock<bool>>,
     branch: String,
     observed_end: bool,
     discarded: bool,
+}
+
+impl Local {
+    fn cancel(&self) {
+        if let Some(compact) = &self.compact {
+            let _ = compact.sent.set(false);
+        }
+        self.cancel.cancel();
+    }
+
+    fn sent_compaction(&mut self, branch: &str) -> Option<(Uuid, &mut ManualCompaction)> {
+        let c = self.compact.as_mut()?;
+        (c.branch == branch && c.sent.get() == Some(&true)).then_some((self.token, c))
+    }
 }
 
 enum Notice {
@@ -250,10 +265,10 @@ impl State {
     ) -> Option<(Uuid, StopRequest<'a>)> {
         let switching = self.switching.is_some() || self.destination.is_some();
         let manual = self.activity.manual();
-        let mut cmd = self.commands.front_mut().and_then(|local| {
-            let compact = local.compact.as_mut()?;
-            (compact.branch == projection.branch).then_some((local.token, compact))
-        });
+        let mut cmd = self
+            .commands
+            .front_mut()
+            .and_then(|local| local.sent_compaction(&projection.branch));
         let mut stopping_command = false;
         self.stops.retain_mut(|stop| {
             let StopTarget::Compaction { start, command } = &mut stop.target else {
@@ -315,7 +330,7 @@ impl State {
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
         for local in self.commands.drain(..) {
-            local.cancel.cancel();
+            local.cancel();
         }
         self.close_error = None;
         self.seen.clear();
@@ -505,7 +520,7 @@ impl State {
     }
     pub(super) fn abandon(&mut self) -> Result<(), Error> {
         for local in self.commands.drain(..) {
-            local.cancel.cancel();
+            local.cancel();
         }
         while let Some(p) = self.pending.first() {
             p.abort_preparation();
@@ -550,7 +565,7 @@ impl State {
             p.cancel();
         }
         for local in &self.commands {
-            local.cancel.cancel();
+            local.cancel();
         }
     }
 }
@@ -592,17 +607,34 @@ impl Session {
         } else {
             let start = v.activity.manual();
             let command = v.commands.front_mut().and_then(|local| {
-                let compact = local.compact.as_mut().filter(|c| c.branch == *branch)?;
+                let (token, compact) = local.sent_compaction(branch)?;
                 compact.discarded = false;
-                Some(local.token)
+                Some(token)
             });
             if start.is_none() && command.is_none() {
                 return;
             }
             (branch, StopTarget::Compaction { start, command })
         };
+        let waiting = v
+            .pending
+            .iter()
+            .filter(|p| p.queued_on(branch))
+            .map(|p| p.token)
+            .collect();
         for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
             use StopTarget::Compaction;
+            if matches!(stop.stage, StopStage::Waiting(_))
+                && (stop.target == target
+                    || matches!(
+                        (&stop.target, &target),
+                        (Compaction { .. }, Compaction { .. })
+                    ))
+            {
+                stop.target = target;
+                stop.stage = StopStage::Waiting(waiting);
+                return;
+            }
             match (&stop.target, &mut target) {
                 (
                     Compaction { start, command },
@@ -611,10 +643,6 @@ impl Session {
                         command: cmd,
                     },
                 ) => {
-                    if matches!(stop.stage, StopStage::Waiting(_)) {
-                        stop.target = target;
-                        return;
-                    }
                     if id.is_some() && id == start || id.is_none() && cmd == command {
                         return;
                     }
@@ -626,12 +654,6 @@ impl Session {
                 _ => {}
             }
         }
-        let waiting = v
-            .pending
-            .iter()
-            .filter(|p| p.queued_on(branch))
-            .map(|p| p.token)
-            .collect();
         v.stops.push(Stop {
             branch: branch.clone(),
             target,
@@ -761,10 +783,12 @@ impl Gateway {
             && local.words.is_empty()
             && s.config.methods.contains("session.context.compact");
         local.compact = server_compact.then(|| ManualCompaction {
+            sent: Arc::default(),
             branch: s.projection.branch.clone(),
             observed_end: false,
             discarded: false,
         });
+        let sent = local.compact.as_ref().map(|c| c.sent.clone());
         let (token, name, words, cancel) = (
             local.token,
             local.name.clone(),
@@ -775,10 +799,22 @@ impl Gateway {
         let branch = s.projection.branch.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled(), if !server_compact => Err(Error::request_cancelled()),
-                result=crate::commands::run(&rpc,&id,&branch,&config,&name,&words,&cancel)=>result,
+            let result = if let Some(sent) = sent {
+                #[cfg(feature = "testing")]
+                crate::lookup_gate::pause(&format!("compact:{id}")).await;
+                if !cancel.is_cancelled() && sent.set(true).is_ok() {
+                    crate::commands::compact(&rpc, &id, &branch).await
+                } else {
+                    Err(Error::request_cancelled())
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(Error::request_cancelled()),
+                    result = crate::commands::run(
+                        &rpc, &id, &branch, &config, &name, &words, &cancel
+                    ) => result,
+                }
             };
             Work::PromptV2(id, Action::Command(token, result))
         });
