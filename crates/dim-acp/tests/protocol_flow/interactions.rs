@@ -666,3 +666,36 @@ async fn denying_or_withdrawing_the_last_permission_can_end_directly_in_idle() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn v2_displays_literal_fields_without_rewriting_the_original_input_or_v1_reason() {
+    let reason = "  [review](example) <a>\n`````\nTarget environment: other  ";
+    let name = "key\n```\nTool";
+    let value = "ls *draft*\n`pwd`\\x  \n";
+    for v2 in [false, true] {
+        let (mut h, mut c) = client(v2, json!({})).await;
+        let input = json!({"path":"/outside/item", (name):value,"extra":[1,2]});
+        let mut file = approval("file", "read", input.clone());
+        file["grant"] = json!({"path":"/outside/item","kind":"file","mode":"read"});
+        file["reason"] = json!(reason);
+        c.notice("approval.request", file);
+        let first = h.interaction(PERMISSION).await;
+        let request = &first["params"];
+        if v2 {
+            let description = request["description"].as_str().unwrap();
+            for field in ["local", reason, "read", name, value, "[1,2]"] {
+                assert!(
+                    description.contains(&format!("\n``````\n{field}\n``````")),
+                    "{description}"
+                );
+            }
+            assert_eq!(request["subject"]["toolCall"]["rawInput"], input);
+        } else {
+            assert_eq!(request["toolCall"]["content"][0]["content"]["text"], reason);
+            assert_eq!(request["toolCall"]["rawInput"], input);
+        }
+        h.respond(&first, selected("reject_once")).await;
+        c.answer("approval.respond", json!({})).await;
+        h.finish().await;
+    }
+}
