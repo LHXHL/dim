@@ -95,6 +95,7 @@ pub(super) struct Switch {
     reconnect: Option<Reconnect>,
     token: u64,
     held: Held,
+    deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,
 }
@@ -1217,11 +1218,17 @@ impl Gateway {
         });
     }
 
-    fn wait_for_delivery(&self, id: String, token: u64, result: SyncResult) {
+    fn wait_for_delivery(&mut self, id: String, token: u64, result: SyncResult) {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let size = s.v2.delivery.frames[0].0;
+        s.v2.switching.as_mut().unwrap().deferred = Some(Box::new(result));
         let outbox = self.outbox.clone();
-        self.spawn(
-            async move { Work::Switched(id, token, outbox.drained().await.map(|_| result)) },
-        );
+        self.spawn(async move {
+            let ready = outbox.wait_for_capacity(size).await;
+            Work::Switched(id, token, ready.map(|_| SyncResult::Live))
+        });
     }
 
     pub(super) async fn switched(
@@ -1233,9 +1240,10 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
-        if s.v2.switching.as_ref().is_none_or(|v| v.token != token) {
+        let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
             return Ok(());
-        }
+        };
+        let result = result.map(|page| switch.deferred.take().map_or(page, |saved| *saved));
         if !s.flush_delivery(&self.cx, &self.outbox)?
             && let Ok(page) = result
         {

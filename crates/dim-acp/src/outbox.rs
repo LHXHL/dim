@@ -84,10 +84,12 @@ impl Outbox {
         self.failed.cancelled().await;
     }
     pub(crate) async fn drained(&self) -> Result<(), Error> {
+        self.wait_for_capacity(super::FRAME_LIMIT).await
+    }
+    pub(crate) async fn wait_for_capacity(&self, size: usize) -> Result<(), Error> {
         loop {
             let flushed = self.flushed.notified();
-            let empty = self.pending.lock().unwrap().bytes == 0;
-            if empty {
+            if self.replay_fits(size) {
                 return Ok(());
             }
             tokio::select! {
@@ -127,9 +129,7 @@ impl Outbox {
                 pending.frames.remove(&key);
             }
             pending.bytes -= size;
-            if pending.bytes == 0 {
-                self.flushed.notify_waiters();
-            }
+            self.flushed.notify_waiters();
         }
     }
     pub(crate) fn notify(

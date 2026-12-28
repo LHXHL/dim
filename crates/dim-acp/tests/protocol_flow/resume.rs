@@ -2798,3 +2798,33 @@ async fn change_after_directory_in_first_page() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn continuous_low_backlog_allows_reconnect_to_progress() {
+    let (mut h, mut c) = backlogged().await;
+    for _ in 0..185 {
+        update(&mut h, "agent_message_chunk").await;
+    }
+    for n in 0..32 {
+        let mut event = delta(n + 9, "text", &"b".repeat(65536));
+        event["data"]["turn_id"] = json!("other-live");
+        event["data"]["request_id"] = json!("b");
+        c.frames.send(json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"other","branchId":"main","event":event}})).unwrap();
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        update(&mut h, "agent_message_chunk").await;
+        if let Ok(read) = c.native.try_recv() {
+            assert_eq!(read["method"], "session.history");
+            assert_eq!(read["params"]["after"], 200);
+            c.ok(&read, page(216, json!([])));
+            c.directory("main").await;
+            c.clients(2).await;
+            assert_eq!(c.next_method().await, "session.detach");
+            assert_eq!(h.answer(4).await["result"], json!({}));
+            h.finish().await;
+            return;
+        }
+    }
+    panic!("reconnect stalled while another session kept the queue nonempty");
+}
