@@ -1324,3 +1324,107 @@ async fn interrupted_replay_releases_received_submission_warnings_once() {
         h.finish().await;
     }
 }
+
+#[path = "display/schedules.rs"]
+mod schedules;
+
+#[tokio::test]
+async fn detachment_on_the_previous_branch_during_replay() {
+    let (mut h, mut c, id) = command_on_previous_branch().await;
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[
+            {"branchId":"main","state":"open","head":11},
+            {"branchId":"child","state":"open","head":8,"parentBranchId":"main","branchPoint":8}
+        ]}),
+    )
+    .await;
+    let read = c.call("session.history").await;
+    c.event(
+        "main",
+        json!({"sequence":12,"create_at":1,"type":"exec","name":"started",
+        "data":{"turn_id":"turn","request_id":"request","call_id":"a",
+        "task_id":"job","description":"build","output_path":""}}),
+    );
+    c.event(
+        "main",
+        step(
+            13,
+            "tool-result",
+            json!({"call_event_id":"step-10","results":[
+                {"call_id":"a","result":{"content":"detached"}}
+            ]}),
+        ),
+    );
+    c.event(
+        "main",
+        json!({"sequence":14,"create_at":1,"type":"exec","name":"ended",
+        "data":{"task_id":"job","status":"failed","result":{"content":"build failed"}}}),
+    );
+    c.reject(&read, "service_reloading");
+    assert_eq!(h.frame().await["error"]["code"], -32001);
+    loop {
+        let frame = h.frame().await;
+        let call = &frame["params"]["update"];
+        if call["sessionUpdate"] == "state_update" {
+            assert_eq!(call["background"][0]["toolCallId"], id);
+            continue;
+        }
+        assert_eq!(call["toolCallId"], id);
+        if matches!(
+            call["status"].as_str(),
+            Some("completed" | "failed" | "cancelled")
+        ) {
+            assert_eq!(call["status"], "failed", "{call}");
+            assert_eq!(call["content"][0]["content"]["text"], "build failed");
+            break;
+        }
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn close_during_the_return_switch() {
+    let (mut h, mut c, id) = command_on_previous_branch().await;
+    c.event("main", changed("main", 12));
+    let _read = c.call("session.turn.get").await;
+    c.event("main", delayed_result());
+    close_externally(&c);
+    expect_built(&mut h, &id).await;
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_finishes_before_the_first_live_tool_notice() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    let read = begin(&mut h, &mut c, 3).await;
+    c.ok(
+        &read,
+        page(
+            13,
+            json!([turn("turn", 9, None), command_call(), delayed_result()]),
+        ),
+    );
+    let verify = c.call("session.branches").await;
+    let id = Value::String(json!(["main", "request", "a"]).to_string());
+    expect_built(&mut h, &id).await;
+    c.event("main", command_call());
+    c.reject(&verify, "session_closed");
+    assert_eq!(h.frame().await["error"]["code"], -32002);
+    loop {
+        let frame = h.frame().await;
+        let update = &frame["params"]["update"];
+        if update["state"] == "idle" {
+            break;
+        }
+        assert!(update["toolCallId"] != id, "{update}");
+    }
+    h.finish().await;
+}
