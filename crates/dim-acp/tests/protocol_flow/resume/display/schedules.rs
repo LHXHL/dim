@@ -472,3 +472,27 @@ async fn tool_notification_schedules() {
     }
     assert_eq!(seen, [255; 8]);
 }
+
+async fn close_in_gap(failed: bool, end: bool) {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    let _gap = reconnect_read(&mut c, "fixture", 10).await;
+    update(&mut h, "session_info_update").await;
+    c.event("main", result(13, json!("finished"), failed));
+    if end {
+        c.event("main", turn("turn", 14, Some("done")));
+    }
+    close_externally(&c);
+    let call = update(&mut h, "tool_call_update").await;
+    assert_eq!(call["toolCallId"], id);
+    assert_eq!(call["status"], if failed { "failed" } else { "completed" });
+    assert_eq!(call["content"][0]["content"]["text"], "finished");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_close_keeps_results_before_history_arrives() {
+    close_in_gap(false, false).await;
+}

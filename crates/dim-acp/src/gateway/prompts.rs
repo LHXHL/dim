@@ -567,7 +567,8 @@ impl Session {
     }
 
     pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
-        let mut updates = self.closing_tools();
+        let mut updates = self.closing_recovery()?;
+        updates.extend(self.closing_tools());
         let report = self.v2.close_report.take();
         let running = report
             .as_ref()

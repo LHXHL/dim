@@ -241,6 +241,31 @@ pub(super) struct Delivery {
 }
 
 impl Session {
+    pub(super) fn closing_recovery(&mut self) -> Result<Vec<Update>, Error> {
+        let mut updates = Vec::new();
+        if let Some(switch) = self.v2.switching.take_if(|sw| sw.reconnecting()) {
+            for output in switch.held.output {
+                if let Output::Notice(method, params) = output
+                    && matches!(method.as_str(), "session.event" | "session.display")
+                {
+                    let notice = decode_event(&method, &params)?;
+                    let mut images = Vec::new();
+                    updates.extend(self.tool_updates(
+                        &notice.event,
+                        prompts::tools::View::Tracked(&notice.branch_id),
+                        &mut images,
+                    ));
+                    updates.extend(
+                        images
+                            .into_iter()
+                            .filter_map(|(_, read)| read.interrupted()),
+                    );
+                }
+            }
+        }
+        Ok(updates)
+    }
+
     fn received_through(&self) -> u64 {
         self.v2.delivery.through.unwrap_or(self.projection.through)
     }
