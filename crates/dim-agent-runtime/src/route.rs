@@ -381,6 +381,9 @@ impl Line {
     ) -> crate::Result<crate::TimelineQueryReply> {
         self.0.timeline().query(query).await
     }
+    pub async fn wait_turn_stopped(&self, turn_id: &str, interrupt: u64) -> crate::Result<u64> {
+        self.0.await_settled(interrupt, Some(turn_id)).await
+    }
     pub async fn batch_end(&self, sequence: u64) -> crate::Result<()> {
         self.0.timeline().batch_end(sequence).await
     }
