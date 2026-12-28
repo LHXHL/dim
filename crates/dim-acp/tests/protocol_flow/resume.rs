@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "resume/display.rs"]
+mod display;
 #[path = "resume/questions.rs"]
 mod questions;
 

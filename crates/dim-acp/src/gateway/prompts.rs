@@ -868,6 +868,19 @@ impl Gateway {
                     .map(|r| r.keyed)
                     .or_else(|| sending.map(|p| p.key.is_some()));
                 if let Some(keyed) = keyed {
+                    if let Ok(Delivery::Submitted(r)) = &result
+                        && r.inserted
+                    {
+                        for warning in &r.warnings {
+                            notify(v2::SessionUpdate::Notice(
+                                v2::Notice::new(
+                                    v2::NoticeSeverity::Warning,
+                                    "Message submitted with a warning",
+                                )
+                                .description(warning.message.clone()),
+                            ))?;
+                        }
+                    }
                     match &result {
                         Ok(Delivery::Submitted(r) | Delivery::Found(r)) if r.inserted || !keyed => {
                             let input = early
