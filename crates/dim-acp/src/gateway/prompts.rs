@@ -597,6 +597,7 @@ impl Session {
             .commands
             .front()
             .map(|local| local.cancel.is_cancelled());
+        std::mem::take(&mut self.images.connection).cancel();
         self.v2.lost();
         let reason = if command? {
             v2::StopReason::Cancelled

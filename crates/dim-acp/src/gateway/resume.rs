@@ -1084,6 +1084,7 @@ impl Encoded {
 
 #[derive(Default)]
 pub(super) struct Images {
+    pub(super) connection: CancellationToken,
     reads: HashMap<String, (prompts::ImageRead, tokio_util::sync::DropGuard)>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
@@ -1217,7 +1218,7 @@ impl Publisher {
             data = retry;
             match &self.source {
                 Source::Replay(_) => step(self.outbox.drained()).await?,
-                Source::Image(_) => self.outbox.drained().await?,
+                Source::Image(_) => self.outbox.wait_for_capacity(data.size).await?,
             }
         }
     }
@@ -1942,6 +1943,7 @@ impl Gateway {
     }
 
     async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
+        let mut waiting = Vec::new();
         for output in held.output {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
                 return Ok(());
@@ -1949,8 +1951,14 @@ impl Gateway {
             match output {
                 Output::Notice(method, params) => self.deliver_notice(method, params).await?,
                 Output::Image(stop, data) => {
-                    if !stop.is_cancelled() {
+                    if stop.is_cancelled() {
+                        continue;
+                    }
+                    if waiting.is_empty() && self.outbox.replay_fits(data.size) {
                         data.publish(&self.cx, &self.outbox, Some(s))?;
+                    } else {
+                        let publisher = self.publisher(Source::Image(stop.clone()));
+                        waiting.push((publisher, stop, data));
                     }
                 }
                 Output::Usage(update) => {
@@ -2007,6 +2015,22 @@ impl Gateway {
             }
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            if !waiting.is_empty() {
+                let connection = s.images.connection.clone();
+                let shutdown = self.work_stop.clone();
+                let id = id.to_owned();
+                self.tasks.spawn(async move {
+                    for (publisher, stop, data) in waiting {
+                        tokio::select! {
+                            biased;
+                            ()=connection.cancelled()=>return,
+                            ()=shutdown.cancelled()=>return,
+                            ()=stop.cancelled()=>continue,
+                            _=publisher.send(&id,data,None)=>{}
+                        }
+                    }
+                });
+            }
             if let Some(through) = s.v2.delivery.through.take() {
                 s.projection.through = s.projection.through.max(through);
             }

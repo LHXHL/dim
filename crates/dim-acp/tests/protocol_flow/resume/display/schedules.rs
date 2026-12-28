@@ -562,3 +562,54 @@ async fn missed_handoff(failed: bool, during_gap: bool) {
 async fn reconnect_recovers_only_the_exec_handoff_on_another_branch() {
     missed_handoff(true, false).await;
 }
+
+async fn release_large_images(cancel: bool, size: usize) {
+    let (mut h, mut c) = held_images(3).await;
+    let mut image = c.call("attachment.read").await;
+    let history = begin(&mut h, &mut c, 3).await;
+    let data = "A".repeat(size);
+    let mut events = Vec::new();
+    for n in 0..3 {
+        let id = format!("old-{n}");
+        let mut input = message(&id, 2 * n + 1);
+        input["data"]["user"]["content"][0]["text"] = json!(data);
+        events.extend([input, terminal(&id, 2 * n + 2, "applied")]);
+    }
+    c.ok(
+        &history,
+        json!({"through":8,"events":events,"nextAfter":6,"done":false}),
+    );
+    let next = c.call("session.history").await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(image["params"]["fileId"].clone());
+        c.ok(&image, json!({"data":data,"eof":false}));
+        c.answer("attachment.read", json!({"data":"","eof":true}))
+            .await;
+        image = c.call("attachment.read").await;
+    }
+    if cancel {
+        h.cancel_request(3).await;
+    } else {
+        c.reject(&next, "service_reloading");
+    }
+    for n in 0..3 {
+        let old = update(&mut h, "user_message").await;
+        assert_eq!(old["messageId"], format!("old-{n}"));
+    }
+    let error = h.frame().await;
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["error"]["code"], if cancel { -32800 } else { -32001 });
+    for id in ids {
+        let result = update(&mut h, "user_message").await;
+        assert_eq!(result["messageId"], id);
+        assert_eq!(result["content"][0]["data"].as_str().unwrap().len(), size);
+    }
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancelled_replay_waits_for_image_capacity() {
+    release_large_images(true, 3584 * 1024).await;
+}
