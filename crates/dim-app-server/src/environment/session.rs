@@ -62,6 +62,13 @@ pub struct SessionEnvironmentsReply {
     pub outcome: Option<&'static str>,
 }
 
+#[cfg(feature = "testing")]
+#[derive(Default)]
+pub struct AvailabilityHold {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+
 pub(crate) struct SessionEnvironmentsPlugin {
     tree: Key<TimelineTree>,
     scope: Key<SessionScope>,
@@ -846,25 +853,33 @@ impl DynPlugin for SessionEnvironmentsPlugin {
             let availability_session_id = session_id.clone();
             let availability_cancel = ctx.cancellation_token();
             let availability_lifecycle = lifecycle.clone();
-            let availability_root = ctx.root_ctx();
+            let (availability_tx, mut availability_rx) = tokio::sync::mpsc::unbounded_channel();
+            let subscription = ctx.on::<EnvironmentAvailabilityChanged>(
+                move |event: Arc<EnvironmentAvailabilityChanged>, _| {
+                    let _ = availability_tx.send((*event).clone());
+                    async { Ok(None) }
+                },
+            )?;
+            #[cfg(feature = "testing")]
+            let hold = cleanup_root.get::<AvailabilityHold>();
             tasks.spawn(async move {
+                #[cfg(feature = "testing")]
+                if let Some(hold) = hold {
+                    hold.entered.notify_one();
+                    tokio::select! {
+                        _ = availability_cancel.cancelled() => {}
+                        _ = availability_lifecycle.closing() => {}
+                        _ = hold.release.notified() => {}
+                    }
+                }
                 let activated = tokio::select! {
                     _ = availability_cancel.cancelled() => false,
                     active = availability_lifecycle.activated() => active,
                 };
                 if !activated {
+                    let _ = subscription.dispose().await;
                     return;
                 }
-                let (availability_tx, mut availability_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<EnvironmentAvailabilityChanged>();
-                let Ok(subscription) = availability_root.on::<EnvironmentAvailabilityChanged>(
-                    move |event: Arc<EnvironmentAvailabilityChanged>, _| {
-                        let _ = availability_tx.send((*event).clone());
-                        async { Ok(None) }
-                    },
-                ) else {
-                    return;
-                };
                 loop {
                     let event = tokio::select! {
                         biased;
@@ -897,7 +912,7 @@ impl DynPlugin for SessionEnvironmentsPlugin {
                     );
                     availability_handler.broadcast(&availability_session_id, &reply);
                 }
-                drop(subscription);
+                let _ = subscription.dispose().await;
             });
             ctx.effect(move || async move {
                 tasks.close();

@@ -17659,6 +17659,81 @@ mod decoupled_and_on_demand_wake {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn newly_attached_session_receives_queued_availability_changes_in_order() {
+        use dim_app_server::environment::{
+            EnvironmentAvailabilityChanged, session::AvailabilityHold,
+        };
+
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![]);
+        let server = launch_server(&home, model, false).await;
+        let hold = Arc::new(AvailabilityHold::default());
+        server.root().provide_as(hold.clone()).unwrap();
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({"envs": [{"target": "worker-a", "cwd": home.worker_a()}]}),
+            )
+            .await;
+        let session_id = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"));
+        tokio::time::timeout(WAIT_TIMEOUT, hold.entered.notified())
+            .await
+            .expect("availability forwarder did not start");
+        let attached = client
+            .rpc("session.attach", json!({"sessionId": session_id}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+        let snapshot = client
+            .rpc("session.env.get", json!({"sessionId": session_id}))
+            .await;
+        assert_eq!(snapshot["result"]["envs"][0]["target"], "worker-a");
+        assert_eq!(snapshot["result"]["envs"][0]["online"], false);
+
+        let (observed, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let observer = server
+            .root()
+            .on::<EnvironmentAvailabilityChanged>(
+                move |event: Arc<EnvironmentAvailabilityChanged>, _| {
+                    if event.target.as_str() == "worker-a" {
+                        let _ = observed.send(event.online);
+                    }
+                    async { Ok(None) }
+                },
+            )
+            .unwrap();
+        let (files, manifest) = mount_files_only(&server, "worker-a", &home.worker_a()).await;
+        tokio::time::timeout(WAIT_TIMEOUT, async {
+            assert_eq!(events.recv().await, Some(true));
+            manifest.dispose().await.unwrap();
+            assert_eq!(events.recv().await, Some(false));
+        })
+        .await
+        .expect("registry did not publish both availability changes");
+        hold.release.notify_one();
+        for online in [true, false] {
+            let notice = client
+                .next_notice(|msg| {
+                    msg["method"] == "session.notice"
+                        && msg["params"]["source"] == "SessionEnvironments"
+                        && msg["params"]["kind"] == "environments"
+                })
+                .await;
+            assert_eq!(notice["params"]["sessionId"], session_id);
+            let env = &notice["params"]["data"]["envs"][0];
+            assert_eq!(env["target"], "worker-a");
+            assert_eq!(env["online"], online);
+        }
+
+        observer.dispose().await.unwrap();
+        files.dispose().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn files_only_target_admits_file_tools_and_rejects_unmarked_exec() {
         let home = Home::new();
         std::fs::write(home.worker_a().join("notes.txt"), "hello alpha\n").unwrap();
