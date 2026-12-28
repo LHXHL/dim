@@ -135,8 +135,11 @@ impl Session {
     ) -> Option<Update> {
         let turn = self.projection.turn.as_ref()?;
         let branch = &self.projection.branch;
-        if self.removing || self.recovery.is_some() || self.cancelling_branch().is_some() {
+        if self.removing || self.cancelling_branch().is_some() {
             return None;
+        }
+        if self.recovery.is_some() {
+            return self.resume_on_progress(event?);
         }
         if !self.v2.commands.is_empty()
             || !self.v2.activity.compacting.is_empty()
@@ -161,13 +164,17 @@ impl Session {
         if question || permission {
             return self.waiting_v2(true);
         }
-        let resumed_turn = match event? {
+        self.resume_on_progress(event?)
+    }
+
+    fn resume_on_progress(&mut self, event: &EventContent) -> Option<Update> {
+        let resumed_turn = match event {
             EventContent::ToolResult(data) => &data.turn_id,
             EventContent::ModelStart(data) => &data.turn_id,
             EventContent::Text(data) | EventContent::Thinking(data) => &data.turn_id,
             _ => return None,
         };
-        if resumed_turn != turn {
+        if Some(resumed_turn) != self.projection.turn.as_ref() {
             return None;
         }
         self.waiting_v2(false)
