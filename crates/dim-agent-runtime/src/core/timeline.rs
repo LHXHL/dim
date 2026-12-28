@@ -1221,47 +1221,6 @@ impl crate::TimelineReadSegment {
 }
 
 impl Timeline {
-    pub fn try_interrupt_turn(&self, reason: &str) -> Result<Option<u64>> {
-        let _append = AppendGuard::enter()?;
-        let _commit = self.0.commit.lock().unwrap();
-        let data = self.0.data.lock().unwrap();
-        if data.pending_turn_interrupt().is_some() {
-            return Ok(None);
-        }
-        drop(data);
-        let mut drafts = vec![
-            EventKind::StopInterrupt(StopInterruptData {
-                reason: reason.to_owned(),
-                scope: InterruptScope::Turn,
-            })
-            .into(),
-        ];
-        inherit_parent(&mut drafts);
-        Ok(Some(self.commit(drafts, None, |_| Ok(()))?[0].sequence))
-    }
-
-    pub fn append_turn_end(
-        &self,
-        mut drafts: Vec<EventDraft>,
-        mut end: TurnEndData,
-        interrupted: Option<&str>,
-    ) -> Result<()> {
-        let _append = AppendGuard::enter()?;
-        let _commit = self.0.commit.lock().unwrap();
-        if !matches!(end.outcome, TurnOutcome::Failed { .. }) {
-            let data = self.0.data.lock().unwrap();
-            if let Some(reason) = interrupted.or_else(|| data.pending_turn_interrupt()) {
-                end.outcome = TurnOutcome::Cancelled {
-                    reason: reason.to_owned(),
-                };
-            }
-        }
-        drafts.push(EventKind::TurnEnd(end).into());
-        inherit_parent(&mut drafts);
-        self.commit(drafts, None, |_| Ok(()))?;
-        Ok(())
-    }
-
     pub async fn restore(
         ctx: Ctx,
         key: TimelineKey,
@@ -1363,6 +1322,47 @@ impl TailLock<'_> {
     pub(crate) fn freeze(self) {
         self.timeline.0.data.lock().unwrap().closing = true;
     }
+}
+
+pub fn try_interrupt_turn(timeline: &Timeline, reason: &str) -> Result<Option<u64>> {
+    let _append = AppendGuard::enter()?;
+    let _commit = timeline.0.commit.lock().unwrap();
+    let data = timeline.0.data.lock().unwrap();
+    if data.pending_turn_interrupt().is_some() {
+        return Ok(None);
+    }
+    drop(data);
+    let mut drafts = vec![
+        EventKind::StopInterrupt(StopInterruptData {
+            reason: reason.to_owned(),
+            scope: InterruptScope::Turn,
+        })
+        .into(),
+    ];
+    inherit_parent(&mut drafts);
+    Ok(Some(timeline.commit(drafts, None, |_| Ok(()))?[0].sequence))
+}
+
+pub fn append_turn_end(
+    timeline: &Timeline,
+    mut drafts: Vec<EventDraft>,
+    mut end: TurnEndData,
+    interrupted: Option<&str>,
+) -> Result<()> {
+    let _append = AppendGuard::enter()?;
+    let _commit = timeline.0.commit.lock().unwrap();
+    if !matches!(end.outcome, TurnOutcome::Failed { .. }) {
+        let data = timeline.0.data.lock().unwrap();
+        if let Some(reason) = interrupted.or_else(|| data.pending_turn_interrupt()) {
+            end.outcome = TurnOutcome::Cancelled {
+                reason: reason.to_owned(),
+            };
+        }
+    }
+    drafts.push(EventKind::TurnEnd(end).into());
+    inherit_parent(&mut drafts);
+    timeline.commit(drafts, None, |_| Ok(()))?;
+    Ok(())
 }
 
 pub fn close_timeline(timeline: &Timeline) -> BoxFuture<'static, Result<()>> {

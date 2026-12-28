@@ -136,7 +136,8 @@ impl RunnerState {
         }) else {
             return Ok(None);
         };
-        let Some(sequence) = self.timeline.try_interrupt_turn(&reason)? else {
+        let Some(sequence) = dim_agent_runtime::core::try_interrupt_turn(&self.timeline, &reason)?
+        else {
             return Ok(None);
         };
         turn.interrupted = Some(reason);
@@ -1257,8 +1258,12 @@ impl RunnerState {
                 return Ok(());
             };
             turn.ending = true;
-            self.timeline
-                .append_turn_end(drafts, end, turn.interrupted.as_deref())
+            dim_agent_runtime::core::append_turn_end(
+                &self.timeline,
+                drafts,
+                end,
+                turn.interrupted.as_deref(),
+            )
         };
         if let Err(error) = result {
             if !matches!(

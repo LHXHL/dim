@@ -603,7 +603,8 @@ impl NativeAgentLoop {
         else {
             return Ok(None);
         };
-        let Some(sequence) = self.timeline.try_interrupt_turn(&reason)? else {
+        let Some(sequence) = dim_agent_runtime::core::try_interrupt_turn(&self.timeline, &reason)?
+        else {
             return Ok(None);
         };
         turn.interrupted = Some(reason);
@@ -690,7 +691,8 @@ impl NativeAgentLoop {
                 .into(),
             );
         }
-        self.timeline.append_turn_end(
+        dim_agent_runtime::core::append_turn_end(
+            &self.timeline,
             events,
             TurnEndData {
                 turn_id: turn.id.clone(),
