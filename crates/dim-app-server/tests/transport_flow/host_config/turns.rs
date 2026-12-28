@@ -458,7 +458,11 @@ async fn branch_creation_follows_the_host_list_in_both_directions() {
     server.join().await.unwrap();
 }
 
-async fn prepared(session: &dim_agent_runtime::Session, branch: &str, through: u64) -> bool {
+pub(crate) async fn prepared(
+    session: &dim_agent_runtime::Session,
+    branch: &str,
+    through: u64,
+) -> bool {
     use dim_agent_capabilities::{agent_loop::submit_prepared, host::ResolvedModelConnection};
     use dim_agent_types::{InputMessageData, ModelId};
     let identity = &session.config().model;

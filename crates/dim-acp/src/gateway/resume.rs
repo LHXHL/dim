@@ -604,6 +604,37 @@ impl Page<'_> {
     }
 }
 
+async fn catch_up(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    after: u64,
+    through: Option<u64>,
+) -> Result<(VecDeque<Event>, u64, Option<u64>), Error> {
+    let mut start = after;
+    let mut distance = 1u64;
+    let (mut page, mut next) = loop {
+        match forward(rpc, id, branch, start, through).await {
+            Err(e) if start > 0 && e.code == agent_client_protocol::ErrorCode::INVALID_PARAMS => {
+                start = start.saturating_sub(distance);
+                distance = distance.saturating_mul(2);
+            }
+            Ok((page, _)) if page.through < after => return Err(Error::internal_error()),
+            result => break result?,
+        }
+    };
+    while let Some(cursor) = next.filter(|&cursor| cursor <= after) {
+        (page, next) = forward(rpc, id, branch, cursor, Some(page.through)).await?;
+    }
+    let mut events = page
+        .events
+        .into_iter()
+        .map(decode_native)
+        .collect::<Result<VecDeque<Event>, _>>()?;
+    events.retain(|event| event.sequence > after);
+    Ok((events, page.through, next))
+}
+
 pub(super) async fn scan(
     rpc: &Rpc,
     id: &str,
@@ -613,9 +644,9 @@ pub(super) async fn scan(
     mut visit: impl FnMut(Event) -> bool,
 ) -> Result<bool, Error> {
     while after < through {
-        let (page, next) = step(forward(rpc, id, branch, after, Some(through))).await?;
-        for raw in page.events {
-            if visit(decode_native(raw)?) {
+        let (events, _, next) = step(catch_up(rpc, id, branch, after, Some(through))).await?;
+        for event in events {
+            if visit(event) {
                 return Ok(true);
             }
         }
@@ -1373,14 +1404,9 @@ impl Gateway {
                         ))
                     }
                     Some(Reconnect::History(through)) => {
-                        let (page, next) =
-                            step(forward(&rpc, &id, &current, after, through)).await?;
-                        let events = page
-                            .events
-                            .into_iter()
-                            .map(decode_native)
-                            .collect::<Result<_, _>>()?;
-                        Ok(SyncResult::History(events, page.through, next))
+                        let (events, through, next) =
+                            step(catch_up(&rpc, &id, &current, after, through)).await?;
+                        Ok(SyncResult::History(events, through, next))
                     }
                     None => {
                         let branch = match branch {

@@ -11,6 +11,10 @@ struct Relay {
 
 impl Relay {
     async fn connect(f: &mut Fixture) -> Self {
+        Self::start(f, false).await
+    }
+
+    async fn start(f: &mut Fixture, pause_after_start: bool) -> Self {
         let dir = private_temp_dir("acp-stop-");
         let endpoint = dir.path().join("relay");
         let listener = Arc::new(UnixListener::bind(&endpoint).unwrap());
@@ -41,9 +45,27 @@ impl Relay {
                         .unwrap();
                 }
             };
+            let notifications = async {
+                if pause_after_start {
+                    let mut lines = BufReader::new(responses).lines();
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        let frame: Value = serde_json::from_str(&line).unwrap();
+                        replies
+                            .write_all(format!("{line}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        let event = &frame["params"]["event"];
+                        if event["type"] == "turn" && event["name"] == "start" {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } else {
+                    let _ = tokio::io::copy(&mut responses, &mut replies).await;
+                }
+            };
             tokio::select! {
                 _ = requests => {},
-                _ = tokio::io::copy(&mut responses, &mut replies) => {},
+                _ = notifications => {},
             }
         });
         let mut peer = Peer::connect_to(endpoint, None).await;
@@ -135,6 +157,75 @@ enum Failure {
     Uninterrupted,
 }
 
+async fn rejoin(f: &Fixture, listener: &UnixListener) -> tokio::task::JoinHandle<()> {
+    let (mut client, _) = settled("gateway reconnect", listener.accept())
+        .await
+        .unwrap();
+    let mut native = UnixStream::connect(f.server.unix_path.as_ref().unwrap())
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut native).await;
+    })
+}
+
+async fn hold_prepared(f: &mut Fixture) -> Reply {
+    let session = f.session();
+    let line = session.line("main").unwrap();
+    let through = line.sequence();
+    line.reached(through).await.unwrap();
+    assert!(crate::host_config::prepared(&session, "main", through).await);
+    f.call().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_a_running_turn_started_in_a_prepared_batch() {
+    let mut f = Fixture::start().await;
+    let call = hold_prepared(&mut f).await;
+    f.peer
+        .wait_update(|u| u["sessionUpdate"] == "user_message")
+        .await;
+    f.reconnect().await;
+    assert!(f.peer.updates.iter().any(|u| u["state"] == "running"));
+    assert!(
+        !f.peer
+            .updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "user_message")
+    );
+    call.send(Ok(())).unwrap();
+    f.peer.ended(1).await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_after_only_the_start_of_a_prepared_batch() {
+    let mut f = Fixture::start().await;
+    let relay = Relay::start(&mut f, true).await;
+    let call = hold_prepared(&mut f).await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    relay.forward.abort();
+    assert!(relay.forward.await.unwrap_err().is_cancelled());
+    let forward = rejoin(&f, &relay.listener).await;
+    f.peer
+        .wait_update(|u| u["sessionUpdate"] == "user_message")
+        .await;
+    call.send(Ok(())).unwrap();
+    f.peer.ended(1).await;
+    for (field, expected) in [("state", "running"), ("sessionUpdate", "user_message")] {
+        assert_eq!(
+            f.peer
+                .updates
+                .iter()
+                .filter(|u| u[field] == expected)
+                .count(),
+            1
+        );
+    }
+    f.finish().await;
+    forward.await.unwrap();
+}
+
 async fn disconnect_during_failure(failure: Failure) {
     let interrupted = !matches!(failure, Failure::Uninterrupted);
     let mut f = Fixture::start().await;
@@ -172,15 +263,7 @@ async fn disconnect_during_failure(failure: Failure) {
     } else {
         session.idle("main").await.unwrap();
     }
-    let (mut client, _) = settled("gateway reconnect", relay.listener.accept())
-        .await
-        .unwrap();
-    let mut native = UnixStream::connect(f.server.unix_path.as_ref().unwrap())
-        .await
-        .unwrap();
-    let forward = tokio::spawn(async move {
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut native).await;
-    });
+    let forward = rejoin(&f, &relay.listener).await;
     if let Some(end) = end {
         f.peer
             .wait_update(|u| u["sessionUpdate"] == "config_option_update")

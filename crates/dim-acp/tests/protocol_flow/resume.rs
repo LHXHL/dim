@@ -3561,3 +3561,52 @@ async fn a_usage_correction_survives_switching_away_and_back_even_on_overflow() 
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn reconnect_skips_overlap_when_the_previous_batch_boundary_is_pages_away() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("t", 9, None));
+    h.state("running").await;
+    c.event("main", delta(15, "text", "before"));
+    assert_eq!(
+        update(&mut h, "agent_message_chunk").await["content"]["text"],
+        "before"
+    );
+    let mut read = reconnect_read(&mut c, "fixture", 17).await;
+    for after in [15, 14, 12] {
+        assert_eq!(read["params"]["after"], after);
+        c.frames.send(json!({"jsonrpc":"2.0","id":read["id"],"error":{"code":-32602,
+            "message":format!("sequence {after} is inside an atomic batch"),"data":{"appError":"invalid_params"}}})).unwrap();
+        read = c.call("session.history").await;
+    }
+    assert_eq!(read["params"]["after"], 8);
+    c.ok(
+        &read,
+        json!({"through":17,"nextAfter":11,"done":false,"events":[turn("t",9,None)]}),
+    );
+    let page_two = c.call("session.history").await;
+    assert_eq!(page_two["params"]["after"], 11);
+    assert_eq!(page_two["params"]["through"], 17);
+    c.ok(
+        &page_two,
+        page(
+            17,
+            json!([
+                delta(15, "text", "before"),
+                delta(16, "text", "after"),
+                turn("t", 17, Some("done"))
+            ]),
+        ),
+    );
+    update(&mut h, "session_info_update").await;
+    assert_eq!(
+        update(&mut h, "agent_message_chunk").await["content"]["text"],
+        "after"
+    );
+    assert_eq!(
+        update(&mut h, "state_update").await["stopReason"],
+        "end_turn"
+    );
+    update(&mut h, "config_option_update").await;
+    h.finish().await;
+}
