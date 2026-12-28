@@ -52,7 +52,7 @@ async fn attached_clients(rpc: &Rpc, id: &str) -> Result<usize, Error> {
         .ok_or_else(|| Error::new(-32001, "Session attachment count unavailable"))
 }
 
-async fn consumed(
+async fn owned_turn(
     rpc: &Rpc,
     target: &Target<'_>,
     submitted: &HashSet<String>,
@@ -66,19 +66,48 @@ async fn consumed(
     let Some(turn) = state.turn.filter(|turn| !turn.ended) else {
         return Ok(None);
     };
-    let owned = resume::scan(
+    let mut pending = Read::new(target.session_id, target.branch_id);
+    let mut opening = HashSet::new();
+    let mut model_turn = None;
+    resume::scan(
         rpc,
         target.session_id,
         target.branch_id,
         turn.sequence,
         state.through,
         |event| match event.content {
-            EventContent::InputConsumed(input) => submitted.contains(&input.input_id),
+            EventContent::InputConsumed(input) => {
+                pending.through.get_or_insert(event.sequence - 1);
+                opening.insert(input.input_id);
+                false
+            }
+            EventContent::ModelStart(start) => {
+                model_turn = Some(start.turn_id);
+                true
+            }
             _ => false,
         },
     )
     .await?;
-    Ok(owned.then_some(turn.turn_id))
+    if model_turn.as_ref() != Some(&turn.turn_id) || opening.is_disjoint(submitted) {
+        return Ok(None);
+    }
+    opening.retain(|id| !submitted.contains(id));
+    while !opening.is_empty() {
+        let page: PendingInputs = rpc
+            .typed("session.input.pending", encode_native(&pending)?)
+            .await?;
+        let more = pending.advance(page.branch_id, page.through, page.next)?;
+        for input in page.inputs {
+            if opening.remove(&input.input_id) && input.mode != dim_agent_types::InputMode::Append {
+                return Ok(None);
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    Ok(opening.is_empty().then_some(turn.turn_id))
 }
 
 fn settled<T>(result: Result<T, Error>) -> Result<(), Error> {
@@ -233,7 +262,7 @@ async fn stop(
         settled(
             async {
                 let turn = if shared_session {
-                    let Some(turn) = consumed(rpc, target, submitted).await? else {
+                    let Ok(Some(turn)) = owned_turn(rpc, target, submitted).await else {
                         return Ok(());
                     };
                     Some(turn)

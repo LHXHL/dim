@@ -912,6 +912,88 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_close_after_steering_leaves_the_other_clients_turn_running() {
+    let mut f = Fixture::start().await;
+    let mut other = Peer::connect(&f.server).await;
+    other.initialize().await;
+    other
+        .ok("session/resume", json!({"sessionId":f.id,"cwd":f.store.0}))
+        .await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    let first = f.hold().await;
+    let session = f.session();
+    let turn = session.state("main").unwrap().turn_id.unwrap();
+    let pending = other.send("session/prompt", prompt(&f.id, "later")).await;
+    let inputs = f.inputs("main", 2).await;
+    let steered = native
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId":f.id,"branchId":"main","inputId":inputs[1],
+                "steer":{"content":[{"type":"text","text":"later"}]}
+            }),
+        )
+        .await;
+    assert_ok(&steered);
+    let mid = other.accepted(pending).await;
+    assert_eq!(steered["result"]["steer"]["inputId"], mid);
+    let _ = first.send(Ok(()));
+    let next = f.call().await;
+    assert_eq!(session.state("main").unwrap().turn_id, Some(turn));
+    assert!(
+        branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == mid))
+    );
+    other.ok("session/close", json!({"sessionId":f.id})).await;
+    next.send(Ok(()))
+        .expect("steering client stopped the original turn");
+    f.peer.ended(1).await;
+    assert!(f.peer.updates.iter().any(|u| u["stopReason"] == "end_turn"));
+    assert!(
+        !branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
+    );
+    other.finish().await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_close_stops_the_openers_turn_with_an_appended_note() {
+    let mut f = Fixture::start().await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    let id = json!({"sessionId":f.id});
+    assert_ok(&native.rpc("session.attach", id.clone()).await);
+    let added = native
+        .rpc(
+            "session.submit",
+            json!({"sessionId":f.id,"branchId":"main","mode":"append","text":"note"}),
+        )
+        .await;
+    assert_ok(&added);
+    f.peer
+        .wait_update(|u| u["sessionUpdate"] == "user_message")
+        .await;
+    let mut held = f.hold().await;
+    let events = branch_events(&f.session(), "main", ..).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::InputConsumed(_)))
+            .count(),
+        2
+    );
+    f.peer.ok("session/close", id).await;
+    settled("opener stopped its own turn", held.closed()).await;
+    f.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     use super::super::shell_input::Shell;
