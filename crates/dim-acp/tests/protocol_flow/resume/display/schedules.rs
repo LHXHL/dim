@@ -56,9 +56,10 @@ async fn read(h: &mut Harness) -> Value {
     f
 }
 
-async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize) {
+async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize, loaded: bool) {
     let id = json!(["main", "request", "a"]).to_string();
     let (status, text) = outcome(events);
+    let mut sentinel = false;
     let mut listed = group == 4;
     let mut reply = (group == 5).then_some(-32002);
     let mut barrier = false;
@@ -101,6 +102,13 @@ async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize
         let u = &f["params"]["update"];
         match u["sessionUpdate"].as_str().unwrap() {
             "tool_call_update" => {
+                if loaded && u["toolCallId"] == json!(["child", "request", "sentinel"]).to_string()
+                {
+                    assert!(done && !sentinel);
+                    assert_eq!(u["status"], "completed");
+                    sentinel = true;
+                    continue;
+                }
                 assert_eq!(u["toolCallId"], id);
                 assert!(!done, "reopened {u}");
                 if u["status"] == "in_progress" {
@@ -114,11 +122,14 @@ async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize
                     assert_eq!(u["content"][0]["content"]["text"].as_str(), text);
                     if group == 2 {
                         let block = &u["content"][1]["content"];
-                        assert!(
-                            block["data"] == "AQID"
-                                || block["text"]
-                                    == "[Image omitted: the stored file could not be read.]"
-                        );
+                        if loaded {
+                            assert_eq!(block["data"], "AQID");
+                        } else {
+                            assert_eq!(
+                                block["text"],
+                                "[Image omitted: the stored file could not be read.]"
+                            );
+                        }
                     }
                     done = true;
                 }
@@ -151,6 +162,7 @@ async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize
             _ => panic!("unexpected update {u}"),
         }
     }
+    assert_eq!(sentinel, loaded);
     assert!(done && !listed && reply.is_none() && warnings.is_empty());
 }
 
@@ -169,13 +181,7 @@ async fn child_read(h: &mut Harness, c: &mut Controls, head: u64) -> Value {
 }
 
 async fn schedule(seed: u64, group: usize, bits: usize) {
-    let mut rng = seed;
-    let mut pick = |n: usize| {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng as usize % n
-    };
+    let mut pick = choices(seed);
     let failed = bits & 1 != 0;
     let early = bits & 2 != 0;
     let alternate = bits & 4 != 0;
@@ -299,7 +305,18 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
             if group == 2 && early {
                 let image = c.call("attachment.read").await;
                 if alternate {
-                    c.ok(&image, json!({"data":"AQID","eof":true}));
+                    complete_image(&mut c, &image, "AQID").await;
+                    let mut sentinel = result(
+                        head + 3,
+                        json!([{"type":"image","source":{
+                        "type":"file","fileId":"second","mediaType":"image/png"}}]),
+                        false,
+                    );
+                    sentinel["data"]["turn_id"] = json!("t");
+                    sentinel["data"]["results"][0]["call_id"] = json!("sentinel");
+                    c.event("child", sentinel);
+                    let next = c.call("attachment.read").await;
+                    assert_eq!(next["params"]["fileId"], "second");
                 }
             }
             if group == 0 {
@@ -452,7 +469,14 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
         }
         _ => unreachable!(),
     }
-    check(&mut h, &mut c, &events, group).await;
+    check(
+        &mut h,
+        &mut c,
+        &events,
+        group,
+        group == 2 && early && alternate,
+    )
+    .await;
     h.finish().await;
 }
 
@@ -563,7 +587,14 @@ async fn reconnect_recovers_only_the_exec_handoff_on_another_branch() {
     missed_handoff(true, false).await;
 }
 
-async fn release_large_images(cancel: bool, size: usize) {
+async fn complete_image(c: &mut Controls, image: &Value, data: &str) -> Value {
+    c.ok(image, json!({"data":data,"eof":false}));
+    c.answer("attachment.read", json!({"data":"","eof":true}))
+        .await;
+    image["params"]["fileId"].clone()
+}
+
+async fn release_large_images(cancel: bool, size: usize, early: usize) {
     let (mut h, mut c) = held_images(3).await;
     let mut image = c.call("attachment.read").await;
     let history = begin(&mut h, &mut c, 3).await;
@@ -575,17 +606,18 @@ async fn release_large_images(cancel: bool, size: usize) {
         input["data"]["user"]["content"][0]["text"] = json!(data);
         events.extend([input, terminal(&id, 2 * n + 2, "applied")]);
     }
+    let mut ids = Vec::new();
+    for _ in 0..early {
+        ids.push(complete_image(&mut c, &image, &data).await);
+        image = c.call("attachment.read").await;
+    }
     c.ok(
         &history,
         json!({"through":8,"events":events,"nextAfter":6,"done":false}),
     );
     let next = c.call("session.history").await;
-    let mut ids = Vec::new();
-    for _ in 0..2 {
-        ids.push(image["params"]["fileId"].clone());
-        c.ok(&image, json!({"data":data,"eof":false}));
-        c.answer("attachment.read", json!({"data":"","eof":true}))
-            .await;
+    for _ in early..2 {
+        ids.push(complete_image(&mut c, &image, &data).await);
         image = c.call("attachment.read").await;
     }
     if cancel {
@@ -611,7 +643,7 @@ async fn release_large_images(cancel: bool, size: usize) {
 
 #[tokio::test]
 async fn cancelled_replay_waits_for_image_capacity() {
-    release_large_images(true, 3584 * 1024).await;
+    release_large_images(true, 3584 * 1024, 0).await;
 }
 
 async fn close_at_handoff(shared: Option<bool>, handoff: bool) {
@@ -628,13 +660,17 @@ async fn close_at_handoff(shared: Option<bool>, handoff: bool) {
             .await;
         h.barrier(&mut c, 4).await;
         c.reject(&switch, "busy");
+        c.directory("child").await;
         if shared {
-            c.directory("child").await;
             c.clients(2).await;
-            assert_eq!(c.next_method().await, "session.detach");
         } else {
-            c.close_alone().await;
+            c.clients(1).await;
+            c.clients(1).await;
+            for method in ["session.stop", "session.idle", "session.idle"] {
+                c.answer(method, json!({})).await;
+            }
         }
+        assert_eq!(c.next_method().await, "session.detach");
     } else {
         close_externally(&c);
     }
@@ -657,4 +693,60 @@ async fn close_at_handoff(shared: Option<bool>, handoff: bool) {
 #[tokio::test]
 async fn close_during_switch_reports_deferred_background_calls() {
     close_at_handoff(Some(true), true).await;
+}
+
+fn choices(mut seed: u64) -> impl FnMut(usize) -> usize {
+    move |n| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize % n
+    }
+}
+
+#[tokio::test]
+async fn recovery_schedules_close_before_catch_up() {
+    for seed in 3278001..3278005 {
+        let mut pick = choices(seed);
+        let fail = pick(2) == 1;
+        let end = pick(2) == 1;
+        eprintln!("seed={seed} reconnect, result failed={fail}, turn end={end}, external close");
+        close_in_gap(fail, end).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_schedules_missing_exec_started() {
+    for seed in 3278005..3278009 {
+        let mut pick = choices(seed);
+        let fail = pick(2) == 1;
+        let early = pick(2) == 1;
+        eprintln!(
+            "seed={seed} reconnect on child, handoff during history={early}, exit failed={fail}"
+        );
+        missed_handoff(fail, early).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_schedules_image_pressure() {
+    let seed = 3278009;
+    let mut pick = choices(seed);
+    let size = (3420 + pick(500)) * 1024;
+    let early = 1 + pick(2);
+    eprintln!(
+        "seed={seed} hold {early} of two before replaying three frames of {size} bytes, reject page"
+    );
+    release_large_images(false, size, early).await;
+}
+
+#[tokio::test]
+async fn recovery_schedules_close_before_switch() {
+    for seed in 3278010..3278016 {
+        let mut pick = choices(seed);
+        let shared = [None, Some(false), Some(true)][pick(3)];
+        let handoff = pick(2) == 1;
+        eprintln!("seed={seed} switch, exec started, handoff={handoff}, local shared={shared:?}");
+        close_at_handoff(shared, handoff).await;
+    }
 }
