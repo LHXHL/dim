@@ -2973,6 +2973,8 @@ async fn a_replacement_never_names_the_line_it_replaced() {
     let child = child_line(&mut client, &id, &parent).await;
     session.idle(&child).await.unwrap();
     session.idle(&parent).await.unwrap();
+    wait_branch_text(&session, &parent, "dim-branch-idle").await;
+    session.idle(&parent).await.unwrap();
 
     let at = submit(&mut client, &id, &parent, "question on the side line").await;
     session.idle(&parent).await.unwrap();
