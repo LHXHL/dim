@@ -645,6 +645,10 @@ async fn new_session_rechecks_an_uncertain_key_before_retrying() {
     h.finish().await;
 }
 
+fn compact_command(seq: u64) -> Value {
+    json!({"id":"command","sequence":seq,"create_at":1,"type":"context","name":"compact","data":{}})
+}
+
 fn compacting(seq: u64) -> Value {
     json!({"id":"compact","sequence":seq,"create_at":1,"type":"context","name":"compaction-start",
         "data":{"trigger":"manual","strategy":"summary","through":seq-1,"command":seq-1}})
@@ -967,6 +971,7 @@ async fn cancelled_command_settles_before_the_next_command() {
     let compact = c.call("session.context.compact").await;
     h.answer(3).await;
     h.state("running").await;
+    c.event("main", compact_command(9));
     h.cancel().await;
     let stop = c.call("session.stop").await;
     assert!(stop["params"].get("turnId").is_none());
@@ -1499,6 +1504,10 @@ async fn cancel_before_compact_dispatch(id: &str, queued: bool) {
     h.request(4, "session/prompt", prompt).await;
     assert!(h.answer(4).await["result"]["messageId"].is_string());
     let stop = if let Some(first) = first {
+        c.frames
+            .send(json!({"jsonrpc":"2.0","method":"session.event",
+            "params":{"sessionId":id,"branchId":"main","event":compact_command(9)}}))
+            .unwrap();
         send(&mut h.writer, cancel.clone()).await;
         let stop = c.call("session.stop").await;
         c.reject(&first, "compaction_cancelled");
@@ -1582,12 +1591,43 @@ async fn cancel_after_second_submission(named: bool) {
     h.finish().await;
 }
 
+#[tokio::test]
+async fn stop_waits_for_server_acceptance_of_the_compact_command() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 4).await.is_empty());
+    c.event("main", compact_command(9));
+    let stop = c.call("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
+    c.event(
+        "main",
+        json!({"id":"end","sequence":11,"create_at":1,"type":"context","name":"compaction",
+            "data":{"command":9,"through":9,"status":"cancelled","reason":"stopped"}}),
+    );
+    c.ok(&stop, json!({"sequence":10}));
+    h.barrier(&mut c, 6).await;
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    c.reject(&compact, "compaction_cancelled");
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
+    h.finish().await;
+}
+
 async fn cancel_before_manual_start() -> (Harness, Controls, Value, Value) {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
     assert!(h.answer(3).await["result"]["messageId"].is_string());
     h.state("running").await;
+    c.event("main", compact_command(9));
     h.cancel().await;
     let first = c.call("session.stop").await;
     assert_eq!(first["params"]["branchId"], "main");
@@ -2425,6 +2465,7 @@ async fn pending_withdrawal_preserves_compaction_cancellation_across_a_late_end(
 
 async fn cancel_across_compactions(withdraw: bool, intervening_turn: bool) {
     let (mut h, mut c) = open(false).await;
+    c.event("main", compact_command(9));
     c.event("main", compacting(10));
     h.state("running").await;
     h.unkeyed(3, "/compact").await;

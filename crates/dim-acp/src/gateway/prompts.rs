@@ -60,7 +60,6 @@ struct Local {
 struct ManualCompaction {
     sent: Arc<OnceLock<bool>>,
     branch: String,
-    observed_end: bool,
     discarded: bool,
 }
 
@@ -241,8 +240,8 @@ impl State {
             *start = start.filter(|id| manual == Some(*id));
             local.is_some() || start.is_some()
         });
-        let defer_compaction = stopping_command
-            || manual.is_none() && cmd.as_ref().is_some_and(|(_, c)| c.observed_end);
+        let defer_compaction =
+            stopping_command || manual.is_none() && self.activity.pending_manual.is_none();
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
             _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
@@ -275,6 +274,7 @@ impl State {
     }
 
     fn lost(&mut self) {
+        self.activity.pending_manual = None;
         for local in self.commands.drain(..) {
             local.cancel();
         }
@@ -607,7 +607,6 @@ impl Gateway {
         local.compact = server_compact.then(|| ManualCompaction {
             sent: Arc::default(),
             branch: s.projection.branch.clone(),
-            observed_end: false,
             discarded: false,
         });
         let sent = local.compact.as_ref().map(|c| c.sent.clone());

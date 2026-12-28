@@ -8,6 +8,7 @@ use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status
 #[derive(Default)]
 pub(super) struct Activity {
     interrupted: bool,
+    pub(super) pending_manual: Option<u64>,
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, CompactionTrigger>,
     background: BTreeSet<String>,
@@ -25,19 +26,9 @@ impl Activity {
             })
             .max()
     }
-}
 
-impl Session {
     fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        let Some(start) = start else { return false };
-        let kind = self.v2.activity.compacting.remove(&start);
-        if kind == Some(CompactionTrigger::Manual)
-            && let Some(cmd) = self.v2.commands.front_mut()
-            && let Some((_, compact)) = cmd.sent_compaction(&self.projection.branch)
-        {
-            compact.observed_end = true;
-        }
-        kind.is_some()
+        start.is_some_and(|id| self.compacting.remove(&id).is_some())
     }
 }
 
@@ -295,11 +286,18 @@ impl Session {
             EventContent::TurnEnd(d) => {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
+            EventContent::Compact => activity.pending_manual = Some(event.sequence),
             EventContent::CompactionStart(data) => {
+                if data.command == activity.pending_manual {
+                    activity.pending_manual = None;
+                }
                 activity.compacting.insert(event.sequence, data.trigger);
             }
             EventContent::Compaction(d) => {
-                if !self.finish_compaction(d.start) {
+                if d.command == activity.pending_manual {
+                    activity.pending_manual = None;
+                }
+                if !activity.finish_compaction(d.start) {
                     return updates;
                 }
                 settled = Some(match &d.outcome {
@@ -309,7 +307,9 @@ impl Session {
                 });
             }
             EventContent::CompactionSummary(d) => {
-                settled = self.finish_compaction(d.start).then_some(Reason::EndTurn);
+                settled = activity
+                    .finish_compaction(d.start)
+                    .then_some(Reason::EndTurn);
             }
             EventContent::ExecStarted(d) => {
                 let id = json!(["background", d.task_id]).to_string();
