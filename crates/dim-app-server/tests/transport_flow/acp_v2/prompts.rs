@@ -1422,3 +1422,51 @@ async fn command_subject_tracks_the_source_after_environment_and_shell_directory
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_url_only_client_sees_the_question_wait_until_another_client_answers() {
+    let store = super::super::deletion::Store::new();
+    let (server, _) = launch_with(
+        Arc::new(MockTools),
+        store.config(),
+        dim_agent_questions::install,
+    )
+    .await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let (mut peer, id) = Peer::interactive(
+        &server,
+        &mut native,
+        json!({
+            "cwd":store.0,"interactive":true,"tools":["ask_user"],
+            "permissionPolicy":{"preset":"workspace-write","allowedTools":["ask_user"]}
+        }),
+        json!({"url":{}}),
+    )
+    .await;
+    let questions =
+        json!({"questions":[{"question":"Which?","options":[{"label":"A"},{"label":"B"}]}]});
+    peer.ok(
+        "session/prompt",
+        prompt(&id, &format!("tool:ask_user {questions}")),
+    )
+    .await;
+    let data = loop {
+        let notice = native.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "step" && event["name"] == "tool-call" {
+            break event["data"].clone();
+        }
+    };
+    assert_ok(&native.rpc("session.question.respond",json!({
+        "sessionId":id,"branchId":"main","requestId":data["request_id"],"callId":data["calls"][0]["id"],
+        "answers":[{"questionId":"1","selected":["A"]}]
+    })).await);
+    peer.ended(1).await;
+    assert_eq!(
+        peer.states(),
+        ["running", "requires_action", "running", "idle"]
+    );
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
