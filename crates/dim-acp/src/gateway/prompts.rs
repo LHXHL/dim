@@ -36,8 +36,10 @@ pub(super) enum CloseReport {
 #[derive(PartialEq)]
 enum StopTarget {
     Turn(String),
-    Manual(u64),
-    Command(Uuid),
+    Compaction {
+        start: Option<u64>,
+        command: Option<Uuid>,
+    },
 }
 
 enum StopStage {
@@ -79,13 +81,14 @@ struct Local {
 
 impl Local {
     fn cancelled(&self) -> bool {
-        self.cancel.is_cancelled() && !matches!(self.compact, Some(ManualCompaction::StopDiscarded))
+        self.cancel.is_cancelled() && !self.compact.as_ref().is_some_and(|c| c.discarded)
     }
 }
 
-enum ManualCompaction {
-    Pending { branch: String, observed_end: bool },
-    StopDiscarded,
+struct ManualCompaction {
+    branch: String,
+    observed_end: bool,
+    discarded: bool,
 }
 
 enum Notice {
@@ -246,40 +249,47 @@ impl State {
         projection: &Projection,
     ) -> Option<(Uuid, StopRequest<'a>)> {
         let switching = self.switching.is_some() || self.destination.is_some();
+        let manual = self.activity.manual();
         let mut cmd = self.commands.front_mut();
-        self.stops.retain(|stop| {
-            matches!(stop.stage, StopStage::Sent(_))
-                || match &stop.target {
-                    StopTarget::Turn(_) => true,
-                    _ if stop.branch != projection.branch => false,
-                    _ if !switching && projection.turn.is_some() => {
-                        if let Some(local) = &mut cmd
-                            && let Some(ManualCompaction::Pending { branch, .. }) = &local.compact
-                            && *branch == stop.branch
-                        {
-                            local.compact = Some(ManualCompaction::StopDiscarded);
-                        }
-                        false
-                    }
-                    StopTarget::Manual(start) => self.activity.compacting.contains_key(start),
-                    StopTarget::Command(id) => cmd.as_ref().is_some_and(|c| c.token == *id),
-                }
-        });
-        let awaiting_start = match cmd.and_then(|cmd| cmd.compact.as_ref()) {
-            Some(ManualCompaction::Pending { observed_end, .. }) => *observed_end,
-            _ => false,
-        };
-        let stop = self.stops.iter_mut().find(|stop| {
-            let StopStage::Waiting(waiting) = &stop.stage else {
-                return false;
+        self.stops.retain_mut(|stop| {
+            let StopTarget::Compaction { start, command } = &mut stop.target else {
+                return true;
             };
-            (!switching || matches!(stop.target, StopTarget::Turn(_)))
-                && !(awaiting_start && matches!(stop.target, StopTarget::Command(_)))
-                && !self.pending.iter().any(|p| {
-                    waiting.contains(&p.token)
-                        && p.withdraw_failed.is_none()
-                        && p.queued_on(&stop.branch)
-                })
+            if matches!(stop.stage, StopStage::Sent(_)) {
+                if stop.branch == projection.branch && start.is_none() {
+                    *start = manual;
+                }
+                return true;
+            }
+            if stop.branch != projection.branch {
+                return false;
+            }
+            let local = cmd.as_mut().filter(|c| Some(c.token) == *command);
+            if !switching && projection.turn.is_some() {
+                if let Some(compact) = local.and_then(|c| c.compact.as_mut()) {
+                    compact.discarded = true;
+                }
+                return false;
+            }
+            *start = start.filter(|id| manual == Some(*id));
+            local.is_some() || start.is_some()
+        });
+        let awaiting_start = manual.is_none()
+            && cmd
+                .and_then(|c| c.compact.as_ref())
+                .is_some_and(|c| c.observed_end);
+        let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
+            StopStage::Sent(_) => false,
+            _ if (switching || awaiting_start)
+                && matches!(stop.target, StopTarget::Compaction { .. }) =>
+            {
+                false
+            }
+            StopStage::Waiting(waiting) => !self.pending.iter().any(|p| {
+                waiting.contains(&p.token)
+                    && p.withdraw_failed.is_none()
+                    && p.queued_on(&stop.branch)
+            }),
         })?;
         let token = Uuid::new_v4();
         stop.stage = StopStage::Sent(token);
@@ -308,8 +318,14 @@ impl State {
         }
         self.close_error = None;
         self.seen.clear();
-        self.stops
-            .retain(|stop| matches!(stop.stage, StopStage::Waiting(_)));
+        self.stops.retain_mut(|stop| {
+            if let StopTarget::Compaction { start, .. } = &mut stop.target
+                && start.is_none()
+            {
+                *start = self.activity.manual();
+            }
+            matches!(stop.stage, StopStage::Waiting(_))
+        });
         for p in &mut self.pending {
             if let Stage::Sending(sent, abort) = &p.stage {
                 p.sent |= *sent.get_or_init(|| false);
@@ -569,25 +585,31 @@ impl Session {
             return;
         } else if let Some(turn) = &self.projection.turn {
             (branch, StopTarget::Turn(turn.clone()))
-        } else if let Some((&start, _)) = v
-            .activity
-            .compacting
-            .iter()
-            .find(|(_, trigger)| **trigger == dim_agent_types::CompactionTrigger::Manual)
-        {
-            (branch, StopTarget::Manual(start))
-        } else if let Some(local) = v.commands.front()
-            && let Some(ManualCompaction::Pending { branch, .. }) = &local.compact
-        {
-            (branch, StopTarget::Command(local.token))
         } else {
-            return;
+            let start = v.activity.manual();
+            let command = v.commands.front_mut().and_then(|local| {
+                let compact = local.compact.as_mut().filter(|c| c.branch == *branch)?;
+                compact.discarded = false;
+                Some(local.token)
+            });
+            if start.is_none() && command.is_none() {
+                return;
+            }
+            (branch, StopTarget::Compaction { start, command })
         };
-        if v.stops
-            .iter()
-            .any(|s| s.branch == *branch && s.target == target)
-        {
-            return;
+        for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
+            use StopTarget::Compaction;
+            match (&stop.target, &target) {
+                (Compaction { .. }, Compaction { .. })
+                    if matches!(stop.stage, StopStage::Waiting(_)) =>
+                {
+                    stop.target = target;
+                    return;
+                }
+                (Compaction { start: a, .. }, Compaction { start: b, .. }) if a == b => return,
+                (a, b) if a == b => return,
+                _ => {}
+            }
         }
         let waiting = v
             .pending
@@ -723,9 +745,10 @@ impl Gateway {
         let server_compact = local.name == "compact"
             && local.words.is_empty()
             && s.config.methods.contains("session.context.compact");
-        local.compact = server_compact.then(|| ManualCompaction::Pending {
+        local.compact = server_compact.then(|| ManualCompaction {
             branch: s.projection.branch.clone(),
             observed_end: false,
+            discarded: false,
         });
         let (token, name, words, cancel) = (
             local.token,

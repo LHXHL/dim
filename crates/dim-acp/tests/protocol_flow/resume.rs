@@ -3633,6 +3633,52 @@ async fn replay_defers_cancellation_until_the_new_manual_compaction_starts() {
 }
 
 #[tokio::test]
+async fn replay_keeps_a_pending_stop_only_if_the_next_compaction_was_cancelled_too() {
+    for cancel_again in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        h.unkeyed(3, "/compact").await;
+        let compact = c.call("session.context.compact").await;
+        h.answer(3).await;
+        h.state("running").await;
+        h.unkeyed(4, "held").await;
+        c.queued("held", 10).await;
+        h.barrier(&mut c, 5).await;
+        let read = begin(&mut h, &mut c, 6).await;
+        c.event("main", compacting(11));
+        h.barrier(&mut c, 7).await;
+        h.cancel().await;
+        let withdraw = c.call("session.input.withdraw").await;
+        c.event("main", compacted(12, 11, "completed"));
+        c.event("main", compacting(14));
+        h.barrier(&mut c, 8).await;
+        if cancel_again {
+            h.cancel().await;
+            h.barrier(&mut c, 9).await;
+        }
+        c.ok(&compact, json!({"status":"completed","sequence":12}));
+        h.barrier(&mut c, 10).await;
+        c.ok(&withdraw, json!({"status":"deleted","sequence":15}));
+        assert_eq!(h.answer(4).await["error"]["code"], -32800);
+        let stops = collect_stops(&mut h, &mut c, 11).await;
+        assert_eq!(stops, if cancel_again { vec!["main"] } else { vec![] });
+        let status = if cancel_again {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        c.event("main", compacted(16, 14, status));
+        h.barrier(&mut c, 13).await;
+        c.ok(&read, page(10, json!([])));
+        c.directory("main").await;
+        update(&mut h, "replay_complete").await;
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        assert!(h.answer(6).await["result"].is_object());
+        assert!(collect_stops(&mut h, &mut c, 14).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn replay_stops_only_a_manual_compaction_still_running_after_withdrawal() {
     for ended in [true, false] {
         let (mut h, mut c) = open(false).await;
