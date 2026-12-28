@@ -2151,7 +2151,7 @@ async fn close_reports_failed_withdrawal_even_with_a_blocked_retry() {
 }
 
 #[tokio::test]
-async fn external_close_settles_waiters_but_never_overrides_a_sent_close() {
+async fn external_close_settles_all_waiters_even_after_shutdown_starts() {
     for sent in [false, true] {
         let (mut h, mut c) = open(false).await;
         let lookup = if sent {
@@ -2179,22 +2179,12 @@ async fn external_close_settles_waiters_but_never_overrides_a_sent_close() {
             assert_eq!(h.answer(3).await["error"]["code"], -32001);
             c.ok(&call, json!({"status":"unknown"}));
         }
-        if let Some(call) = close {
-            h.barrier(&mut c, 7).await;
-            c.reject(&call, "operation_interrupted");
-        }
         for id in [4, 5] {
-            let frame = tokio::time::timeout(Duration::from_secs(3), h.answer(id))
-                .await
-                .unwrap();
-            if sent {
-                assert_eq!(
-                    frame["error"]["data"]["nativeAppError"],
-                    "operation_interrupted"
-                );
-            } else {
-                assert_eq!(frame["result"], json!({}));
-            }
+            assert_eq!(h.answer(id).await["result"],json!({}));
+        }
+        if let Some(call) = close {
+            c.reject(&call, "operation_interrupted");
+            h.barrier(&mut c, 7).await;
         }
         h.request(8, "session/close", json!({"sessionId":"session"}))
             .await;

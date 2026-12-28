@@ -1067,7 +1067,7 @@ async fn close_rechecks_exclusivity_after_the_directory_and_before_stopping_work
 }
 
 #[tokio::test]
-async fn external_close_settles_waiting_close_and_queued_resume_but_waits_for_sent_close() {
+async fn external_close_settles_waiting_and_sent_closes_before_queued_resume() {
     for sent in [false, true] {
         let (mut h, mut c) = open(false).await;
         let switch = if sent {
@@ -1090,12 +1090,10 @@ async fn external_close_settles_waiting_close_and_queued_resume_but_waits_for_se
                 json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}),
             )
             .unwrap();
+        let close = h.frame().await;
         if let Some(directory) = directory {
             c.ok(&directory, json!({"branches":[]}));
-            c.clients(2).await;
-            assert_eq!(c.next_method().await, "session.detach");
         }
-        let close = h.frame().await;
         assert_eq!(close["id"], 3);
         assert_eq!(close["result"], json!({}));
         let attach = c.call("session.attach").await;
@@ -1182,22 +1180,34 @@ async fn detach_can_outlive_shutdown_and_retry_after_the_last_client_is_gone() {
             c.answer(method, json!({})).await;
         }
         let detach = c.call("session.detach").await;
+        h.request(4, "session/resume", replay()).await;
+        h.barrier(&mut c, 5).await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::time::resume();
-        h.barrier(&mut c, 4).await;
+        let mut timed_out = Vec::new();
+        for _ in 0..2 {
+            let f = h.frame().await;
+            assert_eq!(f["error"]["code"], -32001, "{f}");
+            timed_out.push(f["id"].as_u64().unwrap());
+        }
+        timed_out.sort();
+        assert_eq!(timed_out, [3, 4]);
+        h.request(6, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 7).await;
         if retry {
             c.reject(&detach, "failed");
-            assert_eq!(h.answer(3).await["error"]["code"], -32001);
-            h.request(5, "session/close", json!({"sessionId":"session"}))
+            assert_eq!(h.answer(6).await["error"]["code"], -32001);
+            h.request(8, "session/close", json!({"sessionId":"session"}))
                 .await;
             c.directory("main").await;
             c.clients(0).await;
             assert_eq!(c.next_method().await, "session.detach");
-            assert_eq!(h.answer(5).await["result"], json!({}));
+            assert_eq!(h.answer(8).await["result"], json!({}));
         } else {
             c.ok(&detach, json!({}));
-            assert_eq!(h.answer(3).await["result"], json!({}));
+            assert_eq!(h.answer(6).await["result"], json!({}));
         }
         h.finish().await;
     }

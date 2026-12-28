@@ -81,6 +81,7 @@ pub(crate) enum Work {
     CloseDeadline(String, tokio::time::Instant),
     Closed {
         id: String,
+        stop: CancellationToken,
         result: Result<Value, Error>,
     },
     Suggestion(suggestion::Request, bool),
@@ -648,7 +649,8 @@ struct Closing {
     method: &'static str,
     replies: Vec<Responder>,
     stage: CloseStage,
-    queued: Option<(v2::ResumeSessionRequest, Responder)>,
+    queued: Option<(v2::ResumeSessionRequest, Responder, tokio::time::Instant)>,
+    stop: tokio_util::sync::DropGuard,
 }
 
 pub(crate) struct Gateway {
@@ -2071,7 +2073,12 @@ impl Gateway {
                         if pending.method != method {
                             return reply.respond_with_error(busy());
                         }
+                        let restart = pending.replies.is_empty();
                         pending.replies.push(reply);
+                        if restart {
+                            let deadline = self.close_deadline(&id);
+                            self.closing.get_mut(&id).unwrap().deadline = deadline;
+                        }
                         return Ok(());
                     }
                     if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
@@ -2086,13 +2093,7 @@ impl Gateway {
                         pending.interrupt();
                     }
                     if self.sessions.contains_key(&id) || self.resumes.contains_key(&id) {
-                        let deadline =
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-                        let session = id.clone();
-                        self.spawn(async move {
-                            tokio::time::sleep_until(deadline).await;
-                            Work::CloseDeadline(session, deadline)
-                        });
+                        let deadline = self.close_deadline(&id);
                         self.closing.insert(
                             id.clone(),
                             Closing {
@@ -2100,6 +2101,7 @@ impl Gateway {
                                 method,
                                 replies: vec![reply],
                                 stage: CloseStage::Waiting,
+                                stop: CancellationToken::new().drop_guard(),
                                 queued: None,
                             },
                         );
@@ -3378,19 +3380,35 @@ impl Gateway {
                 self.remove(&id);
             }
             Work::CloseDeadline(id, deadline) => {
-                if self
-                    .closing
-                    .get(&id)
-                    .is_some_and(|c| c.stage != CloseStage::Sent && c.deadline == deadline)
+                let Some(close) = self.closing.get_mut(&id) else {
+                    return Ok(());
+                };
+                let error = Error::new(-32001, "Session close timed out");
+                if close
+                    .queued
+                    .as_ref()
+                    .is_some_and(|(_, _, at)| *at == deadline)
                 {
+                    close.queued.take().unwrap().1.respond_with_error(busy())?;
+                }
+                if close.deadline == deadline {
+                    if close.stage == CloseStage::Sent && close.method == "session.close" {
+                        for reply in close.replies.drain(..) {
+                            reply.respond_with_error(error.clone())?;
+                        }
+                        return Ok(());
+                    }
                     if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                         s.v2.close_timeout(&id)?;
                     }
-                    self.finish_close(&id, Err(Error::new(-32001, "Session close timed out")))?;
+                    self.finish_close(&id, Err(error))?;
                     self.drive_v2(id)?;
                 }
             }
-            Work::Closed { id, result } => {
+            Work::Closed { id, stop, result } => {
+                if stop.is_cancelled() {
+                    return Ok(());
+                }
                 if let Some(close) = self.closing.get_mut(&id) {
                     close.stage = CloseStage::Acknowledged;
                     if close.method == "session.close" && result.is_ok() {
@@ -3987,7 +4005,7 @@ impl Gateway {
                     Ok(()) => reply.respond(v2::DeleteSessionResponse::new())?,
                 }
             }
-            if let Some((args, reply)) = close.queued {
+            if let Some((args, reply, _)) = close.queued {
                 return self.resume_v2(args, reply);
             }
         }
@@ -4057,13 +4075,14 @@ impl Gateway {
             let id = closed.session_id;
             if let Some(close) = self.closing.get_mut(&id) {
                 match close.stage {
-                    CloseStage::Sent => {}
+                    CloseStage::Sent if close.method == "session.delete" => {}
                     CloseStage::Waiting if close.method == "session.delete" => {
                         close.stage = CloseStage::Sent;
+                        let stop = close.stop.token().clone();
                         let rpc = self.rpc.clone();
                         self.spawn(async move {
                             let result = Self::delete_inactive(&rpc, &id).await;
-                            Work::Closed { id, result }
+                            Work::Closed { id, stop, result }
                         });
                     }
                     _ => self.finish_close(&id, Ok(()))?,
@@ -4397,7 +4416,7 @@ impl Gateway {
             for reply in closing
                 .replies
                 .into_iter()
-                .chain(closing.queued.map(|(_, reply)| reply))
+                .chain(closing.queued.map(|(_, reply, _)| reply))
             {
                 reply.respond_with_error(rpc::unavailable())?;
             }

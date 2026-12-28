@@ -258,6 +258,15 @@ async fn stop(
 }
 
 impl Gateway {
+    pub(super) fn close_deadline(&self, id: &str) -> tokio::time::Instant {
+        let at = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let id = id.to_owned();
+        self.spawn(async move {
+            tokio::time::sleep_until(at).await;
+            Work::CloseDeadline(id, at)
+        });
+        at
+    }
     pub(super) fn close_v2(&self, id: String) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
             return Ok(());
@@ -265,6 +274,7 @@ impl Gateway {
         let rpc = self.rpc.clone();
         let method = self.closing[&id].method;
         let deadline = self.closing[&id].deadline;
+        let cancel = self.closing[&id].stop.token().clone();
         let approvals = s.approvals.clone();
         let mcp = self.mcp.clone();
         let methods = s.config.methods.clone();
@@ -284,13 +294,22 @@ impl Gateway {
                     rpc.call(method, args.clone()).await.map(Some)
                 }
             };
-            let result = match tokio::time::timeout_at(deadline, shutdown).await {
+            let shutdown = tokio::select! {
+                biased;
+                ()=cancel.cancelled()=>Ok(Err(busy())),
+                result=tokio::time::timeout_at(deadline, shutdown)=>result,
+            };
+            let result = match shutdown {
                 Err(_) => Err(Error::new(-32001, "Session close timed out")),
                 Ok(Err(e)) => Err(e),
                 Ok(Ok(Some(value))) => Ok(value),
                 Ok(Ok(None)) => rpc.call("session.detach", args).await,
             };
-            Work::Closed { id, result }
+            Work::Closed {
+                id,
+                stop: cancel,
+                result,
+            }
         });
         Ok(())
     }

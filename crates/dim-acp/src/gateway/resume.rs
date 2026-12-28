@@ -1332,7 +1332,8 @@ impl Gateway {
             if close.queued.is_some() {
                 return reply.respond_with_error(Error::invalid_request());
             }
-            close.queued = Some((args, reply));
+            let deadline = self.close_deadline(&id);
+            self.closing.get_mut(&id).unwrap().queued = Some((args, reply, deadline));
             return Ok(());
         }
         if let Some(pending) = self.resumes.get(&id) {
@@ -1443,12 +1444,14 @@ impl Gateway {
                 .get(id)
                 .is_some_and(|c| c.method == "session.delete")
             {
-                self.closing.get_mut(id).unwrap().stage = CloseStage::Sent;
+                let close = self.closing.get_mut(id).unwrap();
+                close.stage = CloseStage::Sent;
+                let stop = close.stop.token().clone();
                 let id = id.to_owned();
                 let rpc = self.rpc.clone();
                 self.spawn(async move {
                     let result = Self::delete_inactive(&rpc, &id).await;
-                    Work::Closed { id, result }
+                    Work::Closed { id, stop, result }
                 });
                 return Ok(());
             }
