@@ -1,9 +1,6 @@
 use super::*;
-use dim_agent_types::{
-    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
-};
-use std::collections::BTreeMap;
-use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
+use dim_agent_types::{CompactionTrigger, ContentBlock, ContextCompactionResult, markup};
+use v2::{SessionUpdate as Update, StopReason as Reason};
 
 #[derive(Default)]
 pub(in crate::gateway) struct Activity {
@@ -13,7 +10,7 @@ pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) cancelled_turn: Option<String>,
     pub(super) echoed: HashSet<String>,
     pub(in crate::gateway) compacting: HashMap<u64, CompactionTrigger>,
-    background: BTreeMap<String, String>,
+    pub(in crate::gateway) tools: tools::Tools,
     model: LastModel,
     deferred: Option<Reason>,
     ended_through: u64,
@@ -68,15 +65,6 @@ fn external(user: UserInput) -> Vec<Block> {
             }),
         })
         .collect()
-}
-
-fn started(id: String, title: String) -> Update {
-    Update::ToolCallUpdate(
-        v2::ToolCallUpdate::new(id)
-            .title(title)
-            .kind(v2::ToolKind::Execute)
-            .status(Status::InProgress),
-    )
 }
 
 fn image_input(event: &Event) -> Option<&str> {
@@ -216,33 +204,6 @@ impl Session {
         self.settle_v2(Reason::Cancelled)
     }
 
-    pub(in crate::gateway) fn sync_v2(
-        &mut self,
-        tasks: &[dim_agent_types::PendingExec],
-        turn: Option<String>,
-    ) -> Vec<Update> {
-        let active = self.active_v2();
-        self.projection.turn = turn;
-        let mut updates = Vec::new();
-        let mut current = BTreeMap::new();
-        for task in tasks {
-            let id = json!(["background", task.task_id]).to_string();
-            if !self.v2.activity.background.contains_key(&id) {
-                updates.push(started(id.clone(), task.description.clone()));
-            }
-            current.insert(id, task.description.clone());
-        }
-        if self.v2.activity.background != current || active != self.active_v2() {
-            self.v2.activity.background = current;
-            if active && !self.active_v2() {
-                let reason = self.v2.activity.deferred.take();
-                updates.extend(self.snapshot(reason));
-            } else {
-                updates.extend(self.snapshot(None));
-            }
-        }
-        updates
-    }
     pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
         let cancelled = self.projection.turn.is_some()
             && self.projection.turn == self.v2.activity.cancelled_turn;
@@ -269,14 +230,6 @@ impl Session {
             || !self.v2.activity.compacting.is_empty()
             || !self.v2.commands.is_empty()
     }
-    pub(in crate::gateway) fn current_background(&self) -> Vec<Update> {
-        self.v2
-            .activity
-            .background
-            .iter()
-            .map(|(id, title)| started(id.clone(), title.clone()))
-            .collect()
-    }
     fn background_changed(&mut self) -> Option<Update> {
         if self.v2.close_report == Some(CloseReport::Idle) {
             self.v2.close_report = Some(CloseReport::BackgroundChanged);
@@ -294,8 +247,9 @@ impl Session {
         let background: Vec<_> = self
             .v2
             .activity
+            .tools
             .background
-            .keys()
+            .values()
             .map(|id| v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(id.clone())))
             .collect();
         Some(Update::StateUpdate(if running {
@@ -309,11 +263,7 @@ impl Session {
         }))
     }
     pub(in crate::gateway) fn leave_ancestor(&mut self) -> Vec<Update> {
-        std::mem::take(&mut self.v2.activity)
-            .background
-            .into_keys()
-            .map(|id| Update::ToolCallUpdate(v2::ToolCallUpdate::new(id).status(Status::Cancelled)))
-            .collect()
+        std::mem::take(&mut self.v2.activity).tools.leave()
     }
 
     pub(in crate::gateway) fn project_v2(&mut self, event: &Event) -> Vec<Update> {
@@ -403,36 +353,13 @@ impl Session {
             EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
                 settled = Some(Reason::EndTurn);
             }
-            EventContent::ExecStarted(d) => {
-                let id = json!(["background", d.task_id]).to_string();
-                if activity
-                    .background
-                    .insert(id.clone(), d.description.clone())
-                    .is_none()
-                {
-                    updates.push(started(id, d.description.clone()));
+            event => {
+                let count = activity.tools.background.len();
+                updates = activity.tools.event(&projection.branch, &self.cwd, event);
+                if activity.tools.background.len() != count {
                     updates.extend(self.background_changed());
                 }
             }
-            EventContent::ExecEnded(d) => {
-                let id = json!(["background", d.task_id]).to_string();
-                if activity.background.remove(&id).is_some() {
-                    let status = match d.status {
-                        ExecStatus::Completed => Status::Completed,
-                        ExecStatus::Failed => Status::Failed,
-                        ExecStatus::Cancelled => Status::Cancelled,
-                    };
-                    let content =
-                        v2::Content::new(text(crate::projection::preview(&d.result.content)));
-                    updates.push(Update::ToolCallUpdate(
-                        v2::ToolCallUpdate::new(id)
-                            .status(status)
-                            .content(vec![v2::ToolCallContent::Content(Box::new(content))]),
-                    ));
-                    updates.extend(self.background_changed());
-                }
-            }
-            _ => {}
         }
         if let Some(reason) = settled {
             updates.extend(self.settle_v2(reason));

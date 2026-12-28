@@ -241,15 +241,14 @@ impl prompts::State {
             return Ok(false);
         }
         let event = notice_event(method, params);
-        if !switch.reconnecting() {
-            match (event["type"].as_str(), event["name"].as_str()) {
-                (Some("context"), Some("configured")) | (Some("permission"), Some("changed")) => {
-                    switch.stale = true;
-                    return Ok(true);
-                }
-                (Some("step"), Some("tool-call" | "tool-result")) => return Ok(false),
-                _ => {}
-            }
+        if !switch.reconnecting()
+            && matches!(
+                (event["type"].as_str(), event["name"].as_str()),
+                (Some("context"), Some("configured")) | (Some("permission"), Some("changed"))
+            )
+        {
+            switch.stale = true;
+            return Ok(true);
         }
         if !switch.held.push(method, params)? {
             switch.held = Held::default();
@@ -277,7 +276,7 @@ pub(crate) struct Snapshot {
     default: Option<String>,
 }
 
-fn notice_event<'a>(method: &str, params: &'a Value) -> &'a Value {
+pub(super) fn notice_event<'a>(method: &str, params: &'a Value) -> &'a Value {
     match method {
         "session.event" => &params["event"],
         "session.display" => &params["item"],
@@ -419,20 +418,14 @@ impl<'a> Read<'a> {
             }
         }
         let updates = if let Some(tasks) = tasks {
-            s.sync_v2(&tasks, s.projection.turn.clone())
+            s.v2.activity.tools.sync(&s.projection.branch, &tasks)
         } else {
             Vec::new()
         };
         for input in inputs {
             s.projection.pending_input(input);
         }
-        Ok((
-            updates
-                .into_iter()
-                .filter(|u| !matches!(u, Update::StateUpdate(_)))
-                .collect(),
-            questions,
-        ))
+        Ok((updates, questions))
     }
 
     async fn current(&mut self, rpc: &Rpc, s: &mut Session) -> Result<(), Error> {
@@ -464,6 +457,10 @@ impl<'a> Read<'a> {
                         | EventContent::ModelEnd(_)
                 ) {
                     let _ = s.project_v2(&event);
+                } else {
+                    s.v2.activity
+                        .tools
+                        .event(self.branch_id, &s.cwd, &event.content);
                 }
                 false
             },
@@ -760,6 +757,7 @@ async fn snapshot(
         before: None,
     });
     let mut read = Read::new(id, branch);
+    let replaying = replay.is_some();
     if let Some((replay, chain, head)) = replay {
         read.through = Some(replay.history(rpc, id, &chain, head, &mut session).await?);
     } else {
@@ -768,7 +766,10 @@ async fn snapshot(
     let cut = refresh_config(rpc, id, branch, &mut session.config, read.through).await?;
     session.v2.activity.config_through = cut;
     session.model_through = cut;
-    let (updates, questions) = read.pending(rpc, &mut session).await?;
+    let (mut updates, questions) = read.pending(rpc, &mut session).await?;
+    if !replaying {
+        updates = session.v2.activity.tools.current();
+    }
     let verified = directory(rpc, id).await?;
     session.v2.default_through = default_through(&verified);
     Ok(Snapshot {
@@ -1741,7 +1742,7 @@ impl Gateway {
                 }
                 s.v2.activity.reported = false;
                 s.title_revision = None;
-                s.current_background()
+                s.v2.activity.tools.current()
             }
             ResumeState::Snapshot(Snapshot {
                 mut session,

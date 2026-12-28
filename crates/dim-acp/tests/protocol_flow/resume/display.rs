@@ -131,3 +131,272 @@ async fn reopening_a_session_does_not_claim_a_late_submission_warning() {
     assert_eq!(h.frame().await["id"], 5);
     h.finish().await;
 }
+
+fn step(seq: u64, name: &str, mut data: Value) -> Value {
+    data["turn_id"] = json!("turn");
+    data["request_id"] = json!("request");
+    json!({"id":format!("step-{seq}"),"sequence":seq,"create_at":1,"type":"step","name":name,"data":data})
+}
+
+fn tool_events() -> Vec<Value> {
+    let read = json!({"id":"a","name":"read","input":{"path":"notes","offset":2}});
+    let mcp = json!({"id":"b","name":"mcp_opaque","input":{},"mcp":{
+        "serverId":"temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:docs","toolName":"find/item"
+    }});
+    let write = json!({"id":"c","name":"write","input":{"path":"new","content":"created"}});
+    let start = json!({"call_event_id":"step-11","call_id":"a"});
+    vec![
+        step(9, "tool-use-start", json!({"call_id":"a","name":"read"})),
+        step(10, "tool-use", json!({"call":read})),
+        step(11, "tool-call", json!({"calls":[read,mcp,write]})),
+        step(12, "tool-start", start.clone()),
+        step(
+            13,
+            "tool-completed",
+            json!({"call_event_id":"step-11","call_id":"a","result":{"content":"early"}}),
+        ),
+        step(
+            14,
+            "tool-result",
+            json!({"call_event_id":"step-11","results":[
+                {"call_id":"a","result":{"content":"read failed","isError":true,"structuredContent":{"private":"hidden"}}},
+                {"call_id":"b","result":{"content":[{"type":"text","text":"match"},{"type":"image","source":{
+                    "type":"base64","mediaType":"image/png","data":"AQID"
+                }}]}},
+                {"call_id":"c","result":{"content":"written","structuredContent":{"diff":"--- /dev/null\n"}}},
+                {"call_id":"orphan","result":{"content":"unknown"}}
+            ]}),
+        ),
+        step(15, "tool-start", start),
+        step(16, "tool-use", json!({"call":read})),
+        step(
+            17,
+            "tool-completed",
+            json!({"call_event_id":"step-11","call_id":"a","result":{"content":"late"}}),
+        ),
+    ]
+}
+
+type Calls = std::collections::BTreeMap<String, Value>;
+
+async fn batch(h: &mut Harness, branch: &str) -> Calls {
+    let mut calls = Calls::new();
+    for index in 0..10 {
+        let patch = update(h, "tool_call_update").await;
+        let id = patch["toolCallId"].as_str().unwrap().to_owned();
+        assert!(patch.get("rawOutput").is_none() && patch.get("_meta").is_none());
+        assert!(!patch.to_string().contains("hidden"));
+        let call = calls.entry(id).or_insert_with(|| json!({}));
+        for (key, value) in patch.as_object().unwrap() {
+            if !matches!(key.as_str(), "toolCallId" | "sessionUpdate") {
+                assert_ne!(&call[key], value, "unchanged field in {patch}");
+                call[key] = value.clone();
+            }
+        }
+        match index {
+            0 => {
+                assert_eq!(patch["name"], "read");
+                assert_eq!(patch["status"], "pending");
+                assert!(patch.get("rawInput").is_none());
+            }
+            1 => assert_eq!(patch["rawInput"]["offset"], 2),
+            4 => assert_eq!(patch["status"], "in_progress"),
+            5 => assert_eq!(patch["content"][0]["content"]["text"], "early"),
+            _ => {}
+        }
+    }
+    assert_eq!(calls.len(), 4);
+    for (id, name, title, status, text) in [
+        ("a", "read", "Read notes:2", "failed", "read failed"),
+        ("b", "mcp_opaque", "docs/find/item", "completed", "match"),
+        ("c", "write", "Write new", "completed", "written"),
+        ("orphan", "", "", "completed", "unknown"),
+    ] {
+        let call = &calls[&json!([branch, "request", id]).to_string()];
+        assert_eq!(call["name"].as_str().unwrap_or_default(), name);
+        assert_eq!(call["title"].as_str().unwrap_or_default(), title);
+        assert_eq!(call["status"], status);
+        assert_eq!(call["content"][0]["content"]["text"], text);
+        assert_eq!(
+            call["content"].as_array().unwrap().len(),
+            if id == "b" { 2 } else { 1 }
+        );
+        if id == "b" {
+            assert_eq!(call["content"][1]["content"]["data"], "AQID");
+        }
+        if id == "a" {
+            let path = std::fs::canonicalize("/tmp").unwrap().join("notes");
+            assert_eq!(call["locations"], json!([{"path":path,"line":2}]));
+            assert_eq!(call["kind"], "read");
+        }
+    }
+    calls
+}
+
+#[tokio::test]
+async fn live_tools_and_replay_fold_identically_across_branches() {
+    let (mut h, mut c) = open(false).await;
+    let events = tool_events();
+    let mut live = Calls::new();
+    for branch in ["main", "child"] {
+        if branch == "child" {
+            c.event("main", changed("child", 18));
+            c.switched("child").await;
+        }
+        for event in &events {
+            c.event(branch, event.clone());
+        }
+        live.extend(batch(&mut h, branch).await);
+    }
+    assert_eq!(live.len(), 8);
+    c.event("child", message("barrier", 18));
+    c.event("child", terminal("barrier", 19, "applied"));
+    update(&mut h, "user_message").await;
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({})).await;
+    let tree = json!({"defaultBranchId":"child","branches":[
+        {"branchId":"main","state":"ended","head":18},
+        {"branchId":"child","state":"open","head":19,"parentBranchId":"main","branchPoint":17}
+    ]});
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(19, json!([]))).await;
+    let mut replayed = Calls::new();
+    for (branch, through) in [("main", 17), ("child", 19)] {
+        c.answer("session.history", page(through, json!(events)))
+            .await;
+        replayed.extend(batch(&mut h, branch).await);
+    }
+    c.answer("session.branches", tree).await;
+    update(&mut h, "replay_complete").await;
+    update(&mut h, "state_update").await;
+    assert_eq!(h.frame().await["id"], 3);
+    assert_eq!(live, replayed);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resume_without_replay_announces_only_open_calls_before_offline_settlement() {
+    let (mut h, mut c) = initialized().await;
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":12})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":12,
+        "turn":{"sequence":1,"turnId":"turn","ended":false}}),
+    )
+    .await;
+    let events = tool_events();
+    c.answer(
+        "session.history",
+        page(
+            12,
+            json!([
+                step(
+                    2,
+                    "tool-result",
+                    json!({"results":[{"call_id":"old","result":{"content":"old"}}]})
+                ),
+                events[0],
+                events[1],
+                events[3]
+            ]),
+        ),
+    )
+    .await;
+    c.directory("main").await;
+    let call = update(&mut h, "tool_call_update").await;
+    assert_eq!(call["status"], "in_progress");
+    assert_eq!(call["name"], "read");
+    assert_eq!(call["rawInput"]["path"], "notes");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 2);
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer("session.attach", json!({"sequence":14})).await;
+    c.directory("main").await;
+    let read = c.call("session.history").await;
+    assert_eq!(read["params"]["after"], 12);
+    c.ok(
+        &read,
+        page(
+            14,
+            json!([step(
+                14,
+                "tool-result",
+                json!({"results":[
+                    {"call_id":"a","result":{"content":"done"}}
+                ]})
+            )]),
+        ),
+    );
+    update(&mut h, "session_info_update").await;
+    let result = update(&mut h, "tool_call_update").await;
+    assert_eq!(result["toolCallId"], call["toolCallId"]);
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["content"][0]["content"]["text"], "done");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn detaching_a_command_keeps_the_same_entry_until_the_background_result() {
+    let (mut h, mut c) = open(false).await;
+    c.event(
+        "main",
+        step(
+            9,
+            "tool-call",
+            json!({"calls":[
+                {"id":"c","name":"exec","input":{"command":"build","runInBackground":true}}
+            ]}),
+        ),
+    );
+    let call = update(&mut h, "tool_call_update").await;
+    assert_eq!(call["name"], "exec");
+    c.event(
+        "main",
+        step(
+            10,
+            "tool-start",
+            json!({"call_id":"c","call_event_id":"step-9"}),
+        ),
+    );
+    let running = update(&mut h, "tool_call_update").await;
+    assert_eq!(running["status"], "in_progress");
+    assert_eq!(running["toolCallId"], call["toolCallId"]);
+    c.event("main", json!({"sequence":11,"create_at":1,"type":"exec","name":"started",
+        "data":{"turn_id":"turn","request_id":"request","call_id":"c","task_id":"task","description":"build","output_path":""}}));
+    let state = update(&mut h, "state_update").await;
+    assert_eq!(state["background"][0]["toolCallId"], call["toolCallId"]);
+    c.event(
+        "main",
+        step(
+            12,
+            "tool-result",
+            json!({"results":[
+                {"call_id":"c","result":{"content":"detached"}}
+            ]}),
+        ),
+    );
+    let detached = update(&mut h, "tool_call_update").await;
+    assert!(detached.get("status").is_none());
+    assert_eq!(detached["toolCallId"], call["toolCallId"]);
+    c.event(
+        "main",
+        json!({"sequence":13,"create_at":1,"type":"exec","name":"ended",
+        "data":{"task_id":"task","status":"completed","result":{"content":"built"}}}),
+    );
+    let result = update(&mut h, "tool_call_update").await;
+    assert_eq!(result["toolCallId"], call["toolCallId"]);
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["content"][0]["content"]["text"], "built");
+    assert_eq!(
+        update(&mut h, "state_update").await["background"],
+        json!([])
+    );
+    h.finish().await;
+}

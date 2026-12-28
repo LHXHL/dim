@@ -1,5 +1,6 @@
 mod activity;
 mod receipts;
+mod tools;
 use super::*;
 pub(super) use activity::loaded_message;
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};

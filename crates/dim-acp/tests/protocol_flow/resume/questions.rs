@@ -64,18 +64,42 @@ async fn snapshot(c: &mut Controls, pending: Option<&str>) -> Value {
     c.call("session.branches").await
 }
 
-async fn finish_switch(h: &mut Harness, c: &mut Controls, verify: &Value) {
+async fn finish_switch(h: &mut Harness, c: &mut Controls, verify: &Value, pending: Option<&str>) {
     c.ok(verify, json!({"defaultBranchId":"child","branches":[]}));
+    if let Some(id) = pending {
+        let tool = update(h, "tool_call_update").await;
+        assert_eq!(tool["toolCallId"], json!(["child", id, id]).to_string());
+        assert_eq!(tool["name"], "ask_user");
+    }
     tokio::select! {
         state=update(h,"state_update")=>assert_eq!(state["state"],"running"),
         call=c.native.recv()=>panic!("unexpected reread {call:?}"),
     }
 }
 
-async fn popup(h: &mut Harness, id: &str) -> Value {
-    let f = tokio::time::timeout(Duration::from_secs(3), h.frame())
+async fn interaction(h: &mut Harness, tool_status: Option<&str>) -> Value {
+    let first = tokio::time::timeout(Duration::from_secs(3), h.frame())
         .await
         .unwrap();
+    let Some(status) = tool_status else {
+        return first;
+    };
+    let second = h.frame().await;
+    let (tool, interaction) = if first["method"] == "session/update" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(
+        tool["params"]["update"]["sessionUpdate"],
+        "tool_call_update"
+    );
+    assert_eq!(tool["params"]["update"]["status"], status);
+    interaction
+}
+
+async fn popup(h: &mut Harness, id: &str, tool_status: Option<&str>) -> Value {
+    let f = interaction(h, tool_status).await;
     assert_eq!(f["method"], "elicitation/create", "{f}");
     assert_eq!(
         f["params"]["requestedSchema"]["properties"]["q0"]["title"],
@@ -84,10 +108,8 @@ async fn popup(h: &mut Harness, id: &str) -> Value {
     f["id"].clone()
 }
 
-async fn dismissed(h: &mut Harness, id: Value) {
-    let f = tokio::time::timeout(Duration::from_secs(3), h.frame())
-        .await
-        .unwrap();
+async fn dismissed(h: &mut Harness, id: Value, tool_status: Option<&str>) {
+    let f = interaction(h, tool_status).await;
     assert_eq!(f["method"], "$/cancel_request", "{f}");
     assert_eq!(f["params"]["requestId"], id);
 }
@@ -135,6 +157,15 @@ async fn ordinary_tool_traffic_does_not_delay_switch_cancel_or_prompt() {
     );
     c.ok(&verify, json!({"defaultBranchId":"child","branches":[]}));
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    for i in 0..10 {
+        let call = update(&mut h, "tool_call_update").await;
+        let result = update(&mut h, "tool_call_update").await;
+        let id = format!("call-{i}");
+        assert_eq!(call["toolCallId"], json!(["child", id, id]).to_string());
+        assert_eq!(call["name"], "read");
+        assert_eq!(result["toolCallId"], call["toolCallId"]);
+        assert_eq!(result["status"], "completed");
+    }
     h.barrier(&mut c, 5).await;
     h.cancel().await;
     h.unkeyed(3, "queued").await;
@@ -162,10 +193,14 @@ async fn answered_during_switch_is_not_reopened_by_an_older_snapshot() {
     c.event("main", changed("child", 9));
     let verify = snapshot(&mut c, Some("live")).await;
     c.event("child", asked("live", 2, "ask_user"));
-    let id = popup(&mut h, "live").await;
+    let id = popup(&mut h, "live", None).await;
     c.event("child", answered("live", 3));
-    dismissed(&mut h, id).await;
-    finish_switch(&mut h, &mut c, &verify).await;
+    dismissed(&mut h, id, None).await;
+    finish_switch(&mut h, &mut c, &verify, Some("live")).await;
+    assert_eq!(
+        update(&mut h, "tool_call_update").await["status"],
+        "completed"
+    );
     no_popup(h, c).await;
 }
 
@@ -174,11 +209,11 @@ async fn switching_to_a_pending_question_opens_it_once() {
     let (mut h, mut c) = questions().await;
     c.event("main", changed("child", 9));
     let verify = snapshot(&mut c, Some("pending")).await;
-    finish_switch(&mut h, &mut c, &verify).await;
-    let id = popup(&mut h, "pending").await;
+    finish_switch(&mut h, &mut c, &verify, Some("pending")).await;
+    let id = popup(&mut h, "pending", None).await;
     c.event("child", asked("pending", 2, "ask_user"));
     c.event("child", answered("pending", 3));
-    dismissed(&mut h, id).await;
+    dismissed(&mut h, id, Some("completed")).await;
     no_popup(h, c).await;
 }
 
@@ -186,12 +221,12 @@ async fn switching_to_a_pending_question_opens_it_once() {
 async fn another_branch_can_dismiss_its_question_after_a_switch() {
     let (mut h, mut c) = questions().await;
     c.event("member", asked("member", 1, "ask_user"));
-    let id = popup(&mut h, "member").await;
+    let id = popup(&mut h, "member", None).await;
     c.event("main", changed("child", 9));
     let verify = snapshot(&mut c, None).await;
-    finish_switch(&mut h, &mut c, &verify).await;
+    finish_switch(&mut h, &mut c, &verify, None).await;
     c.event("member", answered("member", 2));
-    dismissed(&mut h, id).await;
+    dismissed(&mut h, id, None).await;
     no_popup(h, c).await;
 }
 
@@ -199,14 +234,14 @@ async fn another_branch_can_dismiss_its_question_after_a_switch() {
 async fn offline_answer_is_not_reopened_when_the_default_moves() {
     let (mut h, mut c) = questions().await;
     c.event("main", asked("old", 9, "ask_user"));
-    let id = popup(&mut h, "old").await;
+    let id = popup(&mut h, "old", Some("pending")).await;
     c.frames.send(json!("fixture")).unwrap();
-    dismissed(&mut h, id).await;
+    dismissed(&mut h, id, None).await;
     c.answer("session.attach", json!({"sequence":11})).await;
     c.directory("child").await;
     update(&mut h, "session_info_update").await;
     let verify = snapshot(&mut c, None).await;
-    finish_switch(&mut h, &mut c, &verify).await;
+    finish_switch(&mut h, &mut c, &verify, None).await;
     no_popup(h, c).await;
 }
 
@@ -214,7 +249,7 @@ async fn offline_answer_is_not_reopened_when_the_default_moves() {
 async fn an_answer_already_in_the_resume_snapshot_closes_the_live_question() {
     let (mut h, mut c) = questions().await;
     c.event("main", asked("live", 9, "ask_user"));
-    let id = popup(&mut h, "live").await;
+    let id = popup(&mut h, "live", Some("pending")).await;
     let first = begin(&mut h, &mut c, 3).await;
     let answer = answered("live", 10);
     c.event("main", answer.clone());
@@ -228,9 +263,12 @@ async fn an_answer_already_in_the_resume_snapshot_closes_the_live_question() {
     )
     .await;
     c.directory("main").await;
+    for status in ["pending", "completed"] {
+        assert_eq!(update(&mut h, "tool_call_update").await["status"], status);
+    }
     update(&mut h, "replay_complete").await;
     update(&mut h, "state_update").await;
     assert_eq!(h.frame().await["id"], 3);
-    dismissed(&mut h, id).await;
+    dismissed(&mut h, id, None).await;
     no_popup(h, c).await;
 }

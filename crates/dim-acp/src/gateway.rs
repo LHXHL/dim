@@ -4166,6 +4166,22 @@ impl Gateway {
                 return Ok(());
             }
             if session.v2.hold_switch(&method, &params)? {
+                let event = resume::notice_event(&method, &params);
+                if session
+                    .v2
+                    .switching
+                    .as_ref()
+                    .is_some_and(|s| !s.reconnecting())
+                    && event["type"] == "step"
+                    && matches!(event["name"].as_str(), Some("tool-call" | "tool-result"))
+                {
+                    let notice = if method == "session.display" {
+                        decode_native::<DisplayNotice>(params)?.into()
+                    } else {
+                        decode_native(params)?
+                    };
+                    self.observe_questions(&notice);
+                }
                 return Ok(());
             }
         }
@@ -4586,7 +4602,7 @@ impl Gateway {
         }
     }
 
-    async fn event_notice(&mut self, notice: EventNotice) -> Result<(), Error> {
+    fn observe_questions(&mut self, notice: &EventNotice) {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) {
             let settled = if notice.event.sequence
                 > session
@@ -4616,21 +4632,13 @@ impl Gateway {
             }
             self.questions(&notice.session_id);
         }
+    }
+
+    async fn event_notice(&mut self, notice: EventNotice) -> Result<(), Error> {
+        self.observe_questions(&notice);
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&notice.session_id) else {
             return Ok(());
         };
-        if session
-            .v2
-            .switching
-            .as_ref()
-            .is_some_and(|s| !s.reconnecting())
-            && matches!(
-                notice.event.content,
-                EventContent::ToolCall(_) | EventContent::ToolResult(_)
-            )
-        {
-            return Ok(());
-        }
         if self.protocol == ProtocolVersion::V2
             && notice.branch_id == ROOT_BRANCH_ID
             && let EventContent::BranchDefault(change) = &notice.event.content

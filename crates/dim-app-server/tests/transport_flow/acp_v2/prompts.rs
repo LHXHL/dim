@@ -1801,3 +1801,46 @@ async fn idle_cancel_after_append_preserves_the_next_model_error() {
     assert_eq!(idle["error"]["message"], "unexpected real error");
     f.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_calls_keep_their_name_input_and_result_on_replay() {
+    let store = super::super::deletion::Store::new();
+    let mut config = store.config();
+    config.session_defaults.tools = Some(vec!["echo".into()]);
+    config.session_defaults.permission_policy.allowed_tools = vec!["echo".into()];
+    let (server, _) = launch_with_agent(Arc::new(MockTools), config).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let opened = peer.ok("session/new", json!({"cwd":store.0})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    let mut request = prompt(id, "tool");
+    request["prompt"][0]["text"] = json!(r#"tool:echo {"text":"hello"}"#);
+    peer.ok("session/prompt", request).await;
+    peer.ended(1).await;
+    let tools = |updates: &[Value]| {
+        updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "tool_call_update")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let live = tools(&peer.updates);
+    let first = live.first().unwrap();
+    assert_eq!(first["name"], "echo");
+    assert_eq!(first["title"], "echo");
+    assert!(live.iter().all(|u| u["toolCallId"] == first["toolCallId"]));
+    assert!(
+        live.iter()
+            .any(|u| u["rawInput"] == json!({"text":"hello"}))
+    );
+    let last = live.last().unwrap();
+    assert_eq!(last["status"], "completed");
+    assert_eq!(last["content"][0]["content"]["text"], "hello");
+    peer.updates.clear();
+    let replay = json!({"sessionId":id,"cwd":store.0,"replayFrom":{"type":"start"}});
+    peer.ok("session/resume", replay).await;
+    assert_eq!(tools(history(&peer.updates)), live);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
