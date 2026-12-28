@@ -2320,3 +2320,57 @@ async fn overflow_during_reconnect_continues_from_the_delivered_page() {
     update(&mut h, "config_option_update").await;
     h.finish().await;
 }
+
+#[tokio::test]
+async fn reconnect_waits_for_output_space_without_losing_another_session() {
+    let (mut h, mut c) = open(false).await;
+    let mut read = reconnect_read(&mut c, "fixture", 296).await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"other","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":0})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":0,"turn":null}),
+    )
+    .await;
+    c.directory("main").await;
+    assert!(h.answer(3).await["result"].is_object());
+    let part = "z".repeat(65536);
+    for first in (9..185).step_by(16) {
+        let events = (first..first + 16)
+            .map(|n| delta(n, "text", &part))
+            .collect::<Vec<_>>();
+        c.ok(
+            &read,
+            json!({"through":296,"nextAfter":first+15,"done":false,"events":events}),
+        );
+        read = c.call("session.history").await;
+    }
+    let events = (185..=296)
+        .map(|n| delta(n, "text", &part))
+        .collect::<Vec<_>>();
+    c.ok(&read, page(296, json!(events)));
+    for _ in 9..=296 {
+        assert_eq!(
+            update(&mut h, "agent_message_chunk").await["content"]["text"],
+            part
+        );
+    }
+    update(&mut h, "config_option_update").await;
+    h.request(4, "session/close", json!({"sessionId":"other"}))
+        .await;
+    c.directory("main").await;
+    c.answer(
+        "session.list",
+        json!([{"sessionId":"other","attachedClients":2}]),
+    )
+    .await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert_eq!(h.answer(4).await["result"], json!({}));
+    h.finish().await;
+}

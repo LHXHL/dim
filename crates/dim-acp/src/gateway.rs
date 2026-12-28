@@ -4745,14 +4745,19 @@ impl Gateway {
                 if matches!(&update, v2::SessionUpdate::StateUpdate(_)) {
                     session.v2.activity.reported = true;
                 }
-                self.outbox.notify(
-                    &self.cx,
-                    "session/update",
-                    encode_native(v2::UpdateSessionNotification::new(
-                        notice.session_id.clone(),
-                        update,
-                    ))?,
-                )?;
+                let params = encode_native(v2::UpdateSessionNotification::new(
+                    notice.session_id.clone(),
+                    update,
+                ))?;
+                if session
+                    .v2
+                    .switching
+                    .as_ref()
+                    .is_some_and(resume::Switch::reconnecting)
+                {
+                    self.outbox.wait_for_room("session/update", &params).await?;
+                }
+                self.outbox.notify(&self.cx, "session/update", params)?;
             }
             session.v2.event(&notice, &session.projection.branch)?;
             if let Some((input, user)) = image {
