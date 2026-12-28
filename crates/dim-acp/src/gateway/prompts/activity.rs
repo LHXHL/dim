@@ -93,6 +93,39 @@ impl Gateway {
     }
 }
 
+impl State {
+    pub(in crate::gateway) fn track_tools(
+        &mut self,
+        branch: &str,
+        turn: Option<&str>,
+        event: &EventContent,
+    ) {
+        let Some(turn) = turn else { return };
+        let tools = &mut self.activity.tools;
+        match event {
+            EventContent::ToolCall(batch) if batch.turn_id == turn => {
+                for call in &batch.calls {
+                    if call.name != dim_client::question::TOOL {
+                        tools.insert(
+                            tool_id(branch, &batch.request_id, &call.id),
+                            ToolActivity::Runnable,
+                        );
+                    }
+                }
+            }
+            EventContent::ToolCompleted(d) if d.turn_id == turn => {
+                tools.remove(&tool_id(branch, &d.request_id, &d.call_id));
+            }
+            EventContent::ToolResult(d) if d.turn_id == turn => {
+                for result in &d.results {
+                    tools.remove(&tool_id(branch, &d.request_id, &result.call_id));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Session {
     pub(in crate::gateway) fn interaction_update(
         &mut self,
@@ -340,8 +373,13 @@ impl Session {
         let active = self.active_v2();
         let mut updates = Vec::new();
         let mut settled = None;
-        let activity = &mut self.v2.activity;
         let projection = &mut self.projection;
+        self.v2.track_tools(
+            &projection.branch,
+            projection.turn.as_deref(),
+            &event.content,
+        );
+        let activity = &mut self.v2.activity;
         activity.model.event(&event.content, None);
         match &event.content {
             EventContent::Input(d) => {
@@ -414,30 +452,6 @@ impl Session {
             }
             EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
                 settled = Some(Reason::EndTurn);
-            }
-            EventContent::ToolCall(batch) if projection.turn.as_ref() == Some(&batch.turn_id) => {
-                for call in &batch.calls {
-                    if call.name != dim_client::question::TOOL {
-                        activity.tools.insert(
-                            tool_id(&projection.branch, &batch.request_id, &call.id),
-                            ToolActivity::Runnable,
-                        );
-                    }
-                }
-            }
-            EventContent::ToolCompleted(d) if projection.turn.as_ref() == Some(&d.turn_id) => {
-                activity
-                    .tools
-                    .remove(&tool_id(&projection.branch, &d.request_id, &d.call_id));
-            }
-            EventContent::ToolResult(d) if projection.turn.as_ref() == Some(&d.turn_id) => {
-                for result in &d.results {
-                    activity.tools.remove(&tool_id(
-                        &projection.branch,
-                        &d.request_id,
-                        &result.call_id,
-                    ));
-                }
             }
             EventContent::ExecStarted(d) => {
                 let id = json!(["background", d.task_id]).to_string();

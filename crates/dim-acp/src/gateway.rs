@@ -3021,6 +3021,13 @@ impl Gateway {
                                 }
                                 if segment.branch == branch {
                                     fold_questions(&mut session.questions, &branch, &event);
+                                    if self.protocol == ProtocolVersion::V2 {
+                                        session.v2.track_tools(
+                                            &branch,
+                                            prepared.turn.as_deref(),
+                                            &event.content,
+                                        );
+                                    }
                                 }
                                 let updates = session.projection.event(&event);
                                 let snapshots =
