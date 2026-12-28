@@ -2154,3 +2154,30 @@ async fn close_publishes_the_buffered_turn_end_after_a_retried_page() {
     assert_eq!(h.frame().await["id"], 3);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn deletion_waits_for_subscription_and_bounds_the_closed_notice() {
+    for notify in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        let attach = c.call("session.attach").await;
+        h.request(3, "session/delete", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 4).await;
+        c.reject(&attach, "service_reloading");
+        c.attach("main").await;
+        c.answer("session.delete", json!({"deleted":true})).await;
+        h.barrier(&mut c, 5).await;
+        if notify {
+            c.frames.send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).unwrap();
+            assert_eq!(h.answer(3).await["result"], json!({}));
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::resume();
+            assert_eq!(h.answer(3).await["error"]["code"], -32001);
+        }
+        h.finish().await;
+    }
+}

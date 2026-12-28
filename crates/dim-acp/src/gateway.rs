@@ -3381,7 +3381,7 @@ impl Gateway {
                 if self
                     .closing
                     .get(&id)
-                    .is_some_and(|c| c.stage == CloseStage::Waiting && c.deadline == deadline)
+                    .is_some_and(|c| c.stage != CloseStage::Sent && c.deadline == deadline)
                 {
                     if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                         s.v2.close_timeout(&id)?;
