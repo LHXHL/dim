@@ -168,7 +168,7 @@ impl State {
         self.close_error = None;
         self.seen.clear();
         self.stops.clear();
-        self.activity.stop_pending = false;
+        self.activity.disconnected();
         for p in &mut self.pending {
             if let Stage::Sending(sent, abort) = &p.stage {
                 p.sent |= *sent.get_or_init(|| false);

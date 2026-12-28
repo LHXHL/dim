@@ -26,6 +26,13 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    pub(super) fn disconnected(&mut self) {
+        self.stop_pending = false;
+        for tool in self.tools.values_mut() {
+            *tool = ToolActivity::Runnable;
+        }
+    }
+
     fn finish_compaction(&mut self, start: Option<u64>) -> bool {
         let trigger = start.and_then(|start| self.compacting.remove(&start));
         if matches!(trigger, None | Some(CompactionTrigger::Manual)) {
@@ -546,7 +553,18 @@ pub(in crate::gateway) async fn recover_gap(
         let next = page.next(after, Some(through)).map_err(cursor_error)?;
         for raw in page.events {
             let event = decode_native::<Event>(raw)?;
-            if start(&event).is_some_and(|sequence| outstanding.remove(&sequence))
+            let current_turn = prepared
+                .turn
+                .as_ref()
+                .is_some_and(|turn| match &event.content {
+                    EventContent::TurnStart(data) => &data.turn_id == turn,
+                    EventContent::ToolCall(data) => &data.turn_id == turn,
+                    EventContent::ToolCompleted(data) => &data.turn_id == turn,
+                    EventContent::ToolResult(data) => &data.turn_id == turn,
+                    _ => false,
+                });
+            if current_turn
+                || start(&event).is_some_and(|sequence| outstanding.remove(&sequence))
                 || matches!(&event.content, EventContent::TurnEnd(_))
                 || matches!(
                     &event.content,
