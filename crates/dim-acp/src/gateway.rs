@@ -3654,6 +3654,7 @@ impl Gateway {
                                 }
                             } else {
                                 self.event_notice(EventNotice {
+                                    usage_source: None,
                                     session_id: id.clone(),
                                     branch_id: branch.clone(),
                                     event,

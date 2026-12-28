@@ -5,7 +5,7 @@ use crate::connection::outbound::Sender;
 use crate::connection::tree_protocol as wire;
 use crate::{mcp::identity as mcp_identity, mcp::identity::ToolIdentities};
 use dim_agent_capabilities::host::session_broadcast::{
-    SessionBroadcast, SessionBroadcastEvent, session_channel,
+    SessionBroadcast, SessionBroadcastEvent, UsageCall, session_channel,
 };
 use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::permission::approval::ApprovalToolMetas;
@@ -498,6 +498,16 @@ impl Forward {
                                 thread_ref: connection.thread_ref_input(),
                                 replace: connection.replace_marker(),
                                 replaced_by: notice.replaced_by.clone(),
+                                usage_source: match (&event.kind, &notice.usage_call) {
+                                    (EventKind::ModelUsage(data), Some(call))
+                                        if version >= 3
+                                            && connection
+                                                .offers(dim_agent_types::USAGE_SOURCE_FEATURE) =>
+                                    {
+                                        Some(usage_source(call, &data.usage))
+                                    }
+                                    _ => None,
+                                },
                                 approval_tool,
                                 approval_grant,
                             },
@@ -534,7 +544,31 @@ impl Forward {
     }
 }
 
+fn usage_source(call: &UsageCall, usage: &dim_agent_types::Usage) -> dim_agent_types::UsageSource {
+    use dim_agent_types::ModelProtocol::*;
+    let checked = usage.cache_read_tokens.is_some_and(|read| {
+        let cached = read + usage.cache_write_tokens.unwrap_or_default();
+        match call.protocol {
+            Some(Anthropic) => cached == 0.0 || cached > usage.prompt_tokens - cached,
+            Some(
+                OpenaiChat | OpenaiCompatible | OpenaiResponses | Xai | XaiResponses | Gemini
+                | Bedrock,
+            ) => {
+                cached <= usage.prompt_tokens
+                    && usage.reasoning_tokens.unwrap_or_default() <= usage.completion_tokens
+            }
+            Some(Jev) | None => false,
+        }
+    });
+    dim_agent_types::UsageSource {
+        provider_id: call.provider_id.clone(),
+        model_id: call.model_id.clone(),
+        checked,
+    }
+}
+
 struct Projection {
+    usage_source: Option<dim_agent_types::UsageSource>,
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
     web_search: bool,
@@ -553,6 +587,7 @@ fn project(
     projection: Projection,
 ) -> Option<Notification> {
     let Projection {
+        usage_source,
         identities,
         mcp_identity,
         web_search,
@@ -619,6 +654,7 @@ fn project(
         })
         .map(|event| {
             Notification::TreeEvent(wire::EventNotice {
+                usage_source,
                 session_id: session_id.to_owned(),
                 branch_id: branch_id.to_owned(),
                 event,
