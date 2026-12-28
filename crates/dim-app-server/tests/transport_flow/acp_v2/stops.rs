@@ -565,3 +565,55 @@ async fn resume_after_targeted_stop(started: bool) {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_after_compaction_skips_an_oversized_previous_turn() {
+    use super::super::super::{
+        branch_context::{CompactionGate, launch_context},
+        history_window::{Plan, StreamingModel, turn},
+    };
+
+    let model = Arc::new(StreamingModel::default());
+    let gate = Arc::new(CompactionGate {
+        model: Some(model.clone()),
+        ..Default::default()
+    });
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let home = private_temp_dir("acp-compact-");
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":home.path(),"tools":[],"model":{"provider":"mock","modelId":"initial"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let text = "hello ".repeat(24);
+    for _ in 0..3 {
+        turn(&mut client, &model, id, &text, Plan::Chunks(1)).await;
+    }
+    let oversized = Plan::Huge(17 * 1024 * 1024);
+    turn(&mut client, &model, id, "last", oversized).await;
+    gate.proceed.notify_one();
+    let branch = json!({"sessionId":id,"branchId":"main"});
+    let compact = client.rpc("session.context.compact", branch.clone()).await;
+    assert_eq!(compact["result"]["status"], "completed", "{compact}");
+    assert_ok(&client.rpc("session.idle", branch).await);
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    peer.ok("session/resume", json!({"sessionId":id,"cwd":home.path()}))
+        .await;
+    let states: Vec<_> = peer
+        .updates
+        .iter()
+        .filter_map(|u| u["state"].as_str())
+        .collect();
+    assert_eq!(states, ["idle"]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
