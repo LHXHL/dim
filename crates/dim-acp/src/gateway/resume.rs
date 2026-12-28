@@ -116,9 +116,8 @@ impl Pending {
             s.activity_v2(&notice.event, images)
         } else {
             s.tool_updates(
-                &notice.branch_id,
                 &notice.event,
-                prompts::tools::View::Tracked,
+                prompts::tools::View::Tracked(&notice.branch_id),
                 images,
             )
         };

@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use v2::{SessionUpdate as Update, ToolCallStatus as Status, ToolCallUpdate as Call, ToolKind};
 
 #[derive(PartialEq)]
-pub(in crate::gateway) enum View {
+pub(in crate::gateway) enum View<'a> {
     Current,
-    Tracked,
-    Switching,
+    Tracked(&'a str),
+    Switching(&'a str),
 }
 
 #[derive(Clone)]
@@ -377,14 +377,18 @@ impl Tools {
 
     pub(in crate::gateway) fn event(
         &mut self,
-        branch: &str,
+        current: &str,
         cwd: &str,
         event: &EventContent,
         sequence: u64,
-        view: View,
+        view: View<'_>,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
         let mut updates = Vec::new();
+        let branch = match view {
+            View::Current => current,
+            View::Tracked(source) | View::Switching(source) => source,
+        };
         let id = |request: &str, call: &str| tool_id(branch, request, call);
         let call = |request: &str, c: &ToolCallView| {
             describe(
@@ -429,7 +433,7 @@ impl Tools {
                 }
                 r.sequence = r.sequence.max(sequence);
                 if let EventContent::ExecStarted(start) = event {
-                    r.deferred = view == View::Switching && r.task.is_none();
+                    r.deferred = matches!(view, View::Switching(_)) && r.task.is_none();
                     r.task = Some(start.task_id.clone());
                     if r.call.name.is_value() {
                         patch.title = Default::default();

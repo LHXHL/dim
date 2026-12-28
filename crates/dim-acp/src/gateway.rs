@@ -4241,9 +4241,8 @@ impl Gateway {
                 if !sw.reconnecting() {
                     let mut images = Vec::new();
                     for update in session.tool_updates(
-                        &notice.branch_id,
                         &notice.event,
-                        prompts::tools::View::Switching,
+                        prompts::tools::View::Switching(&notice.branch_id),
                         &mut images,
                     ) {
                         session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
@@ -4776,9 +4775,8 @@ impl Gateway {
             session.v2.event(&notice)?;
             let mut images = Vec::new();
             for update in session.tool_updates(
-                &notice.branch_id,
                 &notice.event,
-                prompts::tools::View::Tracked,
+                prompts::tools::View::Tracked(&notice.branch_id),
                 &mut images,
             ) {
                 session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;

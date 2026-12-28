@@ -269,14 +269,13 @@ impl Session {
     }
     pub(in crate::gateway) fn tool_updates(
         &mut self,
-        branch: &str,
         event: &Event,
-        view: tools::View,
+        view: tools::View<'_>,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
         let before = self.v2.tools.background();
         let mut updates = self.v2.tools.event(
-            branch,
+            &self.projection.branch,
             &self.cwd,
             &event.content,
             event.sequence,
@@ -410,12 +409,7 @@ impl Session {
                 settled = Some(Reason::EndTurn);
             }
             _ => {
-                return self.tool_updates(
-                    &self.projection.branch.clone(),
-                    event,
-                    tools::View::Current,
-                    images,
-                );
+                return self.tool_updates(event, tools::View::Current, images);
             }
         }
         if let Some(reason) = settled {
