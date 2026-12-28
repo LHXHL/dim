@@ -837,3 +837,56 @@ async fn resuming_an_older_background_command_reads_its_original_input_when_avai
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn tool_images_leave_output_room_for_the_next_live_message() {
+    let (mut h, mut c) = open(false).await;
+    let mut blocks = vec![json!({"type":"text","text":"before"})];
+    for i in 0..4 {
+        blocks.push(json!({"type":"image","source":{"type":"file","fileId":format!("photo-{i}"),"mediaType":"image/png"}}));
+    }
+    blocks.push(json!({"type":"text","text":"after"}));
+    c.event(
+        "main",
+        step(
+            9,
+            "tool-result",
+            json!({"results":[{"call_id":"big","result":{"content":blocks}}]}),
+        ),
+    );
+    let data = "A".repeat(4 * 1024 * 1024 - 1024);
+    for _ in 0..4 {
+        c.answer("attachment.read", json!({"data":data,"eof":false}))
+            .await;
+        c.answer("attachment.read", json!({"data":"","eof":true}))
+            .await;
+    }
+    let start = timeout_at(h.deadline, h.peer.fill_buf())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!start.is_empty());
+    let text = "y".repeat(8192);
+    c.event("main", delta(10, "text", &text));
+    let result = update(&mut h, "tool_call_update").await;
+    assert_eq!(result["status"], "completed");
+    let content = result["content"].as_array().unwrap();
+    assert_eq!(content[0]["content"]["text"], "before");
+    for part in &content[1..3] {
+        assert_eq!(part["content"]["data"].as_str().unwrap().len(), data.len());
+    }
+    for part in &content[3..5] {
+        assert!(
+            part["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("frame limit")
+        );
+    }
+    assert_eq!(content[5]["content"]["text"], "after");
+    assert_eq!(
+        update(&mut h, "agent_message_chunk").await["content"]["text"],
+        text
+    );
+    h.finish().await;
+}

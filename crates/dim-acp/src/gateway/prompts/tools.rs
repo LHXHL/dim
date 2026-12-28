@@ -60,28 +60,53 @@ fn text(value: impl Into<String>) -> v2::ToolCallContent {
     Block::Text(v2::TextContent::new(value)).into()
 }
 
-fn visible(block: &ToolContentBlock, missing: &str) -> Option<v2::ToolCallContent> {
+const IMAGE_BUDGET: usize = crate::FRAME_LIMIT / 2;
+const OVERSIZED_IMAGE: &str = "[Image omitted: the result exceeds the output frame limit.]";
+
+fn image(image: v2::ImageContent, available: &mut usize) -> v2::ToolCallContent {
+    let block: v2::ToolCallContent = Block::Image(image).into();
+    let size = serde_json::to_vec(&block)
+        .expect("tool content is JSON")
+        .len();
+    if size > *available {
+        return text(OVERSIZED_IMAGE);
+    }
+    *available -= size;
+    block
+}
+
+fn visible(
+    block: &ToolContentBlock,
+    missing: &str,
+    available: &mut usize,
+) -> Option<v2::ToolCallContent> {
     match block {
         ToolContentBlock::Text { text: value } => {
             Some(text(preview(&ToolContent::Text(value.clone()))))
         }
         ToolContentBlock::Image { source } => match &source.data {
-            Some(data) => {
-                Some(Block::Image(v2::ImageContent::new(data, &source.media_type)).into())
-            }
+            Some(data) => Some(image(
+                v2::ImageContent::new(data, &source.media_type),
+                available,
+            )),
             None if source.file_id.is_some() => Some(text(missing)),
             None => None,
         },
     }
 }
 
+fn visible_blocks(blocks: &[ToolContentBlock], missing: &str) -> Vec<v2::ToolCallContent> {
+    let mut available = IMAGE_BUDGET;
+    blocks
+        .iter()
+        .filter_map(|b| visible(b, missing, &mut available))
+        .collect()
+}
+
 fn content(result: &ToolContent) -> Vec<v2::ToolCallContent> {
     match result {
         ToolContent::Text(_) => vec![text(preview(result))],
-        ToolContent::Blocks(blocks) => blocks
-            .iter()
-            .filter_map(|b| visible(b, "[Loading image…]"))
-            .collect(),
+        ToolContent::Blocks(blocks) => visible_blocks(blocks, "[Loading image…]"),
     }
 }
 
@@ -90,10 +115,7 @@ impl ImageRead {
         let Self::Tool(call, blocks) = self else {
             return None;
         };
-        let output = blocks
-            .iter()
-            .filter_map(|b| visible(b, UNAVAILABLE_IMAGE))
-            .collect::<Vec<_>>();
+        let output = visible_blocks(&blocks, UNAVAILABLE_IMAGE);
         Some(Update::ToolCallUpdate((*call).content(output)))
     }
 }
@@ -104,6 +126,7 @@ pub(super) async fn loaded_result(
     call: Call,
     blocks: Vec<ToolContentBlock>,
 ) -> Update {
+    let mut available = IMAGE_BUDGET;
     let mut files = Vec::new();
     let mut output = Vec::with_capacity(blocks.len());
     for block in blocks {
@@ -117,35 +140,22 @@ pub(super) async fn loaded_result(
                     },
             } => {
                 files.push((output.len(), file, media_type));
-                output.push(text(
-                    "[Image omitted: the result exceeds the output frame limit.]",
-                ));
+                output.push(text(OVERSIZED_IMAGE));
             }
-            block => output.extend(visible(&block, UNAVAILABLE_IMAGE)),
+            block => output.extend(visible(&block, UNAVAILABLE_IMAGE, &mut available)),
         }
     }
     let fallback = Update::ToolCallUpdate(call.clone().content(output.clone()));
-    let size = |part: &v2::ToolCallContent| {
-        serde_json::to_vec(part)
-            .expect("tool content is JSON")
-            .len()
-    };
-    let mut available = crate::FRAME_LIMIT.saturating_sub(
-        serde_json::to_vec(&v2::UpdateSessionNotification::new(id, fallback))
-            .expect("tool update is JSON")
-            .len()
-            + resume::UPDATE_OVERHEAD_BYTES,
-    );
+    let overhead = serde_json::to_vec(&v2::UpdateSessionNotification::new(id, fallback))
+        .expect("tool update is JSON")
+        .len()
+        + resume::UPDATE_OVERHEAD_BYTES;
+    available = available.min(crate::FRAME_LIMIT.saturating_sub(overhead));
     for (index, file, media) in files {
-        let block = match image_data(rpc, id, &file).await {
-            Ok(data) => Block::Image(v2::ImageContent::new(data, media)).into(),
+        output[index] = match image_data(rpc, id, &file).await {
+            Ok(data) => image(v2::ImageContent::new(data, media), &mut available),
             Err(_) => text(UNAVAILABLE_IMAGE),
         };
-        let extra = size(&block).saturating_sub(size(&output[index]));
-        if extra <= available {
-            available -= extra;
-            output[index] = block;
-        }
     }
     Update::ToolCallUpdate(call.content(output))
 }
