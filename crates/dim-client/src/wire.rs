@@ -102,6 +102,7 @@ pub enum EventContent {
     Input(InputMessageData),
     InputApplied(InputAppliedData),
     InputDeleted(DeletedInput),
+    StopInterrupt,
     TurnEnd(TurnEndData),
     ExecStarted(ExecStartedData),
     ExecEnded(ExecEndedData),
@@ -209,6 +210,7 @@ impl<'de> Deserialize<'de> for Event {
                     replaced_by: wire.replaced_by,
                 })
             }
+            ("stop", "interrupt") => EventContent::StopInterrupt,
             ("turn", "end") => EventContent::TurnEnd(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
