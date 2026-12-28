@@ -14,13 +14,45 @@ pub struct AuxiliaryTarget {
     pub capability_snapshot: Option<ModelCapabilitySnapshot>,
 }
 
+#[derive(Clone, Default)]
+pub struct FirstChunkTiming(std::sync::Arc<std::sync::Mutex<Option<u64>>>);
+
+impl FirstChunkTiming {
+    pub fn record(&self, started: Instant) {
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(elapsed);
+    }
+
+    pub fn get(&self) -> Option<u64> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub struct FirstChunkObserver {
+    pub started: Instant,
+    pub first_chunk: FirstChunkTiming,
+}
+
+impl crate::model_provider::RetryObserver for FirstChunkObserver {}
+
 pub struct Collected {
     pub text: String,
     pub stop_reason: ModelStopReason,
     pub usage: Option<Usage>,
 }
 
-pub async fn collect(mut stream: ModelStream) -> Result<Collected, HostError> {
+pub async fn collect(stream: ModelStream) -> Result<Collected, HostError> {
+    collect_observed(stream, Instant::now(), &FirstChunkTiming::default()).await
+}
+
+pub async fn collect_observed(
+    mut stream: ModelStream,
+    started: Instant,
+    first_chunk: &FirstChunkTiming,
+) -> Result<Collected, HostError> {
     let (mut text, mut usage, mut stop_reason) = (String::new(), None, None);
     while let Some(chunk) = stream.next().await {
         if matches!(&chunk, Err(error) if error.is_context_window_stop()) {
@@ -28,7 +60,17 @@ pub async fn collect(mut stream: ModelStream) -> Result<Collected, HostError> {
             break;
         }
         match chunk? {
-            ModelChunk::Text(delta) => text.push_str(&delta),
+            ModelChunk::Text(delta) => {
+                if !delta.is_empty() {
+                    first_chunk.record(started);
+                }
+                text.push_str(&delta);
+            }
+            ModelChunk::Thinking(delta) => {
+                if !delta.is_empty() {
+                    first_chunk.record(started);
+                }
+            }
             ModelChunk::Usage(value) => usage = Some(value),
             ModelChunk::MessageStop { reason, .. } => stop_reason = Some(reason),
             _ => {}
