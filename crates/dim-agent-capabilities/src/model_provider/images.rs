@@ -214,7 +214,7 @@ impl ImageRoute<'_> {
         {
             match budget.include(source.data.as_ref().map_or(0, String::len)) {
                 Ok(()) => return Ok(resolved.map_or(Routed::Keep, Routed::Resolved)),
-                Err(error) if required => return Err(error),
+                Err(error) if required => return Err(error.into()),
                 Err(_) => {}
             }
         }

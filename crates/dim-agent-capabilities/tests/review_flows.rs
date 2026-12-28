@@ -296,14 +296,11 @@ impl ToolDriver for Segmented {
             .map(|name| definition(name, name, serde_json::json!({"type":"object"})))
             .to_vec()
     }
-    fn concurrency(
-        &self,
-        call: &ToolCall,
-    ) -> dim_agent_capabilities::tool_registry::ToolConcurrency {
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
         if call.name.starts_with('c') || call.name.starts_with("ask") {
-            dim_agent_capabilities::tool_registry::ToolConcurrency::Concurrent
+            ToolConcurrency::Concurrent
         } else {
-            dim_agent_capabilities::tool_registry::ToolConcurrency::Exclusive
+            ToolConcurrency::Exclusive
         }
     }
     fn execute(

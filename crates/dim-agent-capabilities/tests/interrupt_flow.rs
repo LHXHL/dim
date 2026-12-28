@@ -1704,14 +1704,11 @@ impl ToolDriver for HoldingTools {
             })
             .to_vec()
     }
-    fn concurrency(
-        &self,
-        call: &ToolCall,
-    ) -> dim_agent_capabilities::tool_registry::ToolConcurrency {
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
         if self.concurrent.contains(&call.name.as_str()) {
-            dim_agent_capabilities::tool_registry::ToolConcurrency::Concurrent
+            ToolConcurrency::Concurrent
         } else {
-            dim_agent_capabilities::tool_registry::ToolConcurrency::Exclusive
+            ToolConcurrency::Exclusive
         }
     }
     fn execute(

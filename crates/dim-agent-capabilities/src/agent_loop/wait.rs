@@ -1,6 +1,6 @@
 use crate::{
-    host::{HostError, HostFuture, ToolExecutionContext},
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
+    host::{HostError, HostFuture, ToolConcurrency, ToolExecutionContext},
+    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::background::{WAKE_TASK_TAG, tagged},
 };
 use dim_agent_runtime::{

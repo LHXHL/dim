@@ -11,10 +11,10 @@ use crate::{
 };
 use content::{convert, plain_text, redact};
 use dim_agent_capabilities::{
-    host::{HostFuture, ToolExecutionContext, cancelled_on},
+    host::{HostFuture, ToolConcurrency, ToolExecutionContext, cancelled_on},
     tool_registry::{
-        ToolConcurrency, ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged,
-        ToolRegistry, ToolSourceSet, tool_provider_changes,
+        ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
+        ToolSourceSet, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{
