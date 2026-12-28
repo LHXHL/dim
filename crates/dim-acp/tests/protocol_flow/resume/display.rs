@@ -890,3 +890,125 @@ async fn tool_images_leave_output_room_for_the_next_live_message() {
     );
     h.finish().await;
 }
+
+async fn command_on_previous_branch() -> (Harness, Controls, Value) {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+    (h, c, id)
+}
+
+fn delayed_result() -> Value {
+    step(
+        13,
+        "tool-result",
+        json!({"call_event_id":"step-10","results":[
+            {"call_id":"a","result":{"content":"built"}}
+        ]}),
+    )
+}
+
+async fn return_snapshot(c: &mut Controls) -> Value {
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":15,
+        "turn":{"turnId":"next","sequence":15,"ended":false}}),
+    )
+    .await;
+    c.call("session.branches").await
+}
+
+fn main_at_next_turn() -> Value {
+    json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":15,"state":"open"}]})
+}
+
+async fn expect_built(h: &mut Harness, id: &Value) {
+    let end = update(h, "tool_call_update").await;
+    assert_eq!(end["toolCallId"], *id);
+    assert_eq!(end["status"], "completed");
+    assert_eq!(end["content"][0]["content"]["text"], "built");
+}
+
+#[tokio::test]
+async fn returning_to_a_branch_preserves_a_result_delivered_after_the_snapshot() {
+    let (mut h, mut c, id) = command_on_previous_branch().await;
+    c.event("main", changed("main", 12));
+    let verify = return_snapshot(&mut c).await;
+    c.ok(&verify, main_at_next_turn());
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.event("main", delayed_result());
+    c.event("main", delayed_result());
+    c.event("main", delta(16, "text", "ready"));
+    expect_built(&mut h, &id).await;
+    assert_eq!(
+        update(&mut h, "agent_message_chunk").await["content"]["text"],
+        "ready"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resuming_without_replay_preserves_a_result_held_during_the_branch_change() {
+    let (mut h, mut c, id) = command_on_previous_branch().await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":15})).await;
+    c.answer("session.branches", main_at_next_turn()).await;
+    let verify = return_snapshot(&mut c).await;
+    c.event("main", delayed_result());
+    c.ok(&verify, main_at_next_turn());
+    expect_built(&mut h, &id).await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_call_still_open_in_the_return_snapshot_has_one_owner() {
+    let (mut h, mut c, id) = command_on_previous_branch().await;
+    c.event("main", changed("main", 12));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":12,
+        "turn":{"turnId":"turn","sequence":9,"ended":false}}),
+    )
+    .await;
+    c.answer(
+        "session.history",
+        page(
+            12,
+            json!([
+                step(
+                    10,
+                    "tool-call",
+                    json!({"calls":[{"id":"a","name":"exec","input":{"command":"build"}}]})
+                ),
+                changed("child", 11),
+                changed("main", 12)
+            ]),
+        ),
+    )
+    .await;
+    c.directory("main").await;
+    let current = update(&mut h, "tool_call_update").await;
+    assert_eq!(current["toolCallId"], id);
+    assert_eq!(current["status"], "pending");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.event("main", delayed_result());
+    expect_built(&mut h, &id).await;
+    c.event("main", turn("turn", 14, Some("done")));
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    c.clients(2).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}

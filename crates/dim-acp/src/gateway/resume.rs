@@ -299,6 +299,13 @@ impl Session {
             activity.stop_pending = self.v2.activity.stop_pending;
             activity.cancelled_turn = self.v2.activity.cancelled_turn.take();
         }
+        let branch = &session.projection.branch;
+        if let Some((_, tools)) = self.v2.previous_tools.get_mut(branch) {
+            tools.hand_over(&activity.tools);
+            if tools.is_empty() {
+                self.v2.previous_tools.remove(branch);
+            }
+        }
         self.v2.activity = activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
@@ -1554,12 +1561,10 @@ impl Gateway {
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
+            && finished.reconnecting()
         {
-            s.v2.previous_tools.remove(&s.projection.branch);
-            if finished.reconnecting() {
-                for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
-                    self.load_image(id.clone(), input, read);
-                }
+            for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
+                self.load_image(id.clone(), input, read);
             }
         }
         self.questions(&id);
@@ -1842,10 +1847,12 @@ impl Gateway {
                     }
                     previous.v2.submitted.extend(session.v2.submitted.drain());
                     previous.adopt(*session, questions);
-                    previous
-                        .v2
-                        .previous_tools
-                        .remove(&previous.projection.branch);
+                    if pending.replay {
+                        previous
+                            .v2
+                            .previous_tools
+                            .remove(&previous.projection.branch);
+                    }
                     previous.title_revision = None;
                 } else {
                     session.merge_questions(questions);

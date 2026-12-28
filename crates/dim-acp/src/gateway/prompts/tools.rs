@@ -177,6 +177,11 @@ impl Tools {
         self
     }
 
+    pub(in crate::gateway) fn hand_over(&mut self, current: &Self) {
+        self.open.retain(|id, _| !current.open.contains_key(id));
+        self.background.retain(|_, id| self.open.contains_key(id));
+    }
+
     fn ignores(&self, id: &str) -> bool {
         self.settled.contains(id) || self.view == View::Following && !self.open.contains_key(id)
     }
