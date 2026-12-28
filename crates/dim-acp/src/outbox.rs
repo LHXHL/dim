@@ -108,10 +108,12 @@ impl Outbox {
         self.failed.cancelled().await;
     }
     pub(crate) async fn drained(&self) -> Result<(), Error> {
+        self.wait_for_capacity(super::FRAME_LIMIT).await
+    }
+    pub(crate) async fn wait_for_capacity(&self, size: usize) -> Result<(), Error> {
         loop {
             let flushed = self.flushed.notified();
-            let empty = self.pending.lock().unwrap().bytes == 0;
-            if empty {
+            if self.replay_fits(size) {
                 return Ok(());
             }
             tokio::select! {
@@ -120,14 +122,17 @@ impl Outbox {
             }
         }
     }
+    pub(crate) fn replay_fits(&self, size: usize) -> bool {
+        let pending = self.pending.lock().unwrap().bytes;
+        pending == 0 || pending + size <= super::FRAME_LIMIT - REPLAY_RESERVE
+    }
     pub(crate) async fn wait_for_room(&self, method: &str, params: &Value) -> Result<(), Error> {
         let size = serde_json::to_vec(params)
             .map_err(|_| Error::internal_error())?
             .len()
             + method.len()
             + 64;
-        let pending = self.pending.lock().unwrap().bytes;
-        if pending == 0 || pending + size <= super::FRAME_LIMIT - REPLAY_RESERVE {
+        if self.replay_fits(size) {
             return Ok(());
         }
         self.drained().await
@@ -148,9 +153,7 @@ impl Outbox {
                 pending.frames.remove(&key);
             }
             pending.bytes -= size;
-            if pending.bytes == 0 {
-                self.flushed.notify_one();
-            }
+            self.flushed.notify_waiters();
         }
     }
     pub(crate) fn notify(
@@ -232,9 +235,12 @@ impl Reply {
         outbox: Outbox,
         tasks: &tokio_util::task::TaskTracker,
         stop: CancellationToken,
+        protocol: agent_client_protocol::schema::ProtocolVersion,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Self {
         let read = permit.is_some()
+            && !(protocol == agent_client_protocol::schema::ProtocolVersion::V2
+                && responder.method() == "session/resume")
             && matches!(
                 responder.method(),
                 "session/list"

@@ -420,8 +420,7 @@ async fn cancel_and_close_withdraw_both_requests_before_idle_and_ignore_late_ans
         if close {
             h.request(3, "session/close", json!({"sessionId":"session"}))
                 .await;
-            c.answer("session.close", json!({})).await;
-            c.notice("session.closed", json!({"sessionId":"session"}));
+            c.close_alone().await;
         } else {
             h.cancel().await;
             c.answer("session.stop", json!({})).await;
@@ -604,7 +603,8 @@ async fn failed_close_reissues_only_the_requests_still_pending_on_the_server() {
     let (mut h, mut c, form, permission) = waiting_pair().await;
     h.request(3, "session/close", json!({"sessionId":"session"}))
         .await;
-    let close = c.call("session.close").await;
+    c.directory("main").await;
+    let close = c.call("session.list").await;
     let mut withdrawn = Vec::new();
     for _ in 0..2 {
         let f = h.frame().await;
@@ -758,7 +758,7 @@ async fn untracked_permission_resumes_once_without_creating_a_runnable_tool() {
     }
 }
 
-async fn active_history(c: &mut Controls, events: Vec<Value>) {
+async fn active_history(c: &mut Controls, events: Vec<Value>, resume: bool) {
     let through = events.last().unwrap()["sequence"].as_u64().unwrap();
     c.answer(
         "session.attach",
@@ -766,12 +766,17 @@ async fn active_history(c: &mut Controls, events: Vec<Value>) {
     )
     .await;
     c.directory("main").await;
-    c.answer(
-        "session.history",
-        json!({"through":through,"nextBefore":1,"nextAfter":through,"events":events}),
-    )
-    .await;
-    active_turn(c, through).await;
+    let read = c.call("session.history").await;
+    let after = if resume { 0 } else { 10 };
+    assert_eq!(read["params"]["after"], after);
+    let events: Vec<_> = events
+        .into_iter()
+        .filter(|e| e["sequence"].as_u64().unwrap() > after)
+        .collect();
+    c.ok(&read, page(through, json!(events)));
+    if resume {
+        c.directory("main").await;
+    }
 }
 
 async fn active_turn(c: &mut Controls, through: u64) {
@@ -793,8 +798,8 @@ async fn attach_waits_for_unfinished_tools_in_the_current_history_window() {
     .await;
     h.request(
         2,
-        "_test/attach",
-        json!({"sessionId":"session","cwd":"/tmp"}),
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp","replayFrom":{"type":"start"}}),
     )
     .await;
     let mut stale = batch(6, json!([{"id":"old","name":"confirm","input":{}}]));
@@ -817,11 +822,20 @@ async fn attach_waits_for_unfinished_tools_in_the_current_history_window() {
             result(11, "finished"),
             completed,
         ],
+        true,
     )
     .await;
-    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+    assert_eq!(
+        h.frame().await["params"]["update"]["sessionUpdate"],
+        "replay_complete"
+    );
+    h.state("running").await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2);
+    assert!(reply["result"].is_object() && reply["result"].get("sessionId").is_none());
     c.notice("approval.request", approval("call", "confirm", json!({})));
     let permission = h.frame().await;
+    assert_eq!(permission["params"]["sessionId"], "session");
     assert_eq!(permission["method"], PERMISSION, "{permission}");
     h.request(3, "session/list", json!({})).await;
     c.answer("session.list", json!([])).await;
@@ -858,7 +872,7 @@ async fn reconnect_reports_running_before_replayed_progress_only_when_work_resum
             chunk["data"]["request_id"] = json!("next");
             events.extend([result(11, "ask"), model, chunk]);
         }
-        active_history(&mut c, events).await;
+        active_history(&mut c, events, false).await;
         let mut updates = Vec::new();
         loop {
             let frame = h.frame().await;
@@ -936,11 +950,9 @@ async fn reconnect_does_not_publish_a_wait_for_an_approval_already_settled_in_re
         c.event("main", e.clone());
         events.push(e);
     }
-    c.ok(
-        &query,
-        json!({"through":15,"nextBefore":1,"nextAfter":15,"events":events}),
-    );
-    active_turn(&mut c, 15).await;
+    assert_eq!(query["params"]["after"], 10);
+    c.ok(&query, page(15, json!(&events[2..])));
+
     h.state("running").await;
     let seen = updates_until_list(&mut h, &mut c).await;
     h.finish().await;
@@ -956,19 +968,25 @@ async fn a_late_grant_cannot_resume_a_cancelling_closing_or_deleted_session() {
             c.call("session.stop").await
         } else {
             h.request(3, op, json!({"sessionId":"session"})).await;
-            c.call(if op == "session/close" {
-                "session.close"
+            if op == "session/close" {
+                c.directory("main").await;
+                c.clients(1).await;
+                c.clients(1).await;
+                c.call("session.stop").await
             } else {
-                "session.delete"
-            })
-            .await
+                c.call("session.delete").await
+            }
         };
         h.withdrawn(&request).await;
         c.resolve("approval-call", "allow");
         c.event("main", result(13, "call"));
         c.event("main", turn("turn", 14, Some("cancelled")));
         c.ok(&call, json!({}));
-        if op != "session/cancel" {
+        if op == "session/close" {
+            c.answer("session.idle", json!({})).await;
+            c.answer("session.idle", json!({})).await;
+            assert_eq!(c.next_method().await, "session.detach");
+        } else if op == "session/delete" {
             c.notice("session.closed", json!({"sessionId":"session"}));
         }
         assert_eq!(h.state("idle").await["stopReason"], "cancelled");
@@ -1025,24 +1043,26 @@ async fn reconnect_uses_tool_results_from_earlier_pages_before_reporting_a_new_w
         })
         .collect();
     events.push(calls);
-    c.answer(
-        "session.history",
-        json!({"through":80,"nextBefore":17,"nextAfter":80,"events":events}),
-    )
-    .await;
-    active_turn(&mut c, 80).await;
     let query = c.call("session.history").await;
     assert_eq!(query["params"]["after"], 10);
-    assert_eq!(query["params"]["through"], 16);
+    assert!(query["params"].get("through").is_none());
     c.ok(
         &query,
-        json!({"through":16,"nextAfter":13,"done":false,"events":[result(13,"call")]}),
+        json!({"through":80,"nextAfter":13,"done":false,"events":[result(13,"call")]}),
     );
     let query = c.call("session.history").await;
     assert_eq!(query["params"]["after"], 13);
+    assert_eq!(query["params"]["through"], 80);
     let mut next = step(16, "model-start", json!({}));
     next["data"]["request_id"] = json!("next");
-    c.ok(&query, page(16, json!([next])));
+    c.ok(
+        &query,
+        json!({"through":80,"nextAfter":16,"done":false,"events":[next]}),
+    );
+    let query = c.call("session.history").await;
+    assert_eq!(query["params"]["after"], 16);
+    assert_eq!(query["params"]["through"], 80);
+    c.ok(&query, page(80, json!(events)));
     let mut states = Vec::new();
     loop {
         let f = h.frame().await;
@@ -1087,12 +1107,10 @@ async fn reconnect_only_keeps_waiting_for_a_reissued_permission() {
             );
         }
         c.directory("main").await;
-        c.answer(
-            "session.history",
-            json!({"through":9,"nextBefore":1,"nextAfter":9,"events":[start]}),
-        )
-        .await;
-        active_turn(&mut c, 9).await;
+        let read = c.call("session.history").await;
+        assert_eq!(read["params"]["after"], 9);
+        c.ok(&read, page(9, json!([])));
+
         loop {
             let frame = h.frame().await;
             assert!(frame["params"]["update"]["state"].is_null(), "{frame}");
@@ -1113,6 +1131,87 @@ async fn reconnect_only_keeps_waiting_for_a_reissued_permission() {
         } else {
             assert_eq!(states, ["running"]);
         }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn replay_withdraws_settled_permissions_before_the_marker_and_discards_held_requests() {
+    for method in ["approval.resolved", "approval.cancelled"] {
+        let (mut h, mut c, request, events) = waiting_permission().await;
+        let read = resume::begin(&mut h, &mut c, 3).await;
+        c.notice("approval.request", approval("held", "confirm", json!({})));
+        for id in ["approval-call", "approval-held"] {
+            c.notice(
+                method,
+                json!({"sessionId":"session","branchId":"main","requestId":id,"decision":"allow"}),
+            );
+        }
+        h.withdrawn(&request).await;
+        c.ok(&read, page(10, json!(events)));
+        c.directory("main").await;
+        assert_eq!(
+            h.frame().await["params"]["update"]["sessionUpdate"],
+            "replay_complete"
+        );
+        h.state("running").await;
+        assert_eq!(h.frame().await["id"], 3);
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn resume_reports_a_blocked_turn_before_replying_and_replay_precedes_the_permission() {
+    for replay in [false, true] {
+        let (mut h, mut c) = start_with(Daemon::Script, true, 64 * 1024, String::new()).await;
+        h.initialize(
+            1,
+            json!({"protocolVersion":2,"info":{"name":"client","version":"1"}}),
+        )
+        .await;
+        let read = if replay {
+            resume::begin(&mut h, &mut c, 2).await
+        } else {
+            h.request(
+                2,
+                "session/resume",
+                json!({"sessionId":"session","cwd":"/tmp"}),
+            )
+            .await;
+            c.answer("session.attach", json!({"sequence":10})).await;
+            c.directory("main").await;
+            active_turn(&mut c, 10).await;
+            c.call("session.history").await
+        };
+        c.notice("approval.request", approval("call", "confirm", json!({})));
+        let mut events = Vec::new();
+        if replay {
+            events.push(turn("turn", 9, None));
+        }
+        events.push(batch(
+            10,
+            json!([{"id":"call","name":"confirm","input":{}}]),
+        ));
+        c.ok(&read, page(10, json!(events)));
+        c.directory("main").await;
+        if replay {
+            assert_eq!(
+                h.frame().await["params"]["update"]["sessionUpdate"],
+                "replay_complete"
+            );
+        }
+        h.state("requires_action").await;
+        assert_eq!(h.frame().await["id"], 2);
+        let request = h.frame().await;
+        assert_eq!(request["method"], PERMISSION);
+        h.respond(&request, selected("allow_once")).await;
+        let answer = c.call("approval.respond").await;
+        assert_eq!(answer["params"]["decision"], "allow");
+        c.ok(&answer, json!({}));
+        c.resolve("approval-call", "allow");
+        h.state("running").await;
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
         h.finish().await;
     }
 }

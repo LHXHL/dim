@@ -868,6 +868,7 @@ impl Projection {
             EventContent::Configuration(_)
             | EventContent::ToolCall(_)
             | EventContent::BranchStart(_)
+            | EventContent::BranchDefault(_)
             | EventContent::SessionForked(_)
             | EventContent::BranchCreateFailed(_)
             | EventContent::BranchEnded(_)
