@@ -439,9 +439,30 @@ async fn resume_can_cancel_a_shared_compaction_during_model_resolution() {
     owner.ok("session/prompt", prompt(id, "/compact")).await;
     settled("resolving the compaction model", gate.ready.notified()).await;
 
-    let (mut peer, mut relay) = Relay::open(&server, false).await;
-    peer.ok("session/resume", json!({"sessionId":id,"cwd":home.path()}))
+    resume_and_cancel_shared_compaction(&server, id, home.path(), false).await;
+    owner.ended(2).await;
+    assert_eq!(owner.updates.last().unwrap()["stopReason"], "cancelled");
+    owner.ended(3).await;
+    owner.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn resume_and_cancel_shared_compaction(
+    server: &RunningServer,
+    id: &str,
+    cwd: &std::path::Path,
+    started: bool,
+) {
+    let (mut peer, mut relay) = Relay::open(server, false).await;
+    peer.ok("session/resume", json!({"sessionId":id,"cwd":cwd}))
         .await;
+    let states: Vec<_> = peer
+        .updates
+        .iter()
+        .filter_map(|u| u["state"].as_str())
+        .collect();
+    assert_eq!(states, [if started { "running" } else { "idle" }]);
     peer.updates.clear();
     peer.ok("session/prompt", prompt(id, "/compact")).await;
     let (_, compact) = relay.next("session.context.compact").await;
@@ -451,16 +472,96 @@ async fn resume_can_cancel_a_shared_compaction_during_model_resolution() {
     stop.send(()).unwrap();
     peer.ended(1).await;
     assert_eq!(peer.updates.last().unwrap()["stopReason"], "cancelled");
-    owner.ended(2).await;
-    assert_eq!(owner.updates.last().unwrap()["stopReason"], "cancelled");
     let next = peer.ok("session/prompt", prompt(id, "after cancel")).await;
     assert!(next["messageId"].is_string());
     peer.ended(2).await;
     assert_eq!(peer.updates.last().unwrap()["stopReason"], "end_turn");
-    owner.ended(3).await;
     peer.finish().await;
     relay.forward.await.unwrap();
-    owner.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_finds_an_accepted_compaction_before_the_last_turn_ended() {
+    resume_after_targeted_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_finds_a_running_compaction_before_the_last_turn_ended() {
+    resume_after_targeted_stop(true).await;
+}
+
+async fn resume_after_targeted_stop(started: bool) {
+    use super::super::super::{
+        branch_context::{CompactionGate, launch_context},
+        collaboration::GateTools,
+    };
+    let tools = GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let gate = Arc::new(CompactionGate {
+        tools: Some(tools.clone()),
+        ..Default::default()
+    });
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let home = temp_dir("acp-shared-");
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":home.path(),"tools":["hold"],"permissionPolicy":{"allowedTools":["hold"]},
+                "model":{"provider":"mock","modelId":"initial"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let branch = json!({"sessionId":id,"branchId":"main"});
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let input = |text: &str| json!({"sessionId":id,"branchId":"main","text":text,"mode":"queue"});
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc("session.submit", input(&"hello ".repeat(24)))
+                .await,
+        );
+        assert_ok(&client.rpc("session.idle", branch.clone()).await);
+    }
+    assert_ok(&client.rpc("session.submit", input("tool:hold {}")).await);
+    settled("tool before compaction", tools.started()).await;
+    let turn = session.state("main").unwrap().turn_id.unwrap();
+    gate.hold_resolution.store(!started, Ordering::SeqCst);
+    let compact = client.send("session.context.compact", branch.clone()).await;
+    let command = loop {
+        let notice = client.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "context" && event["name"] == "compact" {
+            break event["sequence"].as_u64().unwrap();
+        }
+    };
+    if started {
+        tools.add_permits(1);
+        settled("manual compaction", gate.ready.notified()).await;
+    }
+    let stopped = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId":id,"branchId":"main","turnId":turn}),
+        )
+        .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    if !started {
+        settled("manual compaction", gate.ready.notified()).await;
+    }
+    resume_and_cancel_shared_compaction(&server, id, home.path(), started).await;
+    assert!(client.response(compact).await["error"].is_object());
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ContextCompaction(d)
+        if d.command == Some(command) && d.start.is_some() == started
+        && matches!(d.outcome, dim_agent_types::ContextCompactionResult::Cancelled { .. })))
+    );
     server.shutdown();
     server.join().await.unwrap();
 }

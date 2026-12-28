@@ -1118,6 +1118,8 @@ async fn overflowing_a_live_switch_refreshes_state_and_rechecks_queued_inputs() 
         &read,
         json!({"branchId":"child","through":8,"turn":{"sequence":8,"turnId":"old","ended":true}}),
     );
+    let scan = c.latest_turn_scan(&read, 8).await;
+    c.ok(&scan, page(8, json!([])));
     let stalled = c.call("session.branches").await;
     for (submit, event) in &queued {
         c.ok(submit, inserted(submit, event.clone()));
@@ -1260,17 +1262,24 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
             c.event("main", changed("child", 12));
             c.ok(&stale, json!({"defaultBranchId":"middle","branches":[]}));
         }
-        let turn = c.call("session.turn.get").await;
-        assert_eq!(turn["params"]["branchId"], "child");
-        c.ok(&turn,json!({"branchId":"child","through":43,"turn":{"sequence":10,"turnId":"last","ended":true}}));
-        let scan = c.call("session.history").await;
-        assert_eq!(
-            scan["params"],
-            json!({"sessionId":"session","branchId":"child","after":10,"through":43})
-        );
+        let current = c.call("session.turn.get").await;
+        assert_eq!(current["params"]["branchId"], "child");
+        c.ok(&current,json!({"branchId":"child","through":43,"turn":{"sequence":10,"turnId":"last","ended":true}}));
+        let scan = c.latest_turn_scan(&current, 43).await;
+        let start = if disconnected { 8 } else { 11 };
+        let events = if disconnected {
+            json!([
+                compact_command(7),
+                compacting(start),
+                interrupt(9),
+                turn("last", 10, Some("cancelled"))
+            ])
+        } else {
+            json!([compacting(start)])
+        };
         c.ok(
             &scan,
-            json!({"through":43,"events":[compacting(11)],"nextAfter":12,"done":false}),
+            json!({"through":43,"events":events,"nextAfter":12,"done":false}),
         );
         let last = c.call("session.history").await;
         assert_eq!(last["params"]["after"], 12);
@@ -1304,7 +1313,7 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
         h.cancel().await;
         let stop = c.call("session.stop").await;
         assert_eq!(stop["params"]["branchId"], "child");
-        c.event("child", compacted(46, 11, "cancelled"));
+        c.event("child", compacted(46, start, "cancelled"));
         c.ok(&stop, json!({}));
         assert_eq!(h.state("idle").await["stopReason"], "cancelled");
         h.finish().await;
@@ -3627,6 +3636,8 @@ async fn repeat_cancel_during_switch_waits_only_for_inputs_on_the_destination() 
         &snapshot,
         json!({"branchId":"child","through":9,"turn":{"turnId":"other","sequence":9,"ended":true}}),
     );
+    let scan = c.latest_turn_scan(&snapshot, 9).await;
+    c.ok(&scan, page(9, json!([])));
     c.directory("child").await;
     assert!(collect_stops(&mut h, &mut c, 10).await.is_empty());
     h.finish().await;
@@ -4175,6 +4186,8 @@ async fn a_usage_correction_survives_switching_away_and_back_even_on_overflow() 
         for (read, branch) in [(child, "child"), (main, "main")] {
             assert_eq!(read["params"]["branchId"], branch);
             c.ok(&read,json!({"branchId":branch,"through":8,"turn":{"turnId":"last","sequence":8,"ended":true}}));
+            let scan = c.latest_turn_scan(&read, 8).await;
+            c.ok(&scan, page(8, json!([])));
             c.directory("main").await;
         }
         c.event("main", turn("next", 14, None));

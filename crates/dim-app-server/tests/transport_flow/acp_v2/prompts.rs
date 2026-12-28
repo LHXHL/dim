@@ -249,6 +249,15 @@ async fn queued_prompts_acknowledge_each_release_in_order() {
         ]
     );
     f.reconnect().await;
+    let mut updates = f
+        .peer
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] != "session_info_update");
+    let state = updates.next().unwrap();
+    assert_eq!(state["state"], "idle");
+    assert!(state.get("stopReason").is_none());
+    assert!(updates.next().is_none());
     let retry = f.send("second").await;
     assert_eq!(f.peer.accepted(retry).await, ids[1]);
     assert_eq!(f.inputs("main", 3).await, ids);

@@ -55,10 +55,32 @@ impl Controls {
     async fn directory(&mut self, branch: &str) {
         self.answer("session.branches",json!({"defaultBranchId":branch,"branches":[{"branchId":branch,"head":8,"state":"open"}]})).await;
     }
+    async fn latest_turn_scan(&mut self, turn: &Value, through: u64) -> Value {
+        let id = &turn["params"]["sessionId"];
+        let branch = &turn["params"]["branchId"];
+        let latest = self.call("session.history").await;
+        assert_eq!(
+            latest["params"],
+            json!({"sessionId":id,"branchId":branch,
+            "latestTurn":true,"limit":1,"through":through})
+        );
+        self.ok(
+            &latest,
+            json!({"turnStart":5,"through":through,"events":[],"nextAfter":through,"done":false}),
+        );
+        let scan = self.call("session.history").await;
+        assert_eq!(
+            scan["params"],
+            json!({"sessionId":id,"branchId":branch,"after":5,"through":through})
+        );
+        scan
+    }
     async fn switched(&mut self, branch: &str) {
         let read = self.call("session.turn.get").await;
         assert_eq!(read["params"]["branchId"], branch);
         self.ok(&read,json!({"branchId":branch,"through":8,"turn":{"turnId":"last","sequence":8,"ended":true}}));
+        let scan = self.latest_turn_scan(&read, 8).await;
+        self.ok(&scan, page(8, json!([])));
         self.directory(branch).await;
     }
     async fn attach(&mut self, branch: &str) {

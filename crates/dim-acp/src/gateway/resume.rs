@@ -614,45 +614,57 @@ impl<'a> Read<'a> {
         self.through = Some(state.through);
         s.projection.through = state.through;
         let after = state.turn.as_ref().map_or(0, |turn| turn.sequence);
+        let (id, branch) = (self.session_id, self.branch_id);
+        let from = if state.turn.as_ref().is_some_and(|turn| turn.ended) {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct LatestTurn {
+                turn_start: u64,
+            }
+            let args = DisplayMode::Legacy.page_params(id, branch, None, self.through, 1);
+            let latest: LatestTurn = step(rpc.typed("session.history", args)).await?;
+            latest.turn_start
+        } else {
+            after
+        };
         s.projection.turn = state
             .turn
             .filter(|turn| !turn.ended)
             .map(|turn| turn.turn_id);
-        scan(
-            rpc,
-            self.session_id,
-            self.branch_id,
-            after,
-            state.through,
-            |event| {
+        scan(rpc, id, branch, from, state.through, |event| {
+            let current = event.sequence > after;
+            if current {
                 s.v2.observe_submission(&event);
-                if matches!(
-                    &event.content,
-                    EventContent::StopInterrupt
-                        | EventContent::Compact
-                        | EventContent::CompactionStart(_)
-                        | EventContent::Compaction(_)
-                        | EventContent::CompactionSummary(_)
-                        | EventContent::ToolCall(_)
-                        | EventContent::ToolCompleted(_)
-                        | EventContent::ToolResult(_)
-                        | EventContent::ModelStart(_)
-                        | EventContent::ModelEnd(_)
-                ) {
-                    let _ = s.project_v2(&event, &mut Vec::new());
-                } else {
-                    s.v2.tools.event(
-                        self.branch_id,
-                        &s.cwd,
-                        &event.content,
-                        event.sequence,
-                        prompts::tools::View::Current,
-                        &mut Vec::new(),
-                    );
+            }
+            let relevant = match &event.content {
+                EventContent::Compact
+                | EventContent::Compaction(_)
+                | EventContent::CompactionSummary(_) => true,
+                EventContent::CompactionStart(start) => {
+                    current || start.trigger == dim_agent_types::CompactionTrigger::Manual
                 }
-                false
-            },
-        )
+                EventContent::StopInterrupt
+                | EventContent::ToolCall(_)
+                | EventContent::ToolCompleted(_)
+                | EventContent::ToolResult(_)
+                | EventContent::ModelStart(_)
+                | EventContent::ModelEnd(_) => current,
+                _ => false,
+            };
+            if relevant {
+                let _ = s.project_v2(&event, &mut Vec::new());
+            } else if current {
+                s.v2.tools.event(
+                    branch,
+                    &s.cwd,
+                    &event.content,
+                    event.sequence,
+                    prompts::tools::View::Current,
+                    &mut Vec::new(),
+                );
+            }
+            false
+        })
         .await?;
         if let Some(active) = state.output {
             s.projection.active_output(&active);

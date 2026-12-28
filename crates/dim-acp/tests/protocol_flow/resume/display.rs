@@ -653,13 +653,13 @@ async fn switching_away_follows_only_previously_visible_calls() {
     );
     c.event("main", turn("turn", 15, Some("done")));
     c.event("main", changed("main", 16));
-    c.answer(
-        "session.turn.get",
+    let read = c.call("session.turn.get").await;
+    c.ok(
+        &read,
         json!({"branchId":"main","through":16,"turn":{"sequence":15,"turnId":"turn","ended":true}}),
-    )
-    .await;
-    c.answer("session.history", page(16, json!([changed("main", 16)])))
-        .await;
+    );
+    let scan = c.latest_turn_scan(&read, 16).await;
+    c.ok(&scan, page(16, json!([changed("main", 16)])));
     c.directory("main").await;
     c.event("main", turn("next", 17, None));
     let running = update(&mut h, "tool_call_update").await;
@@ -805,7 +805,10 @@ async fn resuming_an_older_background_command_reads_its_original_input_when_avai
         .await;
         c.answer("session.attach", json!({"sequence":8})).await;
         c.directory("main").await;
-        c.answer("session.turn.get",json!({"branchId":"main","through":8,"turn":{"turnId":"turn","sequence":8,"ended":true}})).await;
+        let read = c.call("session.turn.get").await;
+        c.ok(&read,json!({"branchId":"main","through":8,"turn":{"turnId":"turn","sequence":8,"ended":true}}));
+        let scan = c.latest_turn_scan(&read, 8).await;
+        c.ok(&scan, page(8, json!([])));
         c.answer("session.exec.pending", tasks("main", 8)).await;
         let read = c.call("session.tool.get").await;
         assert_eq!(
@@ -1114,6 +1117,8 @@ async fn switch_refresh_back_to_the_same_branch_preserves_the_result() {
         json!({"branchId":"main","through":14,
             "turn":{"turnId":"turn","sequence":14,"ended":true}}),
     );
+    let scan = c.latest_turn_scan(&fresh, 14).await;
+    c.ok(&scan, page(14, json!([])));
     c.answer(
         "session.branches",
         json!({"defaultBranchId":"main",
