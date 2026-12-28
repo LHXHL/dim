@@ -128,7 +128,14 @@ async fn delayed_withdrawal_still_targets_the_original_turn() {
     relay.forward.await.unwrap();
 }
 
-async fn failed_while_disconnected(interrupted: bool) {
+enum Failure {
+    InterruptedBeforeReconnect,
+    InterruptedAcrossReconnect,
+    Uninterrupted,
+}
+
+async fn disconnect_during_failure(failure: Failure) {
+    let interrupted = !matches!(failure, Failure::Uninterrupted);
     let mut f = Fixture::start().await;
     let relay = Relay::connect(&mut f).await;
     let call = f.hold().await;
@@ -154,15 +161,16 @@ async fn failed_while_disconnected(interrupted: bool) {
             .unwrap()
             .unwrap();
     }
+    let mut end = matches!(failure, Failure::InterruptedAcrossReconnect).then(|| {
+        dim_app_server::storage::timeline_testing::hold_publication(&f.id, "main", "turn/end")
+    });
     gate.release();
-    session.idle("main").await.unwrap();
-    let events = branch_events(&session, "main", ..).await.unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(&event.kind, EventKind::TurnEnd(d)
-        if matches!(d.outcome, dim_agent_types::TurnOutcome::Failed {..})))
-    );
+    if let Some(end) = &mut end {
+        settled("turn end held after interrupt publication", end.arrived()).await;
+        f.peer.updates.clear();
+    } else {
+        session.idle("main").await.unwrap();
+    }
     let (mut client, _) = settled("gateway reconnect", relay.listener.accept())
         .await
         .unwrap();
@@ -172,7 +180,21 @@ async fn failed_while_disconnected(interrupted: bool) {
     let forward = tokio::spawn(async move {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut native).await;
     });
+    if let Some(end) = end {
+        f.peer
+            .wait_update(|u| u["sessionUpdate"] == "config_option_update")
+            .await;
+        assert!(!f.peer.updates.iter().any(|u| u["state"] == "idle"));
+        end.release();
+    }
     f.peer.ended(1).await;
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::TurnEnd(d)
+        if matches!(d.outcome, dim_agent_types::TurnOutcome::Failed {..})))
+    );
     let idle = f
         .peer
         .updates
@@ -194,12 +216,17 @@ async fn failed_while_disconnected(interrupted: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconnect_recovers_the_interrupt_before_a_failed_end() {
-    failed_while_disconnected(true).await;
+    disconnect_during_failure(Failure::InterruptedBeforeReconnect).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_recovers_an_interrupt_before_a_live_failure() {
+    disconnect_during_failure(Failure::InterruptedAcrossReconnect).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconnect_preserves_a_failure_without_an_interrupt() {
-    failed_while_disconnected(false).await;
+    disconnect_during_failure(Failure::Uninterrupted).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

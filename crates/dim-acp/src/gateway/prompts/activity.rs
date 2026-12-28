@@ -366,16 +366,22 @@ pub(in crate::gateway) async fn recover_gap(
         .events
         .first()
         .map_or(prepared.through, |e| e.sequence.saturating_sub(1));
-    let through = child
-        .events
-        .iter()
-        .rev()
-        .take_while(|event| event.sequence > after)
-        .find(|event| {
-            matches!(&event.content, EventContent::TurnEnd(end)
-            if matches!(end.outcome, TurnOutcome::Failed { .. }))
-        })
-        .map_or(gap, |event| event.sequence);
+    let through = if prepared.turn.is_some()
+        && DisplayMode::negotiate(|feature| rpc.supports(feature)).is_transcript()
+    {
+        prepared.through
+    } else {
+        child
+            .events
+            .iter()
+            .rev()
+            .take_while(|event| event.sequence > after)
+            .find(|event| {
+                matches!(&event.content, EventContent::TurnEnd(end)
+                if matches!(end.outcome, TurnOutcome::Failed { .. }))
+            })
+            .map_or(gap, |event| event.sequence)
+    };
     while after < through {
         let query = Page {
             target: Target {
