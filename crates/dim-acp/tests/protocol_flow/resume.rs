@@ -3632,6 +3632,35 @@ async fn replay_defers_cancellation_until_the_new_manual_compaction_starts() {
 }
 
 #[tokio::test]
+async fn replay_preserves_cancellation_of_a_compaction_that_started_after_a_stop() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    let read = begin(&mut h, &mut c, 4).await;
+    h.cancel().await;
+    let first = c.call("session.stop").await;
+    c.event("main", compacting(11));
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+    c.ok(&read, page(8, json!([])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    h.state("running").await;
+    assert!(h.answer(4).await["result"].is_object());
+    assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
+    c.reject(&compact, "compaction_cancelled");
+    assert_eq!(collect_stops(&mut h, &mut c, 10).await, ["main"]);
+    c.ok(&first, json!({}));
+    assert!(collect_stops(&mut h, &mut c, 12).await.is_empty());
+    c.event("main", compacted(12, 11, "cancelled"));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn replay_keeps_a_pending_stop_only_if_the_next_compaction_was_cancelled_too() {
     for cancel_again in [false, true] {
         let (mut h, mut c) = open(false).await;
