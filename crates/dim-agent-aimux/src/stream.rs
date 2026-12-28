@@ -128,7 +128,7 @@ pub(crate) fn convert_on_route(
                 Ok(StreamPart::Finish { finish_reason, usage, .. })
                     if finish_reason.raw.as_deref() == Some("model_context_window_exceeded") =>
                 {
-                    if let Some(usage) = usage_chunk(usage) {
+                    if let Some(usage) = usage_chunk(protocol, usage) {
                         yield Ok(ModelChunk::Usage(usage));
                     }
                     break Some(Err(HostError::Failed {
@@ -508,7 +508,7 @@ pub(crate) fn convert_on_route(
                             Err(failure) => break Some(Err(failure)),
                         }
                     }
-                    break Some(Ok((usage_chunk(usage), reason)));
+                    break Some(Ok((usage_chunk(protocol, usage), reason)));
                 }
                 StreamPart::Error { error: failure } => break Some(Err(error(failure, &cancel))),
                 StreamPart::ToolResult(result) => {
@@ -652,16 +652,56 @@ fn reasoning_metadata(
     Ok(metadata)
 }
 
-fn usage_chunk(usage: NativeUsage) -> Option<Usage> {
+fn usage_chunk(protocol: ModelProtocol, mut usage: NativeUsage) -> Option<Usage> {
     let prompt = u64::from(usage.input_tokens.total?);
     let mut completion = u64::from(usage.output_tokens.total?);
+    let raw = usage.raw.as_ref();
+    let field = |key: &str| raw.and_then(|raw| raw.get(key));
+    let reported = |count: Option<u32>, field: Option<&Value>| {
+        count.filter(|&n| n != 0 || field.is_some_and(Value::is_number))
+    };
+    match protocol {
+        ModelProtocol::XaiResponses | ModelProtocol::Anthropic | ModelProtocol::Bedrock
+            if raw.is_none_or(|raw| raw.is_empty()) =>
+        {
+            return None;
+        }
+        ModelProtocol::OpenaiResponses | ModelProtocol::XaiResponses => {
+            usage.input_tokens.cache_read = reported(
+                usage.input_tokens.cache_read,
+                field("input_tokens_details").and_then(|v| v.get("cached_tokens")),
+            );
+            usage.output_tokens.reasoning = reported(
+                usage.output_tokens.reasoning,
+                field("output_tokens_details").and_then(|v| v.get("reasoning_tokens")),
+            );
+        }
+        ModelProtocol::OpenaiCompatible if usage.input_tokens.cache_write == Some(0) => {
+            let details = field("prompt_tokens_details");
+            let reported_zero = ["cache_creation_input_tokens", "cache_write_tokens"]
+                .into_iter()
+                .any(|key| details.and_then(|d| d.get(key)).and_then(Value::as_u64) == Some(0));
+            usage.input_tokens.cache_write = reported_zero.then_some(0);
+        }
+        ModelProtocol::Anthropic => {
+            usage.input_tokens.cache_read =
+                field("cache_read_input_tokens").and(usage.input_tokens.cache_read);
+            usage.input_tokens.cache_write =
+                field("cache_creation_input_tokens").and(usage.input_tokens.cache_write);
+        }
+        ModelProtocol::Bedrock => {
+            usage.input_tokens.cache_read =
+                reported(usage.input_tokens.cache_read, field("cacheReadInputTokens"));
+            usage.input_tokens.cache_write = reported(
+                usage.input_tokens.cache_write,
+                field("cacheWriteInputTokens"),
+            );
+        }
+        _ => {}
+    }
     if let Some(reasoning) = usage.output_tokens.reasoning.map(u64::from)
         && reasoning > 0
-        && let Some(total) = usage
-            .raw
-            .as_ref()
-            .and_then(|raw| raw.get("total_tokens"))
-            .and_then(Value::as_u64)
+        && let Some(total) = field("total_tokens").and_then(Value::as_u64)
         && total == prompt + completion + reasoning
     {
         completion += reasoning;
