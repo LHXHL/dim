@@ -2545,6 +2545,15 @@ async fn private_timeout_then_disconnect_recovers_input() {
     h.finish().await;
 }
 
+fn freeze_backlog_time() -> tokio::task::JoinHandle<()> {
+    tokio::time::pause();
+    tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    })
+}
+
 async fn backlogged() -> (Harness, Controls) {
     let (mut h, mut c) = open(false).await;
     let mut req = reconnect_read(&mut c, "fixture", 216).await;
@@ -2563,6 +2572,7 @@ async fn backlogged() -> (Harness, Controls) {
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
     h.barrier(&mut c, 5).await;
+    let clock = freeze_backlog_time();
     let part = "z".repeat(65536);
     for first in (9..=185).step_by(16) {
         let events = (first..first + 16)
@@ -2579,6 +2589,8 @@ async fn backlogged() -> (Harness, Controls) {
     for _ in 0..1500 {
         tokio::task::yield_now().await;
     }
+    clock.abort();
+    tokio::time::resume();
     assert!(c.native.is_empty(), "must be waiting for output space");
     (h, c)
 }
@@ -2887,10 +2899,9 @@ async fn external_close_before_last_delivery() {
         h.request(3, "session/close", json!({"sessionId":"session"}))
             .await;
         h.barrier(&mut c, 4).await;
+        let clock = freeze_backlog_time();
         if timeout {
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(25)).await;
-            tokio::time::resume();
+            tokio::time::advance(Duration::from_secs(28)).await;
         }
         let part = "a".repeat(65531);
         for first in (10..=186).step_by(16) {
@@ -2918,9 +2929,11 @@ async fn external_close_before_last_delivery() {
             tokio::task::yield_now().await;
         }
         if timeout {
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(6)).await;
-            tokio::time::resume();
+            tokio::time::advance(Duration::from_secs(3)).await;
+        }
+        clock.abort();
+        tokio::time::resume();
+        if timeout {
             assert_eq!(h.answer(3).await["error"]["code"], -32001);
             h.request(5, "session/close", json!({"sessionId":"session"}))
                 .await;
