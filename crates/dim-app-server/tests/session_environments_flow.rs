@@ -829,14 +829,31 @@ async fn run_turn(client: &mut Client, session_id: &str, text: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_change_batches_remain_readable_live_in_history_and_on_export() {
-    for (sizes, escaped, keep_hunks, exportable) in [
-        (vec![32_730; 10], false, true, true),
-        (vec![32_730; 25], true, false, true),
-        (vec![32_730; 100], false, false, true),
-        (vec![32_730; 128], false, false, false),
-        (vec![32_730; 100], true, false, false),
-        (vec![4_100_000, 31_000, 31_000], false, false, true),
-        (vec![8_278_000, 31_000, 31_000], false, false, false),
+    enum Change {
+        Patch,
+        Metadata,
+        Omitted,
+    }
+    for (sizes, escaped, expected, exportable) in [
+        (vec![2_090_000], false, Change::Metadata, true),
+        (vec![2_100_000], false, Change::Omitted, true),
+        (vec![32_730; 10], false, Change::Patch, true),
+        (vec![32_730; 25], true, Change::Metadata, true),
+        (vec![32_730; 100], false, Change::Omitted, true),
+        (vec![32_730; 128], false, Change::Omitted, false),
+        (vec![32_730; 100], true, Change::Omitted, false),
+        (
+            vec![4_100_000, 31_000, 31_000],
+            false,
+            Change::Omitted,
+            true,
+        ),
+        (
+            vec![8_278_000, 31_000, 31_000],
+            false,
+            Change::Omitted,
+            false,
+        ),
     ] {
         let home = Home::new();
         let mut read = Vec::new();
@@ -882,8 +899,8 @@ async fn file_change_batches_remain_readable_live_in_history_and_on_export() {
             watch.next_notice(|msg| {
                 let event = &msg["params"]["event"];
                 event["name"] == "tool-result"
-                    && event["data"]["results"][0]["result"]["structuredContent"]["fileChange"]
-                        .is_object()
+                    && event["data"]["results"][0]["result"]["structuredContent"]["diff"]
+                        .is_string()
             }),
         );
         drop(watch);
@@ -892,11 +909,19 @@ async fn file_change_batches_remain_readable_live_in_history_and_on_export() {
         assert_eq!(results.len(), sizes.len());
         for (i, item) in results.iter().enumerate() {
             let fields = &item["result"]["structuredContent"];
-            let change = &fields["fileChange"];
             let path = home.local_dir().join(format!("asset{i}.js"));
-            assert_eq!(change["path"], json!(path));
-            assert_eq!(change["operation"], "modify");
-            assert_eq!(change.get("hunks").is_some(), keep_hunks);
+            match expected {
+                Change::Omitted => assert!(fields.get("fileChange").is_none()),
+                Change::Patch | Change::Metadata => {
+                    let change = &fields["fileChange"];
+                    assert_eq!(change["path"], json!(path));
+                    assert_eq!(change["operation"], "modify");
+                    assert_eq!(
+                        change.get("hunks").is_some(),
+                        matches!(expected, Change::Patch)
+                    );
+                }
+            }
             assert!(fields["diff"].as_str().unwrap().contains("const now"));
             assert!(
                 std::fs::read(path)
