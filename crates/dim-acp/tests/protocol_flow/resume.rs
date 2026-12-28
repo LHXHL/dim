@@ -3521,3 +3521,43 @@ async fn replay_and_default_branch_switch_preserve_the_usage_scope() {
     assert_eq!(usage_scope(&mut h, 3).await, scope);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn a_usage_correction_survives_switching_away_and_back_even_on_overflow() {
+    for overflow in [false, true] {
+        let (mut h, mut c) = metered_session(true).await;
+        let usage = |c: &Controls, seq: u64, tokens: u64| {
+            c.frames.send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+                "sessionId":"session","branchId":"main","usageSource":{"providerId":"p","modelId":"m","checked":true},
+                "event":{"id":format!("u{seq}"),"sequence":seq,"create_at":1,"type":"model","name":"usage",
+                    "data":{"turn_id":"t","request_id":"r","usage":{"promptTokens":tokens,
+                        "completionTokens":0,"totalTokens":tokens,"cacheReadTokens":0}}}}})).unwrap();
+        };
+        usage(&c, 9, 5000);
+        c.event("main", changed("child", 10));
+        let child = c.call("session.turn.get").await;
+        usage(&c, 11, 100);
+        if overflow {
+            for mut event in [message("before", 1), terminal("before", 2, "applied")] {
+                event["padding"] = json!("x".repeat(4 * 1024 * 1024));
+                c.event("child", event);
+            }
+        }
+        c.event("main", changed("main", 12));
+        let main = c.call("session.turn.get").await;
+        c.event("main", json!({"id":"end","sequence":13,"create_at":1,"type":"step","name":"model-output-end",
+            "data":{"turn_id":"t","request_id":"r","status":"completed","finish_reason":"end_turn"}}));
+        let frame = h.frame().await;
+        assert_eq!(frame["method"], "_lody/session/usage_update", "{frame}");
+        assert_eq!(frame["params"]["modelUsage"]["p/m"]["inputTokens"], 100);
+        for (read, branch) in [(child, "child"), (main, "main")] {
+            assert_eq!(read["params"]["branchId"], branch);
+            c.ok(&read,json!({"branchId":branch,"through":8,"turn":{"turnId":"last","sequence":8,"ended":true}}));
+            c.directory("main").await;
+        }
+        c.event("main", turn("next", 14, None));
+        h.state("running").await;
+        h.barrier(&mut c, 3).await;
+        h.finish().await;
+    }
+}

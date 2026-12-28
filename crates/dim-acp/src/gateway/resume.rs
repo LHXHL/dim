@@ -366,7 +366,7 @@ fn notice_event<'a>(method: &str, params: &'a Value) -> &'a Value {
     }
 }
 
-fn decode_event(method: &str, params: &Value) -> Result<EventNotice, Error> {
+pub(super) fn decode_event(method: &str, params: &Value) -> Result<EventNotice, Error> {
     if method == "session.event" {
         decode_native(params.clone())
     } else {

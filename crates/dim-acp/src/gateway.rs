@@ -4221,6 +4221,14 @@ impl Gateway {
                 buffered.push((method, params));
                 return Ok(());
             }
+            if session.v2.switching.as_ref().is_some_and(|sw| !sw.closed())
+                && matches!(method.as_str(), "session.event" | "session.display")
+                && let Some(scope) = &mut session.usage_scope
+                && let Some(update) = scope.event(&resume::decode_event(&method, &params)?)
+            {
+                self.outbox
+                    .notify(&self.cx, "_lody/session/usage_update", update)?;
+            }
             if session.v2.hold_switch(&method, &params)? {
                 return Ok(());
             }
