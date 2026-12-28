@@ -102,9 +102,15 @@ impl Session {
         let waiting = self.v2.commands.is_empty()
             && self.v2.activity.compacting.is_empty()
             && self.v2.activity.independent_tools.is_empty()
-            && interactions
-                .values()
-                .any(|request| request.foreground(id, branch, turn));
+            && ((self.config.methods.contains("session.question.respond")
+                && self.questions.calls().any(|call| call.branch_id == *branch))
+                || interactions.values().any(|request| {
+                    request
+                        .approval
+                        .as_ref()
+                        .is_some_and(|approval| approval.source.is_some())
+                        && request.foreground(id, branch, turn)
+                }));
         self.waiting_v2(waiting)
     }
 
