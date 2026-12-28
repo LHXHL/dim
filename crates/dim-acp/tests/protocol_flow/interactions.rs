@@ -431,6 +431,62 @@ async fn only_the_last_settlement_resumes_a_blocked_turn_and_content_follows_run
 }
 
 #[tokio::test]
+async fn discarding_a_compaction_stop_keeps_the_next_turns_permission_and_question_answerable() {
+    let (mut h, mut c) = client(true, json!({"form":{}})).await;
+    c.event("main", compacting(9));
+    h.state("running").await;
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    assert!(h.answer(3).await["result"].is_object());
+    c.event("main", compacted(10, 9, "completed"));
+    assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+
+    c.event("main", turn("turn", 11, None));
+    c.event(
+        "main",
+        batch(
+            12,
+            json!([ask("ask"),{"id":"call","name":"confirm","input":{}}]),
+        ),
+    );
+    h.tool_status("main", "ask", "pending").await;
+    h.tool_status("main", "call", "pending").await;
+    let form = h.frame().await;
+    assert_eq!(form["method"], FORM);
+    c.notice("approval.request", approval("call", "confirm", json!({})));
+    let permission = h.frame().await;
+    assert_eq!(permission["method"], PERMISSION);
+    assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+
+    c.ok(&compact, json!({"status":"completed","sequence":10}));
+    h.state("requires_action").await;
+    h.respond(&permission, selected("reject_once")).await;
+    let denial = c.call("approval.respond").await;
+    assert_eq!(denial["params"]["requestId"], "approval-call");
+    assert_eq!(denial["params"]["decision"], "deny");
+    c.ok(&denial, json!({}));
+    c.resolve("approval-call", "deny");
+    h.respond(&form, accepted_form()).await;
+    let answer = c.call("session.question.respond").await;
+    assert_eq!(answer["params"]["callId"], "ask");
+    c.ok(&answer, json!({}));
+    for (seq, id) in [(13, "call"), (14, "ask")] {
+        let mut completed = result(seq, id);
+        completed["data"]["call_event_id"] = json!("step-12");
+        c.event("main", completed);
+    }
+    h.tool_status("main", "call", "completed").await;
+    h.state("running").await;
+    h.tool_status("main", "ask", "completed").await;
+    c.event("main", turn("turn", 15, Some("done")));
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn cancel_and_close_withdraw_both_requests_before_idle_and_ignore_late_answers() {
     for close in [false, true] {
         let (mut h, mut c, form, permission) = waiting_pair().await;

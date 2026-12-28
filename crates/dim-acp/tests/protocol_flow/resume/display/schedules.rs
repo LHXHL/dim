@@ -1165,3 +1165,49 @@ async fn recovery_matches_an_exit_with_the_handoff_found_in_history() {
         assert_eq!(updates.len(), 1, "{updates:?}");
     }
 }
+
+#[tokio::test]
+async fn discarded_compaction_stop_preserves_the_background_tool_on_disconnect() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(9));
+    h.state("running").await;
+    h.unkeyed(3, "/compact").await;
+    c.call("session.context.compact").await;
+    assert!(h.answer(3).await["result"].is_object());
+    c.event("main", compacted(10, 9, "completed"));
+    h.barrier(&mut c, 4).await;
+    h.cancel().await;
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+
+    c.event("main", turn("turn", 11, None));
+    c.event(
+        "main",
+        step(12, "tool-call", command_call()["data"].clone()),
+    );
+    let tool = update(&mut h, "tool_call_update").await;
+    assert_eq!(tool["status"], "pending");
+    let id = &tool["toolCallId"];
+    c.event("main", started(13));
+    let handoff = update(&mut h, "tool_call_update").await;
+    assert_eq!(handoff["toolCallId"], *id);
+    assert_eq!(handoff["status"], "in_progress");
+    let running = h.state("running").await;
+    assert_eq!(running["background"][0]["toolCallId"], *id);
+
+    let gap = reconnect_read(&mut c, "fixture", 14).await;
+    update(&mut h, "session_info_update").await;
+    c.ok(&gap, page(14, json!([turn("turn", 14, Some("done"))])));
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "error");
+    assert_eq!(idle["error"]["message"], "App Server disconnected");
+    assert_eq!(idle["background"], running["background"]);
+    update(&mut h, "config_option_update").await;
+    let exit = ended(15, true);
+    c.event("main", exit.clone());
+    let updates = drain_updates(&mut h, &mut c).await;
+    check_outcome(&updates, id, &[exit]);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[1]["background"], json!([]));
+    h.finish().await;
+}
