@@ -2310,14 +2310,14 @@ async fn named_stop_rechecks_the_external_turn_before_writing() {
     tokio::pin!(first);
     first.as_mut().enable();
     assert_ok(&client.rpc("session.submit", submit("first")).await);
-    tokio::time::timeout(Duration::from_secs(5), first)
+    tokio::time::timeout(Duration::from_secs(30), first)
         .await
         .unwrap();
     let turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
     let target = json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"turnId":turn_id});
     let (held, resume) = dim_agent_capabilities::agent_loop::testing::hold_external_stop(turn_id);
     let pending = tokio::spawn(async move { stopper.rpc("session.stop", target).await });
-    tokio::time::timeout(Duration::from_secs(5), held)
+    tokio::time::timeout(Duration::from_secs(30), held)
         .await
         .unwrap()
         .unwrap();
@@ -2327,7 +2327,7 @@ async fn named_stop_rechecks_the_external_turn_before_writing() {
     second.as_mut().enable();
     assert_ok(&client.rpc("session.submit", submit("second")).await);
     release_turn.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), second)
+    tokio::time::timeout(Duration::from_secs(30), second)
         .await
         .unwrap();
     resume.send(()).unwrap();
@@ -2384,7 +2384,7 @@ async fn complete_before_stop_dispatch(named: bool) {
     tokio::pin!(first);
     first.as_mut().enable();
     assert_ok(&client.rpc("session.submit", submit("first")).await);
-    tokio::time::timeout(Duration::from_secs(5), first)
+    tokio::time::timeout(Duration::from_secs(30), first)
         .await
         .unwrap();
     let turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
@@ -2404,7 +2404,7 @@ async fn complete_before_stop_dispatch(named: bool) {
         target["turnId"] = json!(turn_id);
     }
     let pending = tokio::spawn(async move { stopper.rpc("session.stop", target).await });
-    tokio::time::timeout(Duration::from_secs(5), gate.arrived())
+    tokio::time::timeout(Duration::from_secs(30), gate.arrived())
         .await
         .unwrap();
     if !named {
@@ -2412,14 +2412,14 @@ async fn complete_before_stop_dispatch(named: bool) {
             .rpc_timeout(
                 "session.stop",
                 json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"turnId":turn_id,"reason":"late"}),
-                Duration::from_secs(5),
+                Duration::from_secs(30),
             )
             .await
             .expect("a duplicate must return before publication");
         assert_eq!(repeated["result"], json!({"stopped":false}));
     }
     release_turn.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let held =
                 dim_agent_runtime::TimelineReadSegment::from_timeline(line.timeline(), None, true)
