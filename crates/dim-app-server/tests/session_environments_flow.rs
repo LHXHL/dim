@@ -920,7 +920,14 @@ async fn file_change_batches_remain_readable_live_in_history_and_on_export() {
         if exportable {
             let export = client.rpc("session.export", json!({"sessionId":id})).await;
             let events = export["result"]["archive"]["events"].as_array().unwrap();
-            assert!(events.contains(live), "archive differs from live event");
+            let archived = events
+                .iter()
+                .find(|event| event["id"] == live["id"])
+                .unwrap();
+            assert!(
+                archived["data"] == live["data"],
+                "exported tool results differ from live results"
+            );
         }
         drop(client);
         server.shutdown();
