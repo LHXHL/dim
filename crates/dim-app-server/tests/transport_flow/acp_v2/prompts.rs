@@ -942,7 +942,23 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     let task =
         native.rpc("session.exec.pending", target.clone()).await["result"]["tasks"][0]["taskId"]
             .clone();
-    assert!(task.is_string());
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let (started, command) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ExecStarted(data) if task == data.task_id => Some((event.sequence, data)),
+            _ => None,
+        })
+        .unwrap();
+    let detached = events
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::ToolResult(data)
+            if data.request_id == command.request_id
+                && data.results.iter().any(|item| item.call_id == command.call_id))
+        })
+        .unwrap();
+    assert!(started < detached.sequence);
     let marker = settled("the command wrote its marker", async {
         loop {
             if let Ok(path) = std::fs::read_to_string(shell.work.join("saved"))
@@ -985,8 +1001,17 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     assert_eq!(state["sessionUpdate"], "state_update");
     assert_eq!(state["state"], "running");
     assert_eq!(state["background"][0]["toolCallId"], tool["toolCallId"]);
+    let tool_id = tool["toolCallId"].clone();
     reader.finish().await;
     peer.ok("session/resume", replay.clone()).await;
+    assert_eq!(
+        history(&peer.updates)
+            .iter()
+            .filter(|u| u["toolCallId"] == tool_id)
+            .filter_map(|u| u["status"].as_str())
+            .next_back(),
+        Some("in_progress")
+    );
     assert!(
         history(&peer.updates)
             .iter()
@@ -1015,7 +1040,11 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     peer.ok("session/resume", replay.clone()).await;
     peer.updates.clear();
     peer.ok("session/close", id.clone()).await;
-    assert!(peer.updates.iter().any(|u| u["status"] == "cancelled"));
+    assert!(
+        peer.updates
+            .iter()
+            .any(|u| u["toolCallId"] == tool_id && u["status"] == "cancelled")
+    );
     assert!(
         peer.updates
             .iter()

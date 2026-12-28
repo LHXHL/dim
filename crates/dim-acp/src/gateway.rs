@@ -3407,6 +3407,9 @@ impl Gateway {
                         s.v2.close_timeout(&id)?;
                         if s.v2.switching.as_ref().is_some_and(resume::Switch::closed) {
                             s.closed_v2()?;
+                            for update in s.images.interrupt() {
+                                self.update_v2(&id, update)?;
+                            }
                             self.sessions.remove(&id);
                             self.mcp.forget(&id);
                         }
@@ -3422,10 +3425,10 @@ impl Gateway {
                 if let Some(close) = self.closing.get_mut(&id) {
                     close.stage = CloseStage::Acknowledged;
                     if close.method == "session.close" && result.is_ok() {
-                        if let Some(Slot::Ready(mut s)) = self.sessions.remove(&id)
-                            && let Some(idle) = s.closed_v2()?
-                        {
-                            self.update_v2(&id, idle)?;
+                        if let Some(Slot::Ready(mut s)) = self.sessions.remove(&id) {
+                            for update in s.images.interrupt().into_iter().chain(s.closed_v2()?) {
+                                self.update_v2(&id, update)?;
+                            }
                         }
                         self.release_interactions(&id);
                     }
@@ -4082,10 +4085,15 @@ impl Gateway {
             self.mcp.forget(&closed.session_id);
             match self.sessions.remove(&closed.session_id) {
                 Some(Slot::Ready(mut session)) => {
-                    if self.protocol == ProtocolVersion::V2
-                        && let Some(idle) = session.closed_v2()?
-                    {
-                        self.update_v2(&closed.session_id, idle)?;
+                    if self.protocol == ProtocolVersion::V2 {
+                        for update in session
+                            .images
+                            .interrupt()
+                            .into_iter()
+                            .chain(session.closed_v2()?)
+                        {
+                            self.update_v2(&closed.session_id, update)?;
+                        }
                     }
                     session.cancel_pending(closed.reason)?;
                     if let Some((method, reply)) = session.pending_remove.take() {

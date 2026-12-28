@@ -344,61 +344,67 @@ async fn resume_without_replay_announces_only_open_calls_before_offline_settleme
 
 #[tokio::test]
 async fn detaching_a_command_keeps_the_same_entry_until_the_background_result() {
-    let (mut h, mut c) = open(false).await;
-    c.event(
-        "main",
-        step(
-            9,
-            "tool-call",
-            json!({"calls":[
-                {"id":"c","name":"exec","input":{"command":"build","runInBackground":true}}
-            ]}),
-        ),
-    );
-    let call = update(&mut h, "tool_call_update").await;
-    assert_eq!(call["name"], "exec");
-    c.event(
-        "main",
-        step(
-            10,
-            "tool-start",
-            json!({"call_id":"c","call_event_id":"step-9"}),
-        ),
-    );
-    let running = update(&mut h, "tool_call_update").await;
-    assert_eq!(running["status"], "in_progress");
-    assert_eq!(running["toolCallId"], call["toolCallId"]);
-    c.event("main", json!({"sequence":11,"create_at":1,"type":"exec","name":"started",
+    for fast_exit in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event(
+            "main",
+            step(
+                9,
+                "tool-call",
+                json!({"calls":[
+                    {"id":"c","name":"exec","input":{"command":"build","runInBackground":true}}
+                ]}),
+            ),
+        );
+        let call = update(&mut h, "tool_call_update").await;
+        assert_eq!(call["name"], "exec");
+        c.event(
+            "main",
+            step(
+                10,
+                "tool-start",
+                json!({"call_id":"c","call_event_id":"step-9"}),
+            ),
+        );
+        let running = update(&mut h, "tool_call_update").await;
+        assert_eq!(running["status"], "in_progress");
+        assert_eq!(running["toolCallId"], call["toolCallId"]);
+        c.event("main", json!({"sequence":11,"create_at":1,"type":"exec","name":"started",
         "data":{"turn_id":"turn","request_id":"request","call_id":"c","task_id":"task","description":"build","output_path":""}}));
-    let state = update(&mut h, "state_update").await;
-    assert_eq!(state["background"][0]["toolCallId"], call["toolCallId"]);
-    c.event(
-        "main",
-        step(
-            12,
+        let state = update(&mut h, "state_update").await;
+        assert_eq!(state["background"][0]["toolCallId"], call["toolCallId"]);
+        let detached = step(
+            if fast_exit { 13 } else { 12 },
             "tool-result",
-            json!({"results":[
-                {"call_id":"c","result":{"content":"detached"}}
-            ]}),
-        ),
-    );
-    let detached = update(&mut h, "tool_call_update").await;
-    assert!(detached.get("status").is_none());
-    assert_eq!(detached["toolCallId"], call["toolCallId"]);
-    c.event(
+            json!({"results":[{"call_id":"c","result":{"content":"detached"}}]}),
+        );
+        if !fast_exit {
+            c.event("main", detached.clone());
+            let preview = update(&mut h, "tool_call_update").await;
+            assert!(preview.get("status").is_none());
+            assert_eq!(preview["toolCallId"], call["toolCallId"]);
+        }
+        c.event(
         "main",
-        json!({"sequence":13,"create_at":1,"type":"exec","name":"ended",
+        json!({"sequence":if fast_exit { 12 } else { 13 },"create_at":1,"type":"exec","name":"ended",
         "data":{"task_id":"task","status":"completed","result":{"content":"built"}}}),
     );
-    let result = update(&mut h, "tool_call_update").await;
-    assert_eq!(result["toolCallId"], call["toolCallId"]);
-    assert_eq!(result["status"], "completed");
-    assert_eq!(result["content"][0]["content"]["text"], "built");
-    assert_eq!(
-        update(&mut h, "state_update").await["background"],
-        json!([])
-    );
-    h.finish().await;
+        let result = update(&mut h, "tool_call_update").await;
+        assert_eq!(result["toolCallId"], call["toolCallId"]);
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["content"][0]["content"]["text"], "built");
+        assert_eq!(
+            update(&mut h, "state_update").await["background"],
+            json!([])
+        );
+        if fast_exit {
+            c.event("main", detached);
+            h.request(3, "session/list", json!({})).await;
+            c.answer("session.list", json!([])).await;
+            assert_eq!(h.frame().await["id"], 3);
+        }
+        h.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -456,4 +462,135 @@ async fn stored_tool_images_arrive_with_the_whole_result_live_and_on_replay() {
     update(&mut h, "state_update").await;
     assert_eq!(h.frame().await["id"], 4);
     h.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_turns_settle_unfinished_calls_live_and_in_replay() {
+    for status in ["failed", "cancelled"] {
+        let (mut h, mut c) = open(false).await;
+        let mut end = turn("turn", 12, Some("cancelled"));
+        if status == "failed" {
+            end["data"] = json!({"turn_id":"turn","status":"failed","error":"model interrupted"});
+        }
+        let events = [
+            turn("turn", 9, None),
+            step(10, "tool-use-start", json!({"call_id":"a","name":"read"})),
+            step(
+                11,
+                "tool-start",
+                json!({"call_id":"b","call_event_id":"batch"}),
+            ),
+            end,
+        ];
+        for event in &events {
+            c.event("main", event.clone());
+        }
+        h.state("running").await;
+        for live in [true, false] {
+            if !live {
+                let first = begin(&mut h, &mut c, 3).await;
+                c.ok(&first, page(12, json!(events)));
+                c.directory("main").await;
+            }
+            let pending = update(&mut h, "tool_call_update").await;
+            let running = update(&mut h, "tool_call_update").await;
+            assert_eq!(pending["status"], "pending");
+            assert_eq!(running["status"], "in_progress");
+            for call in [pending, running] {
+                let result = update(&mut h, "tool_call_update").await;
+                assert_eq!(result["toolCallId"], call["toolCallId"]);
+                assert_eq!(result["status"], status);
+            }
+            if !live {
+                update(&mut h, "replay_complete").await;
+            }
+            assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+        }
+        assert_eq!(h.frame().await["id"], 3);
+        h.finish().await;
+    }
+}
+
+async fn pending_photo(h: &mut Harness, c: &mut Controls) -> Value {
+    c.event(
+        "main",
+        step(
+            9,
+            "tool-use-start",
+            json!({"call_id":"photo","name":"read"}),
+        ),
+    );
+    assert_eq!(update(h, "tool_call_update").await["status"], "pending");
+    c.event(
+        "main",
+        step(
+            10,
+            "tool-result",
+            json!({"results":[{"call_id":"photo","result":{"content":[
+                {"type":"text","text":"photo ready"},
+                {"type":"image","source":{"type":"file","fileId":"photo","mediaType":"image/png"}}
+            ]}}]}),
+        ),
+    );
+    c.call("attachment.read").await
+}
+
+#[tokio::test]
+async fn reconnect_retries_the_pending_tool_image_once() {
+    let (mut h, mut c) = open(false).await;
+    let read = pending_photo(&mut h, &mut c).await;
+    let gap = reconnect_read(&mut c, "fixture", 10).await;
+    assert_eq!(gap["params"]["after"], 10);
+    c.ok(&gap, page(10, json!([])));
+    update(&mut h, "session_info_update").await;
+    update(&mut h, "config_option_update").await;
+    let retry = c.call("attachment.read").await;
+    assert_eq!(retry["params"], read["params"]);
+    c.ok(&retry, json!({"data":"AQID","eof":false}));
+    c.answer("attachment.read", json!({"data":"","eof":true}))
+        .await;
+    let result = update(&mut h, "tool_call_update").await;
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["content"][1]["content"]["data"], "AQID");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn leaving_a_view_keeps_the_tool_result_without_a_late_image() {
+    for close in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        let read = pending_photo(&mut h, &mut c).await;
+        if close {
+            h.request(3, "session/close", json!({"sessionId":"session"}))
+                .await;
+            c.directory("main").await;
+            c.clients(2).await;
+            assert_eq!(c.next_method().await, "session.detach");
+        } else {
+            c.event("main", changed("child", 11));
+            c.switched("child").await;
+            c.event("child", turn("next", 9, None));
+        }
+        let result = update(&mut h, "tool_call_update").await;
+        assert_eq!(
+            result["toolCallId"],
+            json!(["main", "request", "photo"]).to_string()
+        );
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["content"][0]["content"]["text"], "photo ready");
+        assert_eq!(
+            result["content"][1]["content"]["text"],
+            "[Image omitted: the stored file could not be read.]"
+        );
+        if close {
+            assert_eq!(h.frame().await["id"], 3);
+        } else {
+            assert_eq!(update(&mut h, "state_update").await["state"], "running");
+        }
+        c.reject(&read, "storage_failed");
+        h.request(4, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 4);
+        h.finish().await;
+    }
 }

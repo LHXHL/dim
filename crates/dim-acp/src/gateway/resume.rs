@@ -302,7 +302,6 @@ impl Session {
         self.v2.activity = activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
-        self.images = session.images;
         self.config = session.config;
         self.model_through = session.model_through;
         self.question_through.extend(session.question_through);
@@ -817,6 +816,15 @@ pub(super) struct Images {
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
+impl Images {
+    pub(super) fn interrupt(&mut self) -> Vec<Update> {
+        self.reads
+            .drain()
+            .filter_map(|(id, (read, _))| read.interrupted(id))
+            .collect()
+    }
+}
+
 fn replacement(request: &str, thought: bool, content: Vec<v2::ContentBlock>) -> Update {
     if thought {
         Update::AgentThought(v2::AgentThought::new(format!("thought:{request}")).content(content))
@@ -906,7 +914,16 @@ impl Publisher {
     ) -> Result<(), Error> {
         let input = match &update {
             Update::UserMessage(message) => Some(message.message_id.to_string()),
-            Update::ToolCallUpdate(call) if matches!(self.source, Source::Image(_)) => {
+            Update::ToolCallUpdate(call)
+                if matches!(
+                    call.status.value(),
+                    Some(
+                        v2::ToolCallStatus::Completed
+                            | v2::ToolCallStatus::Failed
+                            | v2::ToolCallStatus::Cancelled
+                    )
+                ) =>
+            {
                 Some(call.tool_call_id.to_string())
             }
             _ => None,
@@ -1455,7 +1472,12 @@ impl Gateway {
                         let configured = s.config.v2_options() != session.config.v2_options();
                         let reopening = s.v2.close_report.take().is_some();
                         let before = s.snapshot(None);
-                        let old = if moved { s.switch_v2() } else { None };
+                        let mut leaving = Vec::new();
+                        let old = if moved {
+                            s.switch_v2(&mut leaving)
+                        } else {
+                            None
+                        };
                         s.adopt(*session, questions);
                         let current = s.snapshot(None);
                         let current = if old.is_some() {
@@ -1463,7 +1485,12 @@ impl Gateway {
                         } else {
                             (reopening || before != current).then_some(current)
                         };
-                        for update in old.into_iter().chain(updates).chain(current.flatten()) {
+                        for update in leaving
+                            .into_iter()
+                            .chain(old)
+                            .chain(updates)
+                            .chain(current.flatten())
+                        {
                             self.update_v2(&id, update)?;
                         }
                         if configured {
@@ -1764,7 +1791,7 @@ impl Gateway {
             }) => {
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
                     if previous.projection.branch != session.projection.branch {
-                        moved_idle = previous.switch_v2();
+                        moved_idle = previous.switch_v2(&mut resets);
                     } else if pending.replay {
                         resets.extend(
                             previous

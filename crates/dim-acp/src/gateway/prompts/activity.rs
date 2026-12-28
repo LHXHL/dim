@@ -202,6 +202,7 @@ impl Session {
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
             ),
         };
+        updates.extend(self.v2.activity.tools.finish_turn(outcome));
         updates.extend(self.settle_v2(reason));
         updates
     }
@@ -214,7 +215,8 @@ impl Session {
         self.settle_v2(Reason::Cancelled)
     }
 
-    pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
+    pub(in crate::gateway) fn switch_v2(&mut self, updates: &mut Vec<Update>) -> Option<Update> {
+        updates.extend(self.images.interrupt());
         let cancelled = self.projection.turn.is_some()
             && self.projection.turn == self.v2.activity.cancelled_turn;
         let running =

@@ -51,7 +51,7 @@ fn text(value: impl Into<String>) -> v2::ToolCallContent {
     Block::Text(v2::TextContent::new(value)).into()
 }
 
-fn visible(block: &ToolContentBlock) -> Option<v2::ToolCallContent> {
+fn visible(block: &ToolContentBlock, missing: &str) -> Option<v2::ToolCallContent> {
     match block {
         ToolContentBlock::Text { text: value } => {
             Some(text(preview(&ToolContent::Text(value.clone()))))
@@ -60,7 +60,7 @@ fn visible(block: &ToolContentBlock) -> Option<v2::ToolCallContent> {
             Some(data) => {
                 Some(Block::Image(v2::ImageContent::new(data, &source.media_type)).into())
             }
-            None if source.file_id.is_some() => Some(text("[Loading image…]")),
+            None if source.file_id.is_some() => Some(text(missing)),
             None => None,
         },
     }
@@ -69,7 +69,25 @@ fn visible(block: &ToolContentBlock) -> Option<v2::ToolCallContent> {
 fn content(result: &ToolContent) -> Vec<v2::ToolCallContent> {
     match result {
         ToolContent::Text(_) => vec![text(preview(result))],
-        ToolContent::Blocks(blocks) => blocks.iter().filter_map(visible).collect(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|b| visible(b, "[Loading image…]"))
+            .collect(),
+    }
+}
+
+impl ImageRead {
+    pub(in crate::gateway) fn interrupted(self, id: String) -> Option<Update> {
+        let Self::Tool(status, blocks) = self else {
+            return None;
+        };
+        let output = blocks
+            .iter()
+            .filter_map(|b| visible(b, UNAVAILABLE_IMAGE))
+            .collect::<Vec<_>>();
+        Some(Update::ToolCallUpdate(
+            Call::new(id).status(status).content(output),
+        ))
     }
 }
 
@@ -97,7 +115,7 @@ pub(super) async fn loaded_result(
                     "[Image omitted: the result exceeds the output frame limit.]",
                 ));
             }
-            block => output.extend(visible(&block)),
+            block => output.extend(visible(&block, UNAVAILABLE_IMAGE)),
         }
     }
     let call = Call::new(input).status(status);
@@ -147,6 +165,25 @@ impl Tools {
             .into_keys()
             .map(|id| Update::ToolCallUpdate(Call::new(id).status(Status::Cancelled)))
             .collect()
+    }
+
+    pub(super) fn finish_turn(&mut self, outcome: &TurnOutcome) -> Vec<Update> {
+        let status = match outcome {
+            TurnOutcome::Failed { .. } => Status::Failed,
+            TurnOutcome::Cancelled { .. } | TurnOutcome::Completed { .. } => Status::Cancelled,
+        };
+        let mut updates = Vec::new();
+        self.open.retain(|id, _| {
+            if self.background.values().any(|call| call == id) {
+                return true;
+            }
+            self.settled.insert(id.clone());
+            updates.push(Update::ToolCallUpdate(
+                Call::new(id.clone()).status(status.clone()),
+            ));
+            false
+        });
+        updates
     }
 
     fn change(&mut self, mut patch: Call) -> Option<Update> {
@@ -249,6 +286,7 @@ impl Tools {
             )
         };
         match event {
+            EventContent::TurnEnd(d) => return self.finish_turn(&d.outcome),
             EventContent::ToolUseStart(d) => {
                 let key = id(&d.request_id, &d.call_id);
                 if self
