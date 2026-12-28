@@ -1432,14 +1432,26 @@ async fn empty_unchanged_binary_and_non_utf8_files_keep_only_the_change_identity
         );
         fs::remove_file(workspace.path("file")).unwrap();
     }
-    for (bytes, new) in [
-        (b"old".to_vec(), "old"),
-        ([vec![0xff, 0xfe], utf16le("old")].concat(), "new"),
+    let rejected = workspace.edit(&reads, "file", "old", "old").await;
+    assert_eq!(code(&rejected), "no_change");
+    assert!(!structured(&rejected).contains_key("fileChange"));
+    for (bytes, edits) in [
+        (
+            b"old".to_vec(),
+            json!([
+                {"oldText":"old","newText":"new"},
+                {"oldText":"new","newText":"old"}
+            ]),
+        ),
+        (
+            [vec![0xff, 0xfe], utf16le("old")].concat(),
+            json!([{"oldText":"old","newText":"new"}]),
+        ),
     ] {
         workspace.put("file", &bytes);
         ok(&workspace.read(&reads, "file").await);
         for result in [
-            workspace.edit(&reads, "file", "old", new).await,
+            workspace.edits(&reads, "file", edits).await,
             workspace
                 .call(&reads, "write", json!({"path":"file","content":"old"}))
                 .await,
@@ -1452,6 +1464,7 @@ async fn empty_unchanged_binary_and_non_utf8_files_keep_only_the_change_identity
                 })
             );
         }
+        assert_eq!(workspace.bytes("file"), bytes);
     }
 }
 
