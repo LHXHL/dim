@@ -4228,48 +4228,35 @@ impl Gateway {
                 buffered.push((method, params));
                 return Ok(());
             }
-            if session.v2.switching.as_ref().is_some_and(|sw| !sw.closed())
+            if let Some(sw) = session.v2.switching.as_ref().filter(|sw| !sw.closed())
                 && matches!(method.as_str(), "session.event" | "session.display")
-                && let Some(scope) = &mut session.usage_scope
-                && let Some(update) = scope.event(&resume::decode_event(&method, &params)?)
             {
-                self.outbox
-                    .notify(&self.cx, "_lody/session/usage_update", update)?;
-            }
-            if session.v2.hold_switch(&method, &params)? {
-                let event = resume::notice_event(&method, &params);
-                if session
-                    .v2
-                    .switching
-                    .as_ref()
-                    .is_some_and(|s| !s.reconnecting())
-                    && matches!(
-                        (event["type"].as_str(), event["name"].as_str()),
-                        (Some("step"), Some("tool-call" | "tool-result"))
-                            | (Some("exec"), Some("started" | "ended"))
-                    )
+                let notice = resume::decode_event(&method, &params)?;
+                if let Some(scope) = &mut session.usage_scope
+                    && let Some(update) = scope.event(&notice)
                 {
-                    let mut notice = resume::decode_event(&method, &params)?;
+                    self.outbox
+                        .notify(&self.cx, "_lody/session/usage_update", update)?;
+                }
+                if !sw.reconnecting() {
+                    let mut images = Vec::new();
+                    for update in session.tool_updates(
+                        &notice.branch_id,
+                        &notice.event,
+                        prompts::tools::View::Switching,
+                        &mut images,
+                    ) {
+                        session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+                    }
                     self.observe_questions(&notice);
-                    if let Some(Slot::Ready(s)) = self.sessions.get_mut(&notice.session_id)
-                        && notice.branch_id == s.projection.branch
-                        && notice.event.sequence > s.projection.through
-                    {
-                        let mut images = Vec::new();
-                        let updates = s.v2.activity.tools.switch_result(
-                            &notice.branch_id,
-                            &s.cwd,
-                            &mut notice.event.content,
-                            &mut images,
-                        );
-                        for update in updates {
-                            self.update_v2(&notice.session_id, update)?;
-                        }
-                        for (input, read) in images {
-                            self.load_image(notice.session_id.clone(), input, read);
-                        }
+                    for (input, read) in images {
+                        self.load_image(notice.session_id.clone(), input, read);
                     }
                 }
+            }
+            if let Some(Slot::Ready(s)) = id.and_then(|id| self.sessions.get_mut(id))
+                && s.v2.hold_switch(&method, &params)?
+            {
                 return Ok(());
             }
         }
@@ -4787,26 +4774,17 @@ impl Gateway {
                 || notice.event.sequence <= session.projection.through)
         {
             session.v2.event(&notice)?;
-            if let Some((through, tools)) = session.v2.previous_tools.get_mut(&notice.branch_id)
-                && notice.event.sequence > *through
-            {
-                *through = notice.event.sequence;
-                let mut images = Vec::new();
-                let updates = tools.event(
-                    &notice.branch_id,
-                    &session.cwd,
-                    &notice.event.content,
-                    &mut images,
-                );
-                if tools.is_empty() {
-                    session.v2.previous_tools.remove(&notice.branch_id);
-                }
-                for update in updates {
-                    session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
-                }
-                for (input, read) in images {
-                    self.load_image(notice.session_id.clone(), input, read);
-                }
+            let mut images = Vec::new();
+            for update in session.tool_updates(
+                &notice.branch_id,
+                &notice.event,
+                prompts::tools::View::Tracked,
+                &mut images,
+            ) {
+                session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+            }
+            for (input, read) in images {
+                self.load_image(notice.session_id.clone(), input, read);
             }
             return self.drive_v2(notice.session_id);
         }

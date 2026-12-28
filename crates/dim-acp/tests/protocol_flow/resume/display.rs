@@ -1018,42 +1018,44 @@ async fn a_call_still_open_in_the_return_snapshot_has_one_owner() {
 }
 
 #[tokio::test]
-async fn child_replay_completes_the_detachment_and_keeps_the_parent_result_live() {
-    let (mut h, mut c) = open(false).await;
-    let history = [
-        turn("turn", 9, None),
-        step(
-            10,
-            "tool-call",
-            json!({"calls":[{"id":"a","name":"exec","input":{"command":"build","runInBackground":true}}]}),
-        ),
-        json!({"sequence":11,"create_at":1,"type":"exec","name":"started","data":{
+async fn child_replay_keeps_the_parent_command_live_until_exit() {
+    for status in ["completed", "failed"] {
+        let (mut h, mut c) = open(false).await;
+        let history = [
+            turn("turn", 9, None),
+            step(
+                10,
+                "tool-call",
+                json!({"calls":[{"id":"a","name":"exec","input":{"command":"build","runInBackground":true}}]}),
+            ),
+            json!({"sequence":11,"create_at":1,"type":"exec","name":"started","data":{
             "turn_id":"turn","request_id":"request","call_id":"a",
             "task_id":"task","description":"build","output_path":""}}),
-        step(
-            12,
-            "tool-result",
-            json!({"call_event_id":"step-10","results":[
-                {"call_id":"a","result":{"content":"detached"}}
-            ]}),
-        ),
-        turn("turn", 13, Some("done")),
-    ];
-    for event in &history {
-        c.event("main", event.clone());
-    }
-    h.state("running").await;
-    let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
-    assert_eq!(h.state("running").await["background"][0]["toolCallId"], id);
-    assert_eq!(h.state("idle").await["background"][0]["toolCallId"], id);
-    c.event("main", changed("child", 15));
-    c.switched("child").await;
-    assert_eq!(h.state("idle").await["background"], json!([]));
-    c.event("child", turn("next", 9, None));
-    h.state("running").await;
-    h.request(3, "session/resume", replay()).await;
-    c.answer("session.attach", json!({})).await;
-    c.answer(
+            step(
+                12,
+                "tool-result",
+                json!({"call_event_id":"step-10","results":[
+                    {"call_id":"a","result":{"content":"detached"}}
+                ]}),
+            ),
+            turn("turn", 13, Some("done")),
+        ];
+        for event in &history {
+            c.event("main", event.clone());
+        }
+        h.state("running").await;
+        let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+        assert_eq!(h.state("running").await["background"][0]["toolCallId"], id);
+        assert_eq!(h.state("idle").await["background"][0]["toolCallId"], id);
+        c.event("main", changed("child", 15));
+        c.switched("child").await;
+        c.event("child", turn("next", 9, None));
+        let running = update(&mut h, "state_update").await;
+        assert_eq!(running["state"], "running");
+        assert_eq!(running["background"][0]["toolCallId"], id);
+        h.request(3, "session/resume", replay()).await;
+        c.answer("session.attach", json!({})).await;
+        c.answer(
         "session.branches",
         json!({"defaultBranchId":"child","branches":[
             {"branchId":"main","state":"open","head":15},
@@ -1061,28 +1063,34 @@ async fn child_replay_completes_the_detachment_and_keeps_the_parent_result_live(
         ]}),
     )
     .await;
-    c.answer("session.history", page(9, json!([]))).await;
-    let ancestor = c.call("session.history").await;
-    assert_eq!(ancestor["params"]["through"], 13);
-    c.ok(&ancestor, page(13, json!(history)));
-    let child = c.call("session.history").await;
-    let parent = update(&mut h, "tool_call_update").await;
-    assert_eq!(parent["toolCallId"], id);
-    assert_eq!(parent["status"], "completed");
-    assert_eq!(parent["content"][0]["content"]["text"], "detached");
-    c.reject(&child, "service_reloading");
-    let failed = h.frame().await;
-    assert_eq!(failed["id"], 3);
-    assert!(failed["error"].is_object());
-    c.event(
-        "main",
-        json!({"sequence":16,"create_at":1,"type":"exec","name":"ended",
-        "data":{"task_id":"task","status":"completed","result":{"content":"built"}}}),
-    );
-    expect_built(&mut h, &id).await;
-    h.finish().await;
+        c.answer("session.history", page(9, json!([]))).await;
+        let ancestor = c.call("session.history").await;
+        assert_eq!(ancestor["params"]["through"], 13);
+        c.ok(&ancestor, page(13, json!(history)));
+        let child = c.call("session.history").await;
+        let parent = update(&mut h, "tool_call_update").await;
+        assert_eq!(parent["toolCallId"], id);
+        assert_eq!(parent["status"], "in_progress");
+        assert_eq!(parent["content"][0]["content"]["text"], "detached");
+        c.reject(&child, "service_reloading");
+        let failed = h.frame().await;
+        assert_eq!(failed["id"], 3);
+        assert!(failed["error"].is_object());
+        c.event(
+            "main",
+            json!({"sequence":16,"create_at":1,"type":"exec","name":"ended",
+        "data":{"task_id":"task","status":status,"result":{"content":"built"}}}),
+        );
+        let end = update(&mut h, "tool_call_update").await;
+        assert_eq!(end["toolCallId"], id);
+        assert_eq!(end["status"], status);
+        assert_eq!(end["content"][0]["content"]["text"], "built");
+        let cleared = update(&mut h, "state_update").await;
+        assert_eq!(cleared["state"], "running");
+        assert_eq!(cleared["background"], json!([]));
+        h.finish().await;
+    }
 }
-
 fn close_externally(c: &Controls) {
     c.frames
         .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
@@ -1426,5 +1434,43 @@ async fn replay_finishes_before_the_first_live_tool_notice() {
         }
         assert!(update["toolCallId"] != id, "{update}");
     }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn closing_while_replay_reads_an_already_tracked_result_keeps_its_failure() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    let read = begin(&mut h, &mut c, 3).await;
+    let result = step(
+        13,
+        "tool-result",
+        json!({"results":[{"call_id":"a","result":{
+            "isError":true,"content":[{"type":"text","text":"plot failed"},
+            {"type":"image","source":{"type":"file","fileId":"plot","mediaType":"image/png"}}]
+        }}]}),
+    );
+    c.ok(
+        &read,
+        page(13, json!([turn("turn", 9, None), command_call(), result])),
+    );
+    let image = c.call("attachment.read").await;
+    close_externally(&c);
+    let error = h.frame().await;
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["error"]["code"], -32002);
+    let failure = update(&mut h, "tool_call_update").await;
+    assert_eq!(failure["toolCallId"], id);
+    assert_eq!(failure["status"], "failed");
+    assert_eq!(failure["content"][0]["content"]["text"], "plot failed");
+    assert_eq!(
+        failure["content"][1]["content"]["text"],
+        "[Image omitted: the stored file could not be read.]"
+    );
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    c.ok(&image, json!({"data":"AQID","eof":true}));
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
     h.finish().await;
 }

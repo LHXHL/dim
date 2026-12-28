@@ -4,20 +4,36 @@ use dim_agent_types::{ExecStatus, McpToolIdentity, PendingExec, ToolContent, Too
 use std::collections::BTreeMap;
 use v2::{SessionUpdate as Update, ToolCallStatus as Status, ToolCallUpdate as Call, ToolKind};
 
-#[derive(Default, PartialEq)]
-enum View {
-    #[default]
-    Live,
-    Following,
-    Replay,
+#[derive(PartialEq)]
+pub(in crate::gateway) enum View {
+    Current,
+    Tracked,
+    Switching,
+}
+
+#[derive(Clone)]
+pub(in crate::gateway) struct Record {
+    pub(in crate::gateway) call: Call,
+    branch: String,
+    turn: String,
+    task: Option<String>,
+    sequence: u64,
+    delivered: u64,
+    deferred: bool,
+}
+
+pub(in crate::gateway) fn terminal(call: &Call) -> bool {
+    matches!(
+        call.status.value(),
+        Some(Status::Completed | Status::Failed | Status::Cancelled)
+    )
 }
 
 #[derive(Default)]
 pub(in crate::gateway) struct Tools {
-    view: View,
-    open: BTreeMap<String, Call>,
-    settled: HashSet<String>,
-    pub(super) background: BTreeMap<String, String>,
+    replay: bool,
+    records: BTreeMap<String, Record>,
+    finished: HashMap<String, Status>,
 }
 
 fn describe(
@@ -167,203 +183,196 @@ fn omit_unchanged<T: Default + PartialEq>(field: &mut T, current: &T) {
 }
 
 impl Tools {
-    pub(in crate::gateway) fn is_empty(&self) -> bool {
-        self.open.is_empty()
-    }
-
-    pub(super) fn follow(mut self) -> Self {
-        self.settled = HashSet::new();
-        self.view = View::Following;
-        self
-    }
-
-    pub(in crate::gateway) fn hand_over(&mut self, current: &Self) {
-        self.open.retain(|id, _| !current.open.contains_key(id));
-        self.background.retain(|_, id| self.open.contains_key(id));
-    }
-
-    fn ignores(&self, id: &str) -> bool {
-        self.settled.contains(id) || self.view == View::Following && !self.open.contains_key(id)
-    }
-
     pub(in crate::gateway) fn current(&self) -> Vec<Update> {
-        self.open
+        self.records
             .values()
-            .cloned()
-            .map(Update::ToolCallUpdate)
+            .filter(|r| !terminal(&r.call))
+            .map(|r| Update::ToolCallUpdate(r.call.clone()))
+            .collect()
+    }
+
+    pub(in crate::gateway) fn background(&self) -> Vec<v2::BackgroundWork> {
+        self.records
+            .values()
+            .filter(|r| r.task.is_some() && !r.deferred && !terminal(&r.call))
+            .map(|r| {
+                v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(
+                    r.call.tool_call_id.clone(),
+                ))
+            })
             .collect()
     }
 
     pub(in crate::gateway) fn begin_replay(&mut self) {
-        self.view = View::Replay;
+        self.replay = true;
     }
 
-    pub(in crate::gateway) fn replayed(&mut self, id: &str) -> bool {
-        if self.settled.contains(id) {
-            return true;
-        }
-        if self.background.values().any(|call| call == id) || self.open.remove(id).is_none() {
-            return false;
-        }
-        self.settled.insert(id.to_owned())
-    }
-
-    pub(in crate::gateway) fn finish_replay(&mut self) -> Vec<Update> {
-        self.view = View::Live;
-        self.current()
-    }
-
-    pub(super) fn leave(self) -> Vec<Update> {
-        self.open
-            .into_values()
-            .map(|call| Update::ToolCallUpdate(call.status(Status::Completed)))
-            .collect()
-    }
-
-    pub(super) fn finish_turn(&mut self, outcome: &TurnOutcome) -> Vec<Update> {
-        let status = match outcome {
-            TurnOutcome::Failed { .. } => Status::Failed,
-            TurnOutcome::Cancelled { .. } | TurnOutcome::Completed { .. } => Status::Cancelled,
-        };
-        self.finish_foreground(status)
-    }
-
-    pub(super) fn finish_foreground(&mut self, status: Status) -> Vec<Update> {
-        let mut updates = Vec::new();
-        self.open.retain(|id, current| {
-            if self.background.values().any(|call| call == id) {
+    pub(in crate::gateway) fn finish_replay(&mut self) -> Vec<Record> {
+        self.replay = false;
+        self.records.retain(|id, r| {
+            if !terminal(&r.call) {
                 return true;
             }
-            self.settled.insert(id.clone());
-            let call = if self.view == View::Replay {
-                current.clone()
-            } else {
-                Call::new(id.clone())
-            };
-            updates.push(Update::ToolCallUpdate(call.status(status.clone())));
+            self.finished
+                .insert(id.clone(), r.call.status.value().unwrap().clone());
             false
         });
+        self.records.values().cloned().collect()
+    }
+
+    fn merge(&mut self, id: String, record: Record) -> &mut Record {
+        let current = self.records.entry(id).or_insert_with(|| record.clone());
+        if !terminal(&current.call) && record.sequence > current.sequence {
+            current.call.apply_update(record.call);
+            current.sequence = record.sequence;
+            current.task = record.task.or(current.task.take());
+        }
+        current
+    }
+
+    pub(in crate::gateway) fn adopt(&mut self, snapshot: Self, updates: &mut Vec<Update>) {
+        updates.clear();
+        for (id, r) in snapshot.records {
+            if self.finished.contains_key(&id)
+                || self
+                    .records
+                    .get(&id)
+                    .map_or_else(|| terminal(&r.call), |current| terminal(&current.call))
+            {
+                continue;
+            }
+            let current = self.merge(id, r);
+            current.deferred = false;
+            updates.push(Update::ToolCallUpdate(current.call.clone()));
+        }
+    }
+
+    pub(in crate::gateway) fn release(&mut self) -> Vec<Update> {
+        let mut updates = Vec::new();
+        for r in self.records.values_mut() {
+            if std::mem::take(&mut r.deferred) && !terminal(&r.call) {
+                updates.push(Update::ToolCallUpdate(r.call.clone()));
+            }
+        }
         updates
     }
 
-    fn change(&mut self, mut patch: Call) -> Option<Update> {
-        let id = patch.tool_call_id.to_string();
-        if self.ignores(&id) {
-            return None;
-        }
-        let current = self
-            .open
-            .entry(id)
-            .or_insert_with(|| Call::new(patch.tool_call_id.clone()));
-        if patch.status.value() == Some(&Status::Pending) && current.status.is_value()
-            || patch.status == current.status
-        {
-            patch.status = Default::default();
-        }
-        if self.view == View::Replay {
-            current.apply_update(patch);
-            return None;
-        }
-        omit_unchanged(&mut patch.name, &current.name);
-        omit_unchanged(&mut patch.title, &current.title);
-        omit_unchanged(&mut patch.kind, &current.kind);
-        omit_unchanged(&mut patch.locations, &current.locations);
-        omit_unchanged(&mut patch.raw_input, &current.raw_input);
-        omit_unchanged(&mut patch.content, &current.content);
-        if patch == Call::new(patch.tool_call_id.clone()) {
-            return None;
-        }
-        current.apply_update(patch.clone());
-        Some(Update::ToolCallUpdate(patch))
+    pub(in crate::gateway) fn covered(&self, id: &str, sequence: u64) -> bool {
+        self.finished.contains_key(id)
+            || self
+                .records
+                .get(id)
+                .is_some_and(|r| r.delivered >= sequence)
     }
 
-    fn result(
+    pub(in crate::gateway) fn historical(&self, record: &Record, ancestor: bool) -> Call {
+        let id = record.call.tool_call_id.0.as_ref();
+        if let Some(status) = self.finished.get(id) {
+            return Call::new(id.to_owned()).status(status.clone());
+        }
+        if ancestor && !self.records.contains_key(id) {
+            return record.call.clone().status(Status::Completed);
+        }
+        record.call.clone()
+    }
+
+    pub(in crate::gateway) fn remember(&mut self, call: &Call) -> bool {
+        let Some(r) = self
+            .records
+            .get_mut(call.tool_call_id.0.as_ref())
+            .filter(|r| !terminal(&r.call))
+        else {
+            return false;
+        };
+        r.call.apply_update(call.clone());
+        true
+    }
+
+    pub(in crate::gateway) fn delivered(&mut self, call: &Call, open: Option<Record>) {
+        let id = call.tool_call_id.to_string();
+        if let Some(r) = open {
+            if terminal(call) {
+                return;
+            }
+            let seq = r.sequence;
+            let current = self.merge(id, r);
+            current.delivered = current.delivered.max(seq);
+        } else if terminal(call) {
+            self.records.remove(&id);
+            self.finished
+                .insert(id, call.status.value().unwrap().clone());
+        }
+    }
+
+    pub(super) fn finish_foreground(
         &mut self,
-        id: String,
+        turn: Option<(&str, &str)>,
         status: Status,
-        result: &ToolContent,
-        images: &mut Vec<(String, ImageRead)>,
-    ) -> Option<Update> {
-        if status == Status::InProgress || self.background.values().any(|call| *call == id) {
-            return self.change(
-                Call::new(id)
-                    .status(Status::InProgress)
-                    .content(content(result)),
-            );
+    ) -> Vec<Update> {
+        let mut updates = Vec::new();
+        for r in self.records.values_mut() {
+            if terminal(&r.call)
+                || r.task.is_some()
+                || turn.is_some_and(|(b, t)| r.branch != b || r.turn != t)
+            {
+                continue;
+            }
+            let call = Call::new(r.call.tool_call_id.clone()).status(status.clone());
+            r.call.apply_update(call.clone());
+            updates.push(Update::ToolCallUpdate(if self.replay {
+                r.call.clone()
+            } else {
+                call
+            }));
         }
-        if self.ignores(&id) {
-            return None;
-        }
-        self.settled.insert(id.clone());
-        let call = self
-            .open
-            .remove(&id)
-            .filter(|_| self.view == View::Replay)
-            .unwrap_or_else(|| Call::new(id.clone()))
-            .status(status);
-        if let ToolContent::Blocks(blocks) = result
-            && blocks.iter().any(|block| {
-                matches!(block,
-                ToolContentBlock::Image { source } if source.file_id.is_some())
-            })
-        {
-            images.push((id, ImageRead::Tool(Box::new(call), blocks.clone())));
-            return None;
-        }
-        Some(Update::ToolCallUpdate(call.content(content(result))))
+        updates
     }
 
-    fn detach(&mut self, task: &str, id: String, title: &str) -> Option<Update> {
-        if self.ignores(&id) {
-            return None;
-        }
-        self.background.insert(task.into(), id.clone());
-        let mut update = Call::new(id.clone()).status(Status::InProgress);
-        if !self.open.contains_key(&id) {
-            update = update.title(title.to_owned()).kind(ToolKind::Execute);
-        }
-        self.change(update)
+    pub(super) fn finish_turn(
+        &mut self,
+        branch: &str,
+        turn: &str,
+        outcome: &TurnOutcome,
+    ) -> Vec<Update> {
+        self.finish_foreground(
+            Some((branch, turn)),
+            if matches!(outcome, TurnOutcome::Failed { .. }) {
+                Status::Failed
+            } else {
+                Status::Cancelled
+            },
+        )
     }
 
     pub(in crate::gateway) fn has_input(&self, branch: &str, task: &PendingExec) -> bool {
-        self.open
+        self.records
             .get(&tool_id(branch, &task.request_id, &task.call_id))
-            .is_some_and(|call| call.raw_input.is_value())
+            .is_some_and(|r| r.call.raw_input.is_value())
     }
 
     pub(in crate::gateway) fn sync(&mut self, branch: &str, tasks: &[PendingExec]) -> Vec<Update> {
         let mut updates = Vec::new();
-        self.background.clear();
-        for task in tasks {
-            let id = tool_id(branch, &task.request_id, &task.call_id);
-            updates.extend(self.detach(&task.task_id, id, &task.description));
+        for t in tasks {
+            let id = tool_id(branch, &t.request_id, &t.call_id);
+            if self.finished.contains_key(&id) {
+                continue;
+            }
+            let mut call = Call::new(id.clone()).status(Status::InProgress);
+            if !self.records.contains_key(&id) {
+                call = call.title(t.description.clone()).kind(ToolKind::Execute);
+            }
+            let r = self
+                .records
+                .entry(id.clone())
+                .or_insert_with(|| Record::new(branch, &t.turn_id, &call));
+            if !terminal(&r.call) && r.task.is_none() {
+                r.task = Some(t.task_id.clone());
+                r.sequence = r.sequence.max(t.sequence);
+                r.call.apply_update(call.clone());
+                updates.push(Update::ToolCallUpdate(call));
+            }
         }
         updates
-    }
-
-    pub(in crate::gateway) fn switch_result(
-        &mut self,
-        branch: &str,
-        cwd: &str,
-        event: &mut EventContent,
-        images: &mut Vec<(String, ImageRead)>,
-    ) -> Vec<Update> {
-        match event {
-            EventContent::ExecStarted(d) => {
-                let id = tool_id(branch, &d.request_id, &d.call_id);
-                if self.open.contains_key(&id) {
-                    self.background.insert(d.task_id.clone(), id);
-                }
-                return Vec::new();
-            }
-            EventContent::ToolResult(d) => d.results.retain(|item| {
-                let id = tool_id(branch, &d.request_id, &item.call_id);
-                self.open.contains_key(&id) && !self.background.values().any(|call| *call == id)
-            }),
-            EventContent::ExecEnded(_) => {}
-            _ => return Vec::new(),
-        }
-        self.event(branch, cwd, event, images)
     }
 
     pub(in crate::gateway) fn event(
@@ -371,6 +380,8 @@ impl Tools {
         branch: &str,
         cwd: &str,
         event: &EventContent,
+        sequence: u64,
+        view: View,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
         let mut updates = Vec::new();
@@ -384,39 +395,99 @@ impl Tools {
                 c.mcp.as_ref(),
             )
         };
-        match event {
-            EventContent::TurnEnd(d) => return self.finish_turn(&d.outcome),
-            EventContent::ToolUseStart(d) => {
-                let key = id(&d.request_id, &d.call_id);
-                if self
-                    .open
-                    .get(&key)
-                    .is_none_or(|call| call.name.is_undefined())
+        let ending = if let EventContent::ExecEnded(d) = event {
+            self.records
+                .iter()
+                .find(|(_, r)| r.branch == branch && r.task.as_ref() == Some(&d.task_id))
+                .map(|(id, r)| (id.clone(), r.turn.clone()))
+        } else {
+            None
+        };
+        let mut apply =
+            |turn: &str, mut patch: Call, result: Option<&ToolContent>| {
+                let key = patch.tool_call_id.to_string();
+                if self.finished.contains_key(&key)
+                    || view != View::Current && !self.records.contains_key(&key)
                 {
-                    updates.extend(self.change(describe(
-                        key,
-                        Path::new(cwd),
-                        &d.name,
-                        Value::Null,
-                        d.mcp.as_ref(),
-                    )));
+                    return;
                 }
-            }
-            EventContent::ToolUse(d) => updates.extend(self.change(call(&d.request_id, &d.call))),
+                let r = self
+                    .records
+                    .entry(key.clone())
+                    .or_insert_with(|| Record::new(branch, turn, &patch));
+                if terminal(&r.call) {
+                    return;
+                }
+                if sequence != 0 && r.sequence >= sequence {
+                    if !patch.raw_input.is_value() || r.call.raw_input.is_value() {
+                        return;
+                    }
+                    patch.status = Default::default();
+                }
+                if matches!(event, EventContent::ToolUseStart(_)) && r.call.name.is_value() {
+                    return;
+                }
+                r.sequence = r.sequence.max(sequence);
+                if let EventContent::ExecStarted(start) = event {
+                    r.deferred = view == View::Switching && r.task.is_none();
+                    r.task = Some(start.task_id.clone());
+                    if r.call.name.is_value() {
+                        patch.title = Default::default();
+                        patch.kind = Default::default();
+                    }
+                } else if r.task.is_some() && matches!(event, EventContent::ToolResult(_)) {
+                    patch = patch.status(Status::InProgress);
+                }
+                if let Some(result) = result {
+                    if terminal(&patch)
+                    && let ToolContent::Blocks(blocks) = result
+                    && blocks.iter().any(
+                        |b| matches!(b,ToolContentBlock::Image{source} if source.file_id.is_some()),
+                    )
+                {
+                    r.call.apply_update(patch.clone());
+                    let call = if self.replay { r.call.clone() } else { patch };
+                    r.call=r.call.clone().content(visible_blocks(blocks,UNAVAILABLE_IMAGE));
+                    images.push((key, ImageRead::Tool(Box::new(call),blocks.clone())));
+                    return;
+                }
+                    patch = patch.content(content(result));
+                }
+                if let Some(update) = r.change(patch, self.replay)
+                    && (!r.deferred || terminal(&r.call))
+                {
+                    updates.push(update);
+                }
+            };
+        match event {
+            EventContent::TurnEnd(d) => return self.finish_turn(branch, &d.turn_id, &d.outcome),
+            EventContent::ToolUseStart(d) => apply(
+                &d.turn_id,
+                describe(
+                    id(&d.request_id, &d.call_id),
+                    Path::new(cwd),
+                    &d.name,
+                    Value::Null,
+                    d.mcp.as_ref(),
+                ),
+                None,
+            ),
+            EventContent::ToolUse(d) => apply(&d.turn_id, call(&d.request_id, &d.call), None),
             EventContent::ToolCall(d) => {
                 for item in &d.calls {
-                    updates.extend(self.change(call(&d.request_id, item)));
+                    apply(&d.turn_id, call(&d.request_id, item), None);
                 }
             }
-            EventContent::ToolStart(d) => updates.extend(
-                self.change(Call::new(id(&d.request_id, &d.call_id)).status(Status::InProgress)),
+            EventContent::ToolStart(d) => apply(
+                &d.turn_id,
+                Call::new(id(&d.request_id, &d.call_id)).status(Status::InProgress),
+                None,
             ),
-            EventContent::ToolCompleted(d) => updates.extend(self.result(
-                id(&d.request_id, &d.call_id),
-                Status::InProgress,
-                &d.result.content,
-                images,
-            )),
+            EventContent::ToolCompleted(d) => apply(
+                &d.turn_id,
+                Call::new(id(&d.request_id, &d.call_id)).status(Status::InProgress),
+                Some(&d.result.content),
+            ),
             EventContent::ToolResult(d) => {
                 for item in &d.results {
                     let status = if item.result.is_error == Some(true) {
@@ -424,31 +495,70 @@ impl Tools {
                     } else {
                         Status::Completed
                     };
-                    updates.extend(self.result(
-                        id(&d.request_id, &item.call_id),
-                        status,
-                        &item.result.content,
-                        images,
-                    ));
+                    apply(
+                        &d.turn_id,
+                        Call::new(id(&d.request_id, &item.call_id)).status(status),
+                        Some(&item.result.content),
+                    );
                 }
             }
-            EventContent::ExecStarted(d) => updates.extend(self.detach(
-                &d.task_id,
-                id(&d.request_id, &d.call_id),
-                &d.description,
-            )),
+            EventContent::ExecStarted(d) => apply(
+                &d.turn_id,
+                Call::new(id(&d.request_id, &d.call_id))
+                    .status(Status::InProgress)
+                    .title(d.description.clone())
+                    .kind(ToolKind::Execute),
+                None,
+            ),
             EventContent::ExecEnded(d) => {
-                if let Some(id) = self.background.remove(&d.task_id) {
+                if let Some((id, turn)) = ending {
                     let status = match d.status {
                         ExecStatus::Completed => Status::Completed,
                         ExecStatus::Failed => Status::Failed,
                         ExecStatus::Cancelled => Status::Cancelled,
                     };
-                    updates.extend(self.result(id, status, &d.result.content, images));
+                    apply(&turn, Call::new(id).status(status), Some(&d.result.content));
                 }
             }
             _ => {}
         }
         updates
+    }
+}
+
+impl Record {
+    fn new(branch: &str, turn: &str, call: &Call) -> Self {
+        Self {
+            call: Call::new(call.tool_call_id.clone()),
+            branch: branch.into(),
+            turn: turn.into(),
+            task: None,
+            sequence: 0,
+            delivered: 0,
+            deferred: false,
+        }
+    }
+    fn change(&mut self, mut patch: Call, replay: bool) -> Option<Update> {
+        let current = &mut self.call;
+        if patch.status.value() == Some(&Status::Pending) && current.status.is_value()
+            || patch.status == current.status
+        {
+            patch.status = Default::default();
+        }
+        if replay {
+            current.apply_update(patch);
+            return terminal(current).then(|| Update::ToolCallUpdate(current.clone()));
+        }
+        omit_unchanged(&mut patch.name, &current.name);
+        omit_unchanged(&mut patch.title, &current.title);
+        omit_unchanged(&mut patch.kind, &current.kind);
+        omit_unchanged(&mut patch.locations, &current.locations);
+        omit_unchanged(&mut patch.raw_input, &current.raw_input);
+        omit_unchanged(&mut patch.content, &current.content);
+        if patch == Call::new(patch.tool_call_id.clone()) {
+            return None;
+        }
+        current.apply_update(patch.clone());
+        Some(Update::ToolCallUpdate(patch))
     }
 }

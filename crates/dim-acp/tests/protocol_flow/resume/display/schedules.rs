@@ -2,12 +2,14 @@ use super::*;
 
 fn started(seq: u64) -> Value {
     json!({"sequence":seq,"create_at":1,"type":"exec","name":"started","data":{
-        "turn_id":"turn","request_id":"request","call_id":"a","task_id":"job","description":"build","output_path":""}})
+        "turn_id":"turn","request_id":"request","call_id":"a",
+        "task_id":"job","description":"build","output_path":""}})
 }
 
 fn ended(seq: u64, failed: bool) -> Value {
     json!({"sequence":seq,"create_at":1,"type":"exec","name":"ended","data":{
-        "task_id":"job","status":if failed {"failed"} else {"completed"},"result":{"content":"exit"}}})
+        "task_id":"job","status":if failed {"failed"} else {"completed"},
+        "result":{"content":"exit"}}})
 }
 
 fn result(seq: u64, content: Value, failed: bool) -> Value {
@@ -54,26 +56,45 @@ async fn read(h: &mut Harness) -> Value {
     f
 }
 
-async fn check(
-    h: &mut Harness,
-    c: &mut Controls,
-    events: &[Value],
-    mut listed: bool,
-    mut reply: Option<i64>,
-    image: bool,
-) {
+async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize) {
     let id = json!(["main", "request", "a"]).to_string();
     let (status, text) = outcome(events);
+    let mut listed = group == 4;
+    let mut reply = (group == 5).then_some(-32002);
+    let mut barrier = false;
+    let mut waiting = matches!(group, 3 | 5 | 7);
+    let mut warnings = if group == 0 {
+        vec![
+            "An attachment was omitted.",
+            "A referenced thread is unavailable.",
+        ]
+    } else {
+        Vec::new()
+    };
     let mut done = false;
     let mut running = listed;
     h.request(90, "session/list", json!({})).await;
-    c.answer("session.list", json!([])).await;
     loop {
+        let request = timeout_at(c.deadline, c.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!("barrier request {request}");
+        if group == 2 && request["method"] == "attachment.read" {
+            continue;
+        }
+        assert_eq!(request["method"], "session.list");
+        c.ok(&request, json!([]));
+        break;
+    }
+    while !barrier || waiting {
         let f = read(h).await;
         if f["id"] == 90 {
-            break;
+            barrier = true;
+            continue;
         }
         if f["id"] == 3 {
+            assert!(done);
             assert_eq!(f["error"]["code"], reply.take().unwrap());
             continue;
         }
@@ -91,7 +112,7 @@ async fn check(
                 ) {
                     assert_eq!(u["status"], status);
                     assert_eq!(u["content"][0]["content"]["text"].as_str(), text);
-                    if image {
+                    if group == 2 {
                         let block = &u["content"][1]["content"];
                         assert!(
                             block["data"] == "AQID"
@@ -103,6 +124,10 @@ async fn check(
                 }
             }
             "state_update" => {
+                if matches!(group, 3 | 5) && u["state"] == "idle" {
+                    assert!(done && reply.is_none());
+                    waiting = false;
+                }
                 let items = u["background"].as_array().unwrap();
                 assert!(items.len() <= 1);
                 if !items.is_empty() {
@@ -113,21 +138,30 @@ async fn check(
                 }
                 listed = !items.is_empty();
             }
-            "session_info_update" | "config_option_update" => {}
+            "notice" => {
+                assert_eq!(u["severity"], "warning");
+                assert_eq!(u["description"], warnings.pop().unwrap());
+            }
+            "agent_message_chunk" if matches!(group, 0 | 2 | 6) => {
+                assert_eq!(u["content"]["text"], "other")
+            }
+            "config_option_update" if group == 7 => {
+                waiting = false;
+            }
             _ => panic!("unexpected update {u}"),
         }
     }
-    assert!(done && !listed && reply.is_none());
+    assert!(done && !listed && reply.is_none() && warnings.is_empty());
 }
 
-async fn child_read(h: &mut Harness, c: &mut Controls) -> Value {
+async fn child_read(h: &mut Harness, c: &mut Controls, head: u64) -> Value {
     h.request(3, "session/resume", replay()).await;
     c.answer("session.attach", json!({})).await;
     c.answer(
         "session.branches",
         json!({"defaultBranchId":"child","branches":[
             {"branchId":"main","state":"open","head":11},
-            {"branchId":"child","state":"open","head":8,"parentBranchId":"main","branchPoint":8}
+            {"branchId":"child","state":"open","head":head,"parentBranchId":"main","branchPoint":8}
         ]}),
     )
     .await;
@@ -176,7 +210,21 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
         _ => vec![result(13, json!("built"), failed)],
     };
     let split = pick(events.len() + 1);
-    eprintln!("seed={seed} group={group} bits={bits} split={split} events={events:?}");
+    let overlap = pick(3);
+    let hidden = |c: &Controls, seq| {
+        let mut event = step(
+            seq,
+            "tool-use-start",
+            json!({"call_id":"hidden","name":"read"}),
+        );
+        event["data"]["turn_id"] = json!("hidden");
+        event["data"]["request_id"] = json!("other");
+        eprintln!("main hidden {event}");
+        c.event("main", event);
+    };
+    eprintln!(
+        "seed={seed} group={group} bits={bits} split={split} overlap={overlap} events={events:?}"
+    );
     let (mut h, mut c) = open(false).await;
     c.event("main", turn("turn", 9, None));
     assert_eq!(read(&mut h).await["params"]["update"]["state"], "running");
@@ -204,30 +252,60 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
             "error"
         );
     }
-    let mut reply = None;
+
     match group {
         0 | 2 | 6 => {
-            let request = child_read(&mut h, &mut c).await;
-            for e in &events {
+            let receipt = if group == 0 {
+                h.prompt(7, "key").await;
+                c.unseen().await;
+                let submit = c.call("session.submit").await;
+                let message = input(&submit, "message", 9);
+                c.event("child", message.clone());
+                c.event("child", terminal("message", 10, "applied"));
+                assert_eq!(
+                    read(&mut h).await["params"]["update"]["sessionUpdate"],
+                    "user_message"
+                );
+                assert_eq!(read(&mut h).await["result"]["messageId"], "message");
+                Some((submit, message))
+            } else {
+                None
+            };
+            let head = if receipt.is_some() { 10 } else { 8 };
+            let request = child_read(&mut h, &mut c, head).await;
+            eprintln!("held history {request}, child head {head}");
+            c.event("child", turn("t", head + 1, None));
+            let other = |c: &Controls| {
+                if let Some((submit, message)) = &receipt {
+                    c.ok(submit, warned(inserted(submit, message.clone())));
+                }
+                c.event("child", delta(head + 2, "text", "other"));
+            };
+            for (i, e) in events.iter().enumerate() {
+                if i == split {
+                    other(&c);
+                }
+                eprintln!("main notice {e}");
                 c.event("main", e.clone());
+            }
+            if split == events.len() {
+                other(&c);
             }
             if group != 6 {
                 c.event("main", turn("turn", 15, Some("done")));
-                c.event("main", turn("hidden", 16, None));
-                c.event(
-                    "main",
-                    step(
-                        17,
-                        "tool-use-start",
-                        json!({"call_id":"hidden","name":"read","turn_id":"hidden"}),
-                    ),
-                );
             }
+            c.event("main", turn("hidden", 16, None));
+            hidden(&c, 17);
             if group == 2 && early {
                 let image = c.call("attachment.read").await;
                 if alternate {
                     c.ok(&image, json!({"data":"AQID","eof":true}));
                 }
+            }
+            if group == 0 {
+                h.request(88, "session/list", json!({})).await;
+                c.answer("session.list", json!([])).await;
+                assert_eq!(read(&mut h).await["id"], 88);
             }
             if group == 2 || alternate {
                 close_externally(&c);
@@ -239,10 +317,26 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
         }
         1 => {
             c.event("main", changed("main", 12));
-            let _read = c.call("session.turn.get").await;
+            let read_back = c.call("session.turn.get").await;
+            if alternate {
+                c.ok(
+                    &read_back,
+                    json!({"branchId":"main","through":12,
+            "turn":{"turnId":"turn","sequence":9,"ended":false}}),
+                );
+                c.call("session.history").await;
+            }
+            if overlap == 0 {
+                c.event("child", turn("other", 9, None));
+            }
             c.event("main", events[0].clone());
+            if overlap == 1 {
+                c.event("child", turn("other", 9, None));
+            }
             if early {
                 c.event("main", turn("turn", 14, Some("done")));
+                c.event("main", turn("hidden", 15, None));
+                hidden(&c, 16);
             }
             close_externally(&c);
         }
@@ -254,17 +348,38 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
             let fresh = c.call("session.turn.get").await;
             let cut = if early { 12 } else { 13 };
             eprintln!("snapshot through {cut}");
-            c.ok(&fresh,json!({"branchId":"main","through":cut,"turn":{"turnId":"turn","sequence":9,"ended":false}}));
+            c.ok(
+                &fresh,
+                json!({"branchId":"main","through":cut,
+            "turn":{"turnId":"turn","sequence":9,"ended":false}}),
+            );
             let mut page_events = vec![command_call(), changed("child", 11), changed("main", 12)];
             if !early {
                 page_events.extend(events.clone());
             }
+            if alternate {
+                c.event("main", events[0].clone());
+            }
+            if overlap == 0 {
+                c.reject(&stale, "service_reloading");
+            }
             c.answer("session.history", page(cut, json!(page_events)))
                 .await;
             let verify = c.call("session.branches").await;
-            c.event("main", events[0].clone());
-            c.ok(&verify,json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":13}]}));
-            c.reject(&stale, "service_reloading");
+            if !alternate {
+                c.event("main", events[0].clone());
+            }
+            if overlap == 1 {
+                c.reject(&stale, "service_reloading");
+            }
+            c.ok(
+                &verify,
+                json!({"defaultBranchId":"main",
+                "branches":[{"branchId":"main","state":"open","head":13}]}),
+            );
+            if overlap == 2 {
+                c.reject(&stale, "service_reloading");
+            }
             c.event("main", turn("turn", 14, Some("done")));
         }
         4 => {
@@ -289,10 +404,13 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
             assert_eq!(read(&mut h).await["params"]["update"]["state"], "idle");
             c.event("main", changed("child", 15));
             let req = c.call("session.turn.get").await;
-            if early {
+            if early && alternate {
                 c.event("main", events[0].clone());
             }
             c.ok(&req, json!({"branchId":"child","through":0,"turn":null}));
+            if early && !alternate {
+                c.event("main", events[0].clone());
+            }
             c.directory("child").await;
             if !early {
                 c.event("main", events[0].clone());
@@ -318,15 +436,15 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
                 c.event("main", events[0].clone());
             }
             c.reject(&verify, "session_closed");
-            reply = Some(-32002);
         }
         7 => {
-            let req = reconnect_read(&mut c, "fixture", 14).await;
-            eprintln!("reconnect {req}, notify from {split}, cut 14");
-            for e in &events[split..] {
+            let cut = if alternate { 13 } else { 14 };
+            let req = reconnect_read(&mut c, "fixture", cut).await;
+            eprintln!("reconnect {req}, notify from {split}, cut {cut}");
+            for e in &events[split.min((cut - 11) as usize)..] {
                 c.event("main", e.clone());
             }
-            c.ok(&req, page(14, json!(events)));
+            c.ok(&req, page(cut, json!(events[..(cut - 11) as usize])));
             assert_eq!(
                 read(&mut h).await["params"]["update"]["sessionUpdate"],
                 "session_info_update"
@@ -334,7 +452,7 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
         }
         _ => unreachable!(),
     }
-    check(&mut h, &mut c, &events, group == 4, reply, group == 2).await;
+    check(&mut h, &mut c, &events, group).await;
     h.finish().await;
 }
 

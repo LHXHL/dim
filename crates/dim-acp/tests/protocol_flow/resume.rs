@@ -3412,11 +3412,11 @@ async fn replay_delivers_background_updates_once_and_keeps_state_changes_across_
             }
         );
         update(&mut h, "replay_complete").await;
-        let state = update(&mut h, "state_update").await;
-        assert_eq!(state["background"][0]["toolCallId"], id);
         let end = if through == 10 {
             replayed
         } else {
+            let state = update(&mut h, "state_update").await;
+            assert_eq!(state["background"][0]["toolCallId"], id);
             update(&mut h, "tool_call_update").await
         };
         assert_eq!(end["toolCallId"], id);

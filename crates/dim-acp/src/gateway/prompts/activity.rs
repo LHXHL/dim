@@ -9,7 +9,6 @@ pub(in crate::gateway) struct Activity {
     interrupted: bool,
     pub(super) echoed: HashSet<String>,
     pub(in crate::gateway) compacting: HashMap<u64, CompactionTrigger>,
-    pub(in crate::gateway) tools: tools::Tools,
     pub(in crate::gateway) retire_through: Option<u64>,
     model: LastModel,
     deferred: Option<Reason>,
@@ -198,7 +197,11 @@ impl Session {
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
             ),
         };
-        updates.extend(self.v2.activity.tools.finish_turn(outcome));
+        updates.extend(
+            self.v2
+                .tools
+                .finish_turn(&self.projection.branch, id, outcome),
+        );
         updates.extend(self.settle_v2(reason));
         updates
     }
@@ -219,12 +222,6 @@ impl Session {
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         let previous = std::mem::take(&mut self.v2.activity);
-        if !previous.tools.is_empty() {
-            self.v2.previous_tools.insert(
-                self.projection.branch.clone(),
-                (self.projection.through, previous.tools.follow()),
-            );
-        }
         if previous.interrupted {
             return self.settle_v2(Reason::Cancelled);
         }
@@ -259,14 +256,7 @@ impl Session {
             }
             *reported = CloseReport::Idle;
         }
-        let background: Vec<_> = self
-            .v2
-            .activity
-            .tools
-            .background
-            .values()
-            .map(|id| v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(id.clone())))
-            .collect();
+        let background = self.v2.tools.background();
         Some(Update::StateUpdate(if running {
             v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(background))
         } else {
@@ -277,8 +267,26 @@ impl Session {
             )
         }))
     }
-    pub(in crate::gateway) fn leave_ancestor(&mut self) -> Vec<Update> {
-        std::mem::take(&mut self.v2.activity).tools.leave()
+    pub(in crate::gateway) fn tool_updates(
+        &mut self,
+        branch: &str,
+        event: &Event,
+        view: tools::View,
+        images: &mut Vec<(String, ImageRead)>,
+    ) -> Vec<Update> {
+        let before = self.v2.tools.background();
+        let mut updates = self.v2.tools.event(
+            branch,
+            &self.cwd,
+            &event.content,
+            event.sequence,
+            view,
+            images,
+        );
+        if before != self.v2.tools.background() {
+            updates.extend(self.background_changed());
+        }
+        updates
     }
 
     pub(in crate::gateway) fn project_v2(
@@ -401,14 +409,13 @@ impl Session {
             EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
                 settled = Some(Reason::EndTurn);
             }
-            event => {
-                let count = activity.tools.background.len();
-                updates = activity
-                    .tools
-                    .event(&projection.branch, &self.cwd, event, images);
-                if activity.tools.background.len() != count {
-                    updates.extend(self.background_changed());
-                }
+            _ => {
+                return self.tool_updates(
+                    &self.projection.branch.clone(),
+                    event,
+                    tools::View::Current,
+                    images,
+                );
             }
         }
         if let Some(reason) = settled {

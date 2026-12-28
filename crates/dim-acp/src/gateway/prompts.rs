@@ -1,6 +1,6 @@
 mod activity;
 mod receipts;
-mod tools;
+pub(super) mod tools;
 use super::*;
 pub(super) use activity::ImageRead;
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
@@ -12,7 +12,7 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) activity: activity::Activity,
-    pub(super) previous_tools: HashMap<String, (u64, tools::Tools)>,
+    pub(super) tools: tools::Tools,
     pub(super) switching: Option<resume::Switch>,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
@@ -558,11 +558,11 @@ impl Session {
 
     pub(super) fn closing_tools(&mut self) -> Vec<v2::SessionUpdate> {
         let mut updates = self.images.interrupt();
-        for tools in std::iter::once(&mut self.v2.activity.tools)
-            .chain(self.v2.previous_tools.values_mut().map(|(_, tools)| tools))
-        {
-            updates.extend(tools.finish_foreground(v2::ToolCallStatus::Cancelled));
-        }
+        updates.extend(
+            self.v2
+                .tools
+                .finish_foreground(None, v2::ToolCallStatus::Cancelled),
+        );
         updates
     }
 

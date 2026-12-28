@@ -98,13 +98,6 @@ impl Pending {
             EventContent::Configuration(_) | EventContent::PermissionChanged(_) => {
                 return Ok(false);
             }
-            EventContent::ToolCall(_)
-            | EventContent::ToolResult(_)
-            | EventContent::ExecEnded(_)
-                if notice.branch_id != s.projection.branch || seq <= s.received_through() =>
-            {
-                return Ok(false);
-            }
             _ => {}
         }
         if let Some(scope) = &mut s.usage_scope
@@ -117,14 +110,30 @@ impl Pending {
             next.observe(&notice);
         }
         s.v2.event(&notice)?;
-        if notice.branch_id != s.projection.branch || seq <= s.received_through() {
-            return Ok(true);
-        }
-        s.v2.delivery.through = Some(seq);
-        self.held.bytes += size(params)?;
-        for update in s.activity_v2(&notice.event, images) {
+        let current = notice.branch_id == s.projection.branch && seq > s.received_through();
+        let updates = if current {
+            s.v2.delivery.through = Some(seq);
+            s.activity_v2(&notice.event, images)
+        } else {
+            s.tool_updates(
+                &notice.branch_id,
+                &notice.event,
+                prompts::tools::View::Tracked,
+                images,
+            )
+        };
+        for update in updates {
             self.update(update, Some(seq))?;
         }
+        if !current
+            && !matches!(
+                notice.event.content,
+                EventContent::ToolCall(_) | EventContent::ToolResult(_)
+            )
+        {
+            return Ok(true);
+        }
+        self.held.bytes += size(params)?;
         if matches!(
             notice.event.content,
             EventContent::Input(_)
@@ -139,7 +148,7 @@ impl Pending {
         ) {
             self.held
                 .output
-                .push_back(Output::Content(Box::new(notice.event)));
+                .push_back(Output::Content(Box::new(notice)));
         }
         Ok(true)
     }
@@ -152,7 +161,7 @@ impl Pending {
 enum Output {
     Notice(String, Value),
     Image(CancellationToken, Encoded),
-    Content(Box<Event>),
+    Content(Box<EventNotice>),
     Usage(Value),
     Tool(u64, Box<v2::ToolCallUpdate>),
     Update(Box<Update>),
@@ -227,7 +236,8 @@ pub(crate) enum SyncResult {
 
 #[derive(Default)]
 pub(super) struct Delivery {
-    frames: VecDeque<(usize, Value)>,
+    frames: VecDeque<Encoded>,
+    last: Option<v2::StateUpdate>,
     through: Option<u64>,
 }
 
@@ -243,18 +253,14 @@ impl Session {
         id: &str,
         update: Update,
     ) -> Result<(), Error> {
-        let params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
-        if self.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
-            let size = serde_json::to_vec(&params)
-                .map_err(|_| Error::internal_error())?
-                .len()
-                + UPDATE_OVERHEAD_BYTES;
-            if !self.v2.delivery.frames.is_empty() || !outbox.replay_fits(size) {
-                self.v2.delivery.frames.push_back((size, params));
-                return Ok(());
-            }
+        let data = Encoded::new(id, update)?;
+        if self.v2.switching.as_ref().is_some_and(Switch::reconnecting)
+            && (!self.v2.delivery.frames.is_empty() || !outbox.replay_fits(data.size))
+        {
+            self.v2.delivery.frames.push_back(data);
+            return Ok(());
         }
-        outbox.notify(cx, "session/update", params)
+        data.publish(cx, outbox, Some(self))
     }
 
     fn flush_delivery(
@@ -262,14 +268,18 @@ impl Session {
         cx: &ConnectionTo<Client>,
         outbox: &Outbox,
     ) -> Result<bool, Error> {
-        let delivery = &mut self.v2.delivery;
-        while let Some((size, _)) = delivery.frames.front() {
-            if !outbox.replay_fits(*size) {
+        while let Some(data) = self.v2.delivery.frames.front() {
+            if !outbox.replay_fits(data.size) {
                 return Ok(false);
             }
-            let (_, params) = delivery.frames.pop_front().unwrap();
-            outbox.notify(cx, "session/update", params)?;
+            self.v2
+                .delivery
+                .frames
+                .pop_front()
+                .unwrap()
+                .publish(cx, outbox, Some(self))?;
         }
+        let delivery = &mut self.v2.delivery;
         if let Some(through) = delivery.through.take() {
             self.projection.through = through;
         }
@@ -390,13 +400,6 @@ fn default_changed(method: &str, params: &Value) -> bool {
 
 impl Session {
     fn adopt(&mut self, session: Session, questions: Vec<PendingQuestionBatch>) {
-        let branch = &session.projection.branch;
-        if let Some((_, tools)) = self.v2.previous_tools.get_mut(branch) {
-            tools.hand_over(&session.v2.activity.tools);
-            if tools.is_empty() {
-                self.v2.previous_tools.remove(branch);
-            }
-        }
         self.v2.activity = session.v2.activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
@@ -527,7 +530,7 @@ impl<'a> Read<'a> {
                     call_id: &'a str,
                 }
                 for task in &tasks {
-                    if s.v2.activity.tools.has_input(self.branch_id, task) {
+                    if s.v2.tools.has_input(self.branch_id, task) {
                         continue;
                     }
                     let params = encode_native(Lookup {
@@ -544,16 +547,18 @@ impl<'a> Read<'a> {
                         && call.request_id == task.request_id
                         && call.call.id == task.call_id
                     {
-                        s.v2.activity.tools.event(
+                        s.v2.tools.event(
                             self.branch_id,
                             &s.cwd,
                             &EventContent::ToolUse(call),
+                            0,
+                            prompts::tools::View::Current,
                             &mut Vec::new(),
                         );
                     }
                 }
             }
-            s.v2.activity.tools.sync(&s.projection.branch, &tasks)
+            s.v2.tools.sync(&s.projection.branch, &tasks)
         } else {
             Vec::new()
         };
@@ -594,10 +599,12 @@ impl<'a> Read<'a> {
                 ) {
                     let _ = s.project_v2(&event, &mut Vec::new());
                 } else {
-                    let _ = s.v2.activity.tools.event(
+                    s.v2.tools.event(
                         self.branch_id,
                         &s.cwd,
                         &event.content,
+                        event.sequence,
+                        prompts::tools::View::Current,
                         &mut Vec::new(),
                     );
                 }
@@ -956,7 +963,7 @@ async fn snapshot(
     session.model_through = cut;
     let (mut updates, questions) = read.pending(rpc, &mut session, replaying).await?;
     if !replaying {
-        updates = session.v2.activity.tools.current();
+        updates = session.v2.tools.current();
     }
     let verified = directory(rpc, id).await?;
     session.v2.default_through = default_through(&verified);
@@ -991,9 +998,64 @@ pub(crate) struct Frame {
 }
 
 struct Encoded {
-    params: Value,
+    notification: Box<v2::UpdateSessionNotification>,
     size: usize,
-    input: Option<String>,
+    open: Option<(Box<prompts::tools::Record>, bool)>,
+    fact: Option<u64>,
+}
+
+impl Encoded {
+    fn new(id: &str, update: Update) -> Result<Self, Error> {
+        let notification = Box::new(v2::UpdateSessionNotification::new(id, update));
+        let size = size(&notification)? + UPDATE_OVERHEAD_BYTES;
+        if size > crate::FRAME_LIMIT {
+            return Err(Error::new(
+                -32001,
+                "Session update exceeds the output frame limit",
+            ));
+        }
+        Ok(Self {
+            notification,
+            size,
+            open: None,
+            fact: None,
+        })
+    }
+
+    fn publish(
+        mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        session: Option<&mut Session>,
+    ) -> Result<(), Error> {
+        if let Some((open, ancestor)) = &self.open {
+            let call = if let Some(s) = &session {
+                s.v2.tools.historical(open, *ancestor)
+            } else {
+                open.call.clone().status(v2::ToolCallStatus::Completed)
+            };
+            if session.is_some() || *ancestor {
+                self.notification.update = Update::ToolCallUpdate(call);
+            }
+        }
+        outbox.notify(cx, "session/update", encode_native(&self.notification)?)?;
+        if let Some(s) = session {
+            match self.notification.update {
+                Update::ToolCallUpdate(call) => {
+                    if prompts::tools::terminal(&call) {
+                        s.images.reads.remove(call.tool_call_id.0.as_ref());
+                    }
+                    s.v2.tools.delivered(&call, self.open.map(|(r, _)| *r));
+                }
+                Update::UserMessage(message) => {
+                    s.images.reads.remove(message.message_id.0.as_ref());
+                }
+                Update::StateUpdate(state) => s.v2.delivery.last = Some(state),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -1101,43 +1163,7 @@ impl Publisher {
         update: Update,
         position: Option<OutputPosition>,
     ) -> Result<(), Error> {
-        let input = match &update {
-            Update::UserMessage(message) => Some(message.message_id.to_string()),
-            Update::ToolCallUpdate(call)
-                if matches!(
-                    call.status.value(),
-                    Some(
-                        v2::ToolCallStatus::Completed
-                            | v2::ToolCallStatus::Failed
-                            | v2::ToolCallStatus::Cancelled
-                    )
-                ) =>
-            {
-                Some(call.tool_call_id.to_string())
-            }
-            _ => None,
-        };
-        let params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
-        let size = serde_json::to_vec(&params)
-            .map_err(|_| Error::internal_error())?
-            .len()
-            + UPDATE_OVERHEAD_BYTES;
-        if size > crate::FRAME_LIMIT {
-            return Err(Error::new(
-                -32001,
-                "Session update exceeds the output frame limit",
-            ));
-        }
-        self.send(
-            id,
-            Encoded {
-                params,
-                size,
-                input,
-            },
-            position,
-        )
-        .await
+        self.send(id, Encoded::new(id, update)?, position).await
     }
 
     async fn send(
@@ -1232,7 +1258,7 @@ impl Replay {
         for index in 0..=chain.current() {
             let branch = chain.branch(index);
             s.projection.enter_branch(branch);
-            s.v2.activity.tools.begin_replay();
+            s.v2.tools.begin_replay();
             let mut after = 0;
             let mut through = chain.cut(index).or(head);
             loop {
@@ -1263,6 +1289,20 @@ impl Replay {
                     step(s.hydrate_v2(rpc, id, &event)).await?;
                     let mut images = Vec::new();
                     let mut updates = s.project_v2(&event, &mut images);
+                    for update in updates
+                        .iter()
+                        .filter(|u| matches!(u, Update::ToolCallUpdate(_)))
+                        .cloned()
+                        .chain(
+                            images
+                                .iter()
+                                .filter_map(|(_, read)| read.clone().interrupted()),
+                        )
+                    {
+                        let mut data = Encoded::new(id, update)?;
+                        data.fact = Some(event.sequence);
+                        publisher.send(id, data, None).await?;
+                    }
                     for (input, read) in images {
                         updates.push(step(async { Ok(read.load(rpc, id, input).await) }).await?);
                     }
@@ -1298,13 +1338,15 @@ impl Replay {
                 after = cursor;
             }
             publisher.flush(id, &s.projection, &mut queue, true).await?;
-            let open = if index == chain.current() {
-                s.v2.activity.tools.finish_replay()
-            } else {
-                s.leave_ancestor()
-            };
-            for update in open {
-                publisher.emit(id, update, None).await?;
+            let ancestor = index != chain.current();
+            for record in s.v2.tools.finish_replay() {
+                let mut data = Encoded::new(id, Update::ToolCallUpdate(record.call.clone()))?;
+                data.open = Some((Box::new(record), ancestor));
+                publisher.send(id, data, None).await?;
+            }
+            if ancestor {
+                s.v2.activity = Default::default();
+                s.v2.tools = Default::default();
             }
         }
         if !publisher.outbox.replay_fits(HELD_BYTES) {
@@ -1327,9 +1369,19 @@ impl Gateway {
     pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
         match &frame.source {
             Source::Replay(token) => {
-                let Some(pending) = self.resumes.get(id).filter(|p| p.preparing(*token)) else {
+                let Some(pending) = self.resumes.get_mut(id).filter(|p| p.preparing(*token)) else {
                     return Ok(());
                 };
+                if let Some(seq) = frame.data.fact {
+                    if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+                        && let Update::ToolCallUpdate(call) = frame.data.notification.update
+                        && s.v2.tools.remember(&call)
+                    {
+                        pending.update(Update::ToolCallUpdate(call), Some(seq))?;
+                    }
+                    let _ = frame.ack.send(Ok(None));
+                    return self.check_resume_buffer(id).await;
+                }
                 if pending.cancelled() || self.closing.contains_key(id) {
                     let _ = frame.ack.send(Err(Error::request_cancelled()));
                     return Ok(());
@@ -1360,23 +1412,11 @@ impl Gateway {
             }
         }
         let retry = if self.outbox.replay_fits(frame.data.size) {
-            self.outbox
-                .notify(&self.cx, "session/update", frame.data.params)?;
-            if let Some(input) = frame.data.input
-                && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
-            {
-                s.images.reads.remove(&input);
-                if matches!(frame.source, Source::Replay(_))
-                    && s.v2.activity.tools.replayed(&input)
-                    && let Some(pending) = self.resumes.get_mut(id)
-                {
-                    pending.held.output.retain(|item| {
-                        !matches!(item,
-                            Output::Tool(_, tool) if tool.tool_call_id.0.as_ref() == input
-                        )
-                    });
-                }
-            }
+            let session = match self.sessions.get_mut(id) {
+                Some(Slot::Ready(s)) => Some(s.as_mut()),
+                _ => None,
+            };
+            frame.data.publish(&self.cx, &self.outbox, session)?;
             if let Some(position) = frame.position
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && position.branch == s.projection.branch
@@ -1393,19 +1433,6 @@ impl Gateway {
         };
         let _ = frame.ack.send(Ok(retry));
         Ok(())
-    }
-
-    fn release_image(&self, id: &str, stop: CancellationToken, data: Encoded) {
-        let id = id.to_owned();
-        let publisher = self.publisher(Source::Image(stop.clone()));
-        let shutdown = self.work_stop.clone();
-        self.tasks.spawn(async move {
-            tokio::select! {
-                () = shutdown.cancelled() => {},
-                () = stop.cancelled() => {},
-                _ = publisher.send(&id, data, None) => {},
-            }
-        });
     }
 
     pub(super) fn load_image(&mut self, id: String, input: String, read: prompts::ImageRead) {
@@ -1534,7 +1561,7 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
-        let size = s.v2.delivery.frames[0].0;
+        let size = s.v2.delivery.frames[0].size;
         s.v2.switching.as_mut().unwrap().deferred = Some(Box::new(result));
         let outbox = self.outbox.clone();
         self.spawn(async move {
@@ -1683,17 +1710,24 @@ impl Gateway {
                         return Ok(());
                     }
                     let moved = s.projection.branch != snapshot.session.projection.branch;
-                    if moved || switch.refresh {
+                    let refresh = switch.refresh;
+                    let before = s.snapshot(None);
+                    for update in s.v2.tools.release() {
+                        s.send_update(&self.cx, &self.outbox, &id, update)?;
+                    }
+                    if moved || refresh {
                         let Snapshot {
-                            session,
-                            updates,
+                            mut session,
+                            mut updates,
                             questions,
                             ..
                         } = snapshot;
                         let configured = s.config.v2_options() != session.config.v2_options();
                         let reopening = s.v2.close_report.take().is_some();
-                        let before = s.snapshot(None);
+
                         let old = if moved { s.switch_v2() } else { None };
+                        s.v2.tools
+                            .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
                         s.adopt(*session, questions);
                         let current = s.snapshot(None);
                         let current = if old.is_some() {
@@ -1702,11 +1736,15 @@ impl Gateway {
                             (reopening || before != current).then_some(current)
                         };
                         for update in old.into_iter().chain(updates).chain(current.flatten()) {
-                            self.update_v2(&id, update)?;
+                            s.send_update(&self.cx, &self.outbox, &id, update)?;
                         }
                         if configured {
                             self.update_configured(&id).await?;
                         }
+                    } else if let Some(current) =
+                        s.snapshot(None).filter(|u| Some(u) != before.as_ref())
+                    {
+                        s.send_update(&self.cx, &self.outbox, &id, current)?;
                     }
                 }
             }
@@ -1733,7 +1771,7 @@ impl Gateway {
             if s.removal.is_none() {
                 s.v2.destination = None;
             }
-            if finished.reconnecting() {
+            if finished.reconnecting() || finished.refresh {
                 for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
                     self.load_image(id.clone(), input, read);
                 }
@@ -1888,15 +1926,7 @@ impl Gateway {
                 Output::Notice(method, params) => self.deliver_notice(method, params).await?,
                 Output::Image(stop, data) => {
                     if !stop.is_cancelled() {
-                        if s.removal == Some(Removal::Closed) {
-                            if let Some(input) = data.input {
-                                s.images.reads.remove(&input);
-                            }
-                            self.outbox
-                                .notify(&self.cx, "session/update", data.params)?;
-                        } else {
-                            self.release_image(id, stop, data);
-                        }
+                        data.publish(&self.cx, &self.outbox, Some(s))?;
                     }
                 }
                 Output::Usage(update) => {
@@ -1904,30 +1934,41 @@ impl Gateway {
                         .notify(&self.cx, "_lody/session/usage_update", update)?
                 }
                 Output::Tool(sequence, tool) => {
-                    if sequence > s.projection.through {
-                        self.update_v2(id, Update::ToolCallUpdate(*tool))?;
+                    if !s.v2.tools.covered(tool.tool_call_id.0.as_ref(), sequence) {
+                        s.send_update(&self.cx, &self.outbox, id, Update::ToolCallUpdate(*tool))?;
                     }
                 }
-                Output::Update(update) => {
-                    if matches!(&*update, Update::StateUpdate(_)) {
+                Output::Update(mut update) => {
+                    if let Update::StateUpdate(state) = &mut *update {
+                        let list = match state {
+                            v2::StateUpdate::Running(r) => &mut r.background,
+                            v2::StateUpdate::Idle(r) => &mut r.background,
+                            _ => unreachable!(),
+                        };
+                        if let Some(list) = list {
+                            list.retain(|item| match item {
+                                v2::BackgroundWork::ToolCall(t) => {
+                                    !s.v2.tools.covered(t.tool_call_id.0.as_ref(), u64::MAX)
+                                }
+                                _ => true,
+                            });
+                        }
+                        if s.v2.activity.reported && s.v2.delivery.last.as_ref() == Some(state) {
+                            continue;
+                        }
                         s.v2.activity.reported = true;
                     }
-                    self.update_v2(id, *update)?;
+                    s.send_update(&self.cx, &self.outbox, id, *update)?;
                 }
-                Output::Content(event) => {
+                Output::Content(notice) => {
                     if matches!(
-                        event.content,
+                        notice.event.content,
                         EventContent::ToolCall(_) | EventContent::ToolResult(_)
                     ) {
-                        let notice = EventNotice {
-                            usage_source: None,
-                            session_id: id.to_owned(),
-                            branch_id: s.projection.branch.clone(),
-                            event: *event,
-                        };
                         self.observe_questions(&notice);
                         continue;
                     }
+                    let event = notice.event;
                     if event.sequence <= s.projection.through {
                         continue;
                     }
@@ -2129,11 +2170,11 @@ impl Gateway {
                 }
                 s.v2.activity.reported = false;
                 s.title_revision = None;
-                s.v2.activity.tools.current()
+                s.v2.tools.current()
             }
             ResumeState::Snapshot(Snapshot {
                 mut session,
-                updates,
+                mut updates,
                 questions,
                 ..
             }) => {
@@ -2158,13 +2199,13 @@ impl Gateway {
                         );
                     }
                     previous.v2.submitted.extend(session.v2.submitted.drain());
-                    previous.adopt(*session, questions);
-                    if pending.replay {
+                    if !pending.replay {
                         previous
                             .v2
-                            .previous_tools
-                            .remove(&previous.projection.branch);
+                            .tools
+                            .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
                     }
+                    previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {
                     session.usage_scope =
