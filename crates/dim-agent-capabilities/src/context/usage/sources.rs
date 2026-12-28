@@ -7,12 +7,9 @@ use serde_json::Value;
 
 #[derive(Clone)]
 pub(super) struct RequestBase {
-    pub epoch: String,
-    pub source: TimelinePosition,
+    pub state: Arc<State>,
+    pub source: Key,
     pub algorithm: String,
-    pub current: Option<NumericResult>,
-    pub legacy_result: Option<String>,
-    pub initialized: Key,
 }
 
 fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
@@ -36,7 +33,7 @@ fn elements(value: QueryValue) -> Result<Vec<QueryValue>> {
     Ok(values)
 }
 
-fn measured_prompt(usage: &Usage) -> Option<f64> {
+pub(crate) fn measured_prompt(usage: &Usage) -> Option<f64> {
     (usage.prompt_tokens.is_finite()
         && usage.prompt_tokens > 0.
         && usage.prompt_tokens
@@ -204,13 +201,12 @@ impl ContextUsage {
     }
 
     async fn restore(&self, through: u64) -> Result<Machine> {
-        let branches: Vec<_> = self
+        let (branches, cuts): (Vec<_>, Vec<_>) = self
             .timeline
             .ancestors()
             .into_iter()
-            .map(|(branch, _)| branch)
-            .chain(std::iter::once(self.timeline.branch_id()))
-            .collect();
+            .chain(std::iter::once((self.timeline.branch_id(), through)))
+            .unzip();
         let saved = self
             .newest(request(
                 TimelineQueryScope::Chain,
@@ -250,12 +246,7 @@ impl ContextUsage {
                     .as_ref()
                     .is_some_and(String::is_empty)
                 || saved.source_through >= position.sequence
-                || saved.source_through
-                    > if saved_branch + 1 == branches.len() {
-                        through
-                    } else {
-                        self.timeline.segments(through)?[saved_branch].1
-                    }
+                || saved.source_through > cuts[saved_branch]
                 || saved.state.initialized > saved.state.at(saved.source_through)
                 || saved
                     .state
@@ -336,6 +327,7 @@ impl ContextUsage {
                     if counter.control_identity.is_none() {
                         counter.control_identity = Some(control_identity(
                             &request,
+                            own_extensions(&request),
                             &counter.algorithm,
                             counter.replays_provider_output,
                         )?);
@@ -556,7 +548,12 @@ impl ContextUsage {
                 let empty = counter.fixed(None, None);
                 machine.empty = (empty, counter.estimate(empty));
                 let replays = counter.replays_provider_output();
-                let identity = request_identity(&request, counter.algorithm(), replays)?;
+                let identity = request_identity(
+                    &request,
+                    own_extensions(&request),
+                    counter.algorithm(),
+                    replays,
+                )?;
                 let previous = machine.state.summary().configuration;
                 let fixed = match previous {
                     Some(Configuration::Ready { counter: previous })
@@ -576,6 +573,7 @@ impl ContextUsage {
                         request_identity: identity,
                         control_identity: Some(control_identity(
                             &request,
+                            own_extensions(&request),
                             counter.algorithm(),
                             replays,
                         )?),

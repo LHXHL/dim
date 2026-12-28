@@ -239,7 +239,36 @@ pub(crate) struct Compacted {
     pub request: Option<Result<(Arc<ModelRequest>, f64), HostError>>,
 }
 
-pub(crate) struct PreparedRequest {
+#[derive(PartialEq)]
+struct AppendedKey {
+    provider_id: String,
+    model_id: String,
+    capability_snapshot: Option<ModelCapabilitySnapshot>,
+    config: Option<ModelConfig>,
+    startup: Option<ModelStartup>,
+    web_search: bool,
+    extensions: JsonObject,
+    system: Option<Arc<SystemPrompt>>,
+    tools: Option<Arc<Vec<ToolDefinition>>>,
+    compaction: Option<String>,
+    limits: [f64; 4],
+    counter: Option<(String, bool)>,
+}
+
+pub(super) struct AppendedBasis {
+    pub request_id: String,
+    key: AppendedKey,
+    local: f64,
+}
+
+#[derive(Default)]
+pub(super) struct AppendedUsage {
+    pub call: Option<Arc<AppendedBasis>>,
+    pub sample: Option<(Arc<AppendedBasis>, f64)>,
+}
+
+pub(super) struct PreparedRequest {
+    pub appended: Option<Arc<AppendedBasis>>,
     pub request: Arc<ModelRequest>,
     pub estimate: Estimate,
     pub model: Arc<dyn ContextModel>,
@@ -944,12 +973,17 @@ impl ContextPolicy {
         Ok(())
     }
 
-    pub async fn prepare(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "separate ordinary and appended usage"
+    )]
+    pub(super) async fn prepare(
         &self,
         request: Arc<ModelRequest>,
         source: &ContextPrepareData,
         projection: Option<crate::history::StreamedContext>,
         usage: Option<&crate::context::usage::ContextUsage>,
+        appended: &std::sync::Mutex<AppendedUsage>,
         cancel: CancellationToken,
         cancelled: &(dyn Fn() -> String + Sync),
     ) -> Result<PreparedRequest, HostError> {
@@ -1070,6 +1104,7 @@ impl ContextPolicy {
                 if estimate.input < model.threshold_tokens() || numeric_regrowth == Some(false) {
                     self.record_budget(source, boundary, &estimate, model.as_ref())?;
                     return Ok(PreparedRequest {
+                        appended: None,
                         request,
                         estimate,
                         model,
@@ -1162,7 +1197,52 @@ impl ContextPolicy {
                     }
                 }
             };
-            self.record_budget(source, boundary, &estimate, model.as_ref())?;
+            let mut automatic = estimate.clone();
+            let basis = usage.is_none().then(|| {
+                let request = &view.prepared;
+                let metadata = request.metadata.as_ref();
+                let key = AppendedKey {
+                    provider_id: request.provider_id.clone(),
+                    model_id: request.model_id.clone(),
+                    capability_snapshot: request.capability_snapshot.clone(),
+                    config: request.config.clone(),
+                    startup: metadata.and_then(|m| m.startup.clone()),
+                    web_search: metadata.and_then(|m| m.web_search).unwrap_or(false),
+                    extensions: super::usage::counting_extensions(request)
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
+                    system: request.system.clone(),
+                    tools: request.tools.clone(),
+                    compaction: prepared_compaction
+                        .or_else(|| streamed.compaction.as_ref().map(|event| event.id.clone())),
+                    limits: [
+                        model.context_window(),
+                        model.output_tokens(),
+                        model.compaction_budget(),
+                        model.threshold_tokens(),
+                    ],
+                    counter: model
+                        .contribution_counter()
+                        .map(|c| (c.algorithm().to_owned(), c.replays_provider_output())),
+                };
+                if let Some((previous, prompt)) = &appended.lock().unwrap().sample
+                    && previous.key == key
+                    && *prompt >= previous.local
+                {
+                    automatic = Estimate {
+                        input: estimate.input + (prompt - previous.local),
+                        source: BaselineSource::ProviderBaseline,
+                        baseline: Some(*prompt),
+                        delta: Some(estimate.input - previous.local),
+                    };
+                }
+                Arc::new(AppendedBasis {
+                    request_id: source.request_id.clone(),
+                    key,
+                    local: estimate.input,
+                })
+            });
+            self.record_budget(source, boundary, &automatic, model.as_ref())?;
             let provider_budget = source.recovery.clone().or_else(|| {
                 (estimate.input > input_budget(model.as_ref())).then(|| ProviderOutputBudgetFacts {
                     input_tokens: estimate.input,
@@ -1173,21 +1253,15 @@ impl ContextPolicy {
                 })
             });
             let recovery = provider_budget.is_some();
-            if !recovery && estimate.input < model.threshold_tokens() {
+            let compact = recovery
+                || (automatic.input >= model.threshold_tokens()
+                    && match numeric_regrowth {
+                        Some(regrown) => regrown,
+                        None => self.regrown(&view, model.as_ref()).await?,
+                    });
+            if !compact {
                 return Ok(PreparedRequest {
-                    request: view.prepared.clone(),
-                    estimate,
-                    model,
-                    recovered: false,
-                });
-            }
-            if !recovery
-                && !match numeric_regrowth {
-                    Some(regrown) => regrown,
-                    None => self.regrown(&view, model.as_ref()).await?,
-                }
-            {
-                return Ok(PreparedRequest {
+                    appended: basis,
                     request: view.prepared.clone(),
                     estimate,
                     model,
@@ -1211,7 +1285,7 @@ impl ContextPolicy {
                     step,
                     &view,
                     model.clone(),
-                    &estimate,
+                    if recovery { &estimate } else { &automatic },
                     cancel.clone(),
                     cancelled,
                 )
@@ -1242,6 +1316,7 @@ impl ContextPolicy {
                         ));
                     }
                     Ok(PreparedRequest {
+                        appended: None,
                         request,
                         estimate: Estimate {
                             input,
@@ -1267,6 +1342,7 @@ impl ContextPolicy {
                     ))
                 }
                 _ => Ok(PreparedRequest {
+                    appended: basis,
                     request: view.prepared.clone(),
                     estimate,
                     model,

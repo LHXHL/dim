@@ -32,6 +32,7 @@ mod legacy;
 mod numeric;
 mod sources;
 use numeric::{Entry, Numeric, NumericResult, Summary};
+pub(super) use sources::measured_prompt;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -445,7 +446,33 @@ fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn control_identity(request: &ModelRequest, algorithm: &str, replays: bool) -> Result<String> {
+fn own_extensions(request: &ModelRequest) -> Option<&JsonObject> {
+    request
+        .metadata
+        .as_ref()
+        .map(|m| &m.extensions)
+        .filter(|fields| !fields.is_empty())
+}
+
+pub(super) fn counting_extensions(
+    request: &ModelRequest,
+) -> impl Iterator<Item = (&String, &serde_json::Value)> {
+    own_extensions(request)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.as_str() != "requestId")
+}
+
+fn ordered_extensions(request: &ModelRequest) -> impl Iterator<Item = (&String, String)> {
+    counting_extensions(request).map(|(name, value)| (name, value.to_string()))
+}
+
+fn control_identity(
+    request: &ModelRequest,
+    extensions: Option<&JsonObject>,
+    algorithm: &str,
+    replays: bool,
+) -> Result<String> {
     let identity = fingerprint(&(
         &request.provider_id,
         &request.model_id,
@@ -455,11 +482,7 @@ fn control_identity(request: &ModelRequest, algorithm: &str, replays: bool) -> R
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.startup.as_ref()),
-        request
-            .metadata
-            .as_ref()
-            .map(|metadata| &metadata.extensions)
-            .filter(|extensions| !extensions.is_empty()),
+        extensions,
         algorithm,
     ))?;
     if replays {
@@ -469,9 +492,14 @@ fn control_identity(request: &ModelRequest, algorithm: &str, replays: bool) -> R
     }
 }
 
-fn request_identity(request: &ModelRequest, algorithm: &str, replays: bool) -> Result<String> {
+fn request_identity(
+    request: &ModelRequest,
+    extensions: Option<&JsonObject>,
+    algorithm: &str,
+    replays: bool,
+) -> Result<String> {
     fingerprint(&(
-        control_identity(request, algorithm, replays)?,
+        control_identity(request, extensions, algorithm, replays)?,
         fingerprint(&(&request.system, &request.tools))?,
     ))
 }
@@ -588,19 +616,9 @@ fn history_summary(
     history: &[crate::history::HistoryEntry],
     compaction: Option<&AgentEvent>,
     compaction_cut: Option<&TimelinePosition>,
-    branches: &[String],
+    state: &State,
     counter: &dyn crate::host::ContextCounter,
 ) -> Result<Summary> {
-    let key = |position: &TimelinePosition| -> Result<Key> {
-        Ok(Key {
-            branch: branches
-                .iter()
-                .position(|branch| *branch == position.branch_id)
-                .ok_or_else(|| fault("usage source outside branch chain"))?
-                as u32,
-            sequence: position.sequence,
-        })
-    };
     let empty = counter.fixed(None, None);
     let mut summary = Summary::default();
     for entry in history {
@@ -611,7 +629,7 @@ fn history_summary(
             &entry.message,
         )?;
         summary.last_entry = Some(LastEntry {
-            at: key(&entry.position)?,
+            at: state.key(&entry.position)?,
             id: Some(entry.id.clone()),
         });
     }
@@ -641,7 +659,7 @@ fn history_summary(
         }
         summary.compression = Some(Compression {
             event_id: event.id.clone(),
-            cut: key(compaction_cut.expect("resolved compaction cut"))?,
+            cut: state.key(compaction_cut.expect("resolved compaction cut"))?,
             removed: Contribution::default(),
             replacement: contribution,
             removed_replay_bytes: 0,
@@ -664,9 +682,13 @@ impl ContextUsage {
         cancel: CancellationToken,
     ) -> std::result::Result<Option<(InitialHistory, Estimate)>, HostError> {
         let _ = self.at(0, cancel).await;
-        if !self.progress.borrow().needs_history {
-            return Ok(None);
-        }
+        let state = {
+            let progress = self.progress.borrow();
+            if !progress.needs_history {
+                return Ok(None);
+            }
+            progress.state.clone().expect("pending usage state")
+        };
         let Some(counter) = model.contribution_counter() else {
             return Ok(None);
         };
@@ -674,7 +696,7 @@ impl ContextUsage {
             history,
             source.compaction.as_deref(),
             source.compaction_cut.as_ref(),
-            &source.branches,
+            &state,
             counter,
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
@@ -961,7 +983,9 @@ impl ContextUsage {
         else {
             return Ok(None);
         };
-        if active_count != request_value.messages.len() as u64 {
+        if active_count != request_value.messages.len() as u64
+            || ordered_extensions(request_value).ne(ordered_extensions(&source.request))
+        {
             return Ok(None);
         }
         let actual = view
@@ -976,13 +1000,15 @@ impl ContextUsage {
         } else {
             0.
         };
-        let identity = request_identity(request_value, &counter.algorithm, replays)
+        let extensions = own_extensions(&source.request);
+        let identity = request_identity(request_value, extensions, &counter.algorithm, replays)
             .map_err(|error| HostError::failed(error.to_string()))?;
         let request_local = if identity == counter.request_identity {
             None
         } else {
-            let actual_control = control_identity(request_value, &counter.algorithm, replays)
-                .map_err(|error| HostError::failed(error.to_string()))?;
+            let actual_control =
+                control_identity(request_value, extensions, &counter.algorithm, replays)
+                    .map_err(|error| HostError::failed(error.to_string()))?;
             if counter.control_identity.as_deref() != Some(actual_control.as_str()) {
                 return Ok(None);
             }
@@ -1057,15 +1083,9 @@ impl ContextUsage {
             replays,
             replay_ratio,
             base: sources::RequestBase {
-                epoch: state.epoch.clone(),
-                source: TimelinePosition {
-                    branch_id: self.timeline.branch_id(),
-                    sequence: through,
-                },
+                source: state.at(through),
+                state,
                 algorithm: counter.algorithm.clone(),
-                current: state.current.clone(),
-                legacy_result: state.legacy_result.clone(),
-                initialized: state.initialized,
             },
         }))
     }
@@ -1075,31 +1095,20 @@ impl ContextUsage {
         evidence: &UsageEvidence,
         after: &TimelinePosition,
     ) -> std::result::Result<Option<f64>, HostError> {
-        let segments = self
-            .timeline
-            .segments(self.timeline.sequence())
-            .map_err(|error| HostError::failed(error.to_string()))?;
-        let key = |position: &TimelinePosition| -> std::result::Result<Key, HostError> {
-            let branch = segments
-                .iter()
-                .position(|(branch, _)| *branch == position.branch_id)
-                .ok_or_else(|| HostError::failed("Growth boundary is outside the branch chain"))?;
-            Ok(Key {
-                branch: branch as u32,
-                sequence: position.sequence,
-            })
-        };
+        let state = &evidence.base.state;
         Numeric::new(
             self.timeline.clone(),
             self.timeline.sequence(),
-            evidence.base.epoch.clone(),
-            evidence.base.legacy_result.clone(),
-            evidence.base.initialized,
+            state.epoch.clone(),
+            state.legacy_result.clone(),
+            state.initialized,
         )
         .growth(
-            evidence.base.current.as_ref(),
-            key(after)?,
-            key(&evidence.base.source)?,
+            state.current.as_ref(),
+            state
+                .key(after)
+                .map_err(|error| HostError::failed(error.to_string()))?,
+            evidence.base.source,
             evidence.replay_ratio(),
         )
         .await
