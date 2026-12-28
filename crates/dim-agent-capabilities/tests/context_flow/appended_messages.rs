@@ -110,6 +110,7 @@ struct Algorithm {
     name: &'static str,
     window: f64,
     output: f64,
+    threshold: f64,
 }
 impl Algorithm {
     fn new(name: &'static str) -> Self {
@@ -117,6 +118,7 @@ impl Algorithm {
             name,
             window: 100_000.,
             output: 8_000.,
+            threshold: 76_000.,
         }
     }
 }
@@ -128,7 +130,7 @@ impl ContextModel for Algorithm {
         self.output
     }
     fn threshold_tokens(&self) -> f64 {
-        76_000.
+        self.threshold
     }
     fn count_tokens(&self, request: &ModelRequest) -> f64 {
         let fixed = self.fixed(
@@ -2633,6 +2635,96 @@ async fn appended_usage_follows_a_counter_change_on_restore() {
     agent.close().await.unwrap();
 }
 
+struct LiveModel(std::sync::Mutex<(Algorithm, f64)>);
+
+impl ResolveContextModel for LiveModel {
+    fn resolve(
+        &self,
+        _: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        let model = self.0.lock().unwrap().0;
+        Box::pin(async move { Ok(Arc::new(model) as Arc<dyn ContextModel>) })
+    }
+}
+
+impl ModelDriver for LiveModel {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let prompt = self.0.lock().unwrap().1;
+        Box::pin(async move { Ok(stream("好", usage(prompt))) })
+    }
+}
+
+async fn ordinary_override(edit: Edit, changed: Algorithm, report: f64) {
+    let configured = Algorithm::new("test/counter-a");
+    let model = Arc::new(LiveModel(std::sync::Mutex::new((configured, 80.))));
+    let builder = session_builder(edit, model.clone(), 100_000, 8_000, None, None);
+    let (agent, session) = start(builder, model.clone()).await;
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    fed.feed("one".into()).await;
+    *model.0.lock().unwrap() = (changed, report);
+    fed.feed("two".into()).await;
+    *model.0.lock().unwrap() = (configured, 240.);
+    fed.feed("three".into()).await;
+    fed.feed("four".into()).await;
+    agent.close().await.unwrap();
+    printed(&fed.turns);
+    let second = &fed.turns[1];
+    assert_eq!(second.source(), BaselineSource::FullEstimate);
+    assert_eq!(second.estimate(), second.local.unwrap());
+    assert_eq!(second.usage, Some(report));
+    for turn in &fed.turns {
+        assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    }
+    assert_provider_delta_from(&fed.turns[0], &fed.turns[2], 2);
+    assert_provider_delta(&fed.turns, 3);
+}
+
+#[tokio::test]
+async fn ordinary_override_window_preserves_the_baseline() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.window = 140_000.;
+    ordinary_override(Edit::RequestId, model, 180.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_algorithm_preserves_the_baseline() {
+    ordinary_override(Edit::RequestId, Algorithm::new("test/counter-b"), 180.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_high_usage_does_not_block_later_requests() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.window = 140_000.;
+    ordinary_override(Edit::RequestId, model, 120_000.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_without_a_recording_id_preserves_the_baseline() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.window = 140_000.;
+    ordinary_override(Edit::None, model, 180.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_output_limit_preserves_the_baseline() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.output = 12_000.;
+    ordinary_override(Edit::RequestId, model, 180.).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_threshold_preserves_the_baseline() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.threshold = 70_000.;
+    ordinary_override(Edit::RequestId, model, 180.).await;
+}
+
 struct LiveWindow(AtomicUsize);
 impl ResolveContextModel for LiveWindow {
     fn resolve(
@@ -2769,4 +2861,124 @@ async fn ordinary_usage_leaves_the_last_appended_sample_intact() {
     assert_eq!(turns[1].usage.unwrap() - turns[1].local.unwrap(), 500.);
     assert_provider_delta_from(&turns[0], &turns[2], 2);
     assert_eq!(turns[2].estimate(), turns[2].local.unwrap() + 1_000.);
+}
+
+enum RequestOverride {
+    First(Algorithm),
+    ImageReference,
+    TextValidation(AtomicUsize),
+}
+
+impl ResolveContextModel for RequestOverride {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        let id = request
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.extensions.get("requestId"))
+            .and_then(|value| value.as_str());
+        let mut model = Algorithm::new("test/counter-a");
+        match self {
+            Self::First(changed) if id == Some("call-0") => model = *changed,
+            Self::ImageReference
+                if id == Some("call-1")
+                    && sent_parts(&request)
+                        .iter()
+                        .any(|part| part.starts_with("img:")) =>
+            {
+                model.window = 140_000.;
+            }
+            Self::TextValidation(calls)
+                if id == Some("call-1") && calls.fetch_add(1, Ordering::SeqCst) > 0 =>
+            {
+                model.window = 140_000.;
+            }
+            _ => {}
+        }
+        Box::pin(async move { Ok(Arc::new(model) as Arc<dyn ContextModel>) })
+    }
+}
+
+async fn first_override(changed: Algorithm) {
+    let resolver = Arc::new(RequestOverride::First(changed));
+    let builder = session_builder(Edit::RequestId, resolver, 100_000, 8_000, None, None);
+    let (agent, session) = start(builder, Doubling::new()).await;
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    let first = fed.feed("one".into()).await;
+    assert_eq!(first.ended, Some("completed"));
+    assert_eq!(first.source(), BaselineSource::FullEstimate);
+    assert_eq!(first.estimate(), first.local.unwrap());
+    fed.assert_usage_not_ready().await;
+    let second = fed.feed("two".into()).await;
+    assert_eq!(second.source(), BaselineSource::FullEstimate);
+    fed.feed("three".into()).await;
+    assert_provider_delta(&fed.turns, 2);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_override_first_algorithm_waits_for_matching_history() {
+    first_override(Algorithm::new("test/counter-b")).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_first_window_waits_for_matching_history() {
+    let mut model = Algorithm::new("test/counter-a");
+    model.window = 140_000.;
+    first_override(model).await;
+}
+
+async fn validation_override(resolver: RequestOverride, input: InputMessageData) {
+    let mut builder = session_builder(
+        Edit::RequestId,
+        Arc::new(resolver),
+        100_000,
+        8_000,
+        None,
+        None,
+    );
+    let files = Arc::new(StoredImages::default());
+    builder.process_value(Arc::new(SessionFiles::new(files.clone())));
+    let configured = Algorithm::new("test/counter-a");
+    let driver = Arc::new(LiveModel(std::sync::Mutex::new((configured, 80.))));
+    let (agent, session) = start(builder, driver.clone()).await;
+    files
+        .put(
+            session.id().into(),
+            "history.png".into(),
+            vec![1; 3],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    fed.feed("one".into()).await;
+    driver.0.lock().unwrap().1 = 120_000.;
+    fed.feed_input(input).await;
+    driver.0.lock().unwrap().1 = 240.;
+    fed.feed("three".into()).await;
+    fed.feed("four".into()).await;
+    agent.close().await.unwrap();
+    printed(&fed.turns);
+    assert_provider_delta(&fed.turns, 1);
+    assert_eq!(fed.turns[1].usage, Some(120_000.));
+    assert_provider_delta_from(&fed.turns[0], &fed.turns[2], 2);
+    assert_provider_delta(&fed.turns, 3);
+}
+
+#[tokio::test]
+async fn ordinary_override_on_image_validation_preserves_the_baseline() {
+    validation_override(RequestOverride::ImageReference, history_images(30)).await;
+}
+
+#[tokio::test]
+async fn ordinary_override_on_text_validation_preserves_the_baseline() {
+    validation_override(
+        RequestOverride::TextValidation(AtomicUsize::new(0)),
+        InputMessageData::text("two", Some(InputMode::Queue)),
+    )
+    .await;
 }

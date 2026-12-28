@@ -43,12 +43,10 @@ pub(crate) struct Estimate {
     pub delta: Option<f64>,
 }
 
-#[derive(Clone)]
 pub(crate) struct UsageEvidence {
-    base: sources::RequestBase,
-    estimate: Estimate,
-    limits: Limits,
-    replays: bool,
+    state: Arc<State>,
+    source: Key,
+    pub estimate: Estimate,
     replay_ratio: f64,
     pub boundary: Option<LastEntry>,
 }
@@ -63,7 +61,7 @@ pub(crate) struct LastEntry {
 
 #[derive(Clone)]
 pub(crate) struct PreparedEstimate {
-    estimate: Estimate,
+    input: f64,
     algorithm: Option<String>,
     replays: bool,
     limits: Limits,
@@ -72,7 +70,7 @@ pub(crate) struct PreparedEstimate {
 impl PreparedEstimate {
     pub(crate) fn new(estimate: Estimate, model: &dyn ContextModel) -> Self {
         Self {
-            estimate,
+            input: estimate.input,
             algorithm: model
                 .contribution_counter()
                 .map(|counter| counter.algorithm().to_owned()),
@@ -89,7 +87,7 @@ impl PreparedEstimate {
 
     pub(crate) fn budget_facts(&self) -> ProviderOutputBudgetFacts {
         ProviderOutputBudgetFacts {
-            input_tokens: self.estimate.input,
+            input_tokens: self.input,
             context_window: self.limits.window,
             requested_max_tokens: self.limits.output,
             allowed_max_tokens: 0.,
@@ -97,46 +95,28 @@ impl PreparedEstimate {
         }
     }
 
-    pub(crate) fn estimate(&self, model: &dyn ContextModel) -> Option<Estimate> {
-        (self.algorithm.is_some()
-            && self.algorithm.as_deref()
-                == model
-                    .contribution_counter()
-                    .map(|counter| counter.algorithm())
-            && self.replays
-                == model
-                    .contribution_counter()
-                    .is_some_and(|counter| counter.replays_provider_output())
-            && self.limits
-                == (Limits {
-                    window: model.context_window(),
-                    output: model.output_tokens(),
-                    threshold: model.threshold_tokens(),
-                }))
-        .then(|| self.estimate.clone())
+    pub(crate) fn input(&self, model: &dyn ContextModel) -> Option<f64> {
+        matches_model(
+            model,
+            self.algorithm.as_deref()?,
+            self.replays,
+            &self.limits,
+        )
+        .then_some(self.input)
     }
 }
 
-impl UsageEvidence {
-    pub(crate) fn estimate(&self, model: &dyn ContextModel) -> Option<Estimate> {
-        (model
-            .contribution_counter()
-            .is_some_and(|counter| counter.algorithm() == self.base.algorithm)
-            && model
-                .contribution_counter()
-                .is_some_and(|counter| counter.replays_provider_output() == self.replays)
-            && self.limits
-                == (Limits {
-                    window: model.context_window(),
-                    output: model.output_tokens(),
-                    threshold: model.threshold_tokens(),
-                }))
-        .then(|| self.estimate.clone())
-    }
-
-    pub(crate) fn replay_ratio(&self) -> f64 {
-        self.replay_ratio
-    }
+fn matches_model(
+    model: &dyn ContextModel,
+    algorithm: &str,
+    replays: bool,
+    limits: &Limits,
+) -> bool {
+    model.contribution_counter().is_some_and(|counter| {
+        counter.algorithm() == algorithm && counter.replays_provider_output() == replays
+    }) && model.context_window() == limits.window
+        && model.output_tokens() == limits.output
+        && model.threshold_tokens() == limits.threshold
 }
 
 const RESULT: &str = "context-usage/recovered";
@@ -331,8 +311,7 @@ pub(crate) struct ContextUsage {
 }
 
 pub(crate) struct InitialHistory {
-    through: u64,
-    algorithm: String,
+    machine: Box<Machine>,
     summary: Summary,
 }
 
@@ -681,22 +660,37 @@ impl ContextUsage {
         model: &dyn ContextModel,
         cancel: CancellationToken,
     ) -> std::result::Result<Option<(InitialHistory, Estimate)>, HostError> {
-        let _ = self.at(0, cancel).await;
-        let state = {
+        let _ = self.at(0, cancel.clone()).await;
+        let branches = {
             let progress = self.progress.borrow();
             if !progress.needs_history {
                 return Ok(None);
             }
-            progress.state.clone().expect("pending usage state")
+            progress
+                .state
+                .as_ref()
+                .expect("pending usage state")
+                .branches
+                .clone()
         };
         let Some(counter) = model.contribution_counter() else {
+            return Ok(None);
+        };
+        let machine = tokio::select! {
+            result = self.initial_machine(through, branches, model) => {
+                result.map_err(|error| HostError::failed(error.to_string()))?
+            }
+            _ = cancel.cancelled() => return Err(HostError::Cancelled("Usage initialization cancelled".into())),
+            _ = self.cancel.cancelled() => return Err(HostError::Cancelled("Usage owner closed".into())),
+        };
+        let Some(machine) = machine else {
             return Ok(None);
         };
         let summary = history_summary(
             history,
             source.compaction.as_deref(),
             source.compaction_cut.as_ref(),
-            &state,
+            &machine.state,
             counter,
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
@@ -713,11 +707,7 @@ impl ContextUsage {
             .map_err(|error| HostError::failed(error.to_string()))?,
         );
         Ok(Some((
-            InitialHistory {
-                through,
-                algorithm: counter.algorithm().to_owned(),
-                summary,
-            },
+            InitialHistory { machine, summary },
             Estimate {
                 input,
                 source: BaselineSource::FullEstimate,
@@ -735,7 +725,7 @@ impl ContextUsage {
         if !self.progress.borrow().needs_history {
             return Ok(false);
         }
-        let through = initial.through;
+        let through = initial.machine.source_through;
         *self.initial_history.lock().unwrap() = Some(initial);
         self.wake.notify_one();
         let mut progress = self.progress.subscribe();
@@ -844,6 +834,7 @@ impl ContextUsage {
         source: &ContextPrepareData,
         through: u64,
         request_value: &Arc<ModelRequest>,
+        request_model: &dyn ContextModel,
         compaction: Option<&str>,
         cancel: CancellationToken,
     ) -> std::result::Result<Option<UsageEvidence>, HostError> {
@@ -995,6 +986,9 @@ impl ContextUsage {
         let replays = actual.map_or(counter.replays_provider_output, |actual| {
             actual.replays_provider_output()
         });
+        if !matches_model(request_model, &counter.algorithm, replays, &counter.limits) {
+            return Ok(None);
+        }
         let replay_ratio = if replays {
             actual.map_or(0., |actual| actual.replay_ratio())
         } else {
@@ -1079,14 +1073,9 @@ impl ContextUsage {
         Ok(Some(UsageEvidence {
             boundary: summary.last_entry.clone(),
             estimate,
-            limits: counter.limits.clone(),
-            replays,
             replay_ratio,
-            base: sources::RequestBase {
-                source: state.at(through),
-                state,
-                algorithm: counter.algorithm.clone(),
-            },
+            source: state.at(through),
+            state,
         }))
     }
 
@@ -1095,7 +1084,7 @@ impl ContextUsage {
         evidence: &UsageEvidence,
         after: &TimelinePosition,
     ) -> std::result::Result<Option<f64>, HostError> {
-        let state = &evidence.base.state;
+        let state = &evidence.state;
         Numeric::new(
             self.timeline.clone(),
             self.timeline.sequence(),
@@ -1108,8 +1097,8 @@ impl ContextUsage {
             state
                 .key(after)
                 .map_err(|error| HostError::failed(error.to_string()))?,
-            evidence.base.source,
-            evidence.replay_ratio(),
+            evidence.source,
+            evidence.replay_ratio,
         )
         .await
         .map_err(|error| HostError::failed(error.to_string()))
