@@ -693,6 +693,7 @@ async fn file_changes_match_live_results_after_compaction_and_restart() {
     use super::deletion::{Store, turn};
     use dim_agent_capabilities::host_platform::testing;
     use dim_agent_capabilities::workspace_tools::{self, WorkspaceToolsConfig};
+    use std::os::unix::fs::PermissionsExt;
 
     async fn changes(client: &mut Client, sid: &str) -> Vec<Value> {
         let reply = client
@@ -715,6 +716,14 @@ async fn file_changes_match_live_results_after_compaction_and_restart() {
     }
 
     let store = Store::new();
+    let socket_dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let config = || ServerConfig {
+        unix_path: Some(socket_dir.path().join("server.sock")),
+        ..store.config()
+    };
     let work = store.0.join("work");
     std::fs::create_dir(&work).unwrap();
     let gate = Arc::new(CompactionGate::default());
@@ -730,7 +739,7 @@ async fn file_changes_match_live_results_after_compaction_and_restart() {
         );
         builder
     };
-    let server = serve(build(), store.config()).await.unwrap();
+    let server = serve(build(), config()).await.unwrap();
     let mut client = Client::new_version(&server, true, 3).await;
     let created = client
         .rpc(
@@ -805,7 +814,7 @@ async fn file_changes_match_live_results_after_compaction_and_restart() {
     server.shutdown();
     server.join().await.unwrap();
 
-    let server = serve(build(), store.config()).await.unwrap();
+    let server = serve(build(), config()).await.unwrap();
     let mut client = Client::new_version(&server, true, 3).await;
     assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
     assert_eq!(changes(&mut client, sid).await, live);
