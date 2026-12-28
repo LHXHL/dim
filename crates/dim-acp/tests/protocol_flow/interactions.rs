@@ -609,22 +609,16 @@ async fn failed_close_reissues_only_the_requests_still_pending_on_the_server() {
 }
 
 #[tokio::test]
-async fn only_the_current_source_call_can_resume_the_turn_after_permission() {
+async fn only_a_current_turn_approval_can_resume_the_turn_once() {
     let (mut h, mut c, form, permission) = waiting_pair().await;
-    for (field, value) in [
-        ("turn_id", "old"),
-        ("request_id", "old"),
-        ("call_id", "unknown"),
-    ] {
-        let mut stale = approval("call", "confirm", json!({}));
-        stale["requestId"] = json!(field);
-        stale["source"][field] = json!(value);
-        c.notice("approval.request", stale);
-        let request = h.frame().await;
-        assert_eq!(request["method"], PERMISSION);
-        c.resolve(field, "allow");
-        h.withdrawn(&request).await;
-    }
+    let mut stale = approval("call", "confirm", json!({}));
+    stale["requestId"] = json!("stale");
+    stale["source"]["turn_id"] = json!("old");
+    c.notice("approval.request", stale);
+    let request = h.frame().await;
+    assert_eq!(request["method"], PERMISSION);
+    c.resolve("stale", "allow");
+    h.withdrawn(&request).await;
     c.resolve("approval-call", "allow");
     h.withdrawn(&permission).await;
     c.resolve("approval-call", "deny");
@@ -639,7 +633,7 @@ async fn only_the_current_source_call_can_resume_the_turn_after_permission() {
 }
 
 #[tokio::test]
-async fn denying_or_withdrawing_the_last_permission_can_end_directly_in_idle() {
+async fn only_denial_can_end_directly_in_idle_after_the_last_permission() {
     for denied in [true, false] {
         let (mut h, mut c) = client(true, json!({})).await;
         c.event("main", turn("turn", 9, None));
@@ -661,6 +655,9 @@ async fn denying_or_withdrawing_the_last_permission_can_end_directly_in_idle() {
         }
         c.event("main", turn("turn", 11, Some("cancelled")));
         h.withdrawn(&permission).await;
+        if !denied {
+            h.state("running").await;
+        }
         assert_eq!(h.state("idle").await["stopReason"], "cancelled");
         h.barrier(&mut c, 3).await;
         h.finish().await;
@@ -696,6 +693,135 @@ async fn v2_displays_literal_fields_without_rewriting_the_original_input_or_v1_r
         }
         h.respond(&first, selected("reject_once")).await;
         c.answer("approval.respond", json!({})).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn untracked_permission_resumes_once_without_creating_a_runnable_tool() {
+    for field in ["request_id", "call_id"] {
+        let (mut h, mut c, form, permission) = waiting_pair().await;
+        let mut external = approval("call", "confirm", json!({}));
+        external["requestId"] = json!("external");
+        external["source"][field] = json!("synthetic");
+        c.notice("approval.request", external);
+        let request = h.frame().await;
+        assert_eq!(request["method"], PERMISSION);
+        c.resolve("external", "allow");
+        h.withdrawn(&request).await;
+        c.resolve("approval-call", "deny");
+        h.state("running").await;
+        h.withdrawn(&permission).await;
+        h.state("requires_action").await;
+        c.event("main", result(11, "ask"));
+        h.withdrawn(&form).await;
+        h.state("running").await;
+        h.barrier(&mut c, 3).await;
+        h.finish().await;
+    }
+}
+
+async fn active_history(c: &mut Controls, events: Vec<Value>) {
+    let through = events.last().unwrap()["sequence"].as_u64().unwrap();
+    c.answer(
+        "session.attach",
+        json!({"sequence":through,"model":{"providerId":"test","modelId":"model"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer(
+        "session.history",
+        json!({"through":through,"nextBefore":1,"nextAfter":through,"events":events}),
+    )
+    .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":through,
+            "turn":{"turnId":"turn","sequence":9,"ended":false}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn attach_waits_for_unfinished_tools_in_the_current_history_window() {
+    let (mut h, mut c) = start_with(Daemon::Script, true, 64 * 1024, String::new()).await;
+    h.initialize(
+        1,
+        json!({"protocolVersion":2,"info":{"name":"client","version":"1"}}),
+    )
+    .await;
+    h.request(
+        2,
+        "_test/attach",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    let calls = ["finished", "busy", "call"].map(|id| json!({"id":id,"name":"confirm","input":{}}));
+    active_history(
+        &mut c,
+        vec![
+            turn("turn", 9, None),
+            batch(10, json!(calls)),
+            result(11, "finished"),
+        ],
+    )
+    .await;
+    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+    c.notice("approval.request", approval("call", "confirm", json!({})));
+    let permission = h.interaction(PERMISSION).await;
+    c.notice("approval.request", approval("busy", "confirm", json!({})));
+    let busy = h.frame().await;
+    assert_eq!(busy["method"], PERMISSION, "{busy}");
+    h.state("requires_action").await;
+    c.resolve("approval-busy", "deny");
+    h.withdrawn(&busy).await;
+    c.resolve("approval-call", "allow");
+    h.withdrawn(&permission).await;
+    h.state("running").await;
+    h.barrier(&mut c, 3).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_reports_running_before_replayed_progress_only_when_work_resumed() {
+    for resumed in [true, false] {
+        let (mut h, mut c) = client(true, json!({"form":{}})).await;
+        let start = turn("turn", 9, None);
+        let question = batch(10, json!([ask("ask")]));
+        c.event("main", start.clone());
+        h.state("running").await;
+        c.event("main", question.clone());
+        let form = h.blocked(FORM).await;
+        c.frames.send(json!("fixture")).unwrap();
+        h.withdrawn(&form).await;
+        let mut events = vec![start, question];
+        if resumed {
+            let mut model = step(12, "model-start", json!({}));
+            model["data"]["request_id"] = json!("next");
+            let mut chunk = step(13, "text", json!({"delta":"offline progress"}));
+            chunk["data"]["request_id"] = json!("next");
+            events.extend([result(11, "ask"), model, chunk]);
+        }
+        active_history(&mut c, events).await;
+        let mut updates = Vec::new();
+        loop {
+            let frame = h.frame().await;
+            let update = &frame["params"]["update"];
+            if let Some(value) = update["state"]
+                .as_str()
+                .or(update["content"]["text"].as_str())
+            {
+                updates.push(value.to_owned());
+            }
+            if update["sessionUpdate"] == "config_option_update" {
+                break;
+            }
+        }
+        if resumed {
+            assert_eq!(updates, ["running", "offline progress"]);
+        } else {
+            assert!(updates.is_empty(), "{updates:?}");
+        }
         h.finish().await;
     }
 }
