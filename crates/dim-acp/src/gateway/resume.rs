@@ -395,6 +395,7 @@ impl<'a> Read<'a> {
             after,
             state.through,
             |event| {
+                s.v2.observe_submission(&event);
                 if matches!(
                     &event.content,
                     EventContent::CompactionStart(_)
@@ -577,6 +578,7 @@ async fn prepare(
     args: v2::ResumeSessionRequest,
     replay: Option<Publisher>,
     active: Option<String>,
+    receipts: prompts::State,
 ) -> Result<Box<Ready>, Error> {
     let cwd = canonical(&args.cwd.into_inner()).await?;
     let attached = step(attach_session(rpc, id, Some(cwd.clone()), None)).await?;
@@ -646,7 +648,7 @@ async fn prepare(
     } else {
         None
     };
-    let mut snapshot = snapshot(rpc, id, branch, cwd, config, replay).await?;
+    let mut snapshot = snapshot(rpc, id, branch, cwd, config, replay, receipts).await?;
     if snapshot.default.as_deref().is_some_and(|b| b != branch) {
         return Err(busy());
     }
@@ -666,9 +668,10 @@ async fn snapshot(
     cwd: String,
     config: Config,
     replay: Option<(Publisher, Chain, Option<u64>)>,
+    v2: prompts::State,
 ) -> Result<Snapshot, Error> {
     let mut session = Box::new(Session {
-        v2: prompts::State::default(),
+        v2,
         suggestion: suggestion::State::Idle,
         goal: goal::State::default(),
         grantable: false,
@@ -959,6 +962,7 @@ impl Publisher {
                         return Err(Error::internal_error());
                     }
                     after = event.sequence;
+                    s.v2.observe_submission(&event);
                     if index != chain.current()
                         && matches!(event.content, EventContent::InputApplied(_))
                     {
@@ -1168,6 +1172,7 @@ impl Gateway {
         let cwd = s.cwd.clone();
         let rpc = self.rpc.clone();
         let reconnect = switch.reconnect;
+        let receipts = s.v2.for_snapshot();
         let current = s.projection.branch.clone();
         let after = s.projection.through;
         let mcp = self.mcp.clone();
@@ -1207,7 +1212,7 @@ impl Gateway {
                                 .ok_or_else(Error::internal_error)?,
                         };
                         let config = branch_config(&rpc, &id, &branch, None).await?;
-                        snapshot(&rpc, &id, &branch, cwd, config, None)
+                        snapshot(&rpc, &id, &branch, cwd, config, None, receipts)
                             .await
                             .map(SyncResult::Snapshot)
                     }
@@ -1357,7 +1362,8 @@ impl Gateway {
                     }
                     self.update_configured(&id).await?;
                 }
-                Ok(SyncResult::Snapshot(snapshot)) => {
+                Ok(SyncResult::Snapshot(mut snapshot)) => {
+                    s.v2.submitted.extend(snapshot.session.v2.submitted.drain());
                     if let Some(branch) = &snapshot.default
                         && branch != &snapshot.session.projection.branch
                     {
@@ -1491,12 +1497,12 @@ impl Gateway {
             },
         );
         let rpc = self.rpc.clone();
-        let active = match self.sessions.get_mut(&id) {
+        let (active, receipts) = match self.sessions.get_mut(&id) {
             Some(Slot::Ready(s)) => {
                 s.config_delivery = ConfigDelivery::Held;
-                Some(s.projection.branch.clone())
+                (Some(s.projection.branch.clone()), s.v2.for_snapshot())
             }
-            _ => None,
+            _ => Default::default(),
         };
         let replay = args
             .replay_from
@@ -1508,7 +1514,7 @@ impl Gateway {
                 _=stop.cancelled()=>Err(rpc::unavailable()),
                 _=cancel.cancelled()=>Err(Error::request_cancelled()),
                 result=async {
-                    let ready=prepare(&rpc,&id,args,replay,active).await?;
+                    let ready=prepare(&rpc,&id,args,replay,active,receipts).await?;
                     step(staged.ensure(&id)).await?;
                     Ok(ready)
                 }=>result,
@@ -1692,6 +1698,7 @@ impl Gateway {
                                 }),
                         );
                     }
+                    previous.v2.submitted.extend(session.v2.submitted.drain());
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {

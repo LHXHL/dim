@@ -81,11 +81,23 @@ enum Notice {
     Deleted(Option<String>),
 }
 
+#[derive(Clone)]
 struct Outstanding {
     keyed: bool,
     input: Option<String>,
     submission: String,
     timed_out: bool,
+}
+
+impl Outstanding {
+    fn private(token: Uuid) -> Self {
+        Self {
+            keyed: false,
+            input: None,
+            submission: token.to_string(),
+            timed_out: true,
+        }
+    }
 }
 
 struct Pending {
@@ -344,15 +356,8 @@ impl State {
                 p.sent |= *sent.get_or_init(|| false);
                 abort.cancel();
                 if p.sent && p.key.is_none() {
-                    self.awaiting_receipt.insert(
-                        p.token,
-                        Outstanding {
-                            keyed: false,
-                            input: None,
-                            submission: p.token.to_string(),
-                            timed_out: true,
-                        },
-                    );
+                    self.awaiting_receipt
+                        .insert(p.token, Outstanding::private(p.token));
                 }
             }
             p.recheck = false;
@@ -399,10 +404,26 @@ impl State {
         }
     }
 
-    pub(super) fn event(&mut self, notice: &EventNotice) -> Result<(), Error> {
-        self.stops
-            .retain_mut(|stop| stop.branch != notice.branch_id || stop.observe(&notice.event));
-        if let EventContent::InputDeleted(d) = &notice.event.content {
+    pub(super) fn for_snapshot(&self) -> Self {
+        let mut state = Self::default();
+        state.awaiting_receipt.extend(
+            self.awaiting_receipt
+                .iter()
+                .filter(|(_, r)| !r.keyed && r.input.is_none())
+                .map(|(op, r)| (*op, r.clone())),
+        );
+        for p in &self.pending {
+            if p.key.is_none() && p.written() && p.input.is_none() {
+                state
+                    .awaiting_receipt
+                    .insert(p.token, Outstanding::private(p.token));
+            }
+        }
+        state
+    }
+
+    pub(super) fn observe_submission(&mut self, event: &Event) {
+        if let EventContent::InputDeleted(d) = &event.content {
             let submitted = self.submitted.remove(&d.input_id);
             if let Some(next) = &d.replaced_by {
                 if submitted {
@@ -415,7 +436,7 @@ impl State {
                 }
             }
         }
-        if let EventContent::Input(d) = &notice.event.content
+        if let EventContent::Input(d) = &event.content
             && let Some(sid) = &d.submission_id
         {
             for receipt in self
@@ -423,45 +444,46 @@ impl State {
                 .values_mut()
                 .filter(|r| r.submission == *sid && r.input.is_none())
             {
-                receipt.input = Some(notice.event.id.clone());
+                receipt.input = Some(event.id.clone());
                 if !receipt.keyed {
-                    self.submitted.insert(notice.event.id.clone());
+                    self.submitted.insert(event.id.clone());
                 }
             }
         }
+    }
+
+    pub(super) fn event(&mut self, notice: &EventNotice) -> Result<(), Error> {
+        self.stops
+            .retain_mut(|stop| stop.branch != notice.branch_id || stop.observe(&notice.event));
+        if let EventContent::Input(d) = &notice.event.content
+            && let Some(sid) = &d.submission_id
+            && let Some(i) = self.pending.iter().position(|p| {
+                matches!(&p.stage, Stage::Sending(sent, _) if sent.get() == Some(&true))
+                    && p.sid(&notice.session_id) == *sid
+            })
+        {
+            let p = &self.pending[i];
+            self.awaiting_receipt.insert(
+                p.token,
+                Outstanding {
+                    keyed: p.key.is_some(),
+                    input: None,
+                    submission: sid.clone(),
+                    timed_out: false,
+                },
+            );
+            self.bind(
+                i,
+                notice.branch_id.clone(),
+                notice.event.id.clone(),
+                Origin::Inserted,
+            )?;
+        }
+        self.observe_submission(&notice.event);
         if self.pending.is_empty() {
             return Ok(());
         }
         let (id, notice) = match &notice.event.content {
-            EventContent::Input(d) => {
-                if let Some(sid) = &d.submission_id
-                    && let Some(i) = self.pending.iter().position(|p| {
-                        matches!(&p.stage, Stage::Sending(sent, _) if sent.get() == Some(&true))
-                            && p.sid(&notice.session_id) == *sid
-                    })
-                {
-                    let p = &self.pending[i];
-                    if p.key.is_none() {
-                        self.submitted.insert(notice.event.id.clone());
-                    }
-                    self.awaiting_receipt.insert(
-                        p.token,
-                        Outstanding {
-                            keyed: p.key.is_some(),
-                            input: Some(notice.event.id.clone()),
-                            submission: sid.clone(),
-                            timed_out: false,
-                        },
-                    );
-                    self.bind(
-                        i,
-                        notice.branch_id.clone(),
-                        notice.event.id.clone(),
-                        Origin::Inserted,
-                    )?;
-                }
-                return Ok(());
-            }
             EventContent::InputApplied(d) => (&d.input_id, Notice::Released),
             EventContent::InputDeleted(d) => (&d.input_id, Notice::Deleted(d.replaced_by.clone())),
             _ => return Ok(()),

@@ -2828,3 +2828,91 @@ async fn continuous_low_backlog_allows_reconnect_to_progress() {
     }
     panic!("reconnect stalled while another session kept the queue nonempty");
 }
+
+#[tokio::test]
+async fn replay_recognizes_private_input_after_change_away_and_back() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "hello").await;
+    let submit = c.call("session.submit").await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 5).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    for id in [3, 4] {
+        assert_eq!(h.answer(id).await["error"]["code"], -32001);
+    }
+    let events = json!([
+        input(&submit, "mine", 9),
+        terminal("mine", 10, "applied"),
+        turn("a", 11, None),
+        terminal("mine", 12, "consumed"),
+        changed("child", 13),
+        changed("main", 14)
+    ]);
+    let tree = |branch: &str, head: u64| {
+        json!({"defaultBranchId":branch,"branches":[
+        {"branchId":"main","state":"open","head":head},{"branchId":"child","state":"open","head":0}]})
+    };
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":13})).await;
+    c.answer("session.branches", tree("child", 13)).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":0,"turn":null}),
+    )
+    .await;
+    c.answer("session.branches", tree("child", 13)).await;
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    h.barrier(&mut c, 6).await;
+    c.event("main", changed("main", 14));
+    let active =
+        json!({"branchId":"main","through":14,"turn":{"turnId":"a","sequence":11,"ended":false}});
+    c.answer("session.turn.get", active.clone()).await;
+    c.answer(
+        "session.history",
+        page(14, json!(events.as_array().unwrap()[3..])),
+    )
+    .await;
+    c.answer("session.branches", tree("main", 14)).await;
+    h.state("running").await;
+    h.request(7, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence":14})).await;
+    c.answer("session.branches", tree("main", 14)).await;
+    c.answer("session.history", page(14, events)).await;
+    c.answer("session.branches", tree("main", 14)).await;
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "mine");
+    update(&mut h, "replay_complete").await;
+    h.state("running").await;
+    assert!(h.answer(7).await["result"].is_object());
+    h.request(8, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.answer("session.branches", tree("main", 14)).await;
+    c.clients(2).await;
+    let mut stopped = false;
+    loop {
+        tokio::select! {
+            m=c.methods.recv()=>{assert_eq!(m.unwrap(),"session.detach");break;}
+            req=c.native.recv()=>{
+                let req=req.unwrap();
+                match req["method"].as_str().unwrap(){
+                    "session.turn.get" if req["params"]["branchId"]=="child"=>c.ok(&req,json!({"branchId":"child","through":0,"turn":null})),
+                    "session.turn.get"=>c.ok(&req,active.clone()),
+                    "session.history"=>c.ok(&req,page(14,json!([terminal("mine",12,"consumed")]))),
+                    "session.stop"=>{assert_eq!(req["params"]["branchId"],"main");stopped=true;c.event("main",turn("a",15,Some("cancelled")));c.ok(&req,json!({}));}
+                    _=>panic!("{req}"),
+                }
+            }
+        }
+    }
+    h.state("idle").await;
+    assert!(h.answer(8).await["result"].is_object());
+    h.barrier(&mut c, 9).await;
+    h.finish().await;
+
+    assert!(stopped);
+}
