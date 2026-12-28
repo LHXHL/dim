@@ -422,6 +422,7 @@ async fn a_stored_line_without_configuration_adopts_it_on_resume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_changes_match_live_results_after_compaction_and_restart() {
     use super::deletion::{Store, turn};
+    use dim_agent_capabilities::host_platform::testing;
     use dim_agent_capabilities::workspace_tools::{self, WorkspaceToolsConfig};
 
     async fn changes(client: &mut Client, sid: &str) -> Vec<Value> {
@@ -450,6 +451,7 @@ async fn file_changes_match_live_results_after_compaction_and_restart() {
     let gate = Arc::new(CompactionGate::default());
     let build = || {
         let mut builder = context_without_tools(Some(initial_configuration()), Some(gate.clone()));
+        builder.process_value(Arc::new(testing::platform(&work)));
         workspace_tools::install(
             &mut builder,
             WorkspaceToolsConfig {
