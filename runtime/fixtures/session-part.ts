@@ -7,9 +7,8 @@ type Call = {
   sessionId: string; branchId: string; turnId: string; callId: string
   arguments: { text: string }; config: { cwd: string }
 }
-type MethodCall = { callId: string; method: string; params: { sessionId: string }; origin?: { connectionId: string } }
+type MethodCall = { callId: string; method: string; params: { sessionId: string; waitForClose?: boolean }; origin?: { connectionId: string } }
 
-const channelClosed: string[] = []
 let lastChannelCall: { connectionId: string; callId: string } | undefined
 async function codeOf(request: () => Promise<unknown>): Promise<string | null> {
   try {
@@ -123,6 +122,14 @@ export const part = definePlugin({
     }
     const namespace = config.namespace ?? 'session.typescript'
     const callChannel = ctx.use<CallChannel>('callChannel')
+    let closed = 0
+    let closeWait: Promise<void | string> | undefined
+    function watchClose(connectionId: string) {
+      closeWait = callChannel.closed({ connectionId }).then(
+        () => { closed++ },
+        error => String(error),
+      )
+    }
     const declarations = config.badMethods === 'unsupported'
       ? [{ name: 'session.typescript.bad', mutating: false, interruption: 'report', progress: false, reply: 'direct' }]
       : config.badMethods
@@ -158,7 +165,7 @@ export const part = definePlugin({
             } catch (error) {
               code = (error as { code?: string }).code ?? null
             }
-            void callChannel.closed({ connectionId }).then(() => { channelClosed.push(connectionId) })
+            watchClose(connectionId)
             await callChannel.notify({ connectionId, callId: call.callId, method: `${namespace}.changed`, params: { ok: true } })
             return { kind: 'value', value: { code, connectionId } }
           }
@@ -229,7 +236,7 @@ export const part = definePlugin({
             const connectionId = call.origin?.connectionId
             if (!connectionId) return { kind: 'value', value: { error: 'no origin' } }
             lastChannelCall = { connectionId, callId: call.callId }
-            void callChannel.closed({ connectionId }).then(() => { channelClosed.push(connectionId) })
+            watchClose(connectionId)
             return { kind: 'value', value: { connectionId } }
           }
           if (call.method.endsWith('.channel_after_close_codes')) {
@@ -240,7 +247,11 @@ export const part = definePlugin({
             } }
           }
           if (call.method.endsWith('.channel_state')) {
-            return { kind: 'value', value: { closed: channelClosed.length } }
+            if (call.params.waitForClose) {
+              const failure = await closeWait
+              if (failure) return { code: 'close_failed', message: failure }
+            }
+            return { kind: 'value', value: { closed } }
           }
           if (call.method.endsWith('.wait_fast') && !fastFinished) await new Promise<void>(resolve => { finishFast = resolve })
           if (call.method.endsWith('.wait_tool') && !toolStarted) await new Promise<void>(resolve => { startTool = resolve })

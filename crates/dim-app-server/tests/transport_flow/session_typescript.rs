@@ -2769,6 +2769,43 @@ async fn node_session_typescript_tool_result_carries_declared_effects() {
     server.join().await.unwrap();
 }
 
+async fn assert_caller_disconnect(
+    server: &RunningServer,
+    creator: &mut Client,
+    session: &str,
+    client: Client,
+    reply: &Value,
+) {
+    let connection_id = reply["result"]["connectionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing caller connection: {reply}"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    tokio::time::timeout_at(deadline, server.wait_for_close_registration(connection_id))
+        .await
+        .expect("the plugin registered its close wait for the caller");
+    let open = tokio::time::timeout_at(
+        deadline,
+        creator.rpc(
+            "session.typescript.channel_state",
+            json!({"sessionId": session}),
+        ),
+    )
+    .await
+    .expect("the plugin reports the open caller");
+    assert_eq!(open["result"]["closed"], 0, "{open}");
+    drop(client);
+    let state = tokio::time::timeout_at(
+        deadline,
+        creator.rpc(
+            "session.typescript.channel_state",
+            json!({"sessionId": session, "waitForClose": true}),
+        ),
+    )
+    .await
+    .expect("disconnect completes the plugin's close wait");
+    assert_eq!(state["result"]["closed"], 1, "{state}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_sends_connection_bound_notifications() {
@@ -2793,28 +2830,10 @@ async fn node_session_typescript_sends_connection_bound_notifications() {
     let reply = client.read("the method reply").await;
     assert_eq!(reply["id"], id, "{reply}");
     assert_eq!(reply["result"]["code"], "undeclared", "{reply}");
-    assert!(reply["result"]["connectionId"].is_string(), "{reply}");
     let note = client.read("the connection-bound notification").await;
     assert_eq!(note["method"], "session.typescript.changed", "{note}");
     assert_eq!(note["params"], json!({"ok": true}));
-    drop(client);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let state = creator
-            .rpc(
-                "session.typescript.channel_state",
-                json!({"sessionId": session}),
-            )
-            .await;
-        if state["result"]["closed"] == 1 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the caller's closed is recorded: {state}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert_caller_disconnect(&server, &mut creator, &session, client, &reply).await;
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -3068,39 +3087,14 @@ async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_n
         json!({"sessionId": session}),
     )
     .await;
-    assert_ok(
-        &client
-            .rpc(
-                "session.typescript.channel_remember",
-                json!({"sessionId": session}),
-            )
-            .await,
-    );
-    let open = creator
+    let reply = client
         .rpc(
-            "session.typescript.channel_state",
+            "session.typescript.channel_remember",
             json!({"sessionId": session}),
         )
         .await;
-    assert_eq!(open["result"]["closed"], 0, "{open}");
-    drop(client);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let state = creator
-            .rpc(
-                "session.typescript.channel_state",
-                json!({"sessionId": session}),
-            )
-            .await;
-        if state["result"]["closed"] == 1 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the caller's closed is recorded: {state}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert_ok(&reply);
+    assert_caller_disconnect(&server, &mut creator, &session, client, &reply).await;
     let codes = creator
         .rpc(
             "session.typescript.channel_after_close_codes",
