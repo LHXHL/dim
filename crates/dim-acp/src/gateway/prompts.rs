@@ -258,20 +258,17 @@ impl State {
             .front()
             .and_then(|local| local.sent_compaction(&projection.branch));
         let mut stopping_command = false;
-        self.stops.retain_mut(|stop| {
-            let StopTarget::Compaction { operation, command } = &mut stop.target else {
+        self.stops.retain(|stop| {
+            let StopTarget::Compaction { operation, command } = stop.target else {
                 return true;
             };
-            let local = cmd.is_some() && cmd == *command;
+            let local = cmd.is_some() && cmd == command;
             if matches!(stop.stage, StopStage::Sent(_)) {
                 stopping_command |= local;
                 return true;
             }
             if stop.branch != projection.branch {
                 return false;
-            }
-            if operation.is_none() && local {
-                *operation = manual.map(|op| Manual::Accepted(op.id()));
             }
             match operation {
                 Some(op) => Some(op.id()) == manual.map(Manual::id),
@@ -290,9 +287,10 @@ impl State {
         })?;
         let token = Uuid::new_v4();
         stop.stage = StopStage::Sent(token);
-        let turn_id = match &stop.target {
+        let turn_id = match &mut stop.target {
             StopTarget::Turn(id) => Some(id.as_str()),
-            StopTarget::Compaction { command, .. } => {
+            StopTarget::Compaction { operation, command } => {
+                *operation = manual;
                 if let Some(local) = self.commands.front()
                     && *command == Some(local.token)
                 {
@@ -552,11 +550,15 @@ impl Session {
     }
 
     pub(super) fn disconnected_v2(&mut self) -> Option<v2::SessionUpdate> {
-        let command = self
-            .v2
-            .commands
-            .front()
-            .map(|local| local.cancel.is_cancelled());
+        let command = self.v2.commands.front().map(|local| {
+            local.cancel.is_cancelled()
+                || self.v2.stops.iter().any(|stop| {
+                    matches!(
+                        stop.target,
+                        StopTarget::Compaction { command: Some(id), .. } if id == local.token
+                    )
+                })
+        });
         self.v2.lost();
         let reason = if command? {
             v2::StopReason::Cancelled

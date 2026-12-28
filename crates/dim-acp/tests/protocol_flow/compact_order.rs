@@ -210,3 +210,67 @@ async fn starting_an_already_targeted_compaction_does_not_queue_a_second_stop() 
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn unseen_at_cancel_is_not_selected_past_the_local_reply() {
+    for started in [false, true] {
+        let mut f = Withdrawal::begin().await;
+        f.end();
+        f.h.barrier(&mut f.c, 7).await;
+        f.h.cancel().await;
+        f.h.barrier(&mut f.c, 8).await;
+        f.c.event("main", compact_command(17));
+        if started {
+            f.c.event("main", compacting(18));
+        }
+        f.h.barrier(&mut f.c, 9).await;
+        f.complete();
+        assert_eq!(f.stops(0).await, 0);
+        f.release().await;
+        assert_eq!(f.stops(1).await, 0, "started={started}");
+        if !started {
+            f.c.event("main", compacting(18));
+            f.h.state("running").await;
+        }
+        f.h.cancel().await;
+        assert_eq!(f.stops(2).await, 1);
+        f.c.event("main", compacted(20, 18, "cancelled"));
+        assert_eq!(f.h.state("idle").await["stopReason"], "cancelled");
+        f.h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn disconnect_during_compaction_withdrawal_preserves_a_pending_cancel() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "/compact").await;
+    c.call("session.context.compact").await;
+    h.answer(3).await;
+    h.state("running").await;
+    c.event("main", compact_command(9));
+    h.unkeyed(4, "held").await;
+    c.queued("held", 10).await;
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    c.call("session.input.withdraw").await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.call("session.attach").await;
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn disconnect_after_compaction_expiry_reports_the_connection_error() {
+    let mut f = Withdrawal::begin().await;
+    f.end();
+    f.h.barrier(&mut f.c, 7).await;
+    f.c.frames.send(json!("fixture")).unwrap();
+    f.c.call("session.attach").await;
+    let idle = f.h.state("idle").await;
+    assert_eq!(idle["stopReason"], "error");
+    assert!(
+        idle.to_string().contains("App Server disconnected"),
+        "{idle}"
+    );
+    f.h.finish().await;
+}
