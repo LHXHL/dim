@@ -12,6 +12,7 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) activity: activity::Activity,
+    pub(super) previous_tools: HashMap<String, (u64, tools::Tools)>,
     pub(super) switching: Option<resume::Switch>,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,

@@ -556,41 +556,139 @@ async fn reconnect_retries_the_pending_tool_image_once() {
 }
 
 #[tokio::test]
-async fn leaving_a_view_keeps_the_tool_result_without_a_late_image() {
-    for close in [true, false] {
-        let (mut h, mut c) = open(false).await;
-        let read = pending_photo(&mut h, &mut c).await;
-        if close {
-            h.request(3, "session/close", json!({"sessionId":"session"}))
-                .await;
-            c.directory("main").await;
-            c.clients(2).await;
-            assert_eq!(c.next_method().await, "session.detach");
-        } else {
-            c.event("main", changed("child", 11));
-            c.switched("child").await;
-            c.event("child", turn("next", 9, None));
-        }
-        let result = update(&mut h, "tool_call_update").await;
-        assert_eq!(
-            result["toolCallId"],
-            json!(["main", "request", "photo"]).to_string()
-        );
-        assert_eq!(result["status"], "completed");
-        assert_eq!(result["content"][0]["content"]["text"], "photo ready");
-        assert_eq!(
-            result["content"][1]["content"]["text"],
-            "[Image omitted: the stored file could not be read.]"
-        );
-        if close {
-            assert_eq!(h.frame().await["id"], 3);
-        } else {
-            assert_eq!(update(&mut h, "state_update").await["state"], "running");
-        }
-        c.reject(&read, "storage_failed");
-        h.request(4, "session/list", json!({})).await;
-        c.answer("session.list", json!([])).await;
-        assert_eq!(h.frame().await["id"], 4);
-        h.finish().await;
-    }
+async fn closing_keeps_the_tool_result_without_a_late_image() {
+    let (mut h, mut c) = open(false).await;
+    let read = pending_photo(&mut h, &mut c).await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    c.clients(2).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    let result = update(&mut h, "tool_call_update").await;
+    assert_eq!(
+        result["toolCallId"],
+        json!(["main", "request", "photo"]).to_string()
+    );
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["content"][0]["content"]["text"], "photo ready");
+    assert_eq!(
+        result["content"][1]["content"]["text"],
+        "[Image omitted: the stored file could not be read.]"
+    );
+    assert_eq!(h.frame().await["id"], 3);
+    c.reject(&read, "storage_failed");
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
+async fn open_command(h: &mut Harness, c: &Controls) -> Value {
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.event(
+        "main",
+        step(
+            10,
+            "tool-call",
+            json!({"calls":[
+                {"id":"a","name":"exec","input":{"command":"build"}}
+            ]}),
+        ),
+    );
+    let call = update(h, "tool_call_update").await;
+    assert_eq!(call["status"], "pending");
+    call["toolCallId"].clone()
+}
+
+#[tokio::test]
+async fn switching_away_follows_only_previously_visible_calls() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+    c.event(
+        "main",
+        step(
+            12,
+            "tool-call",
+            json!({"calls":[
+                {"id":"other","name":"read","input":{}}
+            ]}),
+        ),
+    );
+    c.event(
+        "main",
+        step(
+            13,
+            "tool-start",
+            json!({"call_id":"a","call_event_id":"step-10"}),
+        ),
+    );
+    c.event(
+        "main",
+        step(
+            14,
+            "tool-result",
+            json!({"results":[
+                {"call_id":"other","result":{"content":"hidden"}},
+                {"call_id":"a","result":{"content":"built"}}
+            ]}),
+        ),
+    );
+    c.event("main", turn("turn", 15, Some("done")));
+    c.event("main", changed("main", 16));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":16,"turn":{"sequence":15,"turnId":"turn","ended":true}}),
+    )
+    .await;
+    c.answer("session.history", page(16, json!([changed("main", 16)])))
+        .await;
+    c.directory("main").await;
+    c.event("main", turn("next", 17, None));
+    let running = update(&mut h, "tool_call_update").await;
+    assert_eq!(running["toolCallId"], id);
+    assert_eq!(running["status"], "in_progress");
+    let result = update(&mut h, "tool_call_update").await;
+    assert_eq!(result["toolCallId"], id);
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["content"][0]["content"]["text"], "built");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn switching_branches_keeps_both_images_during_the_second_read() {
+    let (mut h, mut c) = open(false).await;
+    c.event(
+        "main",
+        step(
+            9,
+            "tool-result",
+            json!({"results":[{"call_id":"two","result":{"content":[
+                {"type":"image","source":{"type":"file","fileId":"one","mediaType":"image/png"}},
+                {"type":"image","source":{"type":"file","fileId":"two","mediaType":"image/png"}}
+            ]}}]}),
+        ),
+    );
+    c.answer("attachment.read", json!({"eof":false,"data":"AQID"}))
+        .await;
+    c.answer("attachment.read", json!({"eof":true,"data":""}))
+        .await;
+    let pending = c.call("attachment.read").await;
+    assert_eq!(pending["params"]["fileId"], "two");
+    c.event("main", changed("child", 10));
+    c.switched("child").await;
+    c.event("child", turn("next", 9, None));
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.ok(&pending, json!({"eof":false,"data":"BAUG"}));
+    c.answer("attachment.read", json!({"eof":true,"data":""}))
+        .await;
+    let result = update(&mut h, "tool_call_update").await;
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["content"][0]["content"]["data"], "AQID");
+    assert_eq!(result["content"][1]["content"]["data"], "BAUG");
+    h.finish().await;
 }

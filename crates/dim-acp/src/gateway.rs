@@ -4690,6 +4690,27 @@ impl Gateway {
                 || notice.event.sequence <= session.projection.through)
         {
             session.v2.event(&notice)?;
+            if let Some((through, tools)) = session.v2.previous_tools.get_mut(&notice.branch_id)
+                && notice.event.sequence > *through
+            {
+                *through = notice.event.sequence;
+                let mut images = Vec::new();
+                let updates = tools.event(
+                    &notice.branch_id,
+                    &session.cwd,
+                    &notice.event.content,
+                    &mut images,
+                );
+                if tools.is_empty() {
+                    session.v2.previous_tools.remove(&notice.branch_id);
+                }
+                for update in updates {
+                    session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+                }
+                for (input, read) in images {
+                    self.load_image(notice.session_id.clone(), input, read);
+                }
+            }
             return self.drive_v2(notice.session_id);
         }
         if notice.branch_id != session.projection.branch {

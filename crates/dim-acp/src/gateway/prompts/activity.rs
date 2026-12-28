@@ -215,13 +215,19 @@ impl Session {
         self.settle_v2(Reason::Cancelled)
     }
 
-    pub(in crate::gateway) fn switch_v2(&mut self, updates: &mut Vec<Update>) -> Option<Update> {
-        updates.extend(self.images.interrupt());
+    pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
+        self.images.leave_branch();
         let cancelled = self.projection.turn.is_some()
             && self.projection.turn == self.v2.activity.cancelled_turn;
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
-        self.v2.activity = Activity::default();
+        let tools = std::mem::take(&mut self.v2.activity).tools;
+        if !tools.is_empty() {
+            self.v2.previous_tools.insert(
+                self.projection.branch.clone(),
+                (self.projection.through, tools.follow()),
+            );
+        }
         if cancelled {
             return self.settle_v2(Reason::Cancelled);
         }

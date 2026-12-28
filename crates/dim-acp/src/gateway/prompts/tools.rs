@@ -6,6 +6,7 @@ use v2::{SessionUpdate as Update, ToolCallStatus as Status, ToolCallUpdate as Ca
 
 #[derive(Default)]
 pub(in crate::gateway) struct Tools {
+    following: bool,
     open: BTreeMap<String, Call>,
     settled: HashSet<String>,
     pub(super) background: BTreeMap<String, String>,
@@ -152,6 +153,20 @@ fn omit_unchanged<T: Default + PartialEq>(field: &mut T, current: &T) {
 }
 
 impl Tools {
+    pub(in crate::gateway) fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    pub(super) fn follow(mut self) -> Self {
+        self.settled = HashSet::new();
+        self.following = true;
+        self
+    }
+
+    fn ignores(&self, id: &str) -> bool {
+        self.settled.contains(id) || self.following && !self.open.contains_key(id)
+    }
+
     pub(in crate::gateway) fn current(&self) -> Vec<Update> {
         self.open
             .values()
@@ -188,7 +203,7 @@ impl Tools {
 
     fn change(&mut self, mut patch: Call) -> Option<Update> {
         let id = patch.tool_call_id.to_string();
-        if self.settled.contains(&id) {
+        if self.ignores(&id) {
             return None;
         }
         let current = self
@@ -227,9 +242,10 @@ impl Tools {
                     .content(content(result)),
             );
         }
-        if !self.settled.insert(id.clone()) {
+        if self.ignores(&id) {
             return None;
         }
+        self.settled.insert(id.clone());
         self.open.remove(&id);
         if let ToolContent::Blocks(blocks) = result
             && blocks.iter().any(|block| {
@@ -246,7 +262,7 @@ impl Tools {
     }
 
     fn detach(&mut self, task: &str, id: String, title: &str) -> Option<Update> {
-        if self.settled.contains(&id) {
+        if self.ignores(&id) {
             return None;
         }
         self.background.insert(task.into(), id.clone());

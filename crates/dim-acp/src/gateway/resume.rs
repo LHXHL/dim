@@ -817,6 +817,11 @@ pub(super) struct Images {
 }
 
 impl Images {
+    pub(super) fn leave_branch(&mut self) {
+        self.reads
+            .retain(|_, (read, _)| matches!(read, prompts::ImageRead::Tool(..)));
+    }
+
     pub(super) fn interrupt(&mut self) -> Vec<Update> {
         self.reads
             .drain()
@@ -1472,12 +1477,7 @@ impl Gateway {
                         let configured = s.config.v2_options() != session.config.v2_options();
                         let reopening = s.v2.close_report.take().is_some();
                         let before = s.snapshot(None);
-                        let mut leaving = Vec::new();
-                        let old = if moved {
-                            s.switch_v2(&mut leaving)
-                        } else {
-                            None
-                        };
+                        let old = if moved { s.switch_v2() } else { None };
                         s.adopt(*session, questions);
                         let current = s.snapshot(None);
                         let current = if old.is_some() {
@@ -1485,12 +1485,7 @@ impl Gateway {
                         } else {
                             (reopening || before != current).then_some(current)
                         };
-                        for update in leaving
-                            .into_iter()
-                            .chain(old)
-                            .chain(updates)
-                            .chain(current.flatten())
-                        {
+                        for update in old.into_iter().chain(updates).chain(current.flatten()) {
                             self.update_v2(&id, update)?;
                         }
                         if configured {
@@ -1518,10 +1513,12 @@ impl Gateway {
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
-            && finished.reconnecting()
         {
-            for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
-                self.load_image(id.clone(), input, read);
+            s.v2.previous_tools.remove(&s.projection.branch);
+            if finished.reconnecting() {
+                for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
+                    self.load_image(id.clone(), input, read);
+                }
             }
         }
         self.questions(&id);
@@ -1791,7 +1788,7 @@ impl Gateway {
             }) => {
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
                     if previous.projection.branch != session.projection.branch {
-                        moved_idle = previous.switch_v2(&mut resets);
+                        moved_idle = previous.switch_v2();
                     } else if pending.replay {
                         resets.extend(
                             previous
@@ -1804,6 +1801,10 @@ impl Gateway {
                     }
                     previous.v2.submitted.extend(session.v2.submitted.drain());
                     previous.adopt(*session, questions);
+                    previous
+                        .v2
+                        .previous_tools
+                        .remove(&previous.projection.branch);
                     previous.title_revision = None;
                 } else {
                     session.merge_questions(questions);
