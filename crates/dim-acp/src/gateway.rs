@@ -1218,6 +1218,7 @@ impl Gateway {
                     "session.history",
                     "session.history.latestTurn",
                     "session.input.acrossBranches",
+                    "session.stop.turnId",
                     "session.submit.requireDefault",
                     "session.branches",
                 ]
@@ -2538,7 +2539,7 @@ impl Gateway {
             if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                    s.cancel_v2(!self.recovering && self.rpc.ready());
+                    s.cancel_v2();
                     self.release_interactions(&id);
                     return self.drive_v2(id);
                 }
