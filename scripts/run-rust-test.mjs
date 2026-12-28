@@ -49,6 +49,14 @@ if(workspace){
 let status=0;
 let stopping=false;
 const active=new Set();
+function groupHasNoLiveMembers(pgid){
+  const listed=spawnSync('ps',['-A','-o','pgid=,stat='],{encoding:'utf8'});
+  if(listed.status!==0||listed.stderr) return false;
+  return listed.stdout.trim().split('\n').every(line=>{
+    const [group,state]=line.trim().split(/\s+/);
+    return /^\d+$/.test(group)&&state&&(Number(group)!==pgid||state.startsWith('Z'));
+  });
+}
 function terminate(child){
   if(!child.pid) return;
   if(process.platform==='win32'){
@@ -68,7 +76,11 @@ function terminate(child){
     }
     for(const pid of pids){
       try{process.kill(pid,'SIGKILL');}
-      catch(error){if(error.code!=='ESRCH') throw error;}
+      catch(error){
+        if(error.code==='ESRCH') continue;
+        if(process.platform==='darwin'&&pid<0&&error.code==='EPERM'&&groupHasNoLiveMembers(-pid)) continue;
+        throw error;
+      }
     }
   }
 }

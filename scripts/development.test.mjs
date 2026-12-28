@@ -156,6 +156,66 @@ test('long workspace targets start first, overlap and drain the queue after a fa
   assert.match(empty.stderr, /Expected compiled workspace test targets/);
 });
 
+test('macOS cleanup continues past an unreaped child but reports a live group member', { skip: process.platform !== 'darwin' }, (t) => {
+  const temporary = mkdtempSync(path.join(os.tmpdir(), 'dim unreaped child '));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const fixture = path.join(temporary, 'target.py');
+  writeFileSync(fixture, `#!/usr/bin/env python3
+import os, select, subprocess, time
+
+runner = os.getppid()
+group = os.getpgrp()
+if os.fork():
+    os._exit(0)
+queue = select.kqueue()
+event = select.kevent(runner, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+queue.control([event], 0)
+child = os.fork()
+if not child:
+    os._exit(0)
+if not os.environ.get('KEEP_LIVE_MEMBER'):
+    os.setpgrp()
+deadline = time.monotonic() + 5
+while not subprocess.check_output(['ps', '-p', str(child), '-o', 'stat=']).strip().startswith(b'Z'):
+    if time.monotonic() > deadline:
+        raise TimeoutError('child did not exit')
+print(group, os.getpid(), child, flush=True)
+os.close(1)
+os.close(2)
+queue.control(None, 1, 10)
+os.waitpid(child, 0)
+os._exit(0)
+`, { mode: 0o755 });
+  const artifacts = path.join(temporary, 'artifacts.jsonl');
+  const record = (name, executable) => ({ reason: 'compiler-artifact', profile: { test: true }, target: { name }, manifest_path: path.join(temporary, 'Cargo.toml'), executable });
+  writeFileSync(artifacts, [record('first', fixture), record('next', '/usr/bin/true')].map(value => JSON.stringify(value)).join('\n'));
+  const denied = path.join(temporary, 'denied.cjs');
+  writeFileSync(denied, `process.kill = () => { throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' }); };`);
+  for (const live of [false, true]) {
+    const result = spawnSync(process.execPath, [
+      ...(live ? ['--require', denied] : []), path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, '--workspace',
+    ], { encoding: 'utf8', timeout: 10_000, env: { ...process.env, DIM_TEST_JOBS: '1', KEEP_LIVE_MEMBER: live ? '1' : '' } });
+    assert.match(result.stderr, /END first .*exit=0, signal=none/);
+    assert.match(result.stdout, /^\d+ \d+ \d+\n$/, result.stderr);
+    const pids = result.stdout.trim().split(' ').join(',');
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      const remaining = spawnSync('ps', ['-p', pids, '-o', 'pid='], { encoding: 'utf8' });
+      if (remaining.status === 1 && !remaining.stderr) break;
+      assert.equal(remaining.status, 0, remaining.stderr);
+      assert(Date.now() < deadline, `fixture processes still present: ${pids}`);
+    }
+    if (live) {
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Error: kill EPERM/);
+      assert.doesNotMatch(result.stderr, /START next/);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stderr, /END next .*exit=0, signal=none/);
+    }
+  }
+});
+
 test('compiled targets stream output and stop descendants on timeout or cancellation', { skip: process.platform === 'win32', timeout: 15_000 }, async (t) => {
   for (const cancel of [false, true]) {
     const temporary = mkdtempSync(path.join(os.tmpdir(), 'dim bounded artifacts '));
