@@ -17734,6 +17734,83 @@ mod decoupled_and_on_demand_wake {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detach_cannot_be_overtaken_by_an_older_availability_notice() {
+        use dim_app_server::environment::session::AvailabilityHold;
+
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![]);
+        let server = launch_server(&home, model, false).await;
+        let hold = Arc::new(AvailabilityHold {
+            after_read: Some((MountTarget::remote("worker-a").unwrap(), WAIT_TIMEOUT)),
+            ..Default::default()
+        });
+        server.root().provide_as(hold.clone()).unwrap();
+        let mut owner = Client::connect(&server).await;
+        let created = owner
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": ["local", {"target": "worker-a", "cwd": home.worker_a()}],
+                    "defaultEnv": "local"
+                }),
+            )
+            .await;
+        let session_id = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"));
+        let mut observer = Client::connect(&server).await;
+        let (files, manifest) = mount_files_only(&server, "worker-a", &home.worker_a()).await;
+        tokio::time::timeout(WAIT_TIMEOUT, hold.entered.notified())
+            .await
+            .expect("availability forwarder did not read the snapshot");
+        let attached = observer
+            .rpc("session.attach", json!({"sessionId": session_id}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+
+        let detached = owner
+            .rpc(
+                "session.env.detach",
+                json!({"sessionId": session_id, "target": "worker-a"}),
+            )
+            .await;
+        hold.release.notify_one();
+        assert!(detached.get("error").is_none(), "{detached}");
+
+        let environments = |msg: &Value| {
+            msg["method"] == "session.notice"
+                && msg["params"]["sessionId"] == session_id
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["kind"] == "environments"
+        };
+        let first = observer.next_notice(environments).await;
+        let last = observer.next_notice(environments).await;
+        let first = &first["params"]["data"];
+        let last = &last["params"]["data"];
+        assert!(
+            first["version"].as_u64().unwrap() <= last["version"].as_u64().unwrap(),
+            "environment version regressed from {first} to {last}"
+        );
+        assert!(
+            first["envs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|env| env["target"] == "worker-a" && env["online"] == true),
+            "{first}"
+        );
+        assert_eq!(last["version"], detached["result"]["version"]);
+        assert_eq!(last["envs"].as_array().unwrap().len(), 1);
+        assert_eq!(last["envs"][0]["target"], "local");
+
+        manifest.dispose().await.unwrap();
+        files.dispose().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn files_only_target_admits_file_tools_and_rejects_unmarked_exec() {
         let home = Home::new();
         std::fs::write(home.worker_a().join("notes.txt"), "hello alpha\n").unwrap();

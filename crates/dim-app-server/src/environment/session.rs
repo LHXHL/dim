@@ -65,6 +65,7 @@ pub struct SessionEnvironmentsReply {
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct AvailabilityHold {
+    pub after_read: Option<(MountTarget, Duration)>,
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
 }
@@ -97,6 +98,7 @@ struct EnvHandler {
     ctx: Ctx,
     key: Key<SessionEnvironments>,
     gate: tokio::sync::Mutex<()>,
+    notice_lock: Mutex<()>,
     store: Option<Arc<SessionStore>>,
 }
 
@@ -331,10 +333,18 @@ impl EnvHandler {
         let version = updated.version;
         drop(guard);
         let result = self.adopt_parent_branches(version, cancel).await;
+        #[cfg(feature = "testing")]
+        if let Some(hold) = self.ctx.root_ctx().get::<AvailabilityHold>()
+            && hold.after_read.is_some()
+            && self.notice_lock.try_lock().is_err()
+        {
+            hold.release.notify_one();
+        }
+        let notice_guard = self.notice_lock.lock().unwrap();
         if self
             .ctx
             .get_at(&self.key)
-            .is_none_or(|cell| cell.get().version == version)
+            .is_some_and(|cell| cell.get().version == version)
         {
             let notice_outcome = match &result {
                 Ok(outcome) => Some(outcome.unwrap_or("adopted")),
@@ -343,6 +353,7 @@ impl EnvHandler {
             let notice = self.render_snapshot(updated.clone(), notice_outcome, None);
             self.broadcast(session_id, &notice);
         }
+        drop(notice_guard);
         self.adopt_members(version, cancel).await?;
         let outcome = result?;
         let reply = self
@@ -847,6 +858,7 @@ impl DynPlugin for SessionEnvironmentsPlugin {
                 ctx: ctx.clone(),
                 key: self.environments.clone(),
                 gate: tokio::sync::Mutex::new(()),
+                notice_lock: Mutex::new(()),
                 store,
             });
             let availability_handler = handler.clone();
@@ -864,7 +876,7 @@ impl DynPlugin for SessionEnvironmentsPlugin {
             let hold = cleanup_root.get::<AvailabilityHold>();
             tasks.spawn(async move {
                 #[cfg(feature = "testing")]
-                if let Some(hold) = hold {
+                if let Some(hold) = hold.as_ref().filter(|hold| hold.after_read.is_none()) {
                     hold.entered.notify_one();
                     tokio::select! {
                         _ = availability_cancel.cancelled() => {}
@@ -896,9 +908,23 @@ impl DynPlugin for SessionEnvironmentsPlugin {
                     let Ok(cell) = availability_handler.cell() else {
                         continue;
                     };
+                    let _notice = availability_handler.notice_lock.lock().unwrap();
                     let current = cell.get();
                     if !current.envs.contains_key(event.target.as_str()) {
                         continue;
+                    }
+                    #[cfg(feature = "testing")]
+                    if let Some(hold) = &hold
+                        && let Some((target, timeout)) = &hold.after_read
+                        && target == &event.target
+                        && event.online
+                    {
+                        hold.entered.notify_one();
+                        tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current()
+                                .block_on(tokio::time::timeout(*timeout, hold.release.notified()))
+                                .expect("availability snapshot was not released");
+                        });
                     }
                     let reply = availability_handler.render_snapshot(
                         current,
