@@ -13,6 +13,8 @@ pub(crate) struct Receipt {
     pub(super) branch_id: String,
     event: Box<Event>,
     pub(super) inserted: bool,
+    #[serde(default)]
+    pub(super) warnings: Vec<dim_agent_types::SubmitWarning>,
     pub(super) replaced_by: Option<String>,
     pub(super) state: Option<Disposition>,
 }
@@ -150,7 +152,7 @@ pub(super) async fn submit(
     }
     match rpc.typed::<Receipt>("session.submit", args).await {
         Ok(r) if r.state == Some(Disposition::Deleted) => Ok(Delivery::DeletedSlot),
-        Ok(r) => Ok(Delivery::Found(r)),
+        Ok(r) => Ok(Delivery::Submitted(r)),
         Err(e) if submission_rejected(&e) => Ok(Delivery::Rejected(e)),
         Err(e) if !degradable(&e) => Err(e),
         Err(e)

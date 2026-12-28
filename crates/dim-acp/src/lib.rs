@@ -195,6 +195,7 @@ impl Side {
         let foreground = incoming.clone();
         let foreground_stop = self.stop.clone();
         let replies = self.outbox.clone();
+        let protocol = self.protocol;
         let foreground_outbox = self.outbox.clone();
         let foreground_tasks = self.tasks.clone();
         let reply_tasks = self.tasks.clone();
@@ -211,6 +212,7 @@ impl Side {
                         replies.clone(),
                         &reply_tasks,
                         reply_stop.clone(),
+                        protocol,
                         permit,
                     );
                     if !admitted {

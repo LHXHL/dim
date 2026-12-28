@@ -61,6 +61,32 @@ impl std::io::Write for SharedStdin {
 }
 
 #[test]
+fn help_flag_prints_usage_for_stdio_and_links_modes() {
+    for args in [&["--help"][..], &["-h"][..], &["endpoint", "--help"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dim-endpoint"))
+            .args(args)
+            .output()
+            .expect("run dim-endpoint help");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for token in [
+            "--stdio",
+            "--links",
+            "--name",
+            "--root",
+            "--home",
+            "--go-plugins",
+            "--peer-id",
+        ] {
+            assert!(
+                stdout.contains(token),
+                "{args:?}: missing {token} in {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn version_flag_prints_endpoint_version() {
     let output = Command::new(env!("CARGO_BIN_EXE_dim-endpoint"))
         .arg("--version")

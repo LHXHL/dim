@@ -205,7 +205,7 @@ fn calls(
     text += "\n/** What a routed call answers: a method that replies nothing reaches the caller as `null`, while a direct call to it returns `undefined`. */\nexport type RoutedReply<C> = ReplyOf<C> extends void ? null : ReplyOf<C>\n";
     text += "\n/** A Session's own faces, typed per operation: `service` and `method` choose the reply. */\nexport interface SessionScope {\n  call<C extends SessionCall>(call: C): Promise<RoutedReply<C>>\n  lineCall<C extends LineCall>(call: C): Promise<RoutedReply<C>>\n  keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>\n  keep(work: () => void | Promise<void>): Promise<null>\n}\n";
     text += "\nexport interface ProcessActivity {\n  keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>\n  keep(work: () => void | Promise<void>): Promise<null>\n}\n";
-    text += "\nexport interface CodeModeSlots {\n  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => void | Promise<void>): Promise<T>\n  run(work: () => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<null>\n}\n";
+    text += "\nexport interface CodeModeSlots {\n  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => Promise<void>): Promise<T>\n  run(work: () => void | Promise<void>, cancelled: () => Promise<void>): Promise<null>\n}\n";
     text += "\nexport interface ManagementMethods {\n  register<T extends import('./plugin.js').MethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: ForeignMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
     text += "\nexport interface SessionMethods {\n  register<T extends import('./plugin.js').SessionMethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: import('./plugin.js').SessionMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
     text += "\nexport interface Sessions {\n  call<C extends SessionsCall>(request: C): Promise<RoutedReply<C>>\n}\n";
@@ -968,6 +968,8 @@ fn declarations(
     let services = present_or_absent(services)?;
     let services = partial_fields(services)?;
     let services = empty_object_types(services);
+    let services = base64_types(services)?;
+    let services = tighten_cancelled_callbacks(services);
     let calls = calls(root, &services, live_scopes)?;
     let mut text = replaced(services)?;
     if !text.ends_with('\n') {
@@ -984,6 +986,91 @@ const PRESENT_OR_ABSENT: &[(&str, &str)] = &[
 ];
 
 const PARTIAL_FIELDS: &[(&str, &str)] = &[("LaunchRequest", "policy")];
+
+const GENERATED_HEADER: &str = "// Generated from the service declarations; do not edit.\n";
+const BASE64_DECLARATION: &str = "/** Base64-encoded binary payload (standard RFC 4648 alphabet). */\nexport type Base64String = string;\n";
+const BASE64_FIELDS: &[(&str, &str)] = &[
+    ("PutSessionFile", "content"),
+    ("ShellWrite", "data"),
+    ("SpawnWithStdinRequest", "stdin"),
+    ("ReadOutputReply", "data"),
+];
+
+fn base64_types(services: String) -> Result<String> {
+    let Some(rest) = services.strip_prefix(GENERATED_HEADER) else {
+        return Err("the generated service declarations are missing the expected header".into());
+    };
+    let mut text = String::with_capacity(services.len() + BASE64_DECLARATION.len() + 64);
+    text.push_str(GENERATED_HEADER);
+    text.push('\n');
+    text.push_str(BASE64_DECLARATION);
+    if !rest.starts_with('\n') {
+        text.push('\n');
+    }
+    let mut owner = String::new();
+    let mut bytes_rewritten = false;
+    let mut rewritten = vec![false; BASE64_FIELDS.len()];
+    for line in rest.lines() {
+        if line == "export type Bytes = string" {
+            bytes_rewritten = true;
+            text.push_str("export type Bytes = Base64String\n");
+            continue;
+        }
+        if let Some(decl) = line.strip_prefix("export type ") {
+            owner = decl
+                .split([' ', '<', '{', '='])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+        } else if line == "}" {
+            owner.clear();
+        }
+        let replacement =
+            BASE64_FIELDS
+                .iter()
+                .enumerate()
+                .find_map(|(index, (declaring, field))| {
+                    if *declaring != owner {
+                        return None;
+                    }
+                    if line == format!("  {field}: string") {
+                        rewritten[index] = true;
+                        Some(format!("  {field}: Base64String"))
+                    } else if line == format!("  {field}?: string | null") {
+                        rewritten[index] = true;
+                        Some(format!("  {field}?: Base64String | null"))
+                    } else {
+                        None
+                    }
+                });
+        text.push_str(replacement.as_deref().unwrap_or(line));
+        text.push('\n');
+    }
+    let mut missing = Vec::new();
+    if !bytes_rewritten {
+        missing.push("Bytes".to_owned());
+    }
+    for ((declaring, field), done) in BASE64_FIELDS.iter().zip(&rewritten) {
+        if !*done {
+            missing.push(format!("{declaring}.{field}"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "the service declarations no longer carry [{}] as base64 string fields; update BASE64_FIELDS",
+            missing.join(", ")
+        )
+        .into());
+    }
+    Ok(text)
+}
+
+fn tighten_cancelled_callbacks(services: String) -> String {
+    services.replace(
+        "cancelled: () => void | Promise<void>",
+        "cancelled: () => Promise<void>",
+    )
+}
 
 fn empty_object_types(services: String) -> String {
     let mut out = String::with_capacity(services.len());
@@ -1779,5 +1866,58 @@ export interface Sessions {
             .unwrap_err()
             .to_string();
         assert!(sdk_err.contains("Demo"), "{sdk_err}");
+    }
+
+    #[test]
+    fn base64_types_and_tighten_cancelled_callbacks_update_generated_declarations() {
+        let input = concat!(
+            "// Generated from the service declarations; do not edit.\n",
+            "\n",
+            "export type Bytes = string\n",
+            "export type PutSessionFile = {\n",
+            "  sessionId: string\n",
+            "  name: string\n",
+            "  content: string\n",
+            "}\n",
+            "export type ShellWrite = {\n",
+            "  taskId: string\n",
+            "  data: string\n",
+            "}\n",
+            "export type SpawnWithStdinRequest = {\n",
+            "  stdin?: string | null\n",
+            "}\n",
+            "export type ReadOutputReply = {\n",
+            "  data: string\n",
+            "  eof: boolean\n",
+            "}\n",
+            "export interface Demo {\n",
+            "  wait(listener: () => void | Promise<void>, cancelled: () => void | Promise<void>, discard: () => void | Promise<void>): Promise<void>\n",
+            "}\n",
+        );
+        let updated = tighten_cancelled_callbacks(base64_types(input.to_owned()).unwrap());
+        assert!(
+            updated.contains("export type Base64String = string;\n"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("export type Bytes = Base64String\n"),
+            "{updated}"
+        );
+        assert!(updated.contains("  content: Base64String\n"), "{updated}");
+        assert!(updated.contains("  data: Base64String\n"), "{updated}");
+        assert!(
+            updated.contains("  stdin?: Base64String | null\n"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains(
+                "listener: () => void | Promise<void>, cancelled: () => Promise<void>, discard: () => void | Promise<void>"
+            ),
+            "{updated}"
+        );
+        assert!(
+            base64_types("// Generated from the service declarations; do not edit.\n".to_owned())
+                .is_err()
+        );
     }
 }

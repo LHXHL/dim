@@ -853,8 +853,8 @@ export function buildToolStepFacts(params: {
   ]
 }
 
-function nonNegativeNumber(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
+function nonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
 export function mapTurnUsage(rawUsage: unknown): ExternalModelUsage | null {
@@ -862,30 +862,26 @@ export function mapTurnUsage(rawUsage: unknown): ExternalModelUsage | null {
     return null
   }
   const u = rawUsage as AcpPromptUsage
-  const promptTokens = nonNegativeNumber(u.inputTokens)
-  const completionTokens = nonNegativeNumber(u.outputTokens)
-  const totalTokens =
-    typeof u.totalTokens === 'number' && Number.isFinite(u.totalTokens) && u.totalTokens > 0
-      ? u.totalTokens
-      : promptTokens + completionTokens
-  if (promptTokens === 0 && completionTokens === 0 && totalTokens === 0) {
+  const promptTokens = nonNegativeNumber(u.inputTokens) ?? 0
+  const reasoningTokens = nonNegativeNumber(u.thoughtTokens)
+  const completionTokens = (nonNegativeNumber(u.outputTokens) ?? 0) + (reasoningTokens ?? 0)
+  if (promptTokens === 0 && completionTokens === 0) {
     return null
   }
-  const cacheReadTokens = nonNegativeNumber(u.cachedReadTokens)
-  const cacheWriteTokens = nonNegativeNumber(u.cachedWriteTokens)
-  const reasoningTokens = nonNegativeNumber(u.thoughtTokens)
   const usage: ExternalModelUsage = {
     promptTokens,
     completionTokens,
-    totalTokens,
+    totalTokens: promptTokens + completionTokens,
   }
-  if (cacheReadTokens > 0) {
+  const cacheReadTokens = nonNegativeNumber(u.cachedReadTokens)
+  const cacheWriteTokens = nonNegativeNumber(u.cachedWriteTokens)
+  if (cacheReadTokens !== undefined) {
     usage.cacheReadTokens = cacheReadTokens
   }
-  if (cacheWriteTokens > 0) {
+  if (cacheWriteTokens !== undefined) {
     usage.cacheWriteTokens = cacheWriteTokens
   }
-  if (reasoningTokens > 0) {
+  if (reasoningTokens !== undefined) {
     usage.reasoningTokens = reasoningTokens
   }
   return usage

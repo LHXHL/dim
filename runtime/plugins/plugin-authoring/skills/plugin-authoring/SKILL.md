@@ -288,6 +288,30 @@ export function mount(root, context) {
 }
 ```
 
+## Runtime & Slot Replacement
+
+- **Node runtime:** run `dimcode runtime enable node` to persist auto-start across daemon restarts (distinct from one-shot `dimcode runtime install node`).
+- **Replacing built-in non-locked slots:** set `"name": "<SlotName>"` in `dim-plugin.json`, install with `plugin install <dir> --id <id>`, and switch with `plugin enable <SlotName> --use <id>`.
+- **`run_js` visibility:** `run_js` uses `ToolMode::Codemode`.
+
+## Cross-Plugin Services, Payloads & Cancellation
+
+- **Providing services:** call `ctx.provide(...)`, declare exported service keys in `code.provides` in `dim-plugin.json`, and type the default export with `ProcessPluginSpec<Config, ExtraServices>`.
+- **Binary payloads:** use `Base64String` for binary data across the bridge.
+- **Cancellation (`CancelSignal`):** in tool handlers pass `() => cancelled`; when an operation cannot be cancelled pass `() => new Promise<void>(() => {})` — never `() => {}`.
+
+## Hooks (`hooks/hooks.json` & `hooks.registerRuntime`)
+
+- Hook commands run with `cwd` set to the Session workspace. Prefix bundled scripts with `$DIM_PLUGIN_ROOT/` (bare `./` or `../` paths are rejected).
+- Default `onFailure` is `"continue"`; set `"onFailure": "block"` for security guardrails.
+- From `PostToolUse`, emit `{"hookSpecificOutput":{"additionalContext":"..."}}` to attach model-visible context, or register dynamically via `hooks.registerRuntime` (for example, post-tool LSP diagnostics).
+
+## Storage & Remote Environment Services
+
+- **Sessions vs store:** prefer high-level `sessions` for Session operations; use low-level `store` for storage reports/maintenance.
+- **Plugin files:** use `pluginFiles.withLock` for versioned text CAS updates; use `pluginFiles.write` / `pluginFiles.readBytes` for raw bytes.
+- **Remote manifests:** `EnvManifestService` is exposed on the wire as `env@<target>`.
+
 ## Rules
 
 - **Tools.** A tool name is 1–64 letters, digits, `_` or `-`, and must not be taken. `risk` is

@@ -561,7 +561,9 @@ pub fn run_with(
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
                      dim-app-server --migrate --database PATH\n\
-                     dim-app-server --migrate-prompt-references --database PATH --session ID --branch NAME"
+                     dim-app-server --migrate-prompt-references --database PATH --session ID --branch NAME\n\
+                     dim-app-server endpoint --stdio --name NAME --root DIR [--root DIR ...] [--home DIR]\n\
+                     dim-app-server endpoint --links FILE --name NAME --root DIR [--root DIR ...] (--go-plugins DIR [--go-plugins DIR ...] | --home DIR) [--peer-id ID]"
                 );
                 return Ok(());
             }

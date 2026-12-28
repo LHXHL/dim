@@ -46,9 +46,7 @@ export interface ProviderUsage {
   promptTokens: number; completionTokens: number; totalTokens: number;
   cacheReadTokens?: number; cacheWriteTokens?: number;
   /** The part of `completionTokens` spent thinking, already inside it and
-   * in `totalTokens`. It is the count the protocol adapter gives: absent
-   * when the adapter gives none, and zero when Gemini or a Responses adapter
-   * reads a missing field as zero, as it does for the cached count. */
+   * in `totalTokens`. */
   reasoningTokens?: number;
   cost?: number; currency?: string;
 }
@@ -534,10 +532,24 @@ export type EnvManifestService = import('./branch-services.js').EnvManifestServi
 export type EnvironmentWake = import('./branch-services.js').EnvironmentWake;
 export type ExternalTurnSink = import('./branch-services.js').ExternalTurnSink;
 export type {
+  AdviceRequest,
+  AdviceReply,
+  TimelineQuery,
+  TimelineQueryScope,
+  QuerySpec,
+  QueryFilter,
+  QueryOperand,
+  QuerySelect,
+  QueryPage,
+  QueryResult,
+  QueryOutput,
   ProcessServices,
   SessionServices,
   BranchServices,
 } from './branch-services.js';
+
+/** Function returning a Promise that stays pending until the call is cancelled (pass `() => cancelled` inside ToolExecute, or `() => new Promise<void>(() => {})` when uncancellable; never pass `() => {}`). */
+export type CancelSignal = () => Promise<void>;
 
 export type VisibleProcessServices = import('./branch-services.js').ProcessServices;
 export type VisibleSessionServices =
@@ -548,18 +560,32 @@ export type VisibleBranchServices =
   & import('./branch-services.js').SessionServices
   & import('./branch-services.js').BranchServices;
 
-export interface ScopedContext<S> {
-  use<K extends keyof S>(name: K): S[K];
+export interface ScopedContext<S, Extra extends Record<string, unknown> = Record<never, never>> {
+  use<K extends keyof (S & Extra)>(name: K): (S & Extra)[K];
+  get<K extends keyof (S & Extra)>(name: K): (S & Extra)[K] | undefined;
+  provide(name: string, value: unknown): () => unknown;
+  on(event: `session/${string}`, listener: (event: SessionBroadcast) => void | Promise<void>): () => void;
+  on(event: string, listener: (...args: any[]) => unknown): () => void;
+  emit(event: string, ...args: unknown[]): void;
+  effect(cleanup: () => unknown): void;
 }
-export type ProcessContext = ScopedContext<VisibleProcessServices>;
-export type SessionContext = ScopedContext<VisibleSessionServices>;
-export type BranchContext = ScopedContext<VisibleBranchServices>;
+export type ProcessContext<Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedContext<VisibleProcessServices, Extra>;
+export type SessionContext<Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedContext<VisibleSessionServices, Extra>;
+export type BranchContext<Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedContext<VisibleBranchServices, Extra>;
 
-export interface ScopedPluginSpec<S, C = unknown> {
+export interface ScopedPluginSpec<S, C = unknown, Extra extends Record<string, unknown> = Record<never, never>> {
   name?: string;
-  inject: readonly (keyof S & string)[];
-  apply(ctx: ScopedContext<S>, config: C): void | (() => unknown) | Promise<void | (() => unknown)>;
+  inject: readonly (keyof (S & Extra) & string)[];
+  optional?: readonly (keyof (S & Extra) & string)[];
+  provides?: Record<string, Record<string, 'sync' | 'async'>>;
+  apply(ctx: ScopedContext<S, Extra>, config: C): void | (() => unknown) | Promise<void | (() => unknown)>;
 }
-export type ProcessPluginSpec<C = unknown> = ScopedPluginSpec<VisibleProcessServices, C>;
-export type SessionPluginSpec<C = unknown> = ScopedPluginSpec<VisibleSessionServices, C>;
-export type BranchPluginSpec<C = unknown> = ScopedPluginSpec<VisibleBranchServices, C>;
+export type ProcessPluginSpec<C = unknown, Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedPluginSpec<VisibleProcessServices, C, Extra>;
+export type SessionPluginSpec<C = unknown, Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedPluginSpec<VisibleSessionServices, C, Extra>;
+export type BranchPluginSpec<C = unknown, Extra extends Record<string, unknown> = Record<never, never>> =
+  ScopedPluginSpec<VisibleBranchServices, C, Extra>;

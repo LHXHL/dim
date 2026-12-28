@@ -752,7 +752,7 @@ fn log_lines(runtime: &'static str) -> Stdio {
                 let mut line = Vec::new();
                 while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
                     let text = String::from_utf8_lossy(&line);
-                    tracing::info!(runtime, "{}", text.trim_end());
+                    tracing::warn!(runtime, "{}", text.trim_end());
                     line.clear();
                 }
             })?;

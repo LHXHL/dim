@@ -33,9 +33,10 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventDraft, EventKind, ExtensionEvent, FinishReason,
-    InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessageContent,
-    MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role, TimelinePosition,
-    ToolCallResult, ToolResult, ToolResultData, TurnEndData, TurnOutcome, TurnStartData, UserInput,
+    InputAppliedData, InputConsumedData, InputMessageData, InputMode, InterruptScope, Message,
+    MessageContent, MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role,
+    StopInterruptData, TimelinePosition, ToolCallResult, ToolResult, ToolResultData, TurnEndData,
+    TurnOutcome, TurnStartData, UserInput,
 };
 use futures_util::FutureExt;
 use rutis::Ctx;
@@ -126,6 +127,27 @@ struct RunnerState {
 }
 
 impl RunnerState {
+    fn stop_turn(&self, turn_id: &str, reason: String) -> dim_agent_runtime::Result<Option<u64>> {
+        let mut slot = self.turn.lock().unwrap();
+        let Some(turn) = slot.as_mut().filter(|turn| {
+            turn.turn_id == turn_id
+                && !turn.ending
+                && turn.interrupted.is_none()
+                && !turn.cancel.is_cancelled()
+        }) else {
+            return Ok(None);
+        };
+        let interrupt = self.timeline.append(
+            EventKind::StopInterrupt(StopInterruptData {
+                reason: reason.clone(),
+                scope: InterruptScope::Turn,
+            })
+            .into(),
+        )?;
+        turn.interrupted = Some(reason);
+        Ok(Some(interrupt.sequence))
+    }
+
     fn publish_loop(&self, slot: &Option<RunningTurn>) {
         let phase = match slot {
             Some(turn) if turn.interrupted.is_some() => LoopPhase::Stopping,
@@ -1474,11 +1496,6 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 .config;
             let identity = branch_lifecycle.identity();
             let lifecycle = ctx.cancellation_token();
-            let (loop_service, loop_cell) = external_agent_loop(
-                timeline.clone(),
-                branch_lifecycle.clone(),
-                lifecycle.clone(),
-            );
             let (provider_service, progress_cell) = external_model_provider(lifecycle.clone());
             let state = Arc::new(RunnerState {
                 session_id: identity.session_id,
@@ -1497,7 +1514,7 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 prompt_snapshot,
                 environments,
                 registry,
-                loop_cell,
+                loop_cell: Arc::new(StateCell::new(LoopSnapshot::default())),
                 progress_cell,
                 lifecycle: lifecycle.clone(),
                 tasks: TaskTracker::new(),
@@ -1510,6 +1527,14 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 messages: Mutex::new(HashMap::new()),
                 cursor: Mutex::new(CursorState::default()),
             });
+
+            let runner = state.clone();
+            let loop_service = external_agent_loop(
+                state.loop_cell.clone(),
+                branch_lifecycle,
+                lifecycle,
+                move |id, reason| runner.stop_turn(id, reason),
+            );
 
             let teardown = state.clone();
             ctx.effect(move || async move {

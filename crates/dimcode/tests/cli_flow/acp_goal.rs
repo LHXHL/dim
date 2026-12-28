@@ -56,7 +56,7 @@ pub(super) fn prompt(peer: &mut Peer, id: i64, session: &str, action: &str) {
     }));
 }
 
-fn cancel(peer: &mut Peer, session: &str) {
+pub(super) fn cancel(peer: &mut Peer, session: &str) {
     writeln!(
         peer.input,
         "{}",
@@ -66,7 +66,7 @@ fn cancel(peer: &mut Peer, session: &str) {
     peer.input.flush().unwrap();
 }
 
-fn expect_stop(peer: &mut Peer, id: i64, reason: &str) {
+pub(super) fn expect_stop(peer: &mut Peer, id: i64, reason: &str) {
     let response = response_within(peer, id, PATIENCE);
     assert_eq!(response["result"]["stopReason"], reason, "{response}");
 }
@@ -77,7 +77,7 @@ pub(super) fn wait_status(peer: &mut Peer, start: usize, status: &str) {
     });
 }
 
-fn close(peer: Peer) {
+pub(super) fn close(peer: Peer) {
     peer.input.shutdown(Shutdown::Write).unwrap();
     let remaining = until_eof(peer.output);
     assert!(
@@ -1655,7 +1655,7 @@ fn cancellation_checks_the_turn_at_the_read_position_after_a_missed_withdrawal()
     daemon.join().unwrap();
 }
 
-fn observer(home: &Home, model: &Model, id: &str) -> dim_client::Client {
+pub(super) fn observer(home: &Home, model: &Model, id: &str) -> dim_client::Client {
     model._runtime.block_on(async {
         let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
             endpoint: home.0.join("rust/daemon.sock"),
@@ -1678,7 +1678,7 @@ fn observer(home: &Home, model: &Model, id: &str) -> dim_client::Client {
     })
 }
 
-fn native(
+pub(super) fn native(
     model: &Model,
     client: &mut dim_client::Client,
     method: &str,
@@ -1759,14 +1759,14 @@ fn revision_cancel_only_withdraws_the_original_goal() {
     close(a);
 }
 
-fn listen(home: &Home) -> UnixListener {
+pub(super) fn listen(home: &Home) -> UnixListener {
     let endpoint = home.0.join("rust/daemon.sock");
     let listener = UnixListener::bind(&endpoint).unwrap();
     fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600)).unwrap();
     listener
 }
 
-fn bridge(stream: UnixStream, endpoint: &std::path::Path) {
+pub(super) fn bridge(stream: UnixStream, endpoint: &std::path::Path) {
     let mut server = UnixStream::connect(endpoint).unwrap();
     let mut client = stream.try_clone().unwrap();
     let mut replies = server.try_clone().unwrap();
@@ -1780,7 +1780,7 @@ fn bridge(stream: UnixStream, endpoint: &std::path::Path) {
     });
 }
 
-fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
+pub(super) fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
     let mut b = Peer::spawn(
         proxy
             .command()
@@ -2602,7 +2602,7 @@ fn interruption_after_consumption_is_an_unknown_outcome() {
     }
 }
 
-fn waiting_question(home: &Home, model: &Model) -> (Peer, String, Value) {
+pub(super) fn waiting_question(home: &Home, model: &Model) -> (Peer, String, Value) {
     let mut a = Peer::spawn(
         home.command()
             .arg("--model-config")
@@ -2645,7 +2645,7 @@ fn waiting_question(home: &Home, model: &Model) -> (Peer, String, Value) {
     (a, id, question)
 }
 
-fn steer(model: &Model, c: &mut dim_client::Client, id: &str, input: &Value) -> Value {
+pub(super) fn steer(model: &Model, c: &mut dim_client::Client, id: &str, input: &Value) -> Value {
     let result = native(
         model,
         c,

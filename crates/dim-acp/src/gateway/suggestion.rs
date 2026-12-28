@@ -47,7 +47,7 @@ impl Gateway {
             || self.rpc.generation() != generation
             || session.prompt.is_some()
             || session.projection.turn.is_some()
-            || session.removing
+            || session.removal.is_some()
             || session.questions.calls().next().is_some()
             || self.interactions.values().any(|i| i.session == id)
         {

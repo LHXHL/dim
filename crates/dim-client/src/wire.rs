@@ -92,6 +92,7 @@ pub struct DeletedInput {
 }
 
 pub enum EventContent {
+    BranchDefault(BranchDefaultData),
     BranchCreate(BranchCreateData),
     BranchStart(BranchStartData),
     BranchCreateFailed(BranchCreateFailedData),
@@ -102,6 +103,7 @@ pub enum EventContent {
     Input(InputMessageData),
     InputApplied(InputAppliedData),
     InputDeleted(DeletedInput),
+    StopInterrupt,
     TurnEnd(TurnEndData),
     ExecStarted(ExecStartedData),
     ExecEnded(ExecEndedData),
@@ -171,6 +173,9 @@ impl<'de> Deserialize<'de> for Event {
             ("display", "compaction") => EventContent::CompactionSummary(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
+            ("branch", "default") => EventContent::BranchDefault(
+                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
+            ),
             ("branch", "create") => {
                 let mut data: BranchCreateData =
                     serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?;
@@ -209,6 +214,7 @@ impl<'de> Deserialize<'de> for Event {
                     replaced_by: wire.replaced_by,
                 })
             }
+            ("stop", "interrupt") => EventContent::StopInterrupt,
             ("turn", "end") => EventContent::TurnEnd(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
