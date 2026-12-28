@@ -2374,3 +2374,30 @@ async fn reconnect_waits_for_output_space_without_losing_another_session() {
     assert_eq!(h.answer(4).await["result"], json!({}));
     h.finish().await;
 }
+
+#[tokio::test]
+async fn a_pending_image_is_retried_after_reconnect_even_if_consumed() {
+    let (mut h, mut c) = held_images(1).await;
+    let old = c.call("attachment.read").await;
+    let gap = reconnect_read(&mut c, "fixture", 4).await;
+    assert_eq!(gap["params"]["after"], 2);
+    c.ok(
+        &gap,
+        page(
+            4,
+            json!([turn("t", 3, None), terminal("image-0", 4, "consumed")]),
+        ),
+    );
+    h.state("running").await;
+    update(&mut h, "config_option_update").await;
+    let retry = c.call("attachment.read").await;
+    assert_eq!(retry["params"], old["params"]);
+    c.reject(&retry, "storage_failed");
+    let image = update(&mut h, "user_message").await;
+    assert_eq!(image["messageId"], "image-0");
+    assert_eq!(
+        image["content"][0]["text"],
+        "[Image omitted: the stored file could not be read.]"
+    );
+    h.finish().await;
+}

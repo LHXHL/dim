@@ -688,7 +688,7 @@ struct Encoded {
 
 #[derive(Default)]
 pub(super) struct Images {
-    reads: HashMap<String, tokio_util::sync::DropGuard>,
+    reads: HashMap<String, (UserInput, tokio_util::sync::DropGuard)>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -1047,10 +1047,13 @@ impl Gateway {
         let stop = CancellationToken::new();
         s.images
             .reads
-            .retain(|_, read| !read.token().is_cancelled());
+            .retain(|_, (_, read)| !read.token().is_cancelled());
         s.images
             .reads
-            .insert(input.clone(), stop.clone().drop_guard());
+            .insert(input.clone(), (user.clone(), stop.clone().drop_guard()));
+        if s.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
+            return;
+        }
         let serial = s.images.serial.clone();
         let rpc = self.rpc.clone();
         let publisher = self.publisher(Source::Image(stop.clone()));
@@ -1066,7 +1069,7 @@ impl Gateway {
                         return;
                     }
                     let update=prompts::loaded_message(&rpc,&id,input,user).await;
-                    if publisher.emit(&id,update,None).await.is_err() {
+                    if publisher.emit(&id,update,None).await.is_err() && publisher.generation==rpc.generation() {
                         stop.cancel();
                     }
                 }=>{},
@@ -1300,7 +1303,11 @@ impl Gateway {
                 .as_ref()
                 .is_some_and(|switch| switch.token == token)
         {
-            s.v2.switching = None;
+            if s.v2.switching.take().unwrap().reconnecting() {
+                for (input, (user, _)) in std::mem::take(&mut s.images.reads) {
+                    self.load_image(id.clone(), input, user);
+                }
+            }
         }
         self.questions(&id);
         self.drive_v2(id)
