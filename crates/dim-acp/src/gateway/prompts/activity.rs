@@ -207,18 +207,25 @@ impl Session {
         &mut self,
         approval: &Approval,
         decision: Option<ApprovalDecision>,
-    ) {
-        if let Some(id) = self.permission_call(approval)
-            && let Some(tool @ ToolActivity::AwaitingPermission) =
-                self.v2.activity.tools.get_mut(&id)
-        {
-            match decision {
-                Some(ApprovalDecision::Allow) => *tool = ToolActivity::Runnable,
-                Some(ApprovalDecision::Deny) | None => {
-                    self.v2.activity.tools.remove(&id);
-                }
+        interactions: &HashMap<String, Interaction>,
+    ) -> Option<Update> {
+        let id = self.permission_call(approval)?;
+        if matches!(decision, Some(ApprovalDecision::Deny)) {
+            if matches!(
+                self.v2.activity.tools.get(&id),
+                Some(ToolActivity::AwaitingPermission)
+            ) {
+                self.v2.activity.tools.remove(&id);
             }
+            return self.interaction_update(&approval.session_id, interactions, None);
         }
+        if let Some(tool) = self.v2.activity.tools.get_mut(&id) {
+            *tool = ToolActivity::Runnable;
+        }
+        if self.removing || self.cancelling_branch().is_some() {
+            return None;
+        }
+        self.waiting_v2(false)
     }
 
     pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {

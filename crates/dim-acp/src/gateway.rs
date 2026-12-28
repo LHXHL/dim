@@ -4184,12 +4184,13 @@ impl Gateway {
                     if self.protocol == ProtocolVersion::V2
                         && let Some(approval) = &interaction.approval
                         && let Some(Slot::Ready(session)) = self.sessions.get_mut(&session_id)
+                        && let Some(update) =
+                            session.permission_ended(approval, decision, &self.interactions)
                     {
-                        session.permission_ended(approval, decision);
+                        self.update_v2(&session_id, update)?;
                     }
                 }
                 self.refused.remove(&key);
-                self.interaction_state(&session_id)?;
             }
             "session.notice" => {
                 #[derive(Deserialize)]
