@@ -1590,7 +1590,68 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
     }
 }
 
-async fn v1_script_session(turn_running: bool) -> (Harness, Controls) {
+async fn v1_attach(controls: &mut Controls, through: u64, turn_running: bool, events: &[Value]) {
+    loop {
+        let call = timeout_at(controls.deadline, controls.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let result = match call["method"].as_str().unwrap() {
+            "session.attach" => json!({"sequence":through}),
+            "session.branches" => json!({"branches":[]}),
+            "session.history" => {
+                json!({"events":events,"through":through,"nextBefore":events.first().map(|e| &e["sequence"]),"nextAfter":through,"done":true})
+            }
+            "session.turn.get" => {
+                let turn =
+                    turn_running.then(|| json!({"turnId":"other","sequence":7,"ended":false}));
+                json!({"branchId":"main","through":through,"turn":turn,"output":null})
+            }
+            other => panic!("unexpected setup call {other}"),
+        };
+        controls
+            .frames
+            .send(json!({"jsonrpc":"2.0","id":call["id"],"result":result}))
+            .unwrap();
+        if call["method"] == "session.turn.get" {
+            break;
+        }
+    }
+}
+
+async fn v1_reconnect(
+    harness: &mut Harness,
+    controls: &mut Controls,
+    turn_running: bool,
+    history: &[Value],
+) {
+    let applied = history.last().unwrap();
+    let through = applied["sequence"].as_u64().unwrap();
+    controls.frames.send(json!("fixture")).unwrap();
+    v1_attach(controls, through, turn_running, history).await;
+    let selected = timeout_at(controls.deadline, controls.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected["method"], "session.turn.get");
+    assert_eq!(selected["params"]["inputId"], applied["data"]["input_id"]);
+    controls
+        .frames
+        .send(json!({
+            "jsonrpc":"2.0","id":selected["id"],
+            "result":{"branchId":"main","through":through,"turn":null,"output":null}
+        }))
+        .unwrap();
+    loop {
+        let frame = harness.frame().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        if frame["params"]["update"]["_meta"]["dim/history"]["replace"] == true {
+            break;
+        }
+    }
+}
+
+async fn v1_script_session(turn_running: bool) -> (Harness, Controls, Value) {
     let (mut harness, mut controls) = start(Daemon::Script).await;
     let init = harness
         .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
@@ -1608,30 +1669,7 @@ async fn v1_script_session(turn_running: bool) -> (Harness, Controls) {
         .frames
         .send(json!({"jsonrpc":"2.0","id":create["id"],"result":{"sessionId":"session"}}))
         .unwrap();
-    loop {
-        let call = timeout_at(controls.deadline, controls.native.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let result = match call["method"].as_str().unwrap() {
-            "session.attach" => json!({"sequence":8}),
-            "session.branches" => json!({"branches":[]}),
-            "session.history" => json!({"events":[],"through":8,"nextAfter":8,"done":true}),
-            "session.turn.get" => {
-                let turn =
-                    turn_running.then(|| json!({"turnId":"other","sequence":7,"ended":false}));
-                json!({"branchId":"main","through":8,"turn":turn,"output":null})
-            }
-            other => panic!("unexpected setup call {other}"),
-        };
-        controls
-            .frames
-            .send(json!({"jsonrpc":"2.0","id":call["id"],"result":result}))
-            .unwrap();
-        if call["method"] == "session.turn.get" {
-            break;
-        }
-    }
+    v1_attach(&mut controls, 8, turn_running, &[]).await;
     let created = harness.reply(2).await;
     assert_eq!(created["result"]["sessionId"], "session");
     harness
@@ -1658,7 +1696,7 @@ async fn v1_script_session(turn_running: bool) -> (Harness, Controls) {
         .frames
         .send(json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":"main","event":input}}))
         .unwrap();
-    (harness, controls)
+    (harness, controls, input)
 }
 
 fn script_event(seq: u64, id: &str, kind: &str, name: &str, data: Value) -> Value {
@@ -1720,52 +1758,73 @@ async fn v1_sync(harness: &mut Harness, controls: &mut Controls, revision: u64) 
     );
 }
 
+fn v1_steer_events() -> [Value; 3] {
+    [
+        script_event(
+            10,
+            "steered",
+            "input",
+            "message",
+            json!({"user":{"content":[{"type":"text","text":"steered"}]},"mode":"steer"}),
+        ),
+        script_replaced(11, "orig", "steered"),
+        script_event(
+            12,
+            "applied",
+            "input",
+            "applied",
+            json!({"input_id":"steered","mode":"steer"}),
+        ),
+    ]
+}
+
 #[tokio::test]
 async fn v1_steered_prompt_cancel_before_consumption_leaves_running_turn_alone() {
     #[derive(Clone, Copy)]
     enum Order {
         AppliedBeforeCancel,
+        AppliedBeforeReconnect,
+        AppliedDuringReconnect,
         ReleaseBeforeNotHeld,
         NotHeldBeforeRelease,
         NotHeldBeforeSecondApplied,
     }
     for order in [
         Order::AppliedBeforeCancel,
+        Order::AppliedBeforeReconnect,
+        Order::AppliedDuringReconnect,
         Order::ReleaseBeforeNotHeld,
         Order::NotHeldBeforeRelease,
         Order::NotHeldBeforeSecondApplied,
     ] {
-        let (mut harness, mut controls) = v1_script_session(true).await;
+        let (mut harness, mut controls, input) = v1_script_session(true).await;
+        let [steered, deleted, applied] = v1_steer_events();
+        let replace = |controls: &Controls| {
+            controls.frames.send(steered.clone()).unwrap();
+            controls.frames.send(deleted.clone()).unwrap();
+        };
         let steer_events = |controls: &Controls| {
-            controls
-                .frames
-                .send(script_event(
-                    10,
-                    "steered",
-                    "input",
-                    "message",
-                    json!({"user":{"content":[{"type":"text","text":"steered"}]},"mode":"steer"}),
-                ))
-                .unwrap();
-            controls
-                .frames
-                .send(script_replaced(11, "orig", "steered"))
-                .unwrap();
-            controls
-                .frames
-                .send(script_event(
-                    12,
-                    "applied",
-                    "input",
-                    "applied",
-                    json!({"input_id":"steered","mode":"steer"}),
-                ))
-                .unwrap();
+            replace(controls);
+            controls.frames.send(applied.clone()).unwrap();
         };
         match order {
-            Order::AppliedBeforeCancel => {
-                steer_events(&controls);
+            Order::AppliedBeforeCancel
+            | Order::AppliedBeforeReconnect
+            | Order::AppliedDuringReconnect => {
+                replace(&controls);
+                if !matches!(order, Order::AppliedDuringReconnect) {
+                    controls.frames.send(applied.clone()).unwrap();
+                }
                 v1_sync(&mut harness, &mut controls, 1).await;
+                if !matches!(order, Order::AppliedBeforeCancel) {
+                    let history = [
+                        input,
+                        steered["params"]["event"].clone(),
+                        deleted["params"]["event"].clone(),
+                        applied["params"]["event"].clone(),
+                    ];
+                    v1_reconnect(&mut harness, &mut controls, true, &history).await;
+                }
                 v1_cancel(&mut harness).await;
             }
             Order::ReleaseBeforeNotHeld => {
@@ -1822,20 +1881,7 @@ async fn v1_steered_prompt_cancel_before_consumption_leaves_running_turn_alone()
                     .frames
                     .send(json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"notHeld"}}))
                     .unwrap();
-                controls
-                    .frames
-                    .send(script_event(
-                        10,
-                        "steered",
-                        "input",
-                        "message",
-                        json!({"user":{"content":[{"type":"text","text":"steered"}]},"mode":"steer"}),
-                    ))
-                    .unwrap();
-                controls
-                    .frames
-                    .send(script_replaced(11, "orig", "steered"))
-                    .unwrap();
+                replace(&controls);
                 let w2 = timeout_at(controls.deadline, controls.native.recv())
                     .await
                     .unwrap()
@@ -1847,19 +1893,13 @@ async fn v1_steered_prompt_cancel_before_consumption_leaves_running_turn_alone()
                     .send(json!({"jsonrpc":"2.0","id":w2["id"],"result":{"status":"notHeld"}}))
                     .unwrap();
                 v1_sync(&mut harness, &mut controls, 2).await;
-                controls
-                    .frames
-                    .send(script_event(
-                        12,
-                        "applied",
-                        "input",
-                        "applied",
-                        json!({"input_id":"steered","mode":"steer"}),
-                    ))
-                    .unwrap();
+                controls.frames.send(applied).unwrap();
             }
         }
-        let reply = harness.reply(3).await;
+        let reply = tokio::select! {
+            reply = harness.reply(3) => reply,
+            call = controls.native.recv() => panic!("unexpected native call: {call:?}"),
+        };
         assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
         assert_eq!(
             reply["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
@@ -1899,31 +1939,10 @@ async fn v1_steered_prompt_cancel_before_consumption_leaves_running_turn_alone()
 
 #[tokio::test]
 async fn v1_steered_prompt_cancel_after_consumption_stops_the_turn() {
-    let (mut harness, mut controls) = v1_script_session(true).await;
-    controls
-        .frames
-        .send(script_event(
-            10,
-            "steered",
-            "input",
-            "message",
-            json!({"user":{"content":[{"type":"text","text":"steered"}]},"mode":"steer"}),
-        ))
-        .unwrap();
-    controls
-        .frames
-        .send(script_replaced(11, "orig", "steered"))
-        .unwrap();
-    controls
-        .frames
-        .send(script_event(
-            12,
-            "applied",
-            "input",
-            "applied",
-            json!({"input_id":"steered","mode":"steer"}),
-        ))
-        .unwrap();
+    let (mut harness, mut controls, _) = v1_script_session(true).await;
+    for event in v1_steer_events() {
+        controls.frames.send(event).unwrap();
+    }
     controls
         .frames
         .send(script_event(
@@ -1975,28 +1994,38 @@ async fn v1_idle_released_prompt_cancel_before_turn_start_still_stops() {
     #[derive(Clone, Copy)]
     enum Order {
         AppliedBeforeCancel,
+        AppliedBeforeReconnect,
+        AppliedDuringReconnect,
         AppliedBeforeNotHeld,
         NotHeldBeforeApplied,
     }
     for order in [
         Order::AppliedBeforeCancel,
+        Order::AppliedBeforeReconnect,
+        Order::AppliedDuringReconnect,
         Order::AppliedBeforeNotHeld,
         Order::NotHeldBeforeApplied,
     ] {
-        let (mut harness, mut controls) = v1_script_session(false).await;
+        let (mut harness, mut controls, input) = v1_script_session(false).await;
+        let applied = script_event(
+            10,
+            "applied",
+            "input",
+            "applied",
+            json!({"input_id":"orig","mode":"queue"}),
+        );
         match order {
-            Order::AppliedBeforeCancel => {
-                controls
-                    .frames
-                    .send(script_event(
-                        10,
-                        "applied",
-                        "input",
-                        "applied",
-                        json!({"input_id":"orig","mode":"queue"}),
-                    ))
-                    .unwrap();
+            Order::AppliedBeforeCancel
+            | Order::AppliedBeforeReconnect
+            | Order::AppliedDuringReconnect => {
+                if !matches!(order, Order::AppliedDuringReconnect) {
+                    controls.frames.send(applied.clone()).unwrap();
+                }
                 v1_sync(&mut harness, &mut controls, 1).await;
+                if !matches!(order, Order::AppliedBeforeCancel) {
+                    let history = [input, applied["params"]["event"].clone()];
+                    v1_reconnect(&mut harness, &mut controls, false, &history).await;
+                }
                 v1_cancel(&mut harness).await;
             }
             Order::AppliedBeforeNotHeld => {
@@ -2008,16 +2037,7 @@ async fn v1_idle_released_prompt_cancel_before_turn_start_still_stops() {
                     .unwrap();
                 assert_eq!(w["method"], "session.input.withdraw");
                 assert_eq!(w["params"]["inputId"], "orig");
-                controls
-                    .frames
-                    .send(script_event(
-                        10,
-                        "applied",
-                        "input",
-                        "applied",
-                        json!({"input_id":"orig","mode":"queue"}),
-                    ))
-                    .unwrap();
+                controls.frames.send(applied).unwrap();
                 v1_sync(&mut harness, &mut controls, 2).await;
                 controls
                     .frames
@@ -2038,16 +2058,7 @@ async fn v1_idle_released_prompt_cancel_before_turn_start_still_stops() {
                     .send(json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"notHeld"}}))
                     .unwrap();
                 v1_sync(&mut harness, &mut controls, 2).await;
-                controls
-                    .frames
-                    .send(script_event(
-                        10,
-                        "applied",
-                        "input",
-                        "applied",
-                        json!({"input_id":"orig","mode":"queue"}),
-                    ))
-                    .unwrap();
+                controls.frames.send(applied).unwrap();
             }
         }
         let stop = timeout_at(controls.deadline, controls.native.recv())

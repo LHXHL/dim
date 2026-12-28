@@ -21,7 +21,8 @@ use dim_client::window::{
 };
 use dim_client::wire::{
     Attached, DisplayNotice, DisplayPage, Event, EventContent, EventNotice, HistoryWindow,
-    PendingDelegations, PendingInputs, PendingQuestions, PendingTasks, Progress, TurnRead,
+    PendingDelegations, PendingInputs, PendingQuestions, PendingTasks, Progress, TurnBoundary,
+    TurnRead,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -221,7 +222,7 @@ pub(crate) struct Prepared {
     tasks: Vec<dim_agent_types::PendingExec>,
     delegations: Vec<dim_agent_types::PendingDelegation>,
     inputs: Vec<dim_agent_types::PendingInput>,
-    turn: Option<String>,
+    turn: Option<TurnBoundary>,
     output: Option<dim_agent_types::ActiveOutput>,
     model_through: u64,
     agent_id: Option<String>,
@@ -462,14 +463,14 @@ impl Prompt {
             input = next;
         }
         self.deleted.clear();
-        if self.turn.is_none() {
+        if self.input.as_ref() != Some(&input) {
             self.turn = self.consumed.remove(&input);
+            self.input_state = if self.turn.is_some() {
+                goal::Input::Consumed
+            } else {
+                self.applied.remove(&input).unwrap_or(goal::Input::Queued)
+            };
         }
-        self.input_state = if self.turn.is_some() {
-            goal::Input::Consumed
-        } else {
-            self.applied.remove(&input).unwrap_or(goal::Input::Queued)
-        };
         if self.turn.is_none() {
             projection.silent_inputs.insert(input.clone());
         }
@@ -486,7 +487,7 @@ impl Prompt {
         if self.stopped {
             return None;
         }
-        let starting = !self.recovered && self.input_state == goal::Input::StartingTurn;
+        let starting = self.input_state == goal::Input::StartingTurn;
         if goal::stops_turn(self.turn.as_deref(), turn, starting) {
             self.stopped = true;
             return Some(Cancel::Stop);
@@ -3018,7 +3019,7 @@ impl Gateway {
                                 }
                             }
                         }
-                        session.projection.turn = prepared.turn;
+                        session.projection.turn = prepared.turn.map(|turn| turn.turn_id);
                         if let Some(output) = prepared.output {
                             session.projection.active_output(&output);
                         }
@@ -3742,14 +3743,23 @@ impl Gateway {
                         }
                         if !v2 {
                             session.projection.enter_branch(branch.clone());
+                            if let Some(turn) = &prepared.turn
+                                && child
+                                    .events
+                                    .first()
+                                    .is_some_and(|event| event.sequence > turn.sequence)
+                            {
+                                session.projection.turn = Some(turn.turn_id.clone());
+                            }
                         }
+                        let current_turn = prepared.turn.map(|turn| turn.turn_id);
                         if let Some(prompt) = &mut session.prompt {
                             if let Some(run) = &mut prompt.goal {
                                 run.recovered = true;
-                                if run.turn != prepared.turn {
+                                if run.turn != current_turn {
                                     run.turn = None;
                                 }
-                                session.projection.turn = prepared.turn.clone();
+                                session.projection.turn = current_turn.clone();
                                 session.goal.dirty = run.sequence.unwrap_or_default();
                                 session.goal.retry = prepared.goal.is_none();
                             } else {
@@ -3798,13 +3808,13 @@ impl Gateway {
                             if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
                             {
                                 for (old, latest, read) in goal_inputs {
-                                    run.restore_input(&old, latest, read, prepared.turn.as_deref());
+                                    run.restore_input(&old, latest, read, current_turn.as_deref());
                                 }
                             }
                             if v2 {
                                 for update in session.sync_v2(
                                     &prepared.tasks,
-                                    prepared.turn,
+                                    current_turn,
                                     moved && !announced,
                                 ) {
                                     self.outbox.notify(
@@ -3817,7 +3827,7 @@ impl Gateway {
                                     )?;
                                 }
                             } else {
-                                session.projection.turn = prepared.turn;
+                                session.projection.turn = current_turn;
                             }
                             if let Some(output) = prepared.output {
                                 session.projection.active_output(&output);
@@ -5742,7 +5752,7 @@ async fn read_history(
         )
         .await?;
     let output = turn.output;
-    let turn = turn.turn.filter(|t| !t.ended).map(|t| t.turn_id);
+    let turn = turn.turn.filter(|t| !t.ended);
     let goal = if goals && config.methods.contains("session.goal.get") {
         read_goal(rpc, id, &conversation, through).await.ok()
     } else {

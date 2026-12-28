@@ -2243,7 +2243,7 @@ fn acp_queued_turn_replays_consumption_without_start_for_original_input() {
 
 #[derive(Clone, Copy)]
 enum CancelAt {
-    KnownTurn,
+    ConsumedBeforeCancel,
     EndedDuringWithdraw,
     WithdrawFailure,
 }
@@ -2261,7 +2261,7 @@ fn cancel_queued_turn(at: CancelAt) {
         session_event(wire,deleted);
         session_event(wire,event(12,"start","turn","start",json!({"turn_id":"owned"})));
         let consumed = |seq| event(seq,"consume","input","consumed",json!({"input_id":"edited"}));
-        if matches!(at,CancelAt::KnownTurn) {
+        if matches!(at,CancelAt::ConsumedBeforeCancel) {
             session_event(wire,consumed(13));
         }
         session_event(wire,event(14,"text","step","text",
@@ -2289,12 +2289,12 @@ fn cancel_queued_turn(at: CancelAt) {
                                 "code":-32000,"message":"Reloading","data":{"appError":"service_reloading"}
                             }
                         })),
-                        CancelAt::KnownTurn => panic!("unexpected withdrawal after consumption"),
+                        CancelAt::ConsumedBeforeCancel => panic!("unexpected withdrawal after consumption"),
                     }
                 }
                 "session.stop" => {
                     wire.reply(&request,json!({}));
-                    if matches!(at,CancelAt::KnownTurn) {
+                    if matches!(at,CancelAt::ConsumedBeforeCancel) {
                         session_event(wire,event(15,"end","turn","end",
                             json!({"turn_id":"owned","status":"cancelled","reason":"interrupted"})));
                     }
@@ -2304,7 +2304,7 @@ fn cancel_queued_turn(at: CancelAt) {
             calls.push(method.to_owned());
         }
         let expected = match at {
-            CancelAt::KnownTurn => "session.stop",
+            CancelAt::ConsumedBeforeCancel => "session.stop",
             CancelAt::EndedDuringWithdraw | CancelAt::WithdrawFailure => "session.input.withdraw",
         };
         assert_eq!(calls, [expected], "cancel requests");
@@ -2333,17 +2333,17 @@ fn cancel_queued_turn(at: CancelAt) {
 }
 
 #[test]
-fn acp_queued_turn_cancel_skips_lookup_after_consumption() {
-    cancel_queued_turn(CancelAt::KnownTurn);
+fn acp_queued_turn_cancel_stops_the_consuming_turn() {
+    cancel_queued_turn(CancelAt::ConsumedBeforeCancel);
 }
 
 #[test]
-fn acp_queued_turn_cancel_does_not_stop_another_turn_after_lookup() {
+fn acp_queued_turn_cancel_spares_the_next_turn_when_the_first_ends_during_withdrawal() {
     cancel_queued_turn(CancelAt::EndedDuringWithdraw);
 }
 
 #[test]
-fn acp_queued_turn_cancel_reports_unconfirmed_on_lookup_error_without_stopping() {
+fn acp_queued_turn_cancel_reports_unconfirmed_on_withdrawal_error_without_stopping() {
     cancel_queued_turn(CancelAt::WithdrawFailure);
 }
 
