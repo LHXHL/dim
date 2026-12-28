@@ -48,7 +48,7 @@ impl Approval {
         &self,
         cwd: &Path,
         member: Option<&ApprovalCallView>,
-    ) -> v2::RequestPermissionSubject {
+    ) -> Option<v2::RequestPermissionSubject> {
         let call = member.unwrap_or(&self.call);
         let id = self.source_tool().map(|(_, id)| id);
         if matches!(call.name.as_str(), "exec" | "execute")
@@ -63,13 +63,15 @@ impl Approval {
                 if member.is_none() {
                     subject = subject.tool_call_id(id.map(v2::ToolCallId::new));
                 }
-                return subject.into();
+                return Some(subject.into());
             }
         }
-        v2::ToolCallUpdate::new(id.unwrap_or_else(|| approval_key(self)))
-            .name(self.call.name.clone())
-            .raw_input(Value::Object(self.call.input.clone()))
-            .into()
+        Some(
+            v2::ToolCallUpdate::new(id?)
+                .name(self.call.name.clone())
+                .raw_input(Value::Object(self.call.input.clone()))
+                .into(),
+        )
     }
 }
 
