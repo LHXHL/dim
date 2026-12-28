@@ -1,6 +1,7 @@
 use super::*;
 use dim_agent_types::PendingQuestionBatch;
 use dim_client::wire::BranchDirectory;
+use prompts::InteractionChange;
 use std::{collections::VecDeque, time::Duration};
 use v2::SessionUpdate as Update;
 
@@ -119,7 +120,7 @@ impl Pending {
         let state = s.interaction_update(
             &notice.session_id,
             interactions,
-            prompts::InteractionChange::Event(&notice.event.content),
+            InteractionChange::Event(&notice.event.content),
         );
         for update in state.into_iter().chain(updates) {
             self.update(update, Some(seq))?;
@@ -1647,23 +1648,28 @@ impl Gateway {
                     }
                     let moved = s.projection.branch != snapshot.session.projection.branch;
                     if moved || switch.refresh {
-                        let ready = switch.held.output.is_empty();
                         let Snapshot {
                             session,
                             updates,
                             questions,
                             ..
                         } = snapshot;
+                        let snapshot_is_current = switch.held.output.iter().all(|item| {
+                            matches!(item, Output::Notice(method, params)
+                                if params["branchId"] == session.projection.branch
+                                    && notice_event(method, params)["sequence"].as_u64()
+                                        .is_some_and(|seq| seq <= session.projection.through))
+                        });
                         let configured = s.config.v2_options() != session.config.v2_options();
                         let reopening = s.v2.close_report.take().is_some();
                         let before = s.snapshot(None);
                         let old = if moved { s.switch_v2() } else { None };
                         s.adopt(*session, questions);
-                        if ready {
+                        if snapshot_is_current {
                             s.interaction_update(
                                 &id,
                                 &self.interactions,
-                                prompts::InteractionChange::Snapshot,
+                                InteractionChange::Snapshot,
                             );
                         }
                         let current = s.snapshot(None);
@@ -1705,7 +1711,7 @@ impl Gateway {
                 s.v2.destination = None;
             }
             if let Some(update) =
-                s.interaction_update(&id, &self.interactions, prompts::InteractionChange::Resumed)
+                s.interaction_update(&id, &self.interactions, InteractionChange::Resumed)
             {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
@@ -2156,15 +2162,11 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return pending.reply.respond_with_error(self.missing(id));
         };
-        let state = s
-            .interaction_update(&id, &self.interactions, prompts::InteractionChange::Resumed)
-            .or_else(|| {
-                if s.v2.activity.reported {
-                    None
-                } else {
-                    s.snapshot(None)
-                }
-            });
+        let state = match s.interaction_update(&id, &self.interactions, InteractionChange::Resumed)
+        {
+            None if !s.v2.activity.reported => s.snapshot(None),
+            state => state,
+        };
         let response = v2::ResumeSessionResponse::new()
             .config_options(s.config.v2_options())
             .available_commands(crate::commands::v2_commands(&s.config));

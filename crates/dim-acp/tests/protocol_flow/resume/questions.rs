@@ -321,3 +321,85 @@ async fn a_new_question_waits_for_the_replay_marker_or_error_on_a_live_session()
         no_popup(h, c).await;
     }
 }
+
+#[tokio::test]
+async fn reconnect_across_turns_keeps_the_new_question_until_it_is_answered() {
+    for instance in ["fixture", "replacement"] {
+        let (mut h, mut c) = questions().await;
+        c.event("main", turn("previous", 9, None));
+        h.state("running").await;
+        let read = reconnect_read(&mut c, instance, 12).await;
+        assert_eq!(read["params"]["after"], 9);
+        c.ok(
+            &read,
+            json!({"through":12,"nextAfter":10,"done":false,
+            "events":[turn("previous",10,Some("done"))]}),
+        );
+        let next = c.call("session.history").await;
+        assert_eq!(next["params"]["after"], 10);
+        assert_eq!(next["params"]["through"], 12);
+        c.ok(
+            &next,
+            page(
+                12,
+                json!([turn("busy", 11, None), asked("new", 12, "ask_user")]),
+            ),
+        );
+        h.state("idle").await;
+        h.state("running").await;
+        h.state("requires_action").await;
+        let id = popup(&mut h, "new").await;
+        send(
+            &mut h.writer,
+            json!({"jsonrpc":"2.0","id":id,"result":{
+            "action":"accept","content":{"q0":"yes"}}}),
+        )
+        .await;
+        let answer = c.call("session.question.respond").await;
+        assert_eq!(
+            answer["params"],
+            json!({"sessionId":"session","branchId":"main",
+            "requestId":"new","callId":"new","answers":[{"questionId":"1","selected":["yes"]}]})
+        );
+        c.ok(&answer, json!({}));
+        c.event("main", answered("new", 13));
+        h.state("running").await;
+        no_popup(h, c).await;
+    }
+}
+
+#[tokio::test]
+async fn reconnect_to_a_new_default_keeps_questions_newer_than_a_buffered_turn_end() {
+    let (mut h, mut c) = questions().await;
+    c.frames.send(json!("replacement")).unwrap();
+    c.answer("session.attach", json!({"sequence":12})).await;
+    c.directory("child").await;
+    update(&mut h, "session_info_update").await;
+    let read = c.call("session.turn.get").await;
+    assert_eq!(read["params"]["branchId"], "child");
+    c.event("child", turn("previous", 10, Some("done")));
+    c.ok(
+        &read,
+        json!({"branchId":"child","through":12,
+        "turn":{"sequence":11,"turnId":"busy","ended":false}}),
+    );
+    c.answer(
+        "session.history",
+        page(12, json!([asked("new", 12, "ask_user")])),
+    )
+    .await;
+    let pending = c.call("session.question.pending").await;
+    assert_eq!(pending["params"]["through"], 12);
+    c.ok(
+        &pending,
+        json!({"branchId":"child","through":12,"batches":[
+        {"eventId":"new","sequence":12,"requestId":"new","calls":[call("new","ask_user")]}]}),
+    );
+    let verify = c.call("session.branches").await;
+    finish_switch(&mut h, &mut c, &verify, "requires_action").await;
+    let id = popup(&mut h, "new").await;
+    c.event("child", turn("busy", 13, Some("cancelled")));
+    dismissed(&mut h, id).await;
+    h.state("idle").await;
+    no_popup(h, c).await;
+}
