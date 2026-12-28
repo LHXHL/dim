@@ -1277,3 +1277,45 @@ async fn a_closed_replay_rpc_and_notice_settle_the_visible_call_once() {
     assert_eq!(h.frame().await["id"], 4);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn interrupted_replay_releases_received_submission_warnings_once() {
+    for disconnected in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        h.prompt(3, "key").await;
+        c.unseen().await;
+        let submit = c.call("session.submit").await;
+        let event = input(&submit, "message", 9);
+        c.event("main", event.clone());
+        c.event("main", terminal("message", 10, "applied"));
+        update(&mut h, "user_message").await;
+        assert_eq!(h.frame().await["result"]["messageId"], "message");
+
+        let _read = begin(&mut h, &mut c, 4).await;
+        c.ok(&submit, warned(inserted(&submit, event)));
+        h.request(5, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 5);
+        if disconnected {
+            let gap = reconnect_read(&mut c, "fixture", 10).await;
+            c.ok(&gap, page(10, json!([])));
+        } else {
+            close_externally(&c);
+        }
+        let error = h.frame().await;
+        assert_eq!(error["id"], 4);
+        assert_eq!(
+            error["error"]["code"],
+            if disconnected { -32001 } else { -32002 }
+        );
+        warnings(&mut h).await;
+        if disconnected {
+            update(&mut h, "session_info_update").await;
+            update(&mut h, "config_option_update").await;
+        }
+        h.request(6, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 6);
+        h.finish().await;
+    }
+}
