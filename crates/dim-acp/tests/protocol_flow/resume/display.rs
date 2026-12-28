@@ -1488,8 +1488,8 @@ async fn file_result(name: &str, change: Value) -> Value {
         ),
     );
     update(&mut h, "tool_call_update").await;
-    let result =
-        json!({"content":"done","structuredContent":{"fileChange":change,"diff":"display"}});
+    let mut result =
+        json!({"content":"preview","structuredContent":{"fileChange":change,"diff":"display"}});
     c.event(
         "main",
         step(
@@ -1502,6 +1502,7 @@ async fn file_result(name: &str, change: Value) -> Value {
     );
     let early = update(&mut h, "tool_call_update").await;
     assert_eq!(early["content"].as_array().unwrap().len(), 1);
+    result["content"] = json!("done");
     c.event(
         "main",
         step(
@@ -1514,6 +1515,60 @@ async fn file_result(name: &str, change: Value) -> Value {
     assert_eq!(done["content"][0]["content"]["text"], "done");
     h.finish().await;
     done["content"][1].clone()
+}
+
+#[tokio::test]
+async fn reconnect_then_close_keeps_the_final_patch_while_an_image_is_loading() {
+    let (mut h, mut c) = open(false).await;
+    c.event(
+        "main",
+        step(9, "tool-use-start", json!({"call_id":"a","name":"edit"})),
+    );
+    let pending = update(&mut h, "tool_call_update").await;
+    let hunks = "@@ -1 +1 @@\n-old\n+new\n";
+    let result = json!({
+        "content":[{"type":"text","text":"edited"},
+            {"type":"image","source":{"type":"file","fileId":"plot","mediaType":"image/png"}}],
+        "structuredContent":{"fileChange":{"path":"/note","operation":"modify","hunks":hunks}}
+    });
+    c.event(
+        "main",
+        step(
+            10,
+            "tool-result",
+            json!({"results":[{"call_id":"a","result":result}]}),
+        ),
+    );
+    let read = c.call("attachment.read").await;
+    let gap = reconnect_read(&mut c, "fixture", 10).await;
+    c.ok(&gap, page(10, json!([])));
+    update(&mut h, "session_info_update").await;
+    update(&mut h, "config_option_update").await;
+    let retry = c.call("attachment.read").await;
+    assert_eq!(retry["params"], read["params"]);
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    c.clients(2).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    let done = update(&mut h, "tool_call_update").await;
+    assert_eq!(done["toolCallId"], pending["toolCallId"]);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["content"][0]["content"]["text"], "edited");
+    assert_eq!(
+        done["content"][1]["content"]["text"],
+        "[Image omitted: the stored file could not be read.]"
+    );
+    assert_eq!(
+        done["content"][2]["patch"]["text"],
+        format!("diff --git /note /note\n--- /note\n+++ /note\n{hunks}")
+    );
+    assert_eq!(h.frame().await["id"], 3);
+    c.ok(&retry, json!({"data":"AQID","eof":true}));
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
 }
 
 #[tokio::test]
