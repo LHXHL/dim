@@ -2708,6 +2708,8 @@ async fn overflow_during_reconnect_continues_from_the_delivered_page() {
             ]),
         ),
     );
+    c.answer("session.attach", json!({"sequence":140})).await;
+    c.directory("main").await;
     let follow = c.call("session.history").await;
     assert_eq!(follow["params"]["after"], 11);
     assert!(follow["params"]["through"].is_null());
