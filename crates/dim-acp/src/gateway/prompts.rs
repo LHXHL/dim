@@ -306,10 +306,10 @@ impl State {
 }
 
 impl Session {
-    pub(super) fn cancelling(&self, branch: &str) -> bool {
-        branch == self.projection.branch
-            && self.projection.turn.is_some()
-            && self.v2.activity.cancelled_turn == self.projection.turn
+    pub(super) fn cancelling_branch(&self) -> Option<&str> {
+        let turn = self.projection.turn.as_deref()?;
+        (self.v2.activity.cancelled_turn.as_deref() == Some(turn))
+            .then_some(self.projection.branch.as_str())
     }
 
     pub(super) fn cancel_v2(&mut self, can_stop: bool) {

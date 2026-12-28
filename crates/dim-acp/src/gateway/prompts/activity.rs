@@ -96,7 +96,7 @@ impl Session {
     ) -> Option<Update> {
         let turn = self.projection.turn.as_ref()?;
         let branch = &self.projection.branch;
-        if self.removing || self.recovery.is_some() || self.cancelling(branch) {
+        if self.removing || self.recovery.is_some() || self.cancelling_branch().is_some() {
             return None;
         }
         let waiting = self.v2.commands.is_empty()

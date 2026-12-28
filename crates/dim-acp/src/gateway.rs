@@ -966,7 +966,7 @@ impl Gateway {
             },
         );
         if self.closing.contains_key(&approval.session_id)
-            || session.cancelling(&approval.branch_id)
+            || session.cancelling_branch() == Some(approval.branch_id.as_str())
         {
             token.cancel();
             return;
@@ -4834,7 +4834,9 @@ impl Gateway {
                 &call.request_id,
                 &call.call_id,
             );
-            if self.interactions.contains_key(&key) || session.cancelling(&call.branch_id) {
+            if self.interactions.contains_key(&key)
+                || session.cancelling_branch() == Some(call.branch_id.as_str())
+            {
                 continue;
             }
             let token = ClientRequest::new(self.work_stop.child_token());
