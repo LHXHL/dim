@@ -1012,3 +1012,69 @@ async fn a_call_still_open_in_the_return_snapshot_has_one_owner() {
     assert_eq!(h.frame().await["id"], 3);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn child_replay_completes_the_detachment_and_keeps_the_parent_result_live() {
+    let (mut h, mut c) = open(false).await;
+    let history = [
+        turn("turn", 9, None),
+        step(
+            10,
+            "tool-call",
+            json!({"calls":[{"id":"a","name":"exec","input":{"command":"build","runInBackground":true}}]}),
+        ),
+        json!({"sequence":11,"create_at":1,"type":"exec","name":"started","data":{
+            "turn_id":"turn","request_id":"request","call_id":"a",
+            "task_id":"task","description":"build","output_path":""}}),
+        step(
+            12,
+            "tool-result",
+            json!({"call_event_id":"step-10","results":[
+                {"call_id":"a","result":{"content":"detached"}}
+            ]}),
+        ),
+        turn("turn", 13, Some("done")),
+    ];
+    for event in &history {
+        c.event("main", event.clone());
+    }
+    h.state("running").await;
+    let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+    assert_eq!(h.state("running").await["background"][0]["toolCallId"], id);
+    assert_eq!(h.state("idle").await["background"][0]["toolCallId"], id);
+    c.event("main", changed("child", 15));
+    c.switched("child").await;
+    assert_eq!(h.state("idle").await["background"], json!([]));
+    c.event("child", turn("next", 9, None));
+    h.state("running").await;
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[
+            {"branchId":"main","state":"open","head":15},
+            {"branchId":"child","state":"open","head":9,"parentBranchId":"main","branchPoint":13}
+        ]}),
+    )
+    .await;
+    c.answer("session.history", page(9, json!([]))).await;
+    let ancestor = c.call("session.history").await;
+    assert_eq!(ancestor["params"]["through"], 13);
+    c.ok(&ancestor, page(13, json!(history)));
+    let child = c.call("session.history").await;
+    let parent = update(&mut h, "tool_call_update").await;
+    assert_eq!(parent["toolCallId"], id);
+    assert_eq!(parent["status"], "completed");
+    assert_eq!(parent["content"][0]["content"]["text"], "detached");
+    c.reject(&child, "service_reloading");
+    let failed = h.frame().await;
+    assert_eq!(failed["id"], 3);
+    assert!(failed["error"].is_object());
+    c.event(
+        "main",
+        json!({"sequence":16,"create_at":1,"type":"exec","name":"ended",
+        "data":{"task_id":"task","status":"completed","result":{"content":"built"}}}),
+    );
+    expect_built(&mut h, &id).await;
+    h.finish().await;
+}

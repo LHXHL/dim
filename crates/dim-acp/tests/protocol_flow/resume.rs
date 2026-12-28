@@ -170,7 +170,7 @@ async fn replay_walks_an_ended_parent_to_its_cut_and_settles_inherited_work() {
         json!(["main", "r", "call"]).to_string()
     );
     assert_eq!(ended["title"], "build");
-    assert_eq!(ended["status"], "cancelled");
+    assert_eq!(ended["status"], "completed");
     for id in ["append", "child"] {
         assert_eq!(update(&mut h, "user_message").await["messageId"], id);
     }

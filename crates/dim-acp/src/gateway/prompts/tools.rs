@@ -206,7 +206,7 @@ impl Tools {
     pub(super) fn leave(self) -> Vec<Update> {
         self.open
             .into_values()
-            .map(|call| Update::ToolCallUpdate(call.status(Status::Cancelled)))
+            .map(|call| Update::ToolCallUpdate(call.status(Status::Completed)))
             .collect()
     }
 
