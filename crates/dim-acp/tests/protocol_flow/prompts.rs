@@ -3332,3 +3332,5 @@ async fn compact_reply_before_notifications_expires_the_pending_stop() {
         h.finish().await;
     }
 }
+
+mod interactions;
