@@ -3506,3 +3506,388 @@ async fn stopped_unstarted_steer_does_not_run_after_restart_during_compaction() 
     verify_stopped_unstarted_steer_survives(DurabilityBoundary::ServerRestartDuringCompaction)
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_stop_after_compaction_releases_queued_followup() {
+    use super::branch_context::{CompactionGate, launch_context_with_store};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context_with_store(Some(gate.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut peer = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "steer",
+                    "text": "B",
+                }),
+            )
+            .await,
+    );
+    let queued_c = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "C",
+            }),
+        )
+        .await;
+    assert_ok(&queued_c);
+    let c_id = queued_c["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    line.reached(line.timeline().committed()).await.unwrap();
+
+    let loop_id = session
+        .branch_diagnostics("main")
+        .unwrap()
+        .plugins
+        .iter()
+        .find(|part| part.name == "Loop")
+        .unwrap()
+        .id;
+
+    let mut hold = hold_publication(&id, "main", "context/compaction");
+    gate.proceed.notify_one();
+    settled("compaction completion held unpublished", hold.arrived()).await;
+    let through = line.timeline().committed();
+    let ordinary = peer
+        .send("session.stop", json!({"sessionId": id, "branchId": "main"}))
+        .await;
+    wait_committed_kind(&line, through + 1, "stop/interrupt").await;
+    let loop_view = server.root().view(loop_id).unwrap();
+    let restart = tokio::spawn(async move { loop_view.restart().await });
+    settled("old Loop detached during restart", async {
+        loop {
+            if line
+                .service::<dim_agent_capabilities::agent_loop::AgentLoop>()
+                .is_err()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    hold.release();
+    settled("Loop restart finishes", restart)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let _ = settled("ordinary stop reply", peer.response(ordinary)).await;
+    let _ = settled("compaction reply", client.response(compact)).await;
+    settled("session idle after C", session.idle("main"))
+        .await
+        .unwrap();
+
+    let queued_d = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "D",
+            }),
+        )
+        .await;
+    assert_ok(&queued_d);
+    let d_id = queued_d["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settled("session idle after D", session.idle("main"))
+        .await
+        .unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let starts = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    assert_eq!(starts - turns_before, 2, "C and D must both open turns");
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == c_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == d_id
+    )));
+
+    let export = client.rpc("session.export", json!({"sessionId": id})).await;
+    assert_ok(&export);
+    drop(line);
+    drop(session);
+    unload_session(&server, &id).await;
+    let attached = settled(
+        "reattach after unload",
+        client.rpc("session.attach", json!({"sessionId": id})),
+    )
+    .await;
+    assert_ok(&attached);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_stop_before_submission_delete_releases_queued_followup() {
+    use super::branch_context::{CompactionGate, launch_context_with_store};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context_with_store(Some(gate.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut peer = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    let sub_c = uuid::Uuid::new_v4().to_string();
+    let submitted_b = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "steer",
+                "text": "B",
+                "submissionId": sub_b,
+            }),
+        )
+        .await;
+    assert_ok(&submitted_b);
+    let b_id = submitted_b["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queued_c = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "C",
+                "submissionId": sub_c,
+            }),
+        )
+        .await;
+    assert_ok(&queued_c);
+    let c_id = queued_c["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    line.reached(line.timeline().committed()).await.unwrap();
+
+    let mut hold = hold_publication(&id, "main", "context/compaction");
+    gate.proceed.notify_one();
+    settled("compaction completion held unpublished", hold.arrived()).await;
+    let through = line.timeline().committed();
+    let ordinary = peer
+        .send("session.stop", json!({"sessionId": id, "branchId": "main"}))
+        .await;
+    wait_committed_kind(&line, through + 1, "stop/interrupt").await;
+    let mut deletion = hold_publication(&id, "main", "input/deleted");
+    let stop = stopper
+        .send(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        )
+        .await;
+    wait_committed_kind(&line, through + 1, "input/deleted").await;
+    hold.release();
+    settled("deletion held unpublished", deletion.arrived()).await;
+    line.reached(through).await.unwrap();
+    deletion.release();
+
+    let stopped = settled("stop B reply", stopper.response(stop)).await;
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    assert_ok(&settled("ordinary stop reply", peer.response(ordinary)).await);
+    assert_ok(&settled("compaction reply", client.response(compact)).await);
+    settled("session idle after C", session.idle("main"))
+        .await
+        .unwrap();
+
+    let queued_d = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "D",
+            }),
+        )
+        .await;
+    assert_ok(&queued_d);
+    let d_id = queued_d["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settled("session idle after D", session.idle("main"))
+        .await
+        .unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let starts = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let lookup_b = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_b, "acrossBranches": true}),
+        )
+        .await;
+    let lookup_c = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_c, "acrossBranches": true}),
+        )
+        .await;
+    let retry = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "submissionId": sub_b,
+                "acrossBranches": true,
+                "requireDefault": true,
+                "text": "B",
+            }),
+        )
+        .await;
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputDeleted(data) if data.input_id == b_id
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == b_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == c_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == d_id
+    )));
+    assert_eq!(starts - turns_before, 2, "C and D must both open turns");
+    assert_eq!(lookup_b["result"]["state"], "released", "{lookup_b}");
+    assert_eq!(lookup_c["result"]["state"], "released", "{lookup_c}");
+    assert_eq!(retry["result"]["inserted"], false, "{retry}");
+    assert_eq!(retry["result"]["state"], "released", "{retry}");
+
+    let export = client.rpc("session.export", json!({"sessionId": id})).await;
+    assert_ok(&export);
+    drop(line);
+    drop(session);
+    unload_session(&server, &id).await;
+    let attached = settled(
+        "reattach after unload",
+        client.rpc("session.attach", json!({"sessionId": id})),
+    )
+    .await;
+    assert_ok(&attached);
+    server.shutdown();
+    server.join().await.unwrap();
+}

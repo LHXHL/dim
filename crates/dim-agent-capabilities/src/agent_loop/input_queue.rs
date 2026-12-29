@@ -171,6 +171,9 @@ impl QueueState {
                 }
                 if matches!(self.turn, TurnSlot::Starting) {
                     self.turn = TurnSlot::Idle;
+                    if !self.ending {
+                        return self.release_next_queue();
+                    }
                 }
                 self.settle()
             }
