@@ -1222,3 +1222,234 @@ async fn stop_validation_legacy_compatibility_and_fifo_cap() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_refused_precedes_branch_not_default_and_preserves_existing_receipt() {
+    let gate = Arc::new(SubmitGate::default());
+    let (server, agent) = launch_with_gate(gate.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": std::env::temp_dir()}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&session_id).unwrap();
+
+    let existing_sub = uuid::Uuid::new_v4().to_string();
+    let existing = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": existing_sub,
+                "text": "already written on main",
+            }),
+        )
+        .await;
+    assert_ok(&existing);
+    session.idle("main").await.unwrap();
+    let at = session.sequence("main").unwrap();
+
+    let created_branch = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": session_id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "child branch",
+            }),
+        )
+        .await;
+    assert_ok(&created_branch);
+    let child = created_branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+
+    let refused_child_stop = client
+        .rpc(
+            "session.stop",
+            json!({
+                "sessionId": session_id,
+                "branchId": child,
+                "submissionId": existing_sub,
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused_child_stop["result"],
+        json!({"stopped": true, "outcome": "refused"}),
+        "{refused_child_stop}"
+    );
+
+    let sub = uuid::Uuid::new_v4().to_string();
+    let stopped = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub}),
+        )
+        .await;
+    assert_eq!(
+        stopped["result"],
+        json!({"stopped": true, "outcome": "refused"}),
+        "{stopped}"
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId": session_id, "branchId": child}),
+            )
+            .await,
+    );
+
+    for across in [false, true] {
+        for branch in ["main", child.as_str()] {
+            let rejected = client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": session_id,
+                        "branchId": branch,
+                        "submissionId": sub,
+                        "text": "refused regardless of default branch",
+                        "requireDefault": true,
+                        "acrossBranches": across,
+                    }),
+                )
+                .await;
+            assert_eq!(
+                rejected["error"]["data"]["appError"], "submission_cancelled",
+                "branch={branch} across={across}: {rejected}"
+            );
+        }
+    }
+
+    let retry_across = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": child,
+                "submissionId": existing_sub,
+                "text": "retry existing",
+                "requireDefault": true,
+                "acrossBranches": true,
+            }),
+        )
+        .await;
+    assert_ok(&retry_across);
+    assert_eq!(retry_across["result"]["event"], existing["result"]["event"]);
+    assert_eq!(retry_across["result"]["branchId"], "main");
+    assert_eq!(retry_across["result"]["inserted"], false);
+
+    let retry_local = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": existing_sub,
+                "text": "retry existing local",
+                "requireDefault": true,
+            }),
+        )
+        .await;
+    assert_ok(&retry_local);
+    assert_eq!(retry_local["result"]["event"], existing["result"]["event"]);
+
+    for across in [false, true] {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.branch_set_default",
+                    json!({"sessionId": session_id, "branchId": "main"}),
+                )
+                .await,
+        );
+        let in_flight_sub = uuid::Uuid::new_v4().to_string();
+        let (mut entered, release) = gate.hold();
+        let req = client
+            .send(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": in_flight_sub,
+                    "text": "cancelled and moved during check",
+                    "requireDefault": true,
+                    "acrossBranches": across,
+                }),
+            )
+            .await;
+        settled("in-flight submit entered check gate", entered.recv())
+            .await
+            .unwrap();
+        gate.clear();
+
+        let stopped = client
+            .rpc(
+                "session.stop",
+                json!({"sessionId": session_id, "submissionId": in_flight_sub}),
+            )
+            .await;
+        assert_eq!(
+            stopped["result"],
+            json!({"stopped": true, "outcome": "refused"}),
+            "{stopped}"
+        );
+        assert_ok(
+            &client
+                .rpc(
+                    "session.branch_set_default",
+                    json!({"sessionId": session_id, "branchId": child}),
+                )
+                .await,
+        );
+        release.add_permits(1);
+        let reply = client.response(req).await;
+        assert_eq!(
+            reply["error"]["data"]["appError"], "submission_cancelled",
+            "across={across}: {reply}"
+        );
+    }
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": session_id, "branchId": child}),
+            )
+            .await,
+    );
+    let on_ended = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": child,
+                "submissionId": sub,
+                "text": "refused even on ended branch",
+            }),
+        )
+        .await;
+    assert_eq!(
+        on_ended["error"]["data"]["appError"], "submission_cancelled",
+        "{on_ended}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}

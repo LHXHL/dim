@@ -416,13 +416,47 @@ impl Connection {
                     .existing_submission(rpc, &tree, row.position.branch_id, row.event)
                     .await;
             }
+            if self.hub.is_submission_cancelled(&params.session_id, id) {
+                return Err(submission_cancelled());
+            }
             if stale {
                 return Err(branch_not_default());
             }
             (self.line_ended_aware(&session, &branch)?, tree)
         } else {
-            let line = self.line_ended_aware(&session, &branch)?;
             let tree = crate::agents::session_tree::tree(&session)?;
+            let line = match self.line(&session, &branch) {
+                Ok(line) => line,
+                Err(_) if ended_head(&session, &branch).unwrap_or(None).is_some() => {
+                    if let Some(id) = submission.as_deref()
+                        && self.hub.is_submission_cancelled(&params.session_id, id)
+                    {
+                        let exists_on_branch = match session_submission(&tree, id, None).await {
+                            Ok(Some(found)) => {
+                                found.published().await?.position.branch_id == branch
+                            }
+                            Ok(None) => false,
+                            Err(AgentError::AmbiguousSubmission(_)) => true,
+                            Err(error) => return Err(RpcError::from(error)),
+                        };
+                        if !exists_on_branch {
+                            return Err(submission_cancelled());
+                        }
+                    }
+                    return Err(RpcError::from(dim_agent_runtime::AgentError::BranchEnded(
+                        branch.clone(),
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(id) = submission.as_deref()
+                && self.hub.is_submission_cancelled(&params.session_id, id)
+            {
+                if let Some(event) = line.context().lookup(id.to_owned()).await? {
+                    return Ok(self.submitted(event, Vec::new(), None));
+                }
+                return Err(submission_cancelled());
+            }
             if require_default && tree.directory().default != branch {
                 return self
                     .receipt(&line, submission.as_deref())
@@ -432,16 +466,6 @@ impl Connection {
             (line, tree)
         };
         let publication = line.publication();
-        if let Some(id) = submission.as_deref()
-            && self.hub.is_submission_cancelled(&params.session_id, id)
-        {
-            if across.is_none()
-                && let Some(event) = line.context().lookup(id.to_owned()).await?
-            {
-                return Ok(self.submitted(event, Vec::new(), None));
-            }
-            return Err(submission_cancelled());
-        }
         let unavailable = || {
             RpcError::app(
                 -32000,
@@ -555,10 +579,23 @@ impl Connection {
                         .await;
                 }
             } else if admitted.is_none() {
-                return self
-                    .receipt(&line, submission.as_deref())
-                    .await?
-                    .ok_or_else(branch_not_default);
+                if let Some(reply) = self.receipt(&line, submission.as_deref()).await? {
+                    return Ok(reply);
+                }
+                if submission
+                    .as_deref()
+                    .is_some_and(|id| self.hub.is_submission_cancelled(&params.session_id, id))
+                {
+                    return Err(submission_cancelled());
+                }
+                return Err(branch_not_default());
+            }
+            if admitted.is_none()
+                && submission
+                    .as_deref()
+                    .is_some_and(|id| self.hub.is_submission_cancelled(&params.session_id, id))
+            {
+                return Err(submission_cancelled());
             }
             Some(admitted.ok_or_else(branch_not_default)?)
         } else {
