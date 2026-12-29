@@ -3189,9 +3189,10 @@ async fn replay_withdrawal_before_release(config: ServerConfig, stopped: bool) {
     .await
     .unwrap();
     let before = timeline.committed();
+    let held = "RELEASED_AFTER_WITHDRAWAL";
     let input = timeline
         .append(
-            EventKind::InputMessage(InputMessageData::text("held", Some(InputMode::Queue))).into(),
+            EventKind::InputMessage(InputMessageData::text(held, Some(InputMode::Queue))).into(),
         )
         .unwrap();
     for kind in [
@@ -3253,12 +3254,6 @@ async fn replay_withdrawal_before_release(config: ServerConfig, stopped: bool) {
             .await;
         assert_ok(&imported);
         let copy = imported["result"]["sessionId"].as_str().unwrap();
-        assert_ok(
-            &client
-                .rpc("session.attach", json!({"sessionId":copy}))
-                .await,
-        );
-        super::deletion::turn(&mut client, copy, "continue imported session").await;
         cases.push((copy.to_owned(), 1, 3));
     }
     assert_ok(&client.rpc("session.attach", params.clone()).await);
@@ -3288,7 +3283,7 @@ async fn replay_withdrawal_before_release(config: ServerConfig, stopped: bool) {
 
     let mut client = Client::new_version(&server, false, 3).await;
     assert_ok(&client.rpc("session.attach", params).await);
-    for (at, expected, turns) in [(before, 0, 1), (after, 1, 3)] {
+    for (at, expected, turns) in [(before, 0, 2), (after, 1, 4)] {
         let fork = client
             .rpc("session.fork", json!({"sessionId":id,"at":at}))
             .await;
@@ -3302,6 +3297,7 @@ async fn replay_withdrawal_before_release(config: ServerConfig, stopped: bool) {
     for (sid, expected, turns) in cases {
         if sid != id {
             assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+            super::deletion::turn(&mut client, &sid, "continue copy").await;
         }
         let pending = client
             .rpc(
@@ -3330,6 +3326,31 @@ async fn replay_withdrawal_before_release(config: ServerConfig, stopped: bool) {
                 .count(),
             turns
         );
+        let followup = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::TurnStart(d) => Some(&d.turn_id),
+                _ => None,
+            })
+            .unwrap();
+        let outcome = events.iter().find_map(|e| match &e.kind {
+            EventKind::TurnEnd(d) if &d.turn_id == followup => Some(&d.outcome),
+            _ => None,
+        });
+        assert!(
+            matches!(outcome, Some(TurnOutcome::Completed { .. })),
+            "{sid}: {outcome:?}"
+        );
+        let messages = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::ModelCall(d) if &d.turn_id == followup => Some(&d.request.messages),
+                _ => None,
+            })
+            .expect("followup called the model");
+        let sent = serde_json::to_string(messages).unwrap();
+        assert_eq!(sent.matches(held).count(), expected, "{sid}");
         let controls: Vec<_> = events
             .iter()
             .filter_map(|e| match &e.kind {
