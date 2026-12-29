@@ -281,6 +281,7 @@ pub(super) struct Delivery {
     frames: VecDeque<Encoded>,
     last: Option<v2::StateUpdate>,
     through: Option<u64>,
+    replay_markers: Option<HashSet<String>>,
 }
 
 impl Session {
@@ -319,7 +320,30 @@ impl Session {
         sent: prompts::subagents::Sent,
     ) -> Result<(), Error> {
         match sent {
-            prompts::subagents::Sent::Parent(update) => self.send_update(cx, outbox, root, update),
+            prompts::subagents::Sent::Parent(update) => {
+                let marker = self
+                    .v2
+                    .delivery
+                    .replay_markers
+                    .as_mut()
+                    .and_then(|markers| match &update {
+                        Update::SubagentUpdate(sub) => {
+                            let child = sub.session_id.to_string();
+                            markers.insert(child.clone()).then_some(child)
+                        }
+                        _ => None,
+                    });
+                self.send_update(cx, outbox, root, update)?;
+                if let Some(child) = marker {
+                    self.send_child_update(
+                        cx,
+                        outbox,
+                        &child,
+                        Update::ReplayComplete(v2::ReplayComplete::new()),
+                    )?;
+                }
+                Ok(())
+            }
             prompts::subagents::Sent::Child(id, update) => {
                 self.send_child_update(cx, outbox, &id, update)
             }
@@ -646,7 +670,8 @@ impl<'a> Read<'a> {
         }
         if s.config.methods.contains("session.collaboration.pending") {
             let delegations = self.delegations(rpc).await?;
-            s.v2.subagents.sync_pending(self.session_id, &delegations);
+            s.v2.subagents
+                .sync_pending(self.session_id, self.branch_id, &delegations);
         }
         let updates = if let Some(tasks) = tasks {
             if !replaying && s.config.methods.contains("session.tool.get") {
@@ -1488,7 +1513,7 @@ impl Replay {
                     let mut updates = s.project_v2(&event, &mut images);
                     let mut announced = Vec::new();
                     s.v2.subagents
-                        .replay_event(id, &event, &mut updates, &mut announced);
+                        .replay_event(id, branch, &event, &mut updates, &mut announced);
                     replayed_children.extend(announced);
                     for update in updates
                         .iter()
@@ -1961,9 +1986,11 @@ impl Gateway {
                         let old = if moved { s.switch_v2() } else { None };
                         s.v2.tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
-                        let subagent_sent =
-                            s.v2.subagents
-                                .adopt_switch(std::mem::take(&mut session.v2.subagents), moved);
+                        let subagent_sent = s.v2.subagents.adopt_switch(
+                            std::mem::take(&mut session.v2.subagents),
+                            &session.projection.branch,
+                            moved,
+                        );
                         s.adopt(*session, questions);
                         if snapshot_is_current {
                             s.interaction_update(
@@ -2182,7 +2209,7 @@ impl Gateway {
     }
 
     async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
-        let (requests, member_approvals) = self.drain_held(id, held, None).await?;
+        let (requests, member_approvals) = self.drain_held(id, held).await?;
         for request in requests {
             self.spawn(request);
         }
@@ -2196,7 +2223,6 @@ impl Gateway {
         &mut self,
         id: &str,
         held: Held,
-        mut replay_markers: Option<&mut HashSet<String>>,
     ) -> Result<
         (
             Vec<impl Future<Output = Work> + use<>>,
@@ -2251,8 +2277,10 @@ impl Gateway {
                                 v2::BackgroundWork::ToolCall(t) => {
                                     !s.v2.tools.covered(t.tool_call_id.0.as_ref(), u64::MAX)
                                 }
+                                v2::BackgroundWork::Subagent(_) => false,
                                 _ => true,
                             });
+                            list.extend(s.v2.subagents.background());
                         }
                         if s.v2.activity.reported && s.v2.delivery.last.as_ref() == Some(state) {
                             continue;
@@ -2271,21 +2299,6 @@ impl Gateway {
                         s.tracked_subagent_updates(id, &event)
                     };
                     for item in sent {
-                        if let Some(markers) = replay_markers.as_deref_mut()
-                            && let prompts::subagents::Sent::Parent(update) = &item
-                            && let Update::SubagentUpdate(sub) = update
-                            && markers.insert(sub.session_id.to_string())
-                        {
-                            let child = sub.session_id.to_string();
-                            s.send_subagent(&self.cx, &self.outbox, id, item)?;
-                            s.send_child_update(
-                                &self.cx,
-                                &self.outbox,
-                                &child,
-                                Update::ReplayComplete(v2::ReplayComplete::new()),
-                            )?;
-                            continue;
-                        }
                         s.send_subagent(&self.cx, &self.outbox, id, item)?;
                     }
                 }
@@ -2494,16 +2507,20 @@ impl Gateway {
         let mut requests = Vec::new();
         let mut member_approvals = Vec::new();
         if let ResumeState::Snapshot(snapshot) = &state
-            && let Some(Slot::Ready(previous)) = self.sessions.get(&id)
+            && let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id)
             && previous.projection.branch != snapshot.session.projection.branch
         {
+            if pending.replay {
+                previous.v2.delivery.replay_markers = Some(std::mem::take(&mut markers_sent));
+            }
             (requests, member_approvals) = self
-                .drain_held(
-                    &id,
-                    std::mem::take(&mut pending.held),
-                    pending.replay.then_some(&mut markers_sent),
-                )
+                .drain_held(&id, std::mem::take(&mut pending.held))
                 .await?;
+            if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id)
+                && let Some(markers) = previous.v2.delivery.replay_markers.take()
+            {
+                markers_sent = markers;
+            }
         }
         let mut moved_idle = None;
         let mut resets = Vec::new();
@@ -2557,10 +2574,11 @@ impl Gateway {
                             .tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
                     }
-                    previous
-                        .v2
-                        .subagents
-                        .adopt(std::mem::take(&mut session.v2.subagents), same_branch);
+                    previous.v2.subagents.adopt(
+                        std::mem::take(&mut session.v2.subagents),
+                        &session.projection.branch,
+                        same_branch,
+                    );
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {
@@ -2586,10 +2604,14 @@ impl Gateway {
             for sent in subagent_sync {
                 s.send_subagent(&self.cx, &self.outbox, &id, sent)?;
             }
+            if pending.replay {
+                s.v2.delivery.replay_markers = Some(markers_sent);
+            }
         }
-        let replay_markers = pending.replay.then_some(&mut markers_sent);
-        let (more_requests, more_member_approvals) =
-            self.drain_held(&id, pending.held, replay_markers).await?;
+        let (more_requests, more_member_approvals) = self.drain_held(&id, pending.held).await?;
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            s.v2.delivery.replay_markers = None;
+        }
         requests.extend(more_requests);
         member_approvals.extend(more_member_approvals);
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {

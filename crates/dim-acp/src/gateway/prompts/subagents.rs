@@ -58,6 +58,7 @@ struct Member {
     announced: bool,
     state: Option<StateUpdate>,
     current: Option<String>,
+    branch: Option<String>,
 }
 
 #[derive(Default)]
@@ -95,6 +96,7 @@ impl Subagents {
     pub(in crate::gateway) fn ensure_announced(
         &mut self,
         root: &str,
+        branch: &str,
         session_id: &str,
         delegation_id: &str,
         sent: &mut Vec<Sent>,
@@ -105,13 +107,19 @@ impl Subagents {
             return member.session.clone();
         }
         let title = self.pending.remove(delegation_id).flatten();
-        self.register(root, session_id, delegation_id, title);
+        self.register(root, branch, session_id, delegation_id, title);
         self.announce_if_needed(session_id, sent);
         self.members[session_id].session.clone()
     }
 
-    pub(in crate::gateway) fn event(&mut self, root: &str, event: &Event, sent: &mut Vec<Sent>) {
-        self.apply_event(root, event, &mut Sink::Live(sent));
+    pub(in crate::gateway) fn event(
+        &mut self,
+        root: &str,
+        branch: &str,
+        event: &Event,
+        sent: &mut Vec<Sent>,
+    ) {
+        self.apply_event(root, branch, event, &mut Sink::Live(sent));
     }
 
     pub(in crate::gateway) fn tracked_event(
@@ -123,21 +131,27 @@ impl Subagents {
         if let EventContent::CollaborationResult(data) = &event.content
             && self.ops.contains_key(&data.request_event_id)
         {
-            self.event(root, event, sent);
+            self.event(root, "", event, sent);
         }
     }
 
     pub(in crate::gateway) fn replay_event(
         &mut self,
         root: &str,
+        branch: &str,
         event: &Event,
         updates: &mut Vec<Update>,
         announced: &mut Vec<String>,
     ) {
-        self.apply_event(root, event, &mut Sink::Replay { updates, announced });
+        self.apply_event(
+            root,
+            branch,
+            event,
+            &mut Sink::Replay { updates, announced },
+        );
     }
 
-    fn apply_event(&mut self, root: &str, event: &Event, sink: &mut Sink<'_>) {
+    fn apply_event(&mut self, root: &str, branch: &str, event: &Event, sink: &mut Sink<'_>) {
         match &event.content {
             EventContent::CollaborationRequest(data) => {
                 self.pending.insert(event.id.clone(), data.title.clone());
@@ -159,7 +173,8 @@ impl Subagents {
                     } else {
                         return;
                     };
-                    let title_update = self.register(root, session_id, &data.op_event_id, title);
+                    let title_update =
+                        self.register(root, branch, session_id, &data.op_event_id, title);
                     self.emit_announce(session_id, title_update.as_deref(), sink);
                     match sink {
                         Sink::Live(sent) => {
@@ -182,8 +197,13 @@ impl Subagents {
                     if let Some(member_id) = self.ops.get(&data.request_event_id) {
                         (member_id.clone(), None)
                     } else if let Some(title) = self.pending.remove(&data.request_event_id) {
-                        let title_update =
-                            self.register(root, &data.session_id, &data.request_event_id, title);
+                        let title_update = self.register(
+                            root,
+                            branch,
+                            &data.session_id,
+                            &data.request_event_id,
+                            title,
+                        );
                         self.emit_announce(&data.session_id, title_update.as_deref(), sink);
                         (data.session_id.clone(), title_update)
                     } else {
@@ -199,6 +219,7 @@ impl Subagents {
                 let state = outcome_state(&data.outcome);
                 if let Some(member) = self.members.get_mut(&session_id) {
                     member.current = None;
+                    member.branch = None;
                 }
                 match sink {
                     Sink::Live(sent) => self.report(&session_id, state, title_update, sent),
@@ -217,6 +238,7 @@ impl Subagents {
         for member in self.members.values_mut() {
             if member.current.is_some() {
                 member.current = None;
+                member.branch = None;
                 member.state = None;
             }
         }
@@ -226,6 +248,7 @@ impl Subagents {
     pub(in crate::gateway) fn sync_pending(
         &mut self,
         root: &str,
+        branch: &str,
         delegations: &[dim_agent_types::PendingDelegation],
     ) {
         for delegation in delegations {
@@ -233,6 +256,7 @@ impl Subagents {
                 Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) => {
                     self.register(
                         root,
+                        branch,
                         session_id,
                         &delegation.event_id,
                         delegation.request.title.clone(),
@@ -251,7 +275,12 @@ impl Subagents {
         }
     }
 
-    pub(in crate::gateway) fn adopt(&mut self, mut snapshot: Self, same_branch: bool) {
+    pub(in crate::gateway) fn adopt(
+        &mut self,
+        mut snapshot: Self,
+        current_branch: &str,
+        same_branch: bool,
+    ) {
         if same_branch {
             for (member_id, next) in &mut snapshot.members {
                 if let Some(previous) = self.members.get(member_id)
@@ -266,13 +295,34 @@ impl Subagents {
                 }
             }
         }
+        for (member_id, mut previous) in std::mem::take(&mut self.members) {
+            let Some(op) = previous.current.clone() else {
+                continue;
+            };
+            if previous.branch.as_deref() == Some(current_branch)
+                || snapshot
+                    .members
+                    .get(&member_id)
+                    .is_some_and(|next| next.current.is_some())
+            {
+                continue;
+            }
+            previous.announced = false;
+            snapshot.ops.insert(op, member_id.clone());
+            snapshot.members.insert(member_id, previous);
+        }
         *self = snapshot;
     }
 
-    pub(in crate::gateway) fn adopt_switch(&mut self, snapshot: Self, moved: bool) -> Vec<Sent> {
+    pub(in crate::gateway) fn adopt_switch(
+        &mut self,
+        snapshot: Self,
+        current_branch: &str,
+        moved: bool,
+    ) -> Vec<Sent> {
         let mut sent = Vec::new();
         if !moved {
-            self.adopt(snapshot, true);
+            self.adopt(snapshot, current_branch, true);
             return sent;
         }
         for (op, title) in snapshot.pending {
@@ -283,16 +333,17 @@ impl Subagents {
         }
         for (member_id, next) in snapshot.members {
             if let Some(existing) = self.members.get_mut(&member_id) {
-                if existing.current.is_none() && next.current.is_some() {
+                if next.current.is_some() && existing.current != next.current {
                     existing.current = next.current;
-                    if let Some(title) = next.title
-                        && existing.title.as_deref() != Some(title.as_str())
-                    {
-                        existing.title = Some(title);
+                    existing.branch = next.branch;
+                    let title_update = next
+                        .title
+                        .filter(|title| existing.title.as_deref() != Some(title.as_str()));
+                    if let Some(title) = &title_update {
+                        existing.title = Some(title.clone());
                     }
                     if let Some(state) = next.state {
-                        let title = existing.title.clone();
-                        self.report(&member_id, state, title, &mut sent);
+                        self.report(&member_id, state, title_update, &mut sent);
                     }
                 }
             } else {
@@ -387,6 +438,7 @@ impl Subagents {
     fn register(
         &mut self,
         root: &str,
+        branch: &str,
         session_id: &str,
         op_event_id: &str,
         title: Option<String>,
@@ -395,6 +447,7 @@ impl Subagents {
             .insert(op_event_id.to_owned(), session_id.to_owned());
         if let Some(member) = self.members.get_mut(session_id) {
             member.current = Some(op_event_id.to_owned());
+            member.branch = Some(branch.to_owned());
             if let Some(next) = title
                 && member.title.as_deref() != Some(next.as_str())
             {
@@ -411,6 +464,7 @@ impl Subagents {
                 announced: false,
                 state: None,
                 current: Some(op_event_id.to_owned()),
+                branch: Some(branch.to_owned()),
             },
         );
         None

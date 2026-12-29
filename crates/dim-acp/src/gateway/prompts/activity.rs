@@ -477,7 +477,9 @@ impl Session {
     ) -> Vec<subagents::Sent> {
         let before = self.v2.subagents.background();
         let mut sent = Vec::new();
-        self.v2.subagents.event(root, event, &mut sent);
+        self.v2
+            .subagents
+            .event(root, &self.projection.branch, event, &mut sent);
         if before != self.v2.subagents.background()
             && let Some(update) = self.background_changed()
         {

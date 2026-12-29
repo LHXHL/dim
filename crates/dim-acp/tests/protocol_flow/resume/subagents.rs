@@ -1176,3 +1176,314 @@ async fn tracked_subagent_settles_after_switching_default_branch() {
     );
     h.finish().await;
 }
+
+async fn resume_updates(h: &mut Harness, id: u64) -> Vec<Value> {
+    let mut updates = Vec::new();
+    loop {
+        let f = h.frame().await;
+        if f["id"] == id {
+            assert!(f["result"].is_object(), "{f}");
+            return updates;
+        }
+        assert_eq!(f["method"], "session/update", "{f}");
+        updates.push(f["params"].clone());
+    }
+}
+
+async fn open_subagents_session(h: &mut Harness, c: &mut Controls) {
+    let first = begin(h, c, 2).await;
+    c.ok(&first, page(8, json!([])));
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId": "main", "through": 8, "requests": []}),
+    )
+    .await;
+    c.directory("main").await;
+    resume_updates(h, 2).await;
+}
+
+async fn start_running_member(h: &mut Harness, c: &Controls) {
+    c.event("main", collab_request("r", 9, None));
+    c.event("main", collab_delivered_ok(10, "r", "m"));
+    session_update(h, "session", "subagent_update").await;
+    session_update(h, &child_session_id("m"), "state_update").await;
+    session_update(h, "session", "subagent_update").await;
+    session_update(h, "session", "state_update").await;
+}
+
+#[tokio::test]
+async fn cold_replay_sends_child_marker_for_delegation_held_as_notice() {
+    let (mut h, mut c) = initialized_subagents().await;
+    let first = begin(&mut h, &mut c, 2).await;
+    c.ok(&first, page(8, json!([])));
+    let cut = c.call("session.collaboration.pending").await;
+    c.event("main", collab_request("new", 9, Some("Late")));
+    c.event("main", collab_delivered_ok(10, "new", "m"));
+    c.ok(
+        &cut,
+        json!({"branchId": "main", "through": 8, "requests": []}),
+    );
+    c.directory("main").await;
+    let frames = resume_updates(&mut h, 2).await;
+    h.finish().await;
+    let child = child_session_id("m");
+    let kinds: Vec<_> = frames
+        .iter()
+        .filter(|f| f["sessionId"] == child)
+        .map(|f| f["update"]["sessionUpdate"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["replay_complete", "state_update"],
+        "{}",
+        json!(frames)
+    );
+}
+
+#[tokio::test]
+async fn replay_after_default_branch_change_preserves_other_branch_subagent() {
+    let (mut h, mut c) = initialized_subagents().await;
+    open_subagents_session(&mut h, &mut c).await;
+    start_running_member(&mut h, &c).await;
+    let child = child_session_id("m");
+    let tree = json!({
+        "defaultBranchId": "other",
+        "branches": [
+            {"branchId": "main", "head": 11, "state": "open"},
+            {"branchId": "other", "head": 8, "parentBranchId": "main", "branchPoint": 5, "state": "open"}
+        ]
+    });
+    c.event("main", changed("other", 11));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId": "other", "through": 8, "turn": null}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId": "other", "through": 8, "requests": []}),
+    )
+    .await;
+    c.answer("session.branches", tree.clone()).await;
+    c.event("other", turn("other-turn", 9, None));
+    assert_eq!(
+        session_update(&mut h, "session", "state_update").await["background"][0]["sessionId"],
+        child
+    );
+    let tree = json!({
+        "defaultBranchId": "other",
+        "branches": [
+            {"branchId": "main", "head": 11, "state": "open"},
+            {"branchId": "other", "head": 9, "parentBranchId": "main", "branchPoint": 5, "state": "open"}
+        ]
+    });
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence": 11})).await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(9, json!([]))).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    c.answer(
+        "session.history",
+        page(9, json!([turn("other-turn", 9, None)])),
+    )
+    .await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId": "other", "through": 9, "requests": []}),
+    )
+    .await;
+    c.answer("session.branches", tree).await;
+    let frames = resume_updates(&mut h, 3).await;
+    assert!(
+        frames.iter().any(|f| {
+            f["sessionId"] == "session"
+                && f["update"]["sessionUpdate"] == "subagent_update"
+                && f["update"]["sessionId"] == child
+        }),
+        "{}",
+        json!(frames)
+    );
+    assert!(
+        frames.iter().any(|f| {
+            f["sessionId"] == child && f["update"]["sessionUpdate"] == "replay_complete"
+        }),
+        "{}",
+        json!(frames)
+    );
+    let last_root = frames
+        .iter()
+        .rev()
+        .find(|f| f["sessionId"] == "session" && f["update"]["sessionUpdate"] == "state_update")
+        .unwrap();
+    assert_eq!(
+        last_root["update"]["background"],
+        json!([{"type": "subagent", "sessionId": child}]),
+        "{}",
+        json!(frames)
+    );
+    c.event(
+        "main",
+        collab_result(12, "r", "m", json!({"status": "completed"})),
+    );
+    c.event("other", turn("other-turn", 10, Some("done")));
+    let mut after = Vec::new();
+    loop {
+        let f = h.frame().await;
+        after.push(f["params"].clone());
+        if f["params"]["sessionId"] == "session" && f["params"]["update"]["state"] == "idle" {
+            break;
+        }
+    }
+    h.finish().await;
+    assert!(
+        after
+            .iter()
+            .any(|f| f["sessionId"] == child && f["update"]["state"] == "idle")
+    );
+    assert_eq!(after.last().unwrap()["update"]["background"], json!([]));
+}
+
+#[tokio::test]
+async fn held_parent_state_updates_use_current_subagent_background() {
+    let (mut h, mut c) = initialized_subagents().await;
+    open_subagents_session(&mut h, &mut c).await;
+    c.event("main", turn("turn", 9, None));
+    assert_eq!(
+        session_update(&mut h, "session", "state_update").await["state"],
+        "running"
+    );
+    let first = begin(&mut h, &mut c, 3).await;
+    c.ok(&first, page(9, json!([turn("turn", 9, None)])));
+    let cut = c.call("session.collaboration.pending").await;
+    c.event("main", collab_request("new", 10, None));
+    c.event("main", collab_delivered_ok(11, "new", "m"));
+    c.event("main", turn("turn", 12, Some("done")));
+    c.ok(
+        &cut,
+        json!({"branchId": "main", "through": 9, "requests": []}),
+    );
+    c.directory("main").await;
+    let frames = resume_updates(&mut h, 3).await;
+    let last = frames
+        .iter()
+        .rev()
+        .find(|f| f["sessionId"] == "session" && f["update"]["sessionUpdate"] == "state_update")
+        .unwrap();
+    assert_eq!(
+        last["update"]["background"],
+        json!([{"sessionId": child_session_id("m"), "type": "subagent"}]),
+        "{}",
+        json!(frames)
+    );
+
+    let first = begin(&mut h, &mut c, 4).await;
+    c.ok(
+        &first,
+        page(
+            12,
+            json!([
+                collab_request("new", 10, None),
+                collab_delivered_ok(11, "new", "m")
+            ]),
+        ),
+    );
+    let cut = c.call("session.collaboration.pending").await;
+    c.event(
+        "main",
+        collab_result(13, "new", "m", json!({"status": "completed"})),
+    );
+    c.event("main", turn("parent", 14, None));
+    c.ok(
+        &cut,
+        json!({
+            "branchId": "main",
+            "through": 12,
+            "requests": [pending_delegation("new", 10, None, Some("m"))]
+        }),
+    );
+    c.directory("main").await;
+    let frames = resume_updates(&mut h, 4).await;
+    h.finish().await;
+    let last = frames
+        .iter()
+        .rev()
+        .find(|f| f["sessionId"] == "session" && f["update"]["sessionUpdate"] == "state_update")
+        .unwrap();
+    assert_eq!(last["update"]["background"], json!([]), "{}", json!(frames));
+}
+
+#[tokio::test]
+async fn reused_worker_on_new_branch_supersedes_offline_delegation() {
+    let (mut h, mut c) = initialized_subagents().await;
+    open_subagents_session(&mut h, &mut c).await;
+    start_running_member(&mut h, &c).await;
+    let child = child_session_id("m");
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(
+        session_update(&mut h, &child, "state_update").await["state"],
+        "unknown"
+    );
+    session_update(&mut h, "session", "subagent_update").await;
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence": 12})).await;
+    let tree = json!({
+        "defaultBranchId": "other",
+        "branches": [
+            {"branchId": "main", "head": 12, "state": "open"},
+            {"branchId": "other", "head": 8, "parentBranchId": "main", "branchPoint": 5, "state": "open"}
+        ]
+    });
+    c.answer("session.branches", tree.clone()).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId": "other", "through": 8, "turn": null}),
+    )
+    .await;
+    c.answer(
+        "session.history",
+        page(
+            8,
+            json!([
+                collab_request("new", 7, Some("New task")),
+                collab_delivered_ok(8, "new", "m")
+            ]),
+        ),
+    )
+    .await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({
+            "branchId": "other",
+            "through": 8,
+            "requests": [pending_delegation("new", 7, Some("New task"), Some("m"))]
+        }),
+    )
+    .await;
+    c.answer("session.branches", tree).await;
+    c.event(
+        "other",
+        collab_result(9, "new", "m", json!({"status": "completed"})),
+    );
+    c.event("other", turn("next", 10, None));
+    let mut frames = Vec::new();
+    loop {
+        let f = h.frame().await;
+        frames.push(f["params"].clone());
+        if f["params"]["sessionId"] == "session" && f["params"]["update"]["state"] == "running" {
+            break;
+        }
+    }
+    h.finish().await;
+    assert_eq!(
+        frames.last().unwrap()["update"]["background"],
+        json!([]),
+        "{}",
+        json!(frames)
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["sessionId"] == child && f["update"]["stopReason"] == "end_turn")
+    );
+}
