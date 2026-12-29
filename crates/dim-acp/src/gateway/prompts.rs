@@ -683,20 +683,25 @@ impl State {
         Ok(())
     }
     fn finish(&mut self, i: usize, result: Result<String, Error>) -> Result<(), Error> {
+        self.settle(i, result, false)
+    }
+    fn settle(&mut self, i: usize, res: Result<String, Error>, unknown: bool) -> Result<(), Error> {
         let p = self.pending.remove(i);
-        if result.is_err() {
-            self.submissions
-                .retain(|r| r.token != p.token || matches!(r.stop, SubmissionStop::InFlight(_)));
+        if res.is_err() {
+            self.submissions.retain(|r| match (&r.stop, unknown) {
+                (SubmissionStop::InFlight(_), _) | (SubmissionStop::Wanted, true) => true,
+                _ => r.token != p.token,
+            });
         }
         p.done.cancel();
         if self.pending.is_empty() {
             self.seen.clear();
         }
-        if let (Ok(mid), Some(key)) = (&result, p.key) {
+        if let (Ok(mid), Some(key)) = (&res, p.key) {
             self.done.insert(key, mid.clone());
         }
         for reply in p.replies {
-            reply.respond_with_result(result.clone().map(v2::PromptResponse::new))?;
+            reply.respond_with_result(res.clone().map(v2::PromptResponse::new))?;
         }
         Ok(())
     }
@@ -1686,7 +1691,7 @@ impl Gateway {
                         if s.removal.is_some() {
                             v.close_error = Some(e.clone());
                         }
-                        v.finish(i, Err(e))?;
+                        v.settle(i, Err(e), v.pending[i].sent)?;
                     }
                 }
             }
