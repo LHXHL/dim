@@ -607,7 +607,7 @@ pub(crate) struct Snapshot {
     session: Box<Session>,
     updates: Vec<Update>,
     questions: Vec<PendingQuestions>,
-    replayed_children: HashSet<String>,
+    replayed_children: HashMap<String, Option<String>>,
     checked_subagent_branches: HashSet<String>,
     default: Option<String>,
 }
@@ -1385,7 +1385,7 @@ async fn snapshot(
         result
     } else {
         read.current(rpc, &mut session).await?;
-        (Vec::new(), HashSet::new())
+        (Vec::new(), HashMap::new())
     };
     let cut = refresh_config(rpc, id, branch, &mut session.config, read.through).await?;
     session.v2.activity.config_through = cut;
@@ -1730,7 +1730,7 @@ impl Replay {
         rpc: &Rpc,
         id: &str,
         s: &mut Session,
-    ) -> Result<(Vec<(u64, Update)>, HashSet<String>), Error> {
+    ) -> Result<(Vec<(u64, Update)>, HashMap<String, Option<String>>), Error> {
         let Self {
             publisher,
             chain,
@@ -1738,7 +1738,6 @@ impl Replay {
             delivered,
         } = self;
         let mut states = Vec::new();
-        let mut replayed_children = HashSet::new();
         let mut bytes = 0;
         let mut queue = ReplayQueue::default();
         for index in 0..=chain.current() {
@@ -1774,10 +1773,8 @@ impl Replay {
                     step(s.hydrate_v2(rpc, id, &event)).await?;
                     let mut images = Vec::new();
                     let mut updates = s.project_v2(&event, &mut images);
-                    let mut announced = Vec::new();
                     s.v2.subagents
-                        .replay_event(id, branch, &event, &mut updates, &mut announced);
-                    replayed_children.extend(announced);
+                        .replay_event(id, branch, &event, &mut updates);
                     for update in updates
                         .iter()
                         .filter(|u| matches!(u, Update::ToolCallUpdate(_)))
@@ -1848,7 +1845,7 @@ impl Replay {
         if !publisher.outbox.replay_fits(HELD_BYTES) {
             step(publisher.outbox.drained()).await?;
         }
-        Ok((states, replayed_children))
+        Ok((states, s.v2.subagents.replayed_titles()))
     }
 }
 
@@ -2904,12 +2901,15 @@ impl Gateway {
                 source: attached.title_source,
             },
         );
-        let mut announced = match &mut state {
-            ResumeState::Snapshot(snapshot) => std::mem::take(&mut snapshot.replayed_children),
-            ResumeState::Live(_) => HashSet::new(),
+        let mut reported: prompts::subagents::Reported = match &mut state {
+            ResumeState::Snapshot(snapshot) => snapshot
+                .replayed_children
+                .drain()
+                .map(|(child, title)| (child, (None, title)))
+                .collect(),
+            ResumeState::Live(_) => HashMap::new(),
         };
         let mut markers_sent = HashSet::new();
-        let mut reported_states = HashMap::new();
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
@@ -2919,12 +2919,11 @@ impl Gateway {
             && let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id)
             && previous.projection.branch != snapshot.session.projection.branch
         {
-            let pre_sync = previous.v2.subagents.resync(
-                &mut announced,
-                pending.replay,
-                &mut markers_sent,
-                &mut reported_states,
-            );
+            let pre_sync =
+                previous
+                    .v2
+                    .subagents
+                    .resync(pending.replay, &mut markers_sent, &mut reported);
             for sent in pre_sync {
                 previous.send_subagent(&self.cx, &self.outbox, &id, sent)?;
             }
@@ -2938,10 +2937,7 @@ impl Gateway {
                 if let Some(markers) = previous.v2.delivery.replay_markers.take() {
                     markers_sent = markers;
                 }
-                previous
-                    .v2
-                    .subagents
-                    .record_reported(&mut announced, &mut reported_states);
+                previous.v2.subagents.record_reported(&mut reported);
             }
         }
         let mut moved_idle = Vec::new();
@@ -3040,12 +3036,9 @@ impl Gateway {
             for update in resets.into_iter().chain(moved_idle).chain(updates) {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
-            let subagent_sync = s.v2.subagents.resync(
-                &mut announced,
-                pending.replay,
-                &mut markers_sent,
-                &mut reported_states,
-            );
+            let subagent_sync =
+                s.v2.subagents
+                    .resync(pending.replay, &mut markers_sent, &mut reported);
             for sent in subagent_sync {
                 s.send_subagent(&self.cx, &self.outbox, &id, sent)?;
             }
