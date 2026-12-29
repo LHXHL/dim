@@ -3816,8 +3816,10 @@ impl Gateway {
                     && let Some(args) = args
                 {
                     let rpc = self.rpc.clone();
-                    if method == "approval.respond"
-                        && args.get("grantScope").and_then(Value::as_str) == Some("session")
+                    if (method == "approval.respond"
+                        && args.get("grantScope").and_then(Value::as_str) == Some("session"))
+                        || (self.protocol == ProtocolVersion::V2
+                            && method == "session.question.respond")
                     {
                         self.spawn_generation(generation, async move {
                             Work::AnswerResult {
@@ -3836,13 +3838,29 @@ impl Gateway {
             }
             Work::AnswerResult { stop, key, result } => {
                 if let Err(error) = result
-                    && crate::interaction::retryable(&error)
                     && !stop.is_cancelled()
-                    && let Some(interaction) = self.interactions.get(&key)
                 {
-                    let session = interaction.session.clone();
-                    self.refused.insert(key, (session.clone(), error.message));
-                    self.ask_refused(&session);
+                    if self
+                        .interactions
+                        .get(&key)
+                        .is_some_and(|interaction| interaction.question.is_some())
+                    {
+                        if error
+                            .data
+                            .as_ref()
+                            .is_some_and(|data| data["code"] == "native_error")
+                            && let Some(interaction) = self.interactions.remove(&key)
+                        {
+                            interaction.token.cancel();
+                            self.questions(&interaction.session);
+                        }
+                    } else if crate::interaction::retryable(&error)
+                        && let Some(interaction) = self.interactions.get(&key)
+                    {
+                        let session = interaction.session.clone();
+                        self.refused.insert(key, (session.clone(), error.message));
+                        self.ask_refused(&session);
+                    }
                 }
             }
             Work::Command {

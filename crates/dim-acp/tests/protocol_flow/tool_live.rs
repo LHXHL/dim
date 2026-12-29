@@ -727,3 +727,76 @@ async fn v1_only_never_declares_tool_live_and_dual_v1_drops_live_notices() {
     c.ok(&respond, json!({}));
     h.finish().await;
 }
+
+async fn open_waiting_question(h: &mut Harness, c: &mut Controls) -> Value {
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.event(
+        "main",
+        batch_event(10, "b1", "r1", json!([ask("q1", "First?")])),
+    );
+    assert_eq!(h.frame().await["params"]["update"]["status"], "pending");
+    send_live(c, live_snapshot("main", 1, &[("r1", "q1")], None));
+    h.state("requires_action").await;
+    let form = h.frame().await;
+    assert_eq!(form["method"], FORM);
+    form
+}
+
+#[tokio::test]
+async fn rejected_v2_question_answer_reopens_form_while_still_waiting() {
+    let (mut h, mut c) = open_live().await;
+    let first = open_waiting_question(&mut h, &mut c).await;
+
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","id":first["id"],"result":{"action":"accept","content":{"q0":"Yes"}}}),
+    )
+    .await;
+    let first_answer = c.call("session.question.respond").await;
+    assert_eq!(first_answer["params"]["callId"], "q1");
+    c.reject(&first_answer, "connection_busy");
+
+    let second = h.frame().await;
+    assert_eq!(second["method"], FORM);
+    assert_ne!(second["id"], first["id"]);
+    expect_no_frames(&mut h, &mut c, 3).await;
+
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","id":second["id"],"result":{"action":"accept","content":{"q0":"No"}}}),
+    )
+    .await;
+    let second_answer = c.call("session.question.respond").await;
+    assert_eq!(second_answer["params"]["callId"], "q1");
+    c.ok(&second_answer, json!({}));
+
+    send_live(&c, live_snapshot("main", 2, &[], None));
+    c.event("main", batch_result(11, "b1", "r1", &["q1"]));
+    h.state("running").await;
+    assert_eq!(h.frame().await["params"]["update"]["status"], "completed");
+    c.event("main", turn("turn", 12, Some("end_turn")));
+    h.state("idle").await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn rejected_v2_question_answer_does_not_reopen_after_withdrawal() {
+    let (mut h, mut c) = open_live().await;
+    let form = open_waiting_question(&mut h, &mut c).await;
+
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"accept","content":{"q0":"Yes"}}}),
+    )
+    .await;
+    let answer = c.call("session.question.respond").await;
+    assert_eq!(answer["params"]["callId"], "q1");
+
+    send_live(&c, live_snapshot("main", 2, &[], None));
+    expect_no_frames(&mut h, &mut c, 3).await;
+
+    c.reject(&answer, "connection_busy");
+    expect_no_frames(&mut h, &mut c, 4).await;
+    h.finish().await;
+}
