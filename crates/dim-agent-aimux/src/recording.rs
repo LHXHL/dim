@@ -10,6 +10,8 @@ use aimux_provider_utils::{
     DiagnosticScope, ExchangePolicy, ExchangePolicyLookup, Fetch, FetchError, FetchFunction,
     FetchObserver, FetchRequest, FetchResponse, baseline_exchange_policy, observe_leaf,
 };
+use dim_agent_capabilities::host::HostError;
+use dim_agent_types::ModelFailureKind;
 use std::{
     path::Path,
     sync::{Arc, RwLock},
@@ -124,6 +126,15 @@ pub(crate) struct Capture {
     terminal: Option<OutcomeRecord>,
 }
 
+pub(crate) fn failure_kind(error: &HostError) -> ModelFailureKind {
+    match error {
+        HostError::Failed {
+            model: Some(facts), ..
+        } => facts.kind,
+        _ => ModelFailureKind::Unknown,
+    }
+}
+
 impl Capture {
     pub(crate) fn observe(&self, inner: FetchFunction) -> FetchFunction {
         let observer: Arc<dyn FetchObserver> = Arc::new(RecorderFetchObserver::for_call(
@@ -149,11 +160,11 @@ impl Capture {
         ));
     }
 
-    pub(crate) fn failed(&mut self) {
+    pub(crate) fn failed(&mut self, kind: ModelFailureKind) {
         self.terminal = Some(OutcomeRecord {
             status: OutcomeStatus::Error,
             error: Some(RecordedOutcomeError {
-                name: "ModelError".into(),
+                name: format!("{kind:?}"),
             }),
             error_detail: Captured::Forbidden {
                 reason: ForbiddenReason::CapturePolicy,

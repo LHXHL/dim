@@ -970,7 +970,7 @@ impl ModelDriver for AimuxDriver {
                                 )
                             });
                             if let Some(pending) = pending.as_mut() {
-                                pending.failed();
+                                pending.failed(crate::recording::failure_kind(&error));
                             }
                             return Err(error);
                         }
@@ -984,7 +984,7 @@ impl ModelDriver for AimuxDriver {
                                         stream::STREAM_IDLE_TIMEOUT.as_secs()
                                     ));
                                     if let Some(pending) = pending.as_mut() {
-                                        pending.failed();
+                                        pending.failed(crate::recording::failure_kind(&error));
                                     }
                                     return Err(error);
                                 }
@@ -1008,7 +1008,7 @@ impl ModelDriver for AimuxDriver {
                                     stream::STREAM_IDLE_TIMEOUT.as_secs()
                                 ));
                                 if let Some(pending) = pending.as_mut() {
-                                    pending.failed();
+                                    pending.failed(crate::recording::failure_kind(&error));
                                 }
                                 return Err(error);
                             }
@@ -1025,7 +1025,7 @@ impl ModelDriver for AimuxDriver {
                                 Ok(result) => break result,
                                 Err(error) => {
                                     if let Some(pending) = pending.as_mut() {
-                                        pending.failed();
+                                        pending.failed(crate::recording::failure_kind(&error));
                                     }
                                     return Err(error);
                                 }

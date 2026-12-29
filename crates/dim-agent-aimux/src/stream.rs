@@ -591,10 +591,13 @@ pub(crate) fn convert_on_route(
         }
         drop(stream);
         if let Some(capture) = &mut recording
-            && !matches!(terminal, Some(Ok(_)) | Some(Err(HostError::Cancelled(_))))
             && !generation.is_cancelled()
         {
-            capture.failed();
+            match &terminal {
+                Some(Ok(_)) | Some(Err(HostError::Cancelled(_))) => {}
+                Some(Err(error)) => capture.failed(crate::recording::failure_kind(error)),
+                None => capture.failed(ModelFailureKind::MalformedResponse),
+            }
         }
         drop(recording);
         drop(calls);
