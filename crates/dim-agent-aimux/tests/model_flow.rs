@@ -1677,6 +1677,7 @@ async fn recorded_failures_and_cancellations_close_their_record() {
             .await;
         assert_eq!(lines.len(), 1, "one line for a failed call");
         assert_eq!(lines[0]["outcome"]["status"], "error");
+        assert_eq!(lines[0]["outcome"]["errorDetail"]["type"], "forbidden");
         assert_eq!(lines[0]["exchanges"][0]["response"]["status"], 401);
         assert!(lines[0]["complete"].as_bool().unwrap());
 

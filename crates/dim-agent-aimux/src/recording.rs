@@ -1,6 +1,6 @@
 use aimux_devtools::recording::{
-    Exchange, JsonlRecorder, OutcomeRecord, OutcomeStatus, RecordedOutcomeError, Recorder,
-    RecorderFetchObserver, RecordingError,
+    Captured, Exchange, ForbiddenReason, JsonlRecorder, OutcomeRecord, OutcomeStatus,
+    RecordedOutcomeError, Recorder, RecorderFetchObserver, RecordingError,
 };
 use aimux_provider::{
     options::CallOptions,
@@ -156,6 +156,9 @@ impl Capture {
             error: Some(RecordedOutcomeError {
                 name: "ModelError".into(),
             }),
+            error_detail: Captured::Forbidden {
+                reason: ForbiddenReason::CapturePolicy,
+            },
             ..OutcomeRecord::default()
         });
     }
