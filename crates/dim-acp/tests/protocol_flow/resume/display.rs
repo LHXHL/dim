@@ -183,19 +183,27 @@ fn tool_events() -> Vec<Value> {
 }
 
 fn completed_write(seq: u64, bytes: usize) -> [Value; 2] {
-    let id = format!("write-{seq}");
+    completed_call(
+        seq,
+        "write",
+        json!({"path":"out","content":"x".repeat(bytes)}),
+        json!({"content":"written"}),
+    )
+}
+
+fn completed_call(seq: u64, name: &str, input: Value, result: Value) -> [Value; 2] {
+    let id = format!("{name}-{seq}");
     [
         step(
             seq,
             "tool-call",
-            json!({"calls":[{"id":id,"name":"write",
-            "input":{"path":"out","content":"x".repeat(bytes)}}]}),
+            json!({"calls":[{"id":id,"name":name,"input":input}]}),
         ),
         step(
             seq + 1,
             "tool-result",
             json!({"call_event_id":format!("step-{seq}"),
-            "results":[{"call_id":id,"result":{"content":"written"}}]}),
+            "results":[{"call_id":id,"result":result}]}),
         ),
     ]
 }
@@ -248,22 +256,23 @@ async fn close_after_resume_does_not_publish_unseen_results() {
     h.finish().await;
 }
 
-async fn replay_writes(count: u64) -> usize {
+async fn replay_finished_calls(
+    count: u64,
+    events: impl Fn(u64) -> [Value; 2],
+    check: impl Fn(&Value),
+) -> usize {
     let (mut h, mut c) = initialized().await;
     let mut request = begin(&mut h, &mut c, 2).await;
     let through = 2 * count + 1;
     for seq in (1..through).step_by(2) {
         c.ok(
             &request,
-            json!({"events":completed_write(seq, 128*1024),
+            json!({"events":events(seq),
             "through":through,"nextAfter":seq+1,"done":false}),
         );
         let call = update(&mut h, "tool_call_update").await;
         assert_eq!(call["status"], "completed");
-        assert_eq!(
-            call["rawInput"]["content"].as_str().unwrap().len(),
-            128 * 1024
-        );
+        check(&call);
         drop(call);
         request = c.call("session.history").await;
         assert_eq!(request["params"]["after"], seq + 1);
@@ -278,8 +287,7 @@ async fn replay_writes(count: u64) -> usize {
     retained
 }
 
-#[tokio::test]
-async fn finished_tool_payloads_are_released_during_replay_and_after_resume() {
+async fn measure_allocations(measure: impl Future<Output = ()>) {
     const CHILD: &str = "DIM_TEST_ACP_TOOL_ALLOCATIONS";
     const COMPLETED: &str = "DIM_TEST_ACP_TOOL_ALLOCATIONS_COMPLETED";
     let thread = std::thread::current();
@@ -299,21 +307,63 @@ async fn finished_tool_payloads_are_released_during_replay_and_after_resume() {
         );
         return;
     }
-    let short = replay_writes(8).await;
-    let long = replay_writes(48).await;
-    let (h, _c) = resume_with_finished_writes(8).await;
-    let few = allocation::live();
-    h.finish().await;
-    let (h, _c) = resume_with_finished_writes(48).await;
-    let many = allocation::live();
-    h.finish().await;
-    eprintln!(
-        "replay={short}/{long} resume={few}/{many} peak={}",
-        allocation::peak()
-    );
-    assert!(long < short + 512 * 1024);
-    assert!(many < few + 512 * 1024);
+    measure.await;
     println!("{COMPLETED}");
+}
+
+#[tokio::test]
+async fn finished_edit_patches_are_released_during_replay() {
+    measure_allocations(async {
+        let hunks = format!("@@ -1,2 +1,2 @@\n {}\n-old\n+new\n", "x".repeat(60 * 1024));
+        let edit = |seq| {
+            completed_call(
+                seq,
+                "edit",
+                json!({"path":"out","edits":[{"oldText":"old","newText":"new"}]}),
+                json!({"content":"edited","structuredContent":{"fileChange":{
+                    "path":"/out","operation":"modify","hunks":hunks
+                }}}),
+            )
+        };
+        let check_patch = |call: &Value| {
+            let diff = &call["content"][1];
+            assert_eq!(diff["type"], "diff");
+            assert!(diff["patch"]["text"].as_str().unwrap().ends_with(&hunks));
+        };
+        let few_edits = replay_finished_calls(8, edit, check_patch).await;
+        let many_edits = replay_finished_calls(128, edit, check_patch).await;
+        eprintln!("edit replay={few_edits}/{many_edits}");
+        assert!(many_edits < few_edits + 512 * 1024);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn finished_tool_payloads_are_released_during_replay_and_after_resume() {
+    measure_allocations(async {
+        let write = |seq| completed_write(seq, 128 * 1024);
+        let check_input = |call: &Value| {
+            assert_eq!(
+                call["rawInput"]["content"].as_str().unwrap().len(),
+                128 * 1024
+            );
+        };
+        let short = replay_finished_calls(8, write, check_input).await;
+        let long = replay_finished_calls(48, write, check_input).await;
+        let (h, _c) = resume_with_finished_writes(8).await;
+        let few = allocation::live();
+        h.finish().await;
+        let (h, _c) = resume_with_finished_writes(48).await;
+        let many = allocation::live();
+        h.finish().await;
+        eprintln!(
+            "replay={short}/{long} resume={few}/{many} peak={}",
+            allocation::peak()
+        );
+        assert!(long < short + 512 * 1024);
+        assert!(many < few + 512 * 1024);
+    })
+    .await;
 }
 
 type Calls = std::collections::BTreeMap<String, Value>;
