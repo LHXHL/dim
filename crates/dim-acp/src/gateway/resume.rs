@@ -3463,7 +3463,7 @@ impl Gateway {
                         chain: None,
                         before: None,
                     });
-                    session.projection.through = cut;
+                    session.projection.through = if branch == ROOT_BRANCH_ID { at } else { 0 };
                     session.v2.activity.config_through = cut;
                     if let Some(tree) = &tree {
                         session.v2.default_through = default_through(tree);

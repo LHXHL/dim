@@ -1250,13 +1250,24 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_session_surfaces_question_published_before_attach() {
+    question_before_attach(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_surfaces_question_published_before_attach_once() {
+    question_before_attach(true).await;
+}
+
+async fn question_before_attach(fork: bool) {
     let store = Store::new();
     let mut cfg = store.config();
     cfg.session_defaults.tools = Some(vec!["ask_user".into()]);
     cfg.session_defaults.permission_policy.allowed_tools = vec!["ask_user".into()];
-    let model = Arc::new(TurnBatchesModel::new(vec![vec![question_call(
-        "q-1", "Start?",
-    )]]));
+    let mut batches = vec![vec![question_call("q-1", "Start?")]];
+    if fork {
+        batches.insert(0, vec![]);
+    }
+    let model = Arc::new(TurnBatchesModel::new(batches));
     let server = launch_inner_with_model(
         Arc::new(MockTools),
         Some(model),
@@ -1269,8 +1280,41 @@ async fn new_session_surfaces_question_published_before_attach() {
     let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
     let mut peer = LivePeer::connect(&server).await;
 
+    let source = if fork {
+        let id = create_live_session(
+            &mut native,
+            &store.0,
+            json!(["ask_user"]),
+            json!(["ask_user"]),
+        )
+        .await;
+        assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":id,"branchId":"main","text":"initial"}),
+                )
+                .await,
+        );
+        assert_ok(
+            &native
+                .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+                .await,
+        );
+        Some(id)
+    } else {
+        None
+    };
     let hold = server.hold_next_attach_registration().unwrap();
-    let req = peer.peer.send("session/new", json!({"cwd": store.0})).await;
+    let req = match &source {
+        Some(id) => {
+            peer.peer
+                .send("session/fork", json!({"sessionId":id,"cwd":store.0}))
+                .await
+        }
+        None => peer.peer.send("session/new", json!({"cwd": store.0})).await,
+    };
     within(
         "gateway before listener registration",
         hold.entered.notified(),
@@ -1279,7 +1323,12 @@ async fn new_session_surfaces_question_published_before_attach() {
 
     let listed = native.rpc("session.summaries", json!({})).await;
     assert_ok(&listed);
-    let sid = listed["result"][0]["sessionId"]
+    let sid = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"].as_str() != source.as_deref())
+        .unwrap()["sessionId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1330,7 +1379,22 @@ async fn new_session_surfaces_question_published_before_attach() {
         })
         .await;
     peer.wait_state("requires_action").await;
-    assert_eq!(peer.states(), ["requires_action"]);
+    if fork {
+        peer.ok("session/resume", json!({"sessionId":sid,"cwd":store.0}))
+            .await;
+        peer.barrier().await;
+        assert!(peer.states().contains(&"running"));
+        assert_eq!(peer.states().last(), Some(&"requires_action"));
+        assert!(
+            !peer
+                .requests
+                .iter()
+                .any(|r| r["method"] == "elicitation/create")
+        );
+        peer.peer.updates.clear();
+    } else {
+        assert_eq!(peer.states(), ["requires_action"]);
+    }
 
     peer.respond(&form, json!({"action": "accept", "content": {"q0": "Yes"}}))
         .await;
