@@ -41,14 +41,16 @@ type lanControlStatus struct {
 }
 
 type lanTerminalControl struct {
+	row     context.Context
 	mu      sync.Mutex
 	seq     uint64
 	status  lanControlStatus
 	changed chan struct{}
 }
 
-func newLANTerminalControl() *lanTerminalControl {
+func newLANTerminalControl(row context.Context) *lanTerminalControl {
 	return &lanTerminalControl{
+		row:     row,
 		status:  lanControlStatus{Cursor: "0", Phase: "starting"},
 		changed: make(chan struct{}),
 	}
@@ -69,12 +71,24 @@ func (c *lanTerminalControl) set(phase, localAddress, lastError string) {
 }
 
 func (c *lanTerminalControl) Status(_ context.Context) (lanControlStatus, error) {
+	if c.row != nil {
+		if err := c.row.Err(); err != nil {
+			return lanControlStatus{}, err
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.status, nil
 }
 
 func (c *lanTerminalControl) WaitForChange(ctx context.Context, cursor string) (lanControlStatus, error) {
+	var rowDone <-chan struct{}
+	if c.row != nil {
+		if err := c.row.Err(); err != nil {
+			return lanControlStatus{}, err
+		}
+		rowDone = c.row.Done()
+	}
 	for {
 		c.mu.Lock()
 		if c.status.Cursor != cursor {
@@ -87,29 +101,48 @@ func (c *lanTerminalControl) WaitForChange(ctx context.Context, cursor string) (
 		select {
 		case <-ctx.Done():
 			return lanControlStatus{}, ctx.Err()
+		case <-rowDone:
+			return lanControlStatus{}, c.row.Err()
 		case <-ch:
 		}
 	}
+}
+
+func lanTerminalError(err error) string {
+	if code := tcp.TransportErrorCode(err); code != "connection-failed" {
+		return code
+	}
+	return err.Error()
 }
 
 var lanTerminalRow = rutis.Define(rutis.Plugin[lanTerminalConfig]{
 	Name:     "dim-lan-terminal",
 	Provides: rutis.Provides{"lanControl": rutis.MethodsOf[*lanTerminalControl]()},
 	Apply: func(row *rutis.Ctx, cfg lanTerminalConfig) error {
+		serviceName := cfg.ControlService
+		if serviceName == "" {
+			serviceName = "lanControl"
+		}
+		ctrl := newLANTerminalControl(row)
+		fail := func(detail string) error {
+			ctrl.set("failed", "", detail)
+			row.Provide(serviceName, ctrl)
+			return nil
+		}
 		if cfg.Terminal.TLS == nil || cfg.Terminal.SettingsDir == "" || cfg.Terminal.Endpoint == "" {
-			return errors.New("lan terminal listener requires TLS material, settings directory, and endpoint")
+			return fail("lan terminal listener requires TLS material, settings directory, and endpoint")
 		}
 		caPEM, err := os.ReadFile(cfg.Terminal.TLS.CA)
 		if err != nil {
-			return err
+			return fail(err.Error())
 		}
 		caPool := x509.NewCertPool()
 		if !caPool.AppendCertsFromPEM(caPEM) {
-			return errors.New("invalid LAN client issuer certificate")
+			return fail("invalid LAN client issuer certificate")
 		}
 		serverCert, err := tls.LoadX509KeyPair(cfg.Terminal.TLS.Cert, cfg.Terminal.TLS.Key)
 		if err != nil {
-			return err
+			return fail(err.Error())
 		}
 		bindHost := cfg.BindHost
 		if bindHost == "" {
@@ -117,19 +150,14 @@ var lanTerminalRow = rutis.Define(rutis.Plugin[lanTerminalConfig]{
 		}
 		ln, err := (&net.ListenConfig{}).Listen(row, "tcp", net.JoinHostPort(bindHost, strconv.Itoa(cfg.Port)))
 		if err != nil {
-			return err
+			return fail(lanTerminalError(err))
 		}
 		peers, err := newPeerSessionRegistry(row, cfg.Terminal.SettingsDir, cfg.Terminal.Link, cfg.Terminal.Generation)
 		if err != nil {
 			_ = ln.Close()
-			return err
+			return fail(err.Error())
 		}
-		ctrl := newLANTerminalControl()
 		ctrl.set("listening", ln.Addr().String(), "")
-		serviceName := cfg.ControlService
-		if serviceName == "" {
-			serviceName = "lanControl"
-		}
 		row.Provide(serviceName, ctrl)
 		row.Effect(func(context.Context) error {
 			_ = ln.Close()
@@ -166,7 +194,7 @@ func serveLANTerminal(
 		raw, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() == nil {
-				ctrl.set("failed", "", err.Error())
+				ctrl.set("failed", "", lanTerminalError(err))
 			}
 			return
 		}

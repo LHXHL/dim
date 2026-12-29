@@ -216,7 +216,7 @@ func startTestLANServer(t *testing.T, dir string) *testLANServer {
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
-		serveLANTerminal(ctx, ctx, ln, caPool, serverCert, cfg, sessions, peers, newLANTerminalControl())
+		serveLANTerminal(ctx, ctx, ln, caPool, serverCert, cfg, sessions, peers, newLANTerminalControl(ctx))
 	}()
 	t.Cleanup(func() {
 		cancel()
