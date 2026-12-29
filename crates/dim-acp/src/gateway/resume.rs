@@ -190,6 +190,7 @@ enum Output {
 pub(super) struct Held {
     output: VecDeque<Output>,
     bytes: usize,
+    pub(super) live: prompts::Live,
 }
 
 fn size(value: &impl Serialize) -> Result<usize, Error> {
@@ -277,6 +278,12 @@ impl Held {
     }
 
     pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
+        if rpc::is_tool_live_notice(method, params) {
+            let snapshot: dim_agent_types::ToolLiveSnapshot =
+                decode_native(params["data"].clone())?;
+            self.live.accept(snapshot);
+            return Ok(true);
+        }
         let bytes = size(params)?;
         if is_title_notice(method, params)
             && let Some(pos) = self
@@ -343,7 +350,13 @@ enum Reconnect {
 }
 
 pub(crate) enum SyncResult {
-    Attached(Box<Attached>, String, u64, Vec<PendingQuestions>),
+    Attached(
+        Box<Attached>,
+        String,
+        u64,
+        Vec<PendingQuestions>,
+        prompts::Live,
+    ),
     History(VecDeque<Event>, u64, Option<u64>),
     Live,
     Snapshot(Snapshot),
@@ -443,6 +456,9 @@ impl prompts::State {
         if method == "approval.request" && switch.reconnecting() {
             return switch.held.push(method, params);
         }
+        if rpc::is_tool_live_notice(method, params) {
+            return switch.held.push(method, params).map(|_| true);
+        }
         if !matches!(
             method,
             "session.event" | "session.display" | "session.model.progress"
@@ -475,6 +491,7 @@ impl prompts::State {
             return Ok(true);
         }
         if !switch.held.push(method, params)? {
+            let live = std::mem::take(&mut switch.held.live);
             for item in std::mem::take(&mut switch.held).output {
                 if let Output::Notice(method, params) = item
                     && method == "approval.request"
@@ -482,6 +499,7 @@ impl prompts::State {
                     switch.held.push(&method, &params)?;
                 }
             }
+            switch.held.live = live;
             switch.stale = true;
             self.recheck();
         }
@@ -493,6 +511,7 @@ pub(crate) struct Ready {
     state: ResumeState,
     attached: Attached,
     goal: Option<dim_agent_types::GoalRead>,
+    live: prompts::Live,
 }
 
 enum ResumeState {
@@ -985,6 +1004,46 @@ async fn refresh_config(
     Ok(cut)
 }
 
+async fn read_open_live(
+    rpc: &Rpc,
+    session_id: &str,
+    branch: Option<&str>,
+    tree: Option<&BranchDirectory>,
+    other_branches: bool,
+    live: &mut prompts::Live,
+) -> Result<(), Error> {
+    let others = tree
+        .filter(|_| other_branches)
+        .into_iter()
+        .flat_map(|tree| tree.branches.iter())
+        .filter(|item| Some(item.branch_id.as_str()) != branch && item.state != "ended")
+        .map(|item| item.branch_id.as_str());
+    for branch_id in branch.into_iter().chain(others) {
+        let snapshot: dim_agent_types::ToolLiveSnapshot = step(rpc.typed(
+            dim_agent_types::TOOL_LIVE_FEATURE,
+            encode_native(Target {
+                session_id,
+                branch_id,
+            })?,
+        ))
+        .await?;
+        if snapshot.branch_id != branch_id {
+            return Err(Error::internal_error());
+        }
+        live.accept(snapshot);
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct ActiveResume {
+    branch: String,
+    through: u64,
+    goal: bool,
+    tool_live: bool,
+    questions: bool,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit resume preparation inputs"
@@ -994,7 +1053,7 @@ async fn prepare(
     id: &str,
     args: v2::ResumeSessionRequest,
     replay: Option<Publisher>,
-    active: Option<(String, u64, bool)>,
+    active: Option<ActiveResume>,
     receipts: prompts::State,
     goals: bool,
     turn_ids: bool,
@@ -1033,12 +1092,26 @@ async fn prepare(
     };
     let tree = directory(rpc, id).await?;
     let branch = default_branch(Some(&tree), &attached);
-    let active_match = active.filter(|(name, _, _)| name == branch);
-    let delivered = active_match.as_ref().map(|(_, seq, _)| *seq);
-    let active_goal = active_match.is_some_and(|(_, _, goal)| goal);
+    let active_match = active.filter(|entry| entry.branch == branch);
+    let delivered = active_match.as_ref().map(|entry| entry.through);
+    let active_goal = active_match.as_ref().is_some_and(|entry| entry.goal);
+    let active_tool_live = active_match.as_ref().is_some_and(|entry| entry.tool_live);
+    let active_questions = active_match.as_ref().is_some_and(|entry| entry.questions);
     let live = replay.is_none() && delivered.is_some();
     let configuring = !args.config_options.is_empty();
     if live && !configuring {
+        let mut live_state = prompts::Live::default();
+        if active_tool_live {
+            read_open_live(
+                rpc,
+                id,
+                Some(branch),
+                Some(&tree),
+                active_questions,
+                &mut live_state,
+            )
+            .await?;
+        }
         let goal = if goals && active_goal {
             super::read_goal(rpc, id, branch, delivered.unwrap_or(0))
                 .await
@@ -1050,6 +1123,7 @@ async fn prepare(
             state: ResumeState::Live(None),
             attached,
             goal,
+            live: live_state,
         }));
     }
     let mut config = branch_config(rpc, id, branch, Some(&attached)).await?;
@@ -1072,6 +1146,18 @@ async fn prepare(
     }
     if live {
         let cut = refresh_config(rpc, id, branch, &mut config, None).await?;
+        let mut live_state = prompts::Live::default();
+        if config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE) {
+            read_open_live(
+                rpc,
+                id,
+                Some(branch),
+                Some(&tree),
+                config.methods.contains("session.question.pending"),
+                &mut live_state,
+            )
+            .await?;
+        }
         let goal = if goals && config.methods.contains("session.goal.get") {
             super::read_goal(rpc, id, branch, cut.max(delivered.unwrap_or(0)))
                 .await
@@ -1083,6 +1169,7 @@ async fn prepare(
             state: ResumeState::Live(Some((Box::new(config), cut))),
             attached,
             goal,
+            live: live_state,
         }));
     }
     let replay = if let Some(replay) = replay {
@@ -1150,6 +1237,7 @@ async fn prepare(
         state: ResumeState::Snapshot(snapshot),
         attached,
         goal,
+        live: prompts::Live::default(),
     }))
 }
 
@@ -1243,6 +1331,21 @@ async fn snapshot(
     }
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
+    }
+    if session
+        .config
+        .methods
+        .contains(dim_agent_types::TOOL_LIVE_FEATURE)
+    {
+        read_open_live(
+            rpc,
+            id,
+            Some(branch),
+            tree,
+            session.config.methods.contains("session.question.pending"),
+            &mut session.v2.live,
+        )
+        .await?;
     }
     let verified = directory(rpc, id).await?;
     session.v2.default_through = default_through(&verified);
@@ -1821,6 +1924,7 @@ impl Gateway {
         let current = s.projection.branch.clone();
         let after = s.projection.through;
         let questions = s.config.methods.contains("session.question.pending");
+        let tool_live = s.config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE);
         let turn_ids = s.turn_ids;
         let mcp = self.mcp.clone();
         self.spawn(async move {
@@ -1839,11 +1943,18 @@ impl Gateway {
                             let skip = (branch == current).then_some(branch.as_str());
                             open_questions(&rpc, &id, tree.as_ref(), skip, &mut pages).await?;
                         }
+                        let mut live = prompts::Live::default();
+                        if tool_live {
+                            let read_branch = (branch == current).then_some(branch.as_str());
+                            read_open_live(&rpc, &id, read_branch, tree.as_ref(), questions, &mut live)
+                                .await?;
+                        }
                         Ok(SyncResult::Attached(
                             Box::new(attached),
                             branch,
                             tree.as_ref().map_or(0, default_through),
                             pages,
+                            live,
                         ))
                     }
                     Some(Reconnect::History(through)) => {
@@ -1948,8 +2059,11 @@ impl Gateway {
                     return Ok(());
                 }
                 Ok(SyncResult::Attached(..)) if switch.closed() => {}
-                Ok(SyncResult::Attached(attached, branch, confirmed, pages)) => {
+                Ok(SyncResult::Attached(attached, branch, confirmed, pages, live)) => {
                     s.v2.default_through = s.v2.default_through.max(confirmed);
+                    for snapshot in live.into_snapshots() {
+                        switch.held.live.accept(snapshot);
+                    }
                     let Some(Reconnect::Attach(same)) = switch.reconnect else {
                         unreachable!()
                     };
@@ -2085,7 +2199,15 @@ impl Gateway {
                             s.refresh_compactions(&session.v2.activity, &mut updates)
                         };
                         let old_settled = old.iter().any(|u| matches!(u, Update::StateUpdate(_)));
+                        let held_live =
+                            std::mem::take(&mut s.v2.switching.as_mut().unwrap().held.live);
+                        let incoming_live = std::mem::take(&mut session.v2.live);
                         s.adopt(*session, questions);
+                        self.apply_live_set(&id, incoming_live);
+                        self.apply_live_set(&id, held_live);
+                        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+                            return Ok(());
+                        };
                         if snapshot_is_current {
                             s.interaction_update(
                                 &id,
@@ -2105,10 +2227,15 @@ impl Gateway {
                         if configured {
                             self.update_configured(&id).await?;
                         }
-                    } else if let Some(current) =
-                        s.snapshot(None).filter(|u| Some(u) != before.as_ref())
-                    {
-                        s.send_update(&self.cx, &self.outbox, &id, current)?;
+                    } else {
+                        let incoming_live = std::mem::take(&mut session.v2.live);
+                        self.apply_live_set(&id, incoming_live);
+                        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+                            && let Some(current) =
+                                s.snapshot(None).filter(|u| Some(u) != before.as_ref())
+                        {
+                            s.send_update(&self.cx, &self.outbox, &id, current)?;
+                        }
                     }
                 }
             }
@@ -2139,6 +2266,10 @@ impl Gateway {
             if s.removal.is_none() {
                 s.v2.destination = None;
             }
+            self.apply_live_set(&id, finished.held.live);
+            let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+                return Ok(());
+            };
             if let Some(update) =
                 s.interaction_update(&id, &self.interactions, InteractionChange::Resumed)
             {
@@ -2242,11 +2373,13 @@ impl Gateway {
                 s.config_delivery = ConfigDelivery::Held;
                 let branch = s.projection.branch.as_str();
                 (
-                    Some((
-                        branch.into(),
-                        s.projection.through,
-                        s.config.methods.contains("session.goal.get"),
-                    )),
+                    Some(ActiveResume {
+                        branch: branch.into(),
+                        through: s.projection.through,
+                        goal: s.config.methods.contains("session.goal.get"),
+                        tool_live: s.config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE),
+                        questions: s.config.methods.contains("session.question.pending"),
+                    }),
                     s.v2.for_snapshot(args.replay_from.is_some().then_some(branch)),
                 )
             }
@@ -2397,6 +2530,7 @@ impl Gateway {
                 }
             }
         }
+        self.apply_live_set(id, held.live);
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
             if !waiting.is_empty() {
                 let connection = s.images.connection.clone();
@@ -2432,6 +2566,7 @@ impl Gateway {
         };
         pending.stop.cancel();
         pending.reply.respond_with_error(self.missing(id.into()))?;
+        self.apply_live_set(id, held.live);
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
             s.removal = Some(Removal::Closed);
             self.withdraw_interactions(id);
@@ -2585,6 +2720,7 @@ impl Gateway {
             state,
             attached,
             goal,
+            live,
         } = *ready;
         let mut latest_title = pending.held.take_title();
         HeldTitle::update(
@@ -2629,6 +2765,7 @@ impl Gateway {
                 s.title_revision = None;
                 let mut updates = s.v2.tools.calls(false);
                 updates.extend(s.active_compactions(Some(s.projection.through), None));
+                self.apply_live_set(&id, live);
                 updates
             }
             ResumeState::Snapshot(Snapshot {
@@ -2682,8 +2819,10 @@ impl Gateway {
                             session.active_compactions(None, Some(&previous.v2.compaction_ended)),
                         );
                     }
+                    let incoming_live = std::mem::take(&mut session.v2.live);
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
+                    self.apply_live_set(&id, incoming_live);
                 } else {
                     if !pending.replay {
                         session.v2.tools.discard_snapshot_results();

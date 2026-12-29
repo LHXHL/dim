@@ -604,6 +604,7 @@ struct Interaction {
     branch: String,
     member: Option<MemberInteraction>,
     approval: Option<crate::interaction::Approval>,
+    question: Option<(String, String)>,
 }
 impl Interaction {
     fn foreground(&self, id: &str, branch: &str, turn: &str) -> bool {
@@ -1124,6 +1125,7 @@ impl Gateway {
             token: token.clone(),
             member,
             approval: Some(approval.clone()),
+            question: None,
         };
         let withdraw = self.closing.contains_key(&approval.session_id)
             || session
@@ -3238,6 +3240,7 @@ impl Gateway {
                                         session.v2.track_tools(
                                             &branch,
                                             current_turn.as_deref(),
+                                            &event.id,
                                             &event.content,
                                         );
                                     }
@@ -4490,7 +4493,9 @@ impl Gateway {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && s.v2.hold_switch(&method, &params)?
             {
-                self.questions(id);
+                if !rpc::is_tool_live_notice(&method, &params) {
+                    self.questions(id);
+                }
                 return Ok(());
             }
         }
@@ -4644,6 +4649,12 @@ impl Gateway {
                         title.title_source,
                     )
                     .await?;
+                } else if self.protocol == ProtocolVersion::V2
+                    && notice.source == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
+                    && notice.kind == dim_agent_types::TOOL_LIVE_NOTICE_KIND
+                {
+                    let snapshot: dim_agent_types::ToolLiveSnapshot = decode_native(notice.data)?;
+                    self.apply_tool_live(&notice.session_id, snapshot)?;
                 }
             }
             _ => {}
@@ -4979,8 +4990,16 @@ impl Gateway {
         if v2 {
             match &notice.event.content {
                 EventContent::TurnEnd(end)
-                    if notice.event.sequence > session.projection.through
-                        && notice.branch_id == session.projection.branch =>
+                    if notice.event.sequence
+                        > if notice.branch_id == session.projection.branch {
+                            session.projection.through
+                        } else {
+                            session
+                                .question_through
+                                .get(&notice.branch_id)
+                                .copied()
+                                .unwrap_or(0)
+                        } =>
                 {
                     session.questions.clear_branch(&notice.branch_id);
                     interactions.retain(|_, interaction| {
@@ -5427,6 +5446,80 @@ impl Gateway {
         });
     }
 
+    fn apply_live_set(&mut self, id: &str, live: prompts::Live) -> bool {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
+            return false;
+        };
+        let mut changed = Vec::new();
+        for snapshot in live.into_snapshots() {
+            let branch = snapshot.branch_id.clone();
+            if session.adopt_tool_live(snapshot) {
+                changed.push(branch);
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        if self.protocol == ProtocolVersion::V2
+            && session
+                .config
+                .methods
+                .contains(dim_agent_types::TOOL_LIVE_FEATURE)
+        {
+            let mut withdrawn = Vec::new();
+            self.interactions.retain(|_, interaction| {
+                if interaction.session == id
+                    && changed.iter().any(|branch| branch == &interaction.branch)
+                    && let Some((request_id, call_id)) = &interaction.question
+                    && !session.v2.live.waiting_contains(
+                        &interaction.branch,
+                        request_id,
+                        call_id,
+                    )
+                {
+                    interaction.token.cancel();
+                    withdrawn.push((
+                        interaction.branch.clone(),
+                        request_id.clone(),
+                        call_id.clone(),
+                    ));
+                    return false;
+                }
+                true
+            });
+            for (branch, request_id, call_id) in withdrawn {
+                let call = session
+                    .questions
+                    .calls()
+                    .find(|call| {
+                        call.branch_id == branch
+                            && call.request_id == request_id
+                            && call.call_id == call_id
+                    })
+                    .cloned();
+                if let Some(call) = call {
+                    session.questions.remove(&call);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_tool_live(
+        &mut self,
+        id: &str,
+        snapshot: dim_agent_types::ToolLiveSnapshot,
+    ) -> Result<(), Error> {
+        let mut live = prompts::Live::default();
+        live.accept(snapshot);
+        if !self.apply_live_set(id, live) {
+            return Ok(());
+        }
+        self.interaction_state(id)?;
+        self.questions(id);
+        Ok(())
+    }
+
     fn questions(&mut self, id: &str) {
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return;
@@ -5444,7 +5537,17 @@ impl Gateway {
         {
             return;
         }
-        let calls: Vec<_> = session.questions.calls().cloned().collect();
+        let live_questions = self.protocol == ProtocolVersion::V2
+            && session
+                .config
+                .methods
+                .contains(dim_agent_types::TOOL_LIVE_FEATURE);
+        let calls: Vec<_> = session
+            .questions
+            .calls()
+            .filter(|call| !live_questions || session.v2.live.is_waiting(call))
+            .cloned()
+            .collect();
         for call in calls {
             let key = crate::interaction::key(
                 "question",
@@ -5469,6 +5572,7 @@ impl Gateway {
                     token: token.clone(),
                     member: None,
                     approval: None,
+                    question: Some((call.request_id.clone(), call.call_id.clone())),
                 },
             );
             let cx = self.cx.clone();

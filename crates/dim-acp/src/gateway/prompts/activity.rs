@@ -4,9 +4,79 @@ use crate::{
     projection::{compaction_id, tool_id},
 };
 use dim_agent_types::{
-    ApprovalDecision, CompactionTrigger, ContentBlock, ContextCompactionResult, markup,
+    ApprovalDecision, BranchSource, CompactionTrigger, ContentBlock, ContextCompactionResult,
+    TOOL_LIVE_FEATURE, ToolLiveBatch, ToolLivePhase, ToolLiveSnapshot, markup,
 };
 use v2::{SessionUpdate as Update, StopReason as Reason};
+
+#[derive(Default)]
+pub(in crate::gateway) struct Live {
+    snapshots: HashMap<String, ToolLiveSnapshot>,
+}
+
+impl Live {
+    pub(in crate::gateway) fn accept(
+        &mut self,
+        snapshot: ToolLiveSnapshot,
+    ) -> Option<Option<ToolLiveBatch>> {
+        if self
+            .snapshots
+            .get(&snapshot.branch_id)
+            .is_some_and(|current| snapshot.revision <= current.revision)
+        {
+            return None;
+        }
+        let next = snapshot
+            .batch
+            .as_ref()
+            .map(|batch| (batch.request_id.as_str(), batch.call_event_id.as_str()));
+        let exited = self
+            .snapshots
+            .get(&snapshot.branch_id)
+            .and_then(|previous| previous.batch.as_ref())
+            .filter(|previous| {
+                next != Some((
+                    previous.request_id.as_str(),
+                    previous.call_event_id.as_str(),
+                ))
+            })
+            .cloned();
+        self.snapshots.insert(snapshot.branch_id.clone(), snapshot);
+        Some(exited)
+    }
+
+    pub(in crate::gateway) fn clear(&mut self) {
+        self.snapshots.clear();
+    }
+
+    pub(in crate::gateway) fn into_snapshots(self) -> impl Iterator<Item = ToolLiveSnapshot> {
+        self.snapshots.into_values()
+    }
+
+    pub(in crate::gateway) fn batch(&self, branch: &str) -> Option<&ToolLiveBatch> {
+        self.snapshots
+            .get(branch)
+            .and_then(|snapshot| snapshot.batch.as_ref())
+    }
+
+    pub(in crate::gateway) fn waiting_contains(
+        &self,
+        branch: &str,
+        request_id: &str,
+        call_id: &str,
+    ) -> bool {
+        self.snapshots.get(branch).is_some_and(|snapshot| {
+            snapshot
+                .waiting
+                .iter()
+                .any(|item| item.request_id == request_id && item.call_id == call_id)
+        })
+    }
+
+    pub(in crate::gateway) fn is_waiting(&self, call: &dim_client::question::Call) -> bool {
+        self.waiting_contains(&call.branch_id, &call.request_id, &call.call_id)
+    }
+}
 
 pub(in crate::gateway) enum InteractionChange<'a> {
     Refresh,
@@ -32,6 +102,7 @@ pub(in crate::gateway) struct Activity {
     pub(super) compacting: HashMap<u64, ActiveCompaction>,
     retire_through: Option<u64>,
     tools: HashSet<String>,
+    batches: HashSet<(String, String)>,
     requires_action: bool,
     model: LastModel,
     deferred: Option<Reason>,
@@ -150,12 +221,15 @@ impl State {
         &mut self,
         branch: &str,
         turn: Option<&str>,
+        event_id: &str,
         event: &EventContent,
     ) {
         let Some(turn) = turn else { return };
         let tools = &mut self.activity.tools;
+        let batches = &mut self.activity.batches;
         match event {
             EventContent::ToolCall(batch) if batch.turn_id == turn => {
+                batches.insert((batch.request_id.clone(), event_id.to_owned()));
                 for call in &batch.calls {
                     if call.name != dim_client::question::TOOL {
                         tools.insert(tool_id(branch, &batch.request_id, &call.id));
@@ -166,6 +240,11 @@ impl State {
                 tools.remove(&tool_id(branch, &d.request_id, &d.call_id));
             }
             EventContent::ToolResult(d) if d.turn_id == turn => {
+                if let Some(call_event_id) = &d.call_event_id {
+                    batches.remove(&(d.request_id.clone(), call_event_id.clone()));
+                } else {
+                    batches.retain(|(request_id, _)| request_id != &d.request_id);
+                }
                 for result in &d.results {
                     tools.remove(&tool_id(branch, &d.request_id, &result.call_id));
                 }
@@ -176,6 +255,41 @@ impl State {
 }
 
 impl Session {
+    pub(in crate::gateway) fn adopt_tool_live(&mut self, snapshot: ToolLiveSnapshot) -> bool {
+        let branch = snapshot.branch_id.clone();
+        let Some(exited) = self.v2.live.accept(snapshot) else {
+            return false;
+        };
+        if let Some(batch) = exited
+            && branch == self.projection.branch
+            && self
+                .v2
+                .activity
+                .batches
+                .remove(&(batch.request_id.clone(), batch.call_event_id))
+        {
+            for call in &batch.calls {
+                self.v2
+                    .activity
+                    .tools
+                    .remove(&tool_id(&branch, &batch.request_id, &call.call_id));
+            }
+        }
+        true
+    }
+
+    fn matching_live_batch(&self) -> Option<&ToolLiveBatch> {
+        let batch = self.v2.live.batch(&self.projection.branch)?;
+        self.v2
+            .activity
+            .batches
+            .iter()
+            .any(|(request_id, call_event_id)| {
+                request_id == &batch.request_id && call_event_id == &batch.call_event_id
+            })
+            .then_some(batch)
+    }
+
     pub(in crate::gateway) fn interaction_update(
         &mut self,
         id: &str,
@@ -206,19 +320,30 @@ impl Session {
                 None
             };
         }
+        if !self.v2.commands.is_empty() || !self.v2.activity.compacting.is_empty() {
+            return self.waiting_v2(false);
+        }
         let permissions: HashSet<_> = interactions
             .values()
             .filter(|request| request.session == id)
             .filter_map(|request| self.permission_call(request.approval.as_ref()?))
             .collect();
-        if !self.v2.commands.is_empty()
-            || !self.v2.activity.compacting.is_empty()
-            || !self.v2.activity.tools.is_subset(&permissions)
-        {
+        if let Some(batch) = self.matching_live_batch() {
+            if batch
+                .calls
+                .iter()
+                .any(|call| call.phase == ToolLivePhase::Active)
+            {
+                return self.waiting_v2(false);
+            }
+        } else if !self.v2.activity.tools.is_subset(&permissions) {
             return self.waiting_v2(false);
         }
+        let live_questions = self.config.methods.contains(TOOL_LIVE_FEATURE);
         let question = self.config.methods.contains("session.question.respond")
-            && self.questions.calls().any(|call| call.branch_id == *branch);
+            && self.questions.calls().any(|call| {
+                call.branch_id == *branch && (!live_questions || self.v2.live.is_waiting(call))
+            });
         let waiting = question || !permissions.is_empty();
         if waiting || resumed {
             self.waiting_v2(waiting)
@@ -249,8 +374,22 @@ impl Session {
         interactions: &HashMap<String, Interaction>,
     ) -> Option<Update> {
         let id = self.permission_call(approval)?;
-        if matches!(decision, Some(ApprovalDecision::Deny)) {
+        let denied = matches!(decision, Some(ApprovalDecision::Deny));
+        if denied {
             self.v2.activity.tools.remove(&id);
+        }
+        let managed = self.matching_live_batch().is_some_and(|batch| {
+            matches!(
+                approval.source.as_ref(),
+                Some(BranchSource::Tool {
+                    request_id,
+                    call_id,
+                    ..
+                }) if request_id == &batch.request_id
+                    && batch.calls.iter().any(|call| call.call_id == *call_id)
+            )
+        });
+        if denied || managed {
             return self.interaction_update(
                 &approval.session_id,
                 interactions,
@@ -379,6 +518,7 @@ impl Session {
         }
         self.v2.activity.ended_through = sequence;
         self.v2.activity.tools.clear();
+        self.v2.activity.batches.clear();
         self.v2.activity.requires_action = false;
         let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
             && self.projection.turn.as_deref() == Some(id);
@@ -743,6 +883,7 @@ impl Session {
         self.v2.track_tools(
             &self.projection.branch,
             self.projection.turn.as_deref(),
+            &event.id,
             &event.content,
         );
         let activity = &mut self.v2.activity;
@@ -752,6 +893,7 @@ impl Session {
             EventContent::TurnStart(d) => {
                 if projection.turn.as_ref() != Some(&d.turn_id) {
                     activity.tools.clear();
+                    activity.batches.clear();
                     activity.requires_action = false;
                 }
                 activity.interrupted = false;

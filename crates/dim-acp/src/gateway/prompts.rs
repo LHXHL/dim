@@ -2,7 +2,7 @@ mod activity;
 mod receipts;
 pub(super) mod tools;
 use super::*;
-pub(super) use activity::{ImageRead, InteractionChange};
+pub(super) use activity::{ImageRead, InteractionChange, Live};
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -15,6 +15,7 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) activity: activity::Activity,
+    pub(super) live: activity::Live,
     pub(super) compaction_ended: HashSet<String>,
     pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
@@ -425,6 +426,7 @@ impl State {
 
     fn lost(&mut self) {
         self.switching = None;
+        self.live.clear();
         self.turn_inputs.clear();
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
