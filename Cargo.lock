@@ -77,19 +77,19 @@ dependencies = [
 
 [[package]]
 name = "aimux-core"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "293610acd532bc369924d5fbebdf94aa32d4de3fcbe0486a2c163ac2ff5ffdb8"
+checksum = "a647fa61f3b0c04277c5d42e8457423973cdb173dfcfde6b1b00d28c584d31a2"
 dependencies = [
  "aimux-provider",
  "aimux-provider-utils",
  "async-stream",
  "async-trait",
  "base64 0.22.1",
- "bytes",
  "futures",
  "indexmap 2.14.1",
  "jsonschema",
+ "pin-project-lite",
  "rand 0.8.8",
  "schemars 1.2.2",
  "serde",
@@ -101,10 +101,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "aimux-provider"
-version = "0.8.1"
+name = "aimux-devtools"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "594998f4b9ffe9edba8c17b27cdf28e6a0c7e767cd91ab275588aa26609960ae"
+checksum = "77599235444c8398ea6a4c5d9c1f3212a96a81cd1308371c904abf071de24a02"
+dependencies = [
+ "aimux-core",
+ "aimux-provider",
+ "aimux-provider-utils",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "http",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "aimux-provider"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06540a7cda7dbc14692d1b4fbbe9bc1433ac595ff5611dc2e3bf7455893250bb"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -123,9 +146,9 @@ dependencies = [
 
 [[package]]
 name = "aimux-provider-utils"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9199dfaa373be2f0c8927567fdc749df9d48a42841b19a885d0ed3919f5e2b10"
+checksum = "b830afcc8962ced193c004fef2d0e4799fa8dee3163ac01832bb6e080a54e493"
 dependencies = [
  "aimux-provider",
  "async-stream",
@@ -150,18 +173,16 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.24.0",
  "tracing",
- "tracing-subscriber",
  "url",
  "webpki-roots 0.26.11",
 ]
 
 [[package]]
 name = "aimux-providers"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a4586bea21a3c73779b3d8aa728d392b78e0548d5487bd546d5cd7ba9a6ad00"
+checksum = "c9740eae656e0315da5ec2650016355a06e15bb12f95cc3e9ca3fee7cdd23cdb"
 dependencies = [
- "aimux-core",
  "aimux-provider",
  "aimux-provider-utils",
  "async-stream",
@@ -1141,6 +1162,7 @@ name = "dim-agent-aimux"
 version = "0.1.0-alpha.44"
 dependencies = [
  "aimux-core",
+ "aimux-devtools",
  "aimux-provider",
  "aimux-provider-utils",
  "aimux-providers",
