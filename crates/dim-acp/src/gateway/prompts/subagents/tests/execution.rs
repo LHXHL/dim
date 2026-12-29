@@ -157,7 +157,23 @@ fn check_execution(
         .members
         .get("m")
         .and_then(|member| member.state.as_ref());
-    if last_result
+    let missed = &order[offline.clone()];
+    let ambiguous_handoff = last_result
+        && !check
+        && branches[0] != branches[1]
+        && jobs[1][0].create_at < jobs[0][1].create_at
+        && seen[0]
+        && matches!(sources[0], Discovery::Pending | Discovery::Approval)
+        && missed.contains(&(0, 2))
+        && missed.contains(&(1, 1));
+    if ambiguous_handoff {
+        if state != Some(&StateUpdate::Idle(v2::IdleStateUpdate::new())) {
+            failures.push(format!(
+                "expected idle without a reason: {} {state:?}",
+                context()
+            ));
+        }
+    } else if last_result
         && !matches!(state, Some(StateUpdate::Idle(idle)) if json!(idle)["error"]["message"] == "new failed")
     {
         failures.push(format!("lost result: {} {state:?}", context()));
