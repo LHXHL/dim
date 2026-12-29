@@ -463,7 +463,13 @@ pub(super) fn run_terminal(
                         app.pick_overlay(row, &id);
                         dirty = true;
                     }
+                    MouseOutcome::CopyMessage { block, text, media } => {
+                        app.copy_user_message(block, text, media);
+                        dirty = true;
+                    }
                     MouseOutcome::Copy(text) => {
+                        app.copying = None;
+                        app.copied = None;
                         crate::media::clipboard::copy_local(&text);
                         if terminal
                             .write(&crate::media::clipboard::osc52(
@@ -769,7 +775,7 @@ pub(super) struct PendingResize {
 
 pub(super) enum TerminalRequest {
     ReadClipboard(Vec<u8>),
-    Copy(String),
+    Copy { text: String, shortened: bool },
 }
 
 pub(super) enum Outcome {

@@ -3,7 +3,9 @@ use super::super::command_line::{
 };
 use super::super::strip_verbatim_prefix;
 use super::desktop::LaunchDesktop;
-use crate::host_platform::{ProcessSpec, PtySize, SpawnStdin, native};
+#[cfg(feature = "pty")]
+use crate::host_platform::PtySize;
+use crate::host_platform::{ProcessSpec, SpawnStdin, native};
 use std::{
     ffi::{OsStr, OsString, c_void},
     io,
@@ -406,6 +408,7 @@ impl SandboxedProcess {
     }
 }
 
+#[cfg(feature = "pty")]
 pub(crate) struct SandboxedConPty {
     process: OwnedHandle,
     hpc: HPCON,
@@ -413,9 +416,11 @@ pub(crate) struct SandboxedConPty {
     _desktop: LaunchDesktop,
 }
 
+#[cfg(feature = "pty")]
 // SAFETY: `HPCON` and `OwnedHandle` are opaque Win32 handles synchronized via `&mut self` / `ClosePseudoConsole` on drop.
 unsafe impl Send for SandboxedConPty {}
 
+#[cfg(feature = "pty")]
 impl SandboxedConPty {
     pub(crate) fn resize(&self, size: PtySize) -> io::Result<()> {
         let coord = COORD {
@@ -471,6 +476,7 @@ impl SandboxedConPty {
     }
 }
 
+#[cfg(feature = "pty")]
 impl Drop for SandboxedConPty {
     fn drop(&mut self) {
         if self.hpc != 0 {
@@ -571,6 +577,7 @@ pub(crate) fn spawn_pipe(
     ))
 }
 
+#[cfg(feature = "pty")]
 pub(crate) fn spawn_conpty(
     spec: ProcessSpec,
     token: &OwnedHandle,

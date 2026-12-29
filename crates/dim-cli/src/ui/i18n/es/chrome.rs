@@ -22,6 +22,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Revoke access" => "Revocar acceso",
         "Device authorization" => "Autorización del dispositivo",
         "Revoke access?" => "¿Revocar el acceso?",
+        "Paired computers" => "Equipos emparejados",
+        "Paired computer" => "Equipo emparejado",
+        "Pre-upgrade pairings (shared credential)" => {
+            "Emparejamientos anteriores a la actualización (credencial compartida)"
+        }
+        "Online" => "En línea",
+        "Offline" => "Sin conexión",
+        "Removing" => "Eliminando",
+        "Never" => "Nunca",
+        "LAN / Tailscale" => "LAN / Tailscale",
+        "Lists computers paired via LAN or Tailscale." => {
+            "Muestra los equipos emparejados por LAN o Tailscale."
+        }
+        "No paired computers" => "No hay equipos emparejados",
+        "Method: {method}" => "Método: {method}",
+        "Status: {status}" => "Estado: {status}",
+        "Paired: {time}" => "Emparejado: {time}",
+        "Last connected: {time}" => "Última conexión: {time}",
+        "Remove computer" => "Eliminar equipo",
+        "Remove computer?" => "¿Eliminar equipo?",
+        "Disconnects this computer and requires pairing again. Other paired computers stay connected." => {
+            "Desconecta este equipo y requiere volver a emparejarlo. Los demás equipos emparejados siguen conectados."
+        }
         "Show QR code" => "Mostrar código QR",
         "Account invitation" => "Invitación de cuenta",
         "Generate a new code" => "Generar otro código",
@@ -296,6 +319,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} solo admite texto; quita {label} para enviar"
         }
         "e edit · b branch · f fork" => "e editar · b rama · f bifurcar",
+        "[Copy]" => "[Copiar]",
+        "[Copy with attachments]" => "[Copiar con adjuntos]",
         "e edit" => "e editar",
         "Fork the session before “{message}”?" => "¿Bifurcar la sesión antes de «{message}»?",
         "Fork the session after the last turn?" => "¿Bifurcar la sesión tras el último turno?",
@@ -442,6 +467,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "Sin iniciar",
         "Reason: {reason}" => "Motivo: {reason}",
         "Copied to clipboard" => "Copiado al portapapeles",
+        "Copy shortened for privacy." => "Copia abreviada por privacidad.",
         "Opened link" => "Enlace abierto",
         "Link: {url}" => "Enlace: {url}",
         "Not available" => "No disponible",

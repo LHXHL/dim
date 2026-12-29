@@ -426,6 +426,8 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "environments.links.install",
     "environments.exposure.status",
     "environments.exposure.set",
+    "environments.exposure.peers",
+    "environments.exposure.revoke",
     "environments.shared.peers",
     "environments.shared.connect",
     "environments.shared.disconnect",
@@ -584,8 +586,17 @@ pub struct UpdatePermission {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StopExec {
     pub session_id: String,
-    pub branch_id: String,
-    pub task_id: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub branch_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopExecAllResult {
+    pub stopped_task_ids: Vec<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1323,10 +1334,22 @@ pub struct Stop {
     pub reason: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub turn_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_uuid_string")]
+    pub submission_id: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopSubmissionOutcome {
+    Refused,
+    Withdrawn,
+    TurnStopped,
+    None,
 }
 #[derive(Debug, Serialize)]
 pub struct StopTurnResult {
     pub stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<StopSubmissionOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
 }
@@ -1546,34 +1569,39 @@ pub fn decode_checked(
         .remove("params")
         .unwrap_or_else(|| Value::Object(Default::default()));
     let result = (|| -> Result<Call, RpcError> {
+        macro_rules! decode_args {
+            ($value:expr) => {
+                decode_param(&method, $value, bound_writes)
+            };
+        }
         Ok(match method.as_str() {
-            "hello" => Call::Hello(params(raw_params)?),
+            "hello" => Call::Hello(decode_args!(raw_params)?),
             "daemon.ping" => {
-                let _: Empty = params(raw_params)?;
+                let _: Empty = decode_args!(raw_params)?;
                 Call::Ping
             }
-            "daemon.shutdown" => Call::Shutdown(params(raw_params)?),
-            "session.create" => Call::Create(Box::new(params(raw_params)?)),
-            "session.model.preview" => Call::ModelPreview(params(raw_params)?),
-            "account.plan.expiration" => Call::AccountExpiration(params(raw_params)?),
-            "session.model.get" => Call::ModelGet(params(raw_params)?),
-            "session.summaries" => Call::Summaries(params(raw_params)?),
-            "session.attention.list" => Call::AttentionList(params(raw_params)?),
+            "daemon.shutdown" => Call::Shutdown(decode_args!(raw_params)?),
+            "session.create" => Call::Create(Box::new(decode_args!(raw_params)?)),
+            "session.model.preview" => Call::ModelPreview(decode_args!(raw_params)?),
+            "account.plan.expiration" => Call::AccountExpiration(decode_args!(raw_params)?),
+            "session.model.get" => Call::ModelGet(decode_args!(raw_params)?),
+            "session.summaries" => Call::Summaries(decode_args!(raw_params)?),
+            "session.attention.list" => Call::AttentionList(decode_args!(raw_params)?),
             "session.attention.watch" => {
-                let _: Empty = params(raw_params)?;
+                let _: Empty = decode_args!(raw_params)?;
                 Call::AttentionWatch
             }
             "session.active" => {
-                let _: Empty = params(raw_params)?;
+                let _: Empty = decode_args!(raw_params)?;
                 Call::ActiveSessions
             }
-            "session.catalog" => Call::Catalog(params(raw_params)?),
-            "session.catalog.cancel" => Call::CatalogCancel(params(raw_params)?),
-            "session.workspace.summaries" => Call::WorkspaceSummaries(params(raw_params)?),
-            "session.attach" => Call::Attach(params(raw_params)?),
-            "session.detach" => Call::Detach(params(raw_params)?),
+            "session.catalog" => Call::Catalog(decode_args!(raw_params)?),
+            "session.catalog.cancel" => Call::CatalogCancel(decode_args!(raw_params)?),
+            "session.workspace.summaries" => Call::WorkspaceSummaries(decode_args!(raw_params)?),
+            "session.attach" => Call::Attach(decode_args!(raw_params)?),
+            "session.detach" => Call::Detach(decode_args!(raw_params)?),
             "session.submit" => {
-                let input: Submit = params(raw_params)?;
+                let input: Submit = decode_args!(raw_params)?;
                 if input.authorization.is_some()
                     && (input.branch_id.as_deref().is_none_or(str::is_empty)
                         || input.submission_id.is_none()
@@ -1598,29 +1626,29 @@ pub fn decode_checked(
                 }
                 Call::Submit(input)
             }
-            "session.input_lookup" => Call::InputLookup(params(raw_params)?),
-            "session.history" => Call::History(params(raw_params)?),
+            "session.input_lookup" => Call::InputLookup(decode_args!(raw_params)?),
+            "session.history" => Call::History(decode_args!(raw_params)?),
             "session.history.display" => {
                 let mut value = raw_params;
                 let tail = value
                     .as_object_mut()
                     .and_then(|object| object.remove("tail"))
-                    .map(params::<bool>)
+                    .map(|raw| decode_field_param::<bool>(&method, "tail", raw, bound_writes))
                     .transpose()?
                     .unwrap_or(false);
                 let transcript = value
                     .as_object_mut()
                     .and_then(|object| object.remove("transcript"))
-                    .map(params::<bool>)
+                    .map(|raw| decode_field_param::<bool>(&method, "transcript", raw, bound_writes))
                     .transpose()?
                     .unwrap_or(false);
                 let entries = value
                     .as_object_mut()
                     .and_then(|object| object.remove("entries"))
-                    .map(params::<u32>)
+                    .map(|raw| decode_field_param::<u32>(&method, "entries", raw, bound_writes))
                     .transpose()?;
                 Call::HistoryDisplay(
-                    params(value)?,
+                    decode_args!(value)?,
                     DisplayOptions {
                         tail,
                         transcript,
@@ -1628,72 +1656,105 @@ pub fn decode_checked(
                     },
                 )
             }
-            "session.history.detail" => Call::HistoryDetail(params(raw_params)?),
-            "session.keys" => Call::Keys(params(raw_params)?),
-            "session.stop" => Call::Stop(params(raw_params)?),
-            "session.idle" => Call::Idle(params(raw_params)?),
-            "session.close" => Call::Close(params(raw_params)?),
-            "session.delete" => Call::Delete(params(raw_params)?),
-            "session.archive" => Call::Archive(params(raw_params)?),
-            "session.unarchive" => Call::Unarchive(params(raw_params)?),
-            "session.fork" => Call::Fork(params(raw_params)?),
-            "session.fork.resolve" => Call::ForkPoint(params(raw_params)?),
-            "session.export" => Call::Export(params(raw_params)?),
-            "session.import" => Call::Import(Box::new(params(raw_params)?)),
-            "approval.respond" => Call::ApprovalRespond(params(raw_params)?),
-            "session.branch_create" => Call::BranchCreate(params(raw_params)?),
-            "session.branch_replace" => Call::BranchReplace(params(raw_params)?),
-            "session.branch_end" => Call::BranchEnd(params(raw_params)?),
-            "session.branch_set_default" => Call::BranchSetDefault(params(raw_params)?),
-            "session.branches" => Call::Branches(params(raw_params)?),
-            "session.branch.get" => Call::BranchGet(params(raw_params)?),
-            "session.branch.rename" => Call::BranchRename(params(raw_params)?),
-            "agent.create" => Call::AgentCreate(params(raw_params)?),
+            "session.history.detail" => Call::HistoryDetail(decode_args!(raw_params)?),
+            "session.keys" => Call::Keys(decode_args!(raw_params)?),
+            "session.stop" => {
+                let stop: Stop = decode_args!(raw_params)?;
+                if stop.turn_id.is_some() && stop.submission_id.is_some() {
+                    return Err(invalid_param_for_connection(
+                        &method,
+                        bound_writes,
+                        Some("submissionId"),
+                        "invalid_value",
+                        "turnId and submissionId are mutually exclusive",
+                    ));
+                }
+                Call::Stop(stop)
+            }
+            "session.idle" => Call::Idle(decode_args!(raw_params)?),
+            "session.close" => Call::Close(decode_args!(raw_params)?),
+            "session.delete" => Call::Delete(decode_args!(raw_params)?),
+            "session.archive" => Call::Archive(decode_args!(raw_params)?),
+            "session.unarchive" => Call::Unarchive(decode_args!(raw_params)?),
+            "session.fork" => Call::Fork(decode_args!(raw_params)?),
+            "session.fork.resolve" => Call::ForkPoint(decode_args!(raw_params)?),
+            "session.export" => Call::Export(decode_args!(raw_params)?),
+            "session.import" => Call::Import(Box::new(decode_args!(raw_params)?)),
+            "approval.respond" => Call::ApprovalRespond(decode_args!(raw_params)?),
+            "session.branch_create" => Call::BranchCreate(decode_args!(raw_params)?),
+            "session.branch_replace" => Call::BranchReplace(decode_args!(raw_params)?),
+            "session.branch_end" => Call::BranchEnd(decode_args!(raw_params)?),
+            "session.branch_set_default" => Call::BranchSetDefault(decode_args!(raw_params)?),
+            "session.branches" => Call::Branches(decode_args!(raw_params)?),
+            "session.branch.get" => Call::BranchGet(decode_args!(raw_params)?),
+            "session.branch.rename" => Call::BranchRename(decode_args!(raw_params)?),
+            "agent.create" => Call::AgentCreate(decode_args!(raw_params)?),
             "agent.list" => {
-                let _: Empty = params(raw_params)?;
+                let _: Empty = decode_args!(raw_params)?;
                 Call::AgentList
             }
-            "agent.get" => Call::AgentGet(params(raw_params)?),
-            "agent.update" => Call::AgentUpdate(params(raw_params)?),
-            "agent.delete" => Call::AgentDelete(params(raw_params)?),
-            "agent.close" => Call::AgentClose(params(raw_params)?),
-            "agent.driver.probe" => Call::AgentDriverProbe(params(raw_params)?),
-            "agent.driver.config.list" => Call::AgentDriverConfigList(params(raw_params)?),
-            "agent.driver.config.patch" => Call::AgentDriverConfigPatch(params(raw_params)?),
-            "session.host_config.get" => Call::HostConfigGet(params(raw_params)?),
-            "session.host_config.update" => Call::HostConfigUpdate(params(raw_params)?),
-            "session.base_prompt.get" => Call::BasePromptGet(params(raw_params)?),
-            "session.base_prompt.refresh" => Call::BasePromptRefresh(params(raw_params)?),
-            "session.permission.get" => Call::PermissionGet(params(raw_params)?),
-            "session.permission.update" => Call::PermissionUpdate(params(raw_params)?),
-            "session.exec.stop" => Call::ExecStop(params(raw_params)?),
-            "session.skills" => Call::SessionSkills(params(raw_params)?),
-            "session.model.update" => Call::ModelUpdate(params(raw_params)?),
-            "session.prompt.refresh" => Call::PromptRefresh(params(raw_params)?),
-            "session.mcp" => Call::SessionMcp(params(raw_params)?),
-            "session.mcp.refresh" => Call::McpRefresh(params(raw_params)?),
-            "session.mcp.app.widget" => Call::McpAppWidget(params(raw_params)?),
-            "session.mcp.app.call" => Call::McpAppCall(params(raw_params)?),
-            "session.methods" => Call::SessionMethods(params(raw_params)?),
-            "web.open" => Call::WebOpen(params(raw_params)?),
-            "web.toggle" => Call::WebToggle(params(raw_params)?),
+            "agent.get" => Call::AgentGet(decode_args!(raw_params)?),
+            "agent.update" => Call::AgentUpdate(decode_args!(raw_params)?),
+            "agent.delete" => Call::AgentDelete(decode_args!(raw_params)?),
+            "agent.close" => Call::AgentClose(decode_args!(raw_params)?),
+            "agent.driver.probe" => Call::AgentDriverProbe(decode_args!(raw_params)?),
+            "agent.driver.config.list" => Call::AgentDriverConfigList(decode_args!(raw_params)?),
+            "agent.driver.config.patch" => Call::AgentDriverConfigPatch(decode_args!(raw_params)?),
+            "session.host_config.get" => Call::HostConfigGet(decode_args!(raw_params)?),
+            "session.host_config.update" => Call::HostConfigUpdate(decode_args!(raw_params)?),
+            "session.base_prompt.get" => Call::BasePromptGet(decode_args!(raw_params)?),
+            "session.base_prompt.refresh" => Call::BasePromptRefresh(decode_args!(raw_params)?),
+            "session.permission.get" => Call::PermissionGet(decode_args!(raw_params)?),
+            "session.permission.update" => Call::PermissionUpdate(decode_args!(raw_params)?),
+            "session.exec.stop" => {
+                let input: StopExec = decode_args!(raw_params)?;
+                if input.all && input.task_id.is_some() {
+                    return Err(invalid_param_for_connection(
+                        &method,
+                        bound_writes,
+                        Some("taskId"),
+                        "invalid_value",
+                        "taskId and all are mutually exclusive",
+                    ));
+                }
+                if !input.all && input.task_id.is_none() {
+                    return Err(invalid_param_for_connection(
+                        &method,
+                        bound_writes,
+                        Some("taskId"),
+                        "missing_field",
+                        "Invalid request parameters",
+                    ));
+                }
+                Call::ExecStop(input)
+            }
+            "session.skills" => Call::SessionSkills(decode_args!(raw_params)?),
+            "session.model.update" => Call::ModelUpdate(decode_args!(raw_params)?),
+            "session.prompt.refresh" => Call::PromptRefresh(decode_args!(raw_params)?),
+            "session.mcp" => Call::SessionMcp(decode_args!(raw_params)?),
+            "session.mcp.refresh" => Call::McpRefresh(decode_args!(raw_params)?),
+            "session.mcp.app.widget" => Call::McpAppWidget(decode_args!(raw_params)?),
+            "session.mcp.app.call" => Call::McpAppCall(decode_args!(raw_params)?),
+            "session.methods" => Call::SessionMethods(decode_args!(raw_params)?),
+            "web.open" => Call::WebOpen(decode_args!(raw_params)?),
+            "web.toggle" => Call::WebToggle(decode_args!(raw_params)?),
             "web.disable" => {
-                let _: Empty = params(raw_params)?;
+                let _: Empty = decode_args!(raw_params)?;
                 Call::WebDisable
             }
             "web.status" => {
-                let _: Empty = params(raw_params)?;
+                let _: Empty = decode_args!(raw_params)?;
                 Call::WebStatus
             }
-            "ui.open" => Call::UiOpen(params(raw_params)?),
-            "ui.close" => Call::UiClose(params(raw_params)?),
-            "ui.attach" => Call::UiAttach(params(raw_params)?),
+            "ui.open" => Call::UiOpen(decode_args!(raw_params)?),
+            "ui.close" => Call::UiClose(decode_args!(raw_params)?),
+            "ui.attach" => Call::UiAttach(decode_args!(raw_params)?),
             "ui.status" => {
-                let _: Empty = params(raw_params)?;
+                let _: Empty = decode_args!(raw_params)?;
                 Call::UiStatus
             }
-            "ui.shutdown" => Call::UiShutdown(params(raw_params)?),
-            "ui.replace" => Call::UiReplace(params(raw_params)?),
+            "ui.shutdown" => Call::UiShutdown(decode_args!(raw_params)?),
+            "ui.replace" => Call::UiReplace(decode_args!(raw_params)?),
             _ => Call::Contributed {
                 method,
                 params: raw_params,
@@ -2278,6 +2339,7 @@ pub enum Reply {
     BasePrompt(BasePromptResult),
     Permission(PermissionResult),
     ExecEnded(dim_agent_types::ExecEndedData),
+    ExecStoppedAll(StopExecAllResult),
     SessionSkills(SessionSkillsResult),
     ModelGet(ModelGetResult),
     ModelUpdate(ModelUpdateResult),
@@ -2514,6 +2576,626 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathSegment {
+    Field(String),
+    Index(usize),
+}
+
+struct PathTracker {
+    current: Vec<PathSegment>,
+    failed: Option<Vec<PathSegment>>,
+}
+
+impl PathTracker {
+    fn new() -> Self {
+        Self {
+            current: Vec::new(),
+            failed: None,
+        }
+    }
+
+    fn record_failure(&mut self) {
+        if self.failed.is_none() {
+            self.failed = Some(self.current.clone());
+        }
+    }
+
+    fn take_path(&mut self) -> Vec<PathSegment> {
+        self.failed
+            .take()
+            .unwrap_or_else(|| std::mem::take(&mut self.current))
+    }
+}
+
+struct TrackedValue<'a> {
+    value: Value,
+    tracker: &'a mut PathTracker,
+}
+
+macro_rules! forward_tracked {
+    ($($method:ident),+ $(,)?) => {
+        $(
+            fn $method<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                let result = serde::Deserializer::$method(self.value, visitor);
+                if result.is_err() {
+                    self.tracker.record_failure();
+                }
+                result
+            }
+        )+
+    };
+}
+
+impl<'de> serde::Deserializer<'de> for TrackedValue<'_> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = match self.value {
+            Value::Array(items) => visitor.visit_seq(TrackedSeq {
+                items: items.into_iter(),
+                index: 0,
+                tracker: self.tracker,
+            }),
+            Value::Object(map) => visitor.visit_map(TrackedMap {
+                entries: map.into_iter(),
+                next_value: None,
+                current_key: None,
+                tracker: self.tracker,
+            }),
+            other => serde::Deserializer::deserialize_any(other, visitor),
+        };
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    forward_tracked!(
+        deserialize_bool,
+        deserialize_i8,
+        deserialize_i16,
+        deserialize_i32,
+        deserialize_i64,
+        deserialize_i128,
+        deserialize_u8,
+        deserialize_u16,
+        deserialize_u32,
+        deserialize_u64,
+        deserialize_u128,
+        deserialize_f32,
+        deserialize_f64,
+        deserialize_char,
+        deserialize_str,
+        deserialize_string,
+        deserialize_bytes,
+        deserialize_byte_buf,
+        deserialize_unit,
+        deserialize_identifier,
+    );
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = match self.value {
+            Value::Null => visitor.visit_none(),
+            value => visitor.visit_some(TrackedValue {
+                value,
+                tracker: self.tracker,
+            }),
+        };
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    fn deserialize_unit_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = serde::Deserializer::deserialize_unit_struct(self.value, name, visitor);
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = visitor.visit_newtype_struct(TrackedValue {
+            value: self.value,
+            tracker: self.tracker,
+        });
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    fn deserialize_seq<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = match self.value {
+            Value::Array(items) => visitor.visit_seq(TrackedSeq {
+                items: items.into_iter(),
+                index: 0,
+                tracker: self.tracker,
+            }),
+            other => serde::Deserializer::deserialize_seq(other, visitor),
+        };
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    fn deserialize_tuple<V: serde::de::Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = match self.value {
+            Value::Array(items) => visitor.visit_seq(TrackedSeq {
+                items: items.into_iter(),
+                index: 0,
+                tracker: self.tracker,
+            }),
+            other => serde::Deserializer::deserialize_tuple(other, len, visitor),
+        };
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    fn deserialize_tuple_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = match self.value {
+            Value::Array(items) => visitor.visit_seq(TrackedSeq {
+                items: items.into_iter(),
+                index: 0,
+                tracker: self.tracker,
+            }),
+            other => serde::Deserializer::deserialize_tuple_struct(other, name, len, visitor),
+        };
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    fn deserialize_map<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = match self.value {
+            Value::Object(map) => visitor.visit_map(TrackedMap {
+                entries: map.into_iter(),
+                next_value: None,
+                current_key: None,
+                tracker: self.tracker,
+            }),
+            other => serde::Deserializer::deserialize_map(other, visitor),
+        };
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = match self.value {
+            Value::Object(map) => visitor.visit_map(TrackedMap {
+                entries: map.into_iter(),
+                next_value: None,
+                current_key: None,
+                tracker: self.tracker,
+            }),
+            other => serde::Deserializer::deserialize_struct(other, name, fields, visitor),
+        };
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let result = match self.value {
+            Value::Object(map) if map.len() == 1 => {
+                let (variant, value) = map.into_iter().next().expect("checked single entry");
+                visitor.visit_enum(TrackedEnum {
+                    variant,
+                    value,
+                    tracker: self.tracker,
+                })
+            }
+            other => serde::Deserializer::deserialize_enum(other, name, variants, visitor),
+        };
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        result
+    }
+
+    fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_unit()
+    }
+}
+
+struct TrackedMap<'a> {
+    entries: serde_json::map::IntoIter,
+    next_value: Option<Value>,
+    current_key: Option<String>,
+    tracker: &'a mut PathTracker,
+}
+
+impl<'de> serde::de::MapAccess<'de> for TrackedMap<'_> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some((key, value)) = self.entries.next() else {
+            return Ok(None);
+        };
+        self.current_key = Some(key.clone());
+        self.next_value = Some(value);
+        let deserializer = serde::de::value::StringDeserializer::<serde_json::Error>::new(key);
+        match seed.deserialize(deserializer) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(error) => {
+                self.tracker.record_failure();
+                Err(error)
+            }
+        }
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let value = self.next_value.take().expect("map value follows key");
+        let key = self.current_key.take().expect("map key precedes value");
+        self.tracker.current.push(PathSegment::Field(key));
+        let result = seed.deserialize(TrackedValue {
+            value,
+            tracker: self.tracker,
+        });
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        self.tracker.current.pop();
+        result
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        match self.entries.size_hint() {
+            (lower, Some(upper)) if lower == upper => Some(lower),
+            _ => None,
+        }
+    }
+}
+
+struct TrackedSeq<'a> {
+    items: std::vec::IntoIter<Value>,
+    index: usize,
+    tracker: &'a mut PathTracker,
+}
+
+impl<'de> serde::de::SeqAccess<'de> for TrackedSeq<'_> {
+    type Error = serde_json::Error;
+
+    fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        let Some(value) = self.items.next() else {
+            return Ok(None);
+        };
+        let index = self.index;
+        self.index += 1;
+        self.tracker.current.push(PathSegment::Index(index));
+        let result = seed.deserialize(TrackedValue {
+            value,
+            tracker: self.tracker,
+        });
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        self.tracker.current.pop();
+        result.map(Some)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        match self.items.size_hint() {
+            (lower, Some(upper)) if lower == upper => Some(lower),
+            _ => None,
+        }
+    }
+}
+
+struct TrackedEnum<'a> {
+    variant: String,
+    value: Value,
+    tracker: &'a mut PathTracker,
+}
+
+impl<'de, 'a> serde::de::EnumAccess<'de> for TrackedEnum<'a> {
+    type Error = serde_json::Error;
+    type Variant = TrackedVariant<'a>;
+
+    fn variant_seed<V: serde::de::DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let variant = self.variant.clone();
+        let deserializer =
+            serde::de::value::StringDeserializer::<serde_json::Error>::new(self.variant);
+        let parsed = match seed.deserialize(deserializer) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.tracker.record_failure();
+                return Err(error);
+            }
+        };
+        Ok((
+            parsed,
+            TrackedVariant {
+                variant,
+                value: self.value,
+                tracker: self.tracker,
+            },
+        ))
+    }
+}
+
+struct TrackedVariant<'a> {
+    variant: String,
+    value: Value,
+    tracker: &'a mut PathTracker,
+}
+
+impl<'de> serde::de::VariantAccess<'de> for TrackedVariant<'_> {
+    type Error = serde_json::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        serde::Deserialize::deserialize(TrackedValue {
+            value: self.value,
+            tracker: self.tracker,
+        })
+    }
+
+    fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        self.tracker.current.push(PathSegment::Field(self.variant));
+        let result = seed.deserialize(TrackedValue {
+            value: self.value,
+            tracker: self.tracker,
+        });
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        self.tracker.current.pop();
+        result
+    }
+
+    fn tuple_variant<V: serde::de::Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.tracker.current.push(PathSegment::Field(self.variant));
+        let result = serde::Deserializer::deserialize_tuple(
+            TrackedValue {
+                value: self.value,
+                tracker: self.tracker,
+            },
+            len,
+            visitor,
+        );
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        self.tracker.current.pop();
+        result
+    }
+
+    fn struct_variant<V: serde::de::Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.tracker.current.push(PathSegment::Field(self.variant));
+        let result = serde::Deserializer::deserialize_struct(
+            TrackedValue {
+                value: self.value,
+                tracker: self.tracker,
+            },
+            "",
+            fields,
+            visitor,
+        );
+        if result.is_err() {
+            self.tracker.record_failure();
+        }
+        self.tracker.current.pop();
+        result
+    }
+}
+
+fn extract_backticked<'a>(message: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = message.strip_prefix(prefix)?;
+    let end = rest.find('`')?;
+    Some(&rest[..end])
+}
+
+fn is_safe_field_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 64
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'$'))
+}
+
+fn format_field_path(segments: &[PathSegment]) -> Option<String> {
+    let mut out = String::new();
+    for segment in segments {
+        match segment {
+            PathSegment::Field(name) => {
+                if !is_safe_field_segment(name) {
+                    return (!out.is_empty()).then_some(out);
+                }
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            PathSegment::Index(index) => {
+                out.push('[');
+                out.push_str(&index.to_string());
+                out.push(']');
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn classify_serde_error(
+    error: &serde_json::Error,
+    mut path: Vec<PathSegment>,
+) -> (Option<String>, &'static str) {
+    let message = error.to_string();
+    let reason = if let Some(field) = extract_backticked(&message, "missing field `") {
+        path.push(PathSegment::Field(field.to_owned()));
+        "missing_field"
+    } else if let Some(field) = extract_backticked(&message, "unknown field `") {
+        if is_safe_field_segment(field) {
+            path.push(PathSegment::Field(field.to_owned()));
+        }
+        "unknown_field"
+    } else if let Some(field) = extract_backticked(&message, "duplicate field `") {
+        path.push(PathSegment::Field(field.to_owned()));
+        "duplicate_field"
+    } else if message.starts_with("invalid type:") {
+        "invalid_type"
+    } else if message.starts_with("invalid length ") {
+        "invalid_length"
+    } else if message.starts_with("unknown variant `") {
+        "unknown_variant"
+    } else {
+        "invalid_value"
+    };
+    (format_field_path(&path), reason)
+}
+
+fn invalid_param_for_connection(
+    method: &str,
+    bound_writes: Option<bool>,
+    field: Option<&str>,
+    reason: &'static str,
+    message: &str,
+) -> RpcError {
+    let mut error = RpcError::invalid(message);
+    if bound_writes.is_none()
+        && let Some(data) = &mut error.data
+    {
+        data.details
+            .insert("method".into(), Value::String(method.to_owned()));
+        if let Some(field) = field {
+            data.details
+                .insert("field".into(), Value::String(field.to_owned()));
+        }
+        data.details
+            .insert("reason".into(), Value::String(reason.to_owned()));
+    }
+    error
+}
+
+fn decode_param<T: serde::de::DeserializeOwned>(
+    method: &str,
+    value: Value,
+    bound_writes: Option<bool>,
+) -> Result<T, RpcError> {
+    if bound_writes.is_some() {
+        return params(value);
+    }
+    let mut tracker = PathTracker::new();
+    T::deserialize(TrackedValue {
+        value,
+        tracker: &mut tracker,
+    })
+    .map_err(|error| {
+        let (field, reason) = classify_serde_error(&error, tracker.take_path());
+        invalid_param_for_connection(
+            method,
+            bound_writes,
+            field.as_deref(),
+            reason,
+            "Invalid request parameters",
+        )
+    })
+}
+
+fn decode_field_param<T: serde::de::DeserializeOwned>(
+    method: &str,
+    field: &str,
+    value: Value,
+    bound_writes: Option<bool>,
+) -> Result<T, RpcError> {
+    if bound_writes.is_some() {
+        return params(value);
+    }
+    let mut tracker = PathTracker::new();
+    tracker.current.push(PathSegment::Field(field.to_owned()));
+    T::deserialize(TrackedValue {
+        value,
+        tracker: &mut tracker,
+    })
+    .map_err(|error| {
+        let (field_path, reason) = classify_serde_error(&error, tracker.take_path());
+        invalid_param_for_connection(
+            method,
+            bound_writes,
+            field_path.as_deref(),
+            reason,
+            "Invalid request parameters",
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2553,6 +3235,313 @@ mod tests {
         .unwrap();
         let (_, error) = decode_checked(&bytes, None).unwrap_err();
         assert_eq!(error.code, -32602, "{error:?}");
+        let data = error.data.as_ref().unwrap();
+        assert_eq!(data.app_error, "invalid_params");
+        assert_eq!(
+            data.details.get("method"),
+            Some(&serde_json::json!("session.stop"))
+        );
+        assert_eq!(data.details.get("field"), Some(&serde_json::json!("bad")));
+        assert_eq!(
+            data.details.get("reason"),
+            Some(&serde_json::json!("unknown_field"))
+        );
+    }
+
+    #[test]
+    fn decode_checked_unbound_emits_sanitized_field_diagnostics_without_raw_echo() {
+        let missing = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session.input_lookup",
+            "params": { "sessionId": "s1", "branchId": "main" }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&missing, None).unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert_eq!(error.message, "Invalid request parameters");
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.input_lookup",
+                "field": "submissionId",
+                "reason": "missing_field"
+            })
+        );
+
+        let nested_missing = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session.model.update",
+            "params": {
+                "sessionId": "s1",
+                "expectedModel": { "modelId": "alpha", "through": 1 }
+            }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&nested_missing, None).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.model.update",
+                "field": "expectedModel.providerId",
+                "reason": "missing_field"
+            })
+        );
+
+        let secret_type = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session.fork",
+            "params": { "sessionId": "s1", "at": "sk-secret-token-value-123" }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&secret_type, None).unwrap_err();
+        let wire = serde_json::to_string(&error).unwrap();
+        assert!(!wire.contains("sk-secret-token-value-123"), "{wire}");
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.fork",
+                "field": "at",
+                "reason": "invalid_type"
+            })
+        );
+
+        let secret_value = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session.create",
+            "params": {
+                "cwd": "/work",
+                "envs": [{ "target": "e2b", "provision": "SECRET_PROVIDER_VALUE" }]
+            }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&secret_value, None).unwrap_err();
+        let wire = serde_json::to_string(&error).unwrap();
+        assert!(!wire.contains("SECRET_PROVIDER_VALUE"), "{wire}");
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.create",
+                "field": "envs[0]",
+                "reason": "invalid_value"
+            })
+        );
+
+        let secret_uuid = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session.input_lookup",
+            "params": {
+                "sessionId": "s1",
+                "submissionId": "secret-uuid-token-999"
+            }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&secret_uuid, None).unwrap_err();
+        let wire = serde_json::to_string(&error).unwrap();
+        assert!(!wire.contains("secret-uuid-token-999"), "{wire}");
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.input_lookup",
+                "field": "submissionId",
+                "reason": "invalid_value"
+            })
+        );
+
+        let secret_variant = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session.submit",
+            "params": { "sessionId": "s1", "mode": "secret-mode-xyz" }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&secret_variant, None).unwrap_err();
+        let wire = serde_json::to_string(&error).unwrap();
+        assert!(!wire.contains("secret-mode-xyz"), "{wire}");
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.submit",
+                "field": "mode",
+                "reason": "unknown_variant"
+            })
+        );
+
+        let secret_key = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "session.stop",
+            "params": { "Authorization: Bearer sk-secret-key": 1 }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&secret_key, None).unwrap_err();
+        let wire = serde_json::to_string(&error).unwrap();
+        assert!(!wire.contains("sk-secret-key"), "{wire}");
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.stop",
+                "reason": "unknown_field"
+            })
+        );
+
+        let display_tail = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "session.history.display",
+            "params": { "sessionId": "s1", "tail": "secret-bool" }
+        }))
+        .unwrap();
+        let (_, error) = decode_checked(&display_tail, None).unwrap_err();
+        let wire = serde_json::to_string(&error).unwrap();
+        assert!(!wire.contains("secret-bool"), "{wire}");
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.history.display",
+                "field": "tail",
+                "reason": "invalid_type"
+            })
+        );
+    }
+
+    #[test]
+    fn decode_checked_bound_omits_extra_param_diagnostics_on_allowed_methods() {
+        for (method, writes, params) in [
+            (
+                "session.submit",
+                true,
+                serde_json::json!({ "mode": "secret-mode", "extra": 1 }),
+            ),
+            (
+                "session.history",
+                false,
+                serde_json::json!({ "limit": "secret-limit" }),
+            ),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": method,
+                "params": params
+            }))
+            .unwrap();
+            let (_, error) = decode_checked(&bytes, Some(writes)).unwrap_err();
+            assert_eq!(error.code, -32602, "{method}: {error:?}");
+            assert_eq!(
+                serde_json::to_value(&error.data).unwrap(),
+                serde_json::json!({ "appError": "invalid_params" }),
+                "{method}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_stop_decodes_single_and_batch_modes() {
+        let single_with_branch = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.exec.stop",
+            "params": { "sessionId": "s1", "branchId": "main", "taskId": "exec_01" }
+        }))
+        .unwrap();
+        let Request {
+            call: Call::ExecStop(parsed),
+            ..
+        } = decode(&single_with_branch).unwrap()
+        else {
+            panic!("expected ExecStop");
+        };
+        assert_eq!(parsed.session_id, "s1");
+        assert_eq!(parsed.branch_id.as_deref(), Some("main"));
+        assert_eq!(parsed.task_id.as_deref(), Some("exec_01"));
+        assert!(!parsed.all);
+
+        let single_default_branch = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.exec.stop",
+            "params": { "sessionId": "s1", "taskId": "exec_01" }
+        }))
+        .unwrap();
+        let Request {
+            call: Call::ExecStop(parsed),
+            ..
+        } = decode(&single_default_branch).unwrap()
+        else {
+            panic!("expected ExecStop");
+        };
+        assert_eq!(parsed.branch_id, None);
+        assert_eq!(parsed.task_id.as_deref(), Some("exec_01"));
+        assert!(!parsed.all);
+
+        let batch = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session.exec.stop",
+            "params": { "sessionId": "s1", "all": true }
+        }))
+        .unwrap();
+        let Request {
+            call: Call::ExecStop(parsed),
+            ..
+        } = decode(&batch).unwrap()
+        else {
+            panic!("expected ExecStop");
+        };
+        assert_eq!(parsed.branch_id, None);
+        assert_eq!(parsed.task_id, None);
+        assert!(parsed.all);
+
+        let missing_target = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session.exec.stop",
+            "params": { "sessionId": "s1" }
+        }))
+        .unwrap();
+        let (_, error) = decode(&missing_target).unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.exec.stop",
+                "field": "taskId",
+                "reason": "missing_field"
+            })
+        );
+
+        let conflicting = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session.exec.stop",
+            "params": { "sessionId": "s1", "all": true, "taskId": "exec_01" }
+        }))
+        .unwrap();
+        let (_, error) = decode(&conflicting).unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert_eq!(
+            serde_json::to_value(&error.data).unwrap(),
+            serde_json::json!({
+                "appError": "invalid_params",
+                "method": "session.exec.stop",
+                "field": "taskId",
+                "reason": "invalid_value"
+            })
+        );
     }
 
     #[test]

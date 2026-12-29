@@ -218,6 +218,7 @@ pub enum Command {
         reconcile: bool,
     },
     SubmitDraft {
+        submission_id: String,
         preparation: Option<tokio_util::sync::CancellationToken>,
         parts: Vec<DraftPart>,
         mode: SubmitMode,

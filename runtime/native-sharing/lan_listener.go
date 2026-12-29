@@ -20,7 +20,7 @@ func init() {
 		listen: func(h listenerHost) methodListener { return &lanSharingListener{host: h, announce: advertise} },
 		host:   endpointHost, endpoint: lanEndpoint, dial: connectLAN,
 		discover: discoverLAN,
-		plugins:  []*rutis.Definition{mdns.Plugin, tcp.Dial, tcp.Listen, registrationRow},
+		plugins:  []*rutis.Definition{mdns.Plugin, tcp.Dial, tcp.Listen, registrationRow, lanTerminalRow},
 	}
 }
 

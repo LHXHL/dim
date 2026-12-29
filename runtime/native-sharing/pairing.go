@@ -102,8 +102,9 @@ type pairOffer struct {
 	Error   string `json:"error,omitempty"`
 }
 type pairProof struct {
-	Share []byte `json:"share"`
-	Proof []byte `json:"proof"`
+	Share      []byte `json:"share"`
+	Proof      []byte `json:"proof"`
+	DeviceName string `json:"deviceName,omitempty"`
 }
 type pairReply struct {
 	Sealed []byte `json:"sealed,omitempty"`
@@ -169,6 +170,18 @@ func (pending *pairOfferState) redeem(request pairProof) (pairReply, error) {
 		return pairReply{Error: "pairing-code-invalid"}, nil
 	}
 	confirmed := hmac.Equal(proof, request.Proof)
+	var peerSecret []byte
+	var peerID string
+	if confirmed {
+		peerSecret, err = randomBytes(secretSize)
+		if err != nil {
+			return pairReply{}, err
+		}
+		peerID, err = newPeerID()
+		if err != nil {
+			return pairReply{}, err
+		}
+	}
 	s, err := editSettings(pending.dir, func(s *settings) error {
 		if reason := s.admissionError(pending.generation, pending.link); reason != "" {
 			return admissionRefusal(reason)
@@ -181,6 +194,14 @@ func (pending *pairOfferState) redeem(request pairProof) (pairReply, error) {
 			if s.Grant.Failures < 8 {
 				return nil
 			}
+		} else {
+			s.Peers = append(s.Peers, pairedPeer{
+				ID:        peerID,
+				Name:      sanitizePairedPeerName(request.DeviceName),
+				Transport: pending.link,
+				Secret:    peerSecret,
+				PairedAt:  time.Now().UTC(),
+			})
 		}
 		s.Grant = nil
 		return nil
@@ -196,12 +217,13 @@ func (pending *pairOfferState) redeem(request pairProof) (pairReply, error) {
 		return pairReply{}, err
 	}
 	c := s.Identity.credential()
-	return pairReply{Sealed: seal.Seal(nil, nil, c.Secret, c.Pin)}, nil
+	return pairReply{Sealed: seal.Seal(nil, nil, peerSecret, c.Pin)}, nil
 }
 
 type pairInput struct {
-	Code     string `json:"code"`
-	Expected []byte `json:"expected,omitempty"`
+	Code       string `json:"code"`
+	Expected   []byte `json:"expected,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
 }
 
 func (input pairInput) answer(offer pairOffer) (pairProof, cipher.AEAD, error) {
@@ -220,7 +242,7 @@ func (input pairInput) answer(offer pairOffer) (pairProof, cipher.AEAD, error) {
 		return pairProof{}, nil, err
 	}
 	proof, seal, err := pairingKeys(protocol, offer.Share)
-	return pairProof{share.Encode(), proof}, seal, err
+	return pairProof{Share: share.Encode(), Proof: proof, DeviceName: sanitizeOptionalDeviceName(input.DeviceName)}, seal, err
 }
 
 func openPairReply(reply pairReply, seal cipher.AEAD, pin []byte) (credential, error) {

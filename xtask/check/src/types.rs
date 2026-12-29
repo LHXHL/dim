@@ -865,6 +865,10 @@ fn declarations(
             "import('./plugin.js').FsEntryName",
         )
         .declared(
+            "dim_agent_capabilities::file_storage::RootRef",
+            "import('./plugin.js').RootRef",
+        )
+        .declared(
             "dim_agent_capabilities::workspace_tools::file_reads::TextEncoding",
             r#"{ kind: "utf8" } | { kind: "utf16Le" } | { kind: "utf16Be" } | { kind: "legacy"; name: string }"#,
         )
@@ -975,7 +979,15 @@ fn declarations(
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    Ok(text + "\n" + &calls)
+    text.push('\n');
+    text.push_str(&calls);
+    let events = crate::events_types::generate(root, &text)?;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push('\n');
+    text.push_str(&events);
+    Ok(text)
 }
 
 const PRESENT_OR_ABSENT: &[(&str, &str)] = &[
@@ -1191,6 +1203,8 @@ fn replaced(services: String) -> Result<String> {
     let mut interface = "";
     let mut dropped_sessions_call = false;
     let mut rewrote_tool_register = false;
+    let mut rewrote_dispatcher_consume = false;
+    let mut rewrote_dispatcher_listen = false;
     for line in services.lines() {
         if line.starts_with("export type LineCall = {")
             || line.starts_with("export type SessionCall = {")
@@ -1225,6 +1239,14 @@ fn replaced(services: String) -> Result<String> {
             rewrote_tool_register = true;
             text += "  register(declaration: import('./plugin.js').ToolDefinition, execute: import('./plugin.js').ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>\n";
             continue;
+        } else if interface == "Dispatcher" && line.trim_start().starts_with("consume(") {
+            rewrote_dispatcher_consume = true;
+            text += "  consume<Extra = never>(name: string, keys: string[], rebuild: () => number | bigint | Promise<number | bigint>, handler: (event: import('./plugin.js').BranchEvent<Extra>) => void | Promise<void>): Promise<void>\n";
+            continue;
+        } else if interface == "Dispatcher" && line.trim_start().starts_with("listen(") {
+            rewrote_dispatcher_listen = true;
+            text += "  listen<Extra = never>(name: string, keys: string[], handler: (event: import('./plugin.js').BranchEvent<Extra>) => void | Promise<void>): Promise<void>\n";
+            continue;
         }
         if line == "/** A call to one of the caller's own Session's lines. */"
             || line == "/** A call to one of the caller's own Session's data faces. */"
@@ -1240,6 +1262,12 @@ fn replaced(services: String) -> Result<String> {
     }
     if !rewrote_tool_register {
         missing.push("ToolRegistry.register");
+    }
+    if !rewrote_dispatcher_consume {
+        missing.push("Dispatcher.consume");
+    }
+    if !rewrote_dispatcher_listen {
+        missing.push("Dispatcher.listen");
     }
     if !missing.is_empty() {
         return Err(format!(
@@ -1400,6 +1428,17 @@ fn check_plugin_sdk(branch_services: &str, plugin_sdk: &str) -> Result<()> {
             && !reexported.contains(scope_type)
         {
             missing.push(scope_type);
+        }
+    }
+    for event_type in [
+        "KnownBranchEvent",
+        "ReservedEventDomain",
+        "CustomBranchEvent",
+    ] {
+        let declared = branch_services.contains(&format!("export type {event_type} ="))
+            || branch_services.contains(&format!("export type {event_type}<"));
+        if declared && !reexported.contains(event_type) {
+            missing.push(event_type);
         }
     }
     if !missing.is_empty() {
@@ -1767,6 +1806,13 @@ export interface ToolRegistry {
   declarations(): Promise<Declarations>
 }
 
+export interface Dispatcher {
+  /** @throws {AgentErrorThrown} */
+  consume(name: string, keys: string[], rebuild: () => number | bigint | Promise<number | bigint>, handler: (arg0: import('./plugin.js').BranchEvent) => void | Promise<void>): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  listen(name: string, keys: string[], handler: (arg0: import('./plugin.js').BranchEvent) => void | Promise<void>): Promise<void>
+}
+
 export interface Sessions {
   launch(request: LaunchRequest): Promise<LaunchReply>
   call(request: CallRequest): Promise<import('./plugin.js').BridgeJsonValue | null>
@@ -1788,6 +1834,8 @@ export interface Sessions {
             ),
             "{rewritten}"
         );
+        assert!(rewritten.contains("consume<Extra = never>("), "{rewritten}");
+        assert!(rewritten.contains("listen<Extra = never>("), "{rewritten}");
         assert!(
             !rewritten.contains("call(request: CallRequest)"),
             "{rewritten}"
@@ -1798,6 +1846,66 @@ export interface Sessions {
             .to_string();
         assert!(missing.contains("Sessions.call"), "{missing}");
         assert!(missing.contains("ToolRegistry.register"), "{missing}");
+        assert!(missing.contains("Dispatcher.consume"), "{missing}");
+        assert!(missing.contains("Dispatcher.listen"), "{missing}");
+    }
+
+    #[test]
+    fn generated_event_union_covers_core_and_builtin_extension_events_and_sdk_check() {
+        let root = crate::root();
+        let existing = std::fs::read_to_string(file(&root)).unwrap_or_default();
+        let prefix_end = existing
+            .find("\nexport type BranchServices = {")
+            .and_then(|start| existing[start..].find("\n}\n").map(|end| start + end + 3))
+            .unwrap_or(existing.len());
+        let generated = crate::events_types::generate(&root, &existing[..prefix_end]).unwrap();
+        for required in [
+            "export type CoreBranchEvent =",
+            "export type BuiltinExtensionBranchEvent =",
+            "export type KnownBranchEvent = CoreBranchEvent | BuiltinExtensionBranchEvent",
+            "export type ReservedEventDomain = CoreBranchEvent['type']",
+            "export type CustomBranchEvent<",
+            "type: \"model\"; name: \"call\"; data: ModelCallData",
+            "type: \"model\"; name: \"usage\"; data: ModelUsageData",
+            "type: \"step\"; name: \"model-start\"; data: ModelStartData",
+            "type: \"step\"; name: \"model-output-end\"; data: ModelOutputEndData",
+            "type: \"step\"; name: \"tool-call\"; data: ToolCallData",
+            "type: \"step\"; name: \"tool-result\"; data: ToolResultData",
+            "type: \"turn\"; name: \"start\"; data: TurnStartData",
+            "type: \"turn\"; name: \"end\"; data: TurnEndData",
+            "type: \"branch\"; name: \"create\"; data: BranchCreateData",
+            "type: \"attachments\"; name: \"referenced\"; data: ReferencedAttachments",
+            "type: \"auto-review\"; name: \"decision\"; data: AutoReviewDecisionRecord",
+            "type: \"goal\"; name: \"state\"; data: GoalStateData",
+            "type: \"host-config\"; name: \"created\"; data: HostConfigCreatedData",
+            "type: \"host-config\"; name: \"updated\"; data: HostConfigUpdatedData",
+            "type: \"host-config\"; name: \"adopted\"; data: HostConfigAdoptedData",
+            "type: \"import\"; name: \"imported\"; data: ImportProvenanceData",
+            "type: \"migration\"; name: \"imported\"; data: LegacyMigrationProvenanceData",
+            "type: \"prompt-state\"; name: \"recovered\"; data: PromptStateRecoveredData",
+            "type: \"context-usage\"; name: \"recovered\"; data: ContextUsageRecoveredData",
+            "type: \"context-usage\"; name: \"covered\"; data: ContextUsageCoveredData",
+            "export type ImportProvenanceData = PortableImportProvenanceData | MigrationImportProvenanceData",
+        ] {
+            assert!(
+                generated.contains(required),
+                "missing `{required}` in generated event types"
+            );
+        }
+
+        let synthetic_branch_services = format!(
+            "export interface Foo {{\n  ping(): Promise<void>\n}}\nexport interface Services {{\n  foo: Foo\n}}\n{generated}"
+        );
+        let missing_events_sdk = "export type { Foo } from './branch-services.js';\n";
+        let err = check_plugin_sdk(&synthetic_branch_services, missing_events_sdk)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("KnownBranchEvent"), "{err}");
+        assert!(err.contains("ReservedEventDomain"), "{err}");
+        assert!(err.contains("CustomBranchEvent"), "{err}");
+
+        let ok_sdk = "export type { Foo, KnownBranchEvent, ReservedEventDomain, CustomBranchEvent } from './branch-services.js';\n";
+        assert!(check_plugin_sdk(&synthetic_branch_services, ok_sdk).is_ok());
     }
 
     #[test]

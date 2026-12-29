@@ -1340,6 +1340,14 @@ fn notes(catalog: &skills::Catalog) -> Vec<String> {
     notes
 }
 
+fn format_hook_timeout(hook: &hooks::Hook) -> String {
+    match hook.timeout_ms {
+        Some(ms) if !ms.is_multiple_of(1000) => format!("{ms}ms"),
+        Some(ms) => format!("{}s", ms / 1000),
+        None => format!("{}s", hook.timeout),
+    }
+}
+
 fn hook_rows(catalog: &hooks::Catalog) -> Vec<String> {
     catalog
         .hooks
@@ -1351,13 +1359,14 @@ fn hook_rows(catalog: &hooks::Catalog) -> Vec<String> {
                 .find(|source| source.source == hook.source)
                 .is_some_and(|source| source.enabled);
             format!(
-                "{}\t{}\t{}\t{}\t{}\t{}s\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 safe_line(&hook.event),
                 safe_line(hook.matcher.as_deref().unwrap_or("*")),
                 safe_line(&hook.source),
+                safe_line(&hook.kind),
                 if enabled { "enabled" } else { "disabled" },
                 safe_line(&hook.state),
-                hook.timeout,
+                format_hook_timeout(hook),
                 safe_line(&hook.on_failure),
                 if hook.r#async { "async" } else { "sync" },
                 safe_line(hook.command.as_deref().unwrap_or("—")),
@@ -1371,7 +1380,7 @@ fn hook_notes(catalog: &hooks::Catalog) -> Vec<String> {
         vec!["No hook is configured.".to_owned()]
     } else {
         vec![
-            "Columns: event, matcher, source, enablement, state, timeout, on failure, async, command.\nA handler whose state is ok runs at its event once its source is enabled; unsupported and invalid handlers never run.\nProject hooks stay disabled until you run hooks enable.".to_owned(),
+            "Columns: event, matcher, source, kind, enablement, state, timeout, on failure, async, command.\nA handler whose state is ok runs at its event once its source is enabled; unsupported and invalid handlers never run.\nProject hooks stay disabled until you run hooks enable.".to_owned(),
         ]
     };
     for source in &catalog.sources {
@@ -1387,6 +1396,21 @@ fn hook_notes(catalog: &hooks::Catalog) -> Vec<String> {
     }
     if catalog.disable_all_hooks {
         notes.push("disableAllHooks in the user document turns every hook off.".to_owned());
+    }
+    if let Some(truncations) = catalog
+        .truncations
+        .as_ref()
+        .filter(|summary| summary.count > 0)
+        && let Some(last) = &truncations.last
+    {
+        notes.push(format!(
+            "Last hook output truncation ({} total): {} {} ({} bytes, limit {} bytes).",
+            truncations.count,
+            safe_line(&last.source),
+            safe_line(&last.event),
+            last.bytes,
+            last.limit_bytes,
+        ));
     }
     notes
 }

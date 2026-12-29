@@ -19,7 +19,7 @@ import {
 } from './installer.mts'
 import { discoverBundles, type DiscoveryRoot } from './manifest.mts'
 import { MarketplaceRegistry, type MarketplaceStore } from './marketplace.mts'
-import { translateHooksConfig, translateMcpConfig } from './translate.mts'
+import { translateHooksConfig, translateMcpConfig, translateMcpServers } from './translate.mts'
 import {
   CompatError,
   type ActivationState,
@@ -406,12 +406,18 @@ export default Object.freeze({
             await skillsCatalog.withdrawRuntime({ plugin: key }).catch(() => {})
           }
 
-          if (bundle.mcpPath) {
-            const translated = await translateMcpConfig(
-              bundle.mcpPath,
-              bundle.realRoot,
-              pluginDataDir,
-            )
+          if (bundle.mcpPath || bundle.inlineMcpServers) {
+            const translated = bundle.mcpPath
+              ? await translateMcpConfig(
+                  bundle.mcpPath,
+                  bundle.realRoot,
+                  pluginDataDir,
+                )
+              : await translateMcpServers(
+                  bundle.inlineMcpServers!,
+                  bundle.realRoot,
+                  pluginDataDir,
+                )
             warnings.push(...translated.warnings)
             if (translated.document) {
               try {
@@ -486,7 +492,10 @@ export default Object.freeze({
           description: bundle.manifest.description,
           components: {
             skills: Boolean(bundle.skillsDir),
-            mcp: Boolean(bundle.mcpPath),
+            mcp: Boolean(
+              bundle.mcpPath ||
+                (bundle.inlineMcpServers && Object.keys(bundle.inlineMcpServers).length > 0),
+            ),
             hooks: Boolean(bundle.hooksPath),
             bin: Boolean(bundle.binDir),
           },

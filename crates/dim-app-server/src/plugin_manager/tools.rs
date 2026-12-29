@@ -40,7 +40,7 @@ const COMMANDS: [(&str, &str, &str); 10] = [
     ),
     (
         "install",
-        "install <path|git-url> [--ref R] [--id ID] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--no-enable]",
+        "install <path|git-url> [--ref R] [--id ID] [--replace SLOT] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--no-enable]",
         "Installs a native Dim plugin (dim-plugin.json) or Codex/Claude compatibility bundle (.codex-plugin/plugin.json or .claude-plugin/plugin.json) from a local directory, Git URL, GitHub owner/repo shorthand, or marketplace item@marketplace target. Format is detected automatically unless --format is specified.",
     ),
     (
@@ -226,6 +226,7 @@ impl Command {
                 let mut source = None;
                 let mut reference = None;
                 let mut id = None;
+                let mut replace = None;
                 let mut enable = true;
                 let mut optional = None;
                 let mut overwrite = false;
@@ -236,6 +237,7 @@ impl Command {
                     match arg.as_str() {
                         "--ref" => reference = Some(args.next().ok_or(malformed)?),
                         "--id" => id = Some(args.next().ok_or(malformed)?),
+                        "--replace" => replace = Some(args.next().ok_or(malformed)?),
                         "--optional" => optional = Some(args.next().ok_or(malformed)?),
                         "--no-enable" => enable = false,
                         "--overwrite" => overwrite = true,
@@ -254,7 +256,7 @@ impl Command {
                 if let Some(optional) = optional {
                     if source.is_some()
                         || reference.is_some()
-                        || overwrite
+                        || replace.is_some()
                         || !skills.is_empty()
                         || format == Some("compat")
                     {
@@ -263,6 +265,9 @@ impl Command {
                     let mut params = json!({"source": {"optional": optional}, "enable": enable});
                     if let Some(id) = id {
                         params["id"] = json!(id);
+                    }
+                    if overwrite {
+                        params["overwrite"] = json!(true);
                     }
                     return Ok(Command::Native {
                         method: "plugin.install",
@@ -275,7 +280,11 @@ impl Command {
                     return Err(malformed);
                 };
                 if is_marketplace_target(target) {
-                    if format == Some("native") || id.is_some() || reference.is_some() {
+                    if format == Some("native")
+                        || id.is_some()
+                        || replace.is_some()
+                        || reference.is_some()
+                    {
                         return Err(malformed);
                     }
                     let mut params = json!({
@@ -292,8 +301,8 @@ impl Command {
                         read_only: false,
                     });
                 }
-                let compat_requested = format == Some("compat") || overwrite || !skills.is_empty();
-                if compat_requested && id.is_some() {
+                let compat_requested = format == Some("compat") || !skills.is_empty();
+                if compat_requested && (id.is_some() || replace.is_some()) {
                     return Err(malformed);
                 }
                 if target.contains("://") {
@@ -323,15 +332,23 @@ impl Command {
                     if let Some(id) = id {
                         params["id"] = json!(id);
                     }
+                    if let Some(slot) = replace {
+                        params["replace"] = json!(slot);
+                    }
+                    if overwrite {
+                        params["overwrite"] = json!(true);
+                    }
                     return Ok(Command::Native {
                         method: "plugin.install",
                         params,
-                        force_native: format == Some("native"),
-                        allow_git_fallback: format != Some("native") && id.is_none(),
+                        force_native: format == Some("native") || replace.is_some(),
+                        allow_git_fallback: format != Some("native")
+                            && id.is_none()
+                            && replace.is_none(),
                     });
                 }
                 if target.starts_with("git@") {
-                    if format == Some("native") {
+                    if format == Some("native") || id.is_some() || replace.is_some() {
                         return Err(malformed);
                     }
                     let mut params = json!({
@@ -357,6 +374,7 @@ impl Command {
                     && is_github_shorthand(target)
                     && format != Some("native")
                     && id.is_none()
+                    && replace.is_none()
                 {
                     let mut params = json!({
                         "source": target,
@@ -386,7 +404,13 @@ impl Command {
                 if format.is_none() && has_native && has_compat {
                     return Err(malformed);
                 }
-                if compat_requested || (format.is_none() && has_compat && !has_native) {
+                if compat_requested
+                    || (format.is_none()
+                        && id.is_none()
+                        && replace.is_none()
+                        && has_compat
+                        && !has_native)
+                {
                     let mut params = json!({
                         "source": local_path,
                         "enable": enable,
@@ -405,10 +429,16 @@ impl Command {
                 if let Some(id) = id {
                     params["id"] = json!(id);
                 }
+                if let Some(slot) = replace {
+                    params["replace"] = json!(slot);
+                }
+                if overwrite {
+                    params["overwrite"] = json!(true);
+                }
                 Command::Native {
                     method: "plugin.install",
                     params,
-                    force_native: format == Some("native"),
+                    force_native: format == Some("native") || replace.is_some(),
                     allow_git_fallback: false,
                 }
             }
@@ -826,6 +856,9 @@ impl ToolHandler for Plugin {
                         });
                         if let Some(reference) = params["source"].get("ref") {
                             compat_params["ref"] = reference.clone();
+                        }
+                        if params.get("overwrite").and_then(Value::as_bool) == Some(true) {
+                            compat_params["overwrite"] = json!(true);
                         }
                         self.call_management("compat_plugin.install", compat_params, &cancel)
                             .await

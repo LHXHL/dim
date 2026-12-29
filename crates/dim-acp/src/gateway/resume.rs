@@ -1320,11 +1320,11 @@ async fn open_delegations(
     checked: &mut HashMap<String, u64>,
 ) -> Result<(), Error> {
     let Some(tree) = tree else { return Ok(()) };
-    for branch in tree
-        .branches
-        .iter()
-        .filter(|b| b.branch_id != skip && b.state != "ended")
-    {
+    for branch in tree.branches.iter().filter(|b| b.branch_id != skip) {
+        if branch.state == "ended" {
+            checked.insert(branch.branch_id.clone(), branch.head);
+            continue;
+        }
         let mut read = Read::new(session_id, &branch.branch_id);
         let delegations = read.delegations(rpc).await?;
         subagents.sync_pending(session_id, &branch.branch_id, &delegations);
@@ -2912,29 +2912,34 @@ impl Gateway {
         }
         let mut requests = Vec::new();
         let mut member_approvals = Vec::new();
-        if let ResumeState::Snapshot(snapshot) = &state
+        if let ResumeState::Snapshot(snapshot) = &mut state
             && let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id)
-            && previous.projection.branch != snapshot.session.projection.branch
         {
-            let pre_sync =
-                previous
-                    .v2
-                    .subagents
-                    .resync(pending.replay, &mut markers_sent, &mut reported);
-            for sent in pre_sync {
-                previous.send_subagent(&self.cx, &self.outbox, &id, sent)?;
-            }
-            if pending.replay {
-                previous.v2.delivery.replay_markers = Some(std::mem::take(&mut markers_sent));
-            }
-            (requests, member_approvals) = self
-                .drain_held(&id, std::mem::take(&mut pending.held))
-                .await?;
-            if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
-                if let Some(markers) = previous.v2.delivery.replay_markers.take() {
-                    markers_sent = markers;
+            let _ = previous.v2.subagents.adopt(
+                std::mem::take(&mut snapshot.session.v2.subagents),
+                &snapshot.checked_subagent_branches,
+            );
+            if previous.projection.branch != snapshot.session.projection.branch {
+                let pre_sync =
+                    previous
+                        .v2
+                        .subagents
+                        .resync(pending.replay, &mut markers_sent, &mut reported);
+                for sent in pre_sync {
+                    previous.send_subagent(&self.cx, &self.outbox, &id, sent)?;
                 }
-                previous.v2.subagents.record_reported(&mut reported);
+                if pending.replay {
+                    previous.v2.delivery.replay_markers = Some(std::mem::take(&mut markers_sent));
+                }
+                (requests, member_approvals) = self
+                    .drain_held(&id, std::mem::take(&mut pending.held))
+                    .await?;
+                if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
+                    if let Some(markers) = previous.v2.delivery.replay_markers.take() {
+                        markers_sent = markers;
+                    }
+                    previous.v2.subagents.record_reported(&mut reported);
+                }
             }
         }
         let mut moved_idle = Vec::new();
@@ -2962,7 +2967,6 @@ impl Gateway {
                 mut session,
                 mut updates,
                 questions,
-                checked_subagent_branches,
                 ..
             }) => {
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
@@ -3004,10 +3008,6 @@ impl Gateway {
                             session.active_compactions(None, Some(&previous.v2.compaction_ended)),
                         );
                     }
-                    let _ = previous.v2.subagents.adopt(
-                        std::mem::take(&mut session.v2.subagents),
-                        &checked_subagent_branches,
-                    );
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {

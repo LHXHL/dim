@@ -290,9 +290,9 @@ export function mount(root, context) {
 
 ## Runtime & Slot Replacement
 
-- **Node runtime:** run `dimcode runtime enable node` to persist auto-start across daemon restarts (distinct from one-shot `dimcode runtime install node`).
-- **Replacing built-in non-locked slots:** set `"name": "<SlotName>"` in `dim-plugin.json`, install with `plugin install <dir> --id <id>`, and switch with `plugin enable <SlotName> --use <id>`.
-- **`run_js` visibility:** `run_js` uses `ToolMode::Codemode`.
+- **Node / Python runtime:** run `dimcode runtime install node` (or `python`) to acquire the runtime and persist `auto=on` across daemon restarts. Use `dimcode runtime enable <name>` or `dimcode runtime disable <name>` as explicit aliases for `dimcode runtime config <name> --auto on|off`.
+- **Discovering & replacing built-in non-locked slots:** run `dimcode plugin slots` to list replaceable slots and required `provides`, scaffold with `dimcode plugin init <dir> --template slot --slot <SlotName>`, validate offline with `dimcode plugin check <dir>`, and install in one step with `dimcode plugin install <dir> --replace <SlotName>` (or switch candidates with `plugin enable <SlotName> --use <id>`).
+- **`run_js` visibility:** `run_js` is active only in `ToolMode::Codemode` and is hidden in `ToolMode::Normal` (switch with `session.tool_mode.update`).
 
 ## Cross-Plugin Services, Payloads & Cancellation
 
@@ -300,11 +300,13 @@ export function mount(root, context) {
 - **Binary payloads:** use `Base64String` for binary data across the bridge.
 - **Cancellation (`CancelSignal`):** in tool handlers pass `() => cancelled`; when an operation cannot be cancelled pass `() => new Promise<void>(() => {})` — never `() => {}`.
 
-## Hooks (`hooks/hooks.json` & `hooks.registerRuntime`)
+## Hooks (`hooks/hooks.json`, `hooks.registerRuntime` & `hooks.registerCallback`)
 
 - Hook commands run with `cwd` set to the Session workspace. Prefix bundled scripts with `$DIM_PLUGIN_ROOT/` (bare `./` or `../` paths are rejected).
+- Add `"$schema": "https://raw.githubusercontent.com/arcships/dim/main/npm/schemas/hooks.schema.json"` to `hooks/hooks.json` for editor validation and field completion.
 - Default `onFailure` is `"continue"`; set `"onFailure": "block"` for security guardrails.
-- From `PostToolUse`, emit `{"hookSpecificOutput":{"additionalContext":"..."}}` to attach model-visible context, or register dynamically via `hooks.registerRuntime` (for example, post-tool LSP diagnostics).
+- From `PostToolUse`, emit `{"hookSpecificOutput":{"additionalContext":"..."}}` to attach model-visible context, register command documents dynamically via `hooks.registerRuntime`, or register in-process async callbacks via `hooks.registerCallback({ plugin, event, matcher, timeoutMs, onFailure }, async (event, cancelled) => ({ additionalContext }))` for `PreToolUse`, `PostToolUse`, `SessionStart`, and `Stop` (auto-unregistered on plugin reload/disable).
+- Hook `additionalContext` above 16384 bytes is truncated on a UTF-8 character boundary with an explicit `[truncated by Dim: ...]` marker and a `WARN` log entry.
 
 ## Storage & Remote Environment Services
 

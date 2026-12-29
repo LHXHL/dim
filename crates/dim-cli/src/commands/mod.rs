@@ -9,6 +9,7 @@ pub(crate) mod management;
 pub(crate) mod mcp;
 pub(crate) mod modality;
 pub(crate) mod plugin;
+pub(crate) mod plugin_dev;
 pub(crate) mod plugins;
 pub(crate) mod prompt;
 pub(crate) mod realtime;

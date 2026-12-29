@@ -1,5 +1,5 @@
 use super::{
-    i18n::t,
+    i18n::{t, tf},
     list_panel::{Event, Item, ListPanel},
     prompts::Effect,
     render::panel::{bordered, confirm_panel, wrap},
@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     commands::devices::{display_host, link_label},
-    commands::sharing::{self, Status},
+    commands::sharing::{self, PairedPeer, RevokePeerResult, Status},
 };
 use serde::Deserialize;
 use std::{
@@ -66,6 +66,9 @@ enum Page {
     Devices,
     Device(Device),
     Revoke(Device),
+    PairedPeers,
+    PairedPeer(PairedPeer),
+    RevokePeer(PairedPeer),
     Name(String),
     Edit(&'static str, String),
     Reset,
@@ -104,6 +107,8 @@ enum Reply {
     Native(Status),
     Code(&'static str, PairingCode),
     Host(HostAction, Account),
+    PairedPeers(Vec<PairedPeer>),
+    RevokedPeer(RevokePeerResult),
 }
 type Pending = Receiver<Result<Reply, String>>;
 
@@ -141,9 +146,12 @@ pub struct RemoteAccess {
     native: Option<Status>,
     account: Option<Account>,
     devices: Vec<Device>,
+    paired_peers: Vec<PairedPeer>,
     return_invitation: Option<Invitation>,
     devices_loaded: bool,
+    paired_peers_loaded: bool,
     native_pending: Option<(Pending, bool)>,
+    peers_pending: Option<(Pending, bool)>,
     account_pending: Option<(Pending, HostAction)>,
     error: Option<String>,
     refresh: Instant,
@@ -162,6 +170,7 @@ impl RemoteAccess {
     fn open(home: PathBuf, page: Page) -> Self {
         let mut panel = Self::empty(home, page);
         panel.native_request(vec!["status".into()], None);
+        panel.peers_request(vec!["peers".into()]);
         panel.host(HostAction::Status, None);
         panel
     }
@@ -173,9 +182,12 @@ impl RemoteAccess {
             native: None,
             account: None,
             devices: vec![],
+            paired_peers: vec![],
             return_invitation: None,
             devices_loaded: false,
+            paired_peers_loaded: false,
             native_pending: None,
+            peers_pending: None,
             account_pending: None,
             error: None,
             refresh: Instant::now(),
@@ -217,6 +229,19 @@ impl RemoteAccess {
         self.native_pending = Some((rx, writing));
         self.redraw();
     }
+    fn peers_request(&mut self, args: Vec<String>) {
+        let home = self.home.clone();
+        let writing = args.first().is_some_and(|op| op == "revoke");
+        let rx = worker(move || {
+            if writing {
+                Ok(Reply::RevokedPeer(sharing::setting(&home, &args)?))
+            } else {
+                Ok(Reply::PairedPeers(sharing::setting(&home, &args)?))
+            }
+        });
+        self.peers_pending = Some((rx, writing));
+        self.redraw();
+    }
     fn host(&mut self, action: HostAction, device: Option<&Device>) {
         let mut args = vec![action.arg().into()];
         if action != HostAction::Status {
@@ -237,10 +262,25 @@ impl RemoteAccess {
     }
     fn writing(&self) -> bool {
         self.native_pending.as_ref().is_some_and(|(_, w)| *w)
+            || self.peers_pending.as_ref().is_some_and(|(_, w)| *w)
             || self
                 .account_pending
                 .as_ref()
                 .is_some_and(|(_, a)| a.writing())
+    }
+    fn peer_display_name(peer: &PairedPeer) -> String {
+        if peer.legacy {
+            t("Pre-upgrade pairings (shared credential)").to_owned()
+        } else {
+            crate::sanitize::safe_line(&peer.name)
+        }
+    }
+    fn peer_transport_label(transport: &str) -> &str {
+        match transport {
+            "lan" | "tailscale" => link_label(transport),
+            "legacy" => t("LAN / Tailscale"),
+            other => other,
+        }
     }
     fn redraw(&mut self) {
         let selected = self.list.selected_id();
@@ -287,6 +327,15 @@ impl RemoteAccess {
                     toggle("lan", "LAN"),
                     toggle("tailscale", "Tailscale"),
                     toggle("rcp", ACCOUNT),
+                    row(
+                        "paired",
+                        "Paired computers",
+                        &if self.paired_peers_loaded {
+                            self.paired_peers.len().to_string()
+                        } else {
+                            "›".into()
+                        },
+                    ),
                     row("add", "Add device", "›"),
                     row(
                         "devices",
@@ -453,6 +502,82 @@ impl RemoteAccess {
                 ]);
                 "Revoke access?"
             }
+            Page::PairedPeers => {
+                items.extend(self.paired_peers.iter().map(|peer| {
+                    let status = if peer.revoking {
+                        t("Removing")
+                    } else if peer.connected {
+                        t("Online")
+                    } else {
+                        t("Offline")
+                    };
+                    Item::new(
+                        &peer.id,
+                        Self::peer_display_name(peer),
+                        format!(
+                            "{} · {}  ›",
+                            Self::peer_transport_label(&peer.transport),
+                            status
+                        ),
+                    )
+                }));
+                if self.peers_pending.is_none() && self.error.is_none() {
+                    notes.push(t("Lists computers paired via LAN or Tailscale.").into());
+                    if self.paired_peers.is_empty() {
+                        notes.push(t("No paired computers").into());
+                    }
+                }
+                "Paired computers"
+            }
+            Page::PairedPeer(peer) => {
+                let current = self
+                    .paired_peers
+                    .iter()
+                    .find(|item| item.id == peer.id)
+                    .unwrap_or(peer);
+                let status = if current.revoking {
+                    t("Removing")
+                } else if current.connected {
+                    t("Online")
+                } else {
+                    t("Offline")
+                };
+                items.extend([
+                    info_row(Self::peer_display_name(current)),
+                    info_row(tf(
+                        "Method: {method}",
+                        &[("method", Self::peer_transport_label(&current.transport))],
+                    )),
+                    info_row(tf("Status: {status}", &[("status", status)])),
+                ]);
+                if let Some(paired_at) = current.paired_at.as_deref() {
+                    let formatted = sharing::format_timestamp(paired_at);
+                    items.push(info_row(tf("Paired: {time}", &[("time", &formatted)])));
+                }
+                let last_connected = current
+                    .last_connected_at
+                    .as_deref()
+                    .map(sharing::format_timestamp)
+                    .unwrap_or_else(|| t("Never").to_owned());
+                items.push(info_row(tf(
+                    "Last connected: {time}",
+                    &[("time", &last_connected)],
+                )));
+                items.push(row("revoke", "Remove computer", "›"));
+                "Paired computer"
+            }
+            Page::RevokePeer(peer) => {
+                items.push(info_row(Self::peer_display_name(peer)));
+                items.extend([
+                    row("cancel", "Cancel", ""),
+                    row("confirm", "Remove computer", ""),
+                ]);
+                notes.push(
+                    t("Disconnects this computer and requires pairing again. Other paired computers stay connected.")
+                        .into(),
+                );
+                "Remove computer?"
+            }
             Page::Invite(invite, false) => {
                 items.push(info_row(crate::sanitize::safe_line(&invite.pair_code)));
                 if self.methods().count() > 1 {
@@ -475,12 +600,15 @@ impl RemoteAccess {
             notes.push(t(err).to_owned());
             if matches!(
                 self.page,
-                Page::Home | Page::Devices | Page::Account | Page::Add
+                Page::Home | Page::Devices | Page::PairedPeers | Page::Account | Page::Add
             ) {
                 items.push(row("retry", "Reload", ""));
             }
         }
-        if self.writing() || matches!(self.page, Page::Devices) && self.account_pending.is_some() {
+        if self.writing()
+            || matches!(self.page, Page::Devices) && self.account_pending.is_some()
+            || matches!(self.page, Page::PairedPeers) && self.peers_pending.is_some()
+        {
             notes.push(t("Loading…").into());
         }
         self.list = Self::list(title).with_notes(notes);
@@ -570,6 +698,12 @@ impl RemoteAccess {
                 self.route(Page::Devices, Some(&id));
             }
             Page::Revoke(d) => self.route(Page::Device(d.clone()), Some("revoke")),
+            Page::PairedPeers => self.route(Page::Home, Some("paired")),
+            Page::PairedPeer(p) => {
+                let id = p.id.clone();
+                self.route(Page::PairedPeers, Some(&id));
+            }
+            Page::RevokePeer(p) => self.route(Page::PairedPeer(p.clone()), Some("revoke")),
             Page::Reset => self.route(Page::Lan, Some("reset")),
             Page::Name(_) => self.route(Page::Lan, Some("name")),
             Page::Edit(setting, _) => self.route(Page::Tailnet, Some(setting)),
@@ -639,8 +773,13 @@ impl RemoteAccess {
                 self.route(Page::Methods(Box::new(prev)), Some(id));
             }
             (Page::Home, "devices") | (Page::Devices, "retry") => self.devices(),
+            (Page::Home, "paired") | (Page::PairedPeers, "retry") => {
+                self.route(Page::PairedPeers, None);
+                self.peers_request(vec!["peers".into()]);
+            }
             (Page::Account | Page::Home, "retry") => {
                 self.native_request(vec!["status".into()], None);
+                self.peers_request(vec!["peers".into()]);
                 self.host(HostAction::Status, None);
             }
             (Page::Account, "rcp") | (Page::Lan, "lan") | (Page::Tailnet, "tailscale") => {
@@ -668,7 +807,9 @@ impl RemoteAccess {
                 }
             }
             (Page::Consent, "confirm") => self.host(HostAction::Authorize, None),
-            (Page::Consent | Page::Revoke(_), "cancel") => return self.back(),
+            (Page::Consent | Page::Revoke(_) | Page::RevokePeer(_), "cancel") => {
+                return self.back();
+            }
             (Page::Methods(_), "rcp") => self.add("rcp"),
             (Page::Methods(_), "lan") => self.add("lan"),
             (Page::Methods(_), "tailscale") => self.add("tailscale"),
@@ -687,6 +828,18 @@ impl RemoteAccess {
             (Page::Revoke(d), "confirm") => {
                 let d = d.clone();
                 self.host(HostAction::Revoke, Some(&d));
+            }
+            (Page::PairedPeers, _) => {
+                if let Some(peer) = self.paired_peers.iter().find(|p| p.id == id) {
+                    self.route(Page::PairedPeer(peer.clone()), None);
+                }
+            }
+            (Page::PairedPeer(peer), "revoke") => {
+                self.route(Page::RevokePeer(peer.clone()), Some("cancel"))
+            }
+            (Page::RevokePeer(peer), "confirm") => {
+                let id = peer.id.clone();
+                self.peers_request(vec!["revoke".into(), id]);
             }
             _ => {}
         }
@@ -762,36 +915,57 @@ impl RemoteAccess {
         }
         let mut changed = false;
         let waiting_for_method = matches!(self.page, Page::Add) && self.methods().next().is_none();
-        for host in [false, true] {
-            let polled = if host {
-                self.account_pending.as_ref().map(|(r, _)| r.try_recv())
-            } else {
-                self.native_pending.as_ref().map(|(r, _)| r.try_recv())
+        for slot in [0u8, 1, 2] {
+            let polled = match slot {
+                0 => self.native_pending.as_ref().map(|(r, _)| r.try_recv()),
+                1 => self.account_pending.as_ref().map(|(r, _)| r.try_recv()),
+                _ => self.peers_pending.as_ref().map(|(r, _)| r.try_recv()),
             };
             let result = match polled {
                 None | Some(Err(TryRecvError::Empty)) => continue,
                 Some(Err(TryRecvError::Disconnected)) => Err(t("Sharing helper stopped.").into()),
                 Some(Ok(value)) => value,
             };
-            let write = if host {
-                self.account_pending
+            let write = match slot {
+                0 => self.native_pending.take().is_some_and(|(_, w)| w),
+                1 => self
+                    .account_pending
                     .take()
-                    .is_some_and(|(_, a)| a.writing())
-            } else {
-                self.native_pending.take().is_some_and(|(_, w)| w)
+                    .is_some_and(|(_, a)| a.writing()),
+                _ => self.peers_pending.take().is_some_and(|(_, w)| w),
             };
             match result {
                 Ok(Reply::Native(s)) => {
                     self.native = Some(s);
                     if write {
                         self.error = None;
+                        let was_reset = matches!(self.page, Page::Reset);
                         match self.page {
                             Page::Name(_) | Page::Reset | Page::Edit(..) => {
                                 self.back();
                             }
                             _ => {}
                         }
+                        if was_reset {
+                            self.peers_request(vec!["peers".into()]);
+                        }
                     }
+                }
+                Ok(Reply::PairedPeers(peers)) => {
+                    self.paired_peers = peers;
+                    self.paired_peers_loaded = true;
+                    if self.error.is_none()
+                        && let Page::PairedPeer(p) | Page::RevokePeer(p) = &self.page
+                        && !self.paired_peers.iter().any(|item| item.id == p.id)
+                    {
+                        self.route(Page::PairedPeers, None);
+                    }
+                }
+                Ok(Reply::RevokedPeer(revoked)) => {
+                    self.paired_peers = revoked.peers;
+                    self.paired_peers_loaded = true;
+                    self.error = None;
+                    self.route(Page::PairedPeers, None);
                 }
                 Ok(Reply::Code(id, c)) => self.route(Page::NativeCode(id, c), None),
                 Ok(Reply::Host(action, mut a)) => {
@@ -866,8 +1040,14 @@ impl RemoteAccess {
                     }
                 }
                 Err(e) => {
-                    if host && let Page::Revoke(d) = &self.page {
+                    if slot == 1
+                        && let Page::Revoke(d) = &self.page
+                    {
                         self.route(Page::Device(d.clone()), Some("revoke"));
+                    } else if slot == 2
+                        && let Page::RevokePeer(p) = &self.page
+                    {
+                        self.route(Page::PairedPeer(p.clone()), Some("revoke"));
                     }
                     self.error = Some(e);
                 }
@@ -903,6 +1083,13 @@ impl RemoteAccess {
             ) && self.native_pending.is_none()
             {
                 self.native_request(vec!["status".into()], None);
+            }
+            if matches!(
+                self.page,
+                Page::Home | Page::PairedPeers | Page::PairedPeer(_) | Page::RevokePeer(_)
+            ) && self.peers_pending.is_none()
+            {
+                self.peers_request(vec!["peers".into()]);
             }
         }
         changed

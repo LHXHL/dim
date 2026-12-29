@@ -43,6 +43,7 @@ use crate::protocol::Empty;
 
 const EXPOSURE_FILE_NAME: &str = "environment-exposure.json";
 const SHARING_PEERS_TIMEOUT: Duration = Duration::from_secs(8);
+const SHARING_REVOKE_TIMEOUT: Duration = Duration::from_secs(12);
 const SHARING_TUNNEL_TIMEOUT: Duration = Duration::from_secs(25);
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const BRIDGE_MOUNT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -78,6 +79,48 @@ struct ExposureSetParams {
     enabled: bool,
     #[serde(default)]
     target: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedPeerEntry {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    #[serde(default)]
+    pub legacy: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected_at: Option<String>,
+    pub connected: bool,
+    pub active_connections: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposurePeersReply {
+    pub available: bool,
+    pub peers: Vec<PairedPeerEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExposureRevokeParams {
+    id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposureRevokeReply {
+    pub revoked: bool,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub legacy: bool,
+    pub peers: Vec<PairedPeerEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1339,6 +1382,117 @@ impl SharedEnvService {
         Ok(self.exposure_status().await)
     }
 
+    async fn exposure_peers(&self) -> Result<ExposurePeersReply, RpcError> {
+        let Some((helper, home)) = self.resolve_sharing_helper().zip(self.sharing_home.clone())
+        else {
+            return Ok(ExposurePeersReply {
+                available: false,
+                peers: Vec::new(),
+            });
+        };
+        let mut command = tokio::process::Command::new(&helper);
+        command
+            .arg("--home")
+            .arg(&home)
+            .arg("peers")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(SHARING_PEERS_TIMEOUT, command.output())
+            .await
+            .map_err(|_| {
+                RpcError::service(
+                    "exposure_peers_timeout",
+                    "timed out listing paired computers",
+                )
+            })?
+            .map_err(|error| RpcError::service("exposure_peers_failed", error.to_string()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(RpcError::service(
+                "exposure_peers_failed",
+                if stderr.is_empty() {
+                    format!("dim-sharing exited with {}", output.status)
+                } else {
+                    stderr
+                },
+            ));
+        }
+        let peers: Vec<PairedPeerEntry> =
+            serde_json::from_slice(&output.stdout).map_err(|error| {
+                RpcError::service(
+                    "exposure_peers_failed",
+                    format!("invalid dim-sharing peers output: {error}"),
+                )
+            })?;
+        Ok(ExposurePeersReply {
+            available: true,
+            peers,
+        })
+    }
+
+    async fn exposure_revoke(&self, id: String) -> Result<ExposureRevokeReply, RpcError> {
+        let id = id.trim().to_owned();
+        if id.is_empty() || id.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+            return Err(RpcError::invalid(
+                "paired computer id must be non-empty without whitespace",
+            ));
+        }
+        let Some((helper, home)) = self.resolve_sharing_helper().zip(self.sharing_home.clone())
+        else {
+            return Err(RpcError::service(
+                "exposure_unavailable",
+                "dim-sharing helper is unavailable on this server",
+            ));
+        };
+        let mut command = tokio::process::Command::new(&helper);
+        command
+            .arg("--home")
+            .arg(&home)
+            .arg("revoke")
+            .arg(&id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(SHARING_REVOKE_TIMEOUT, command.output())
+            .await
+            .map_err(|_| {
+                RpcError::service(
+                    "exposure_revoke_timeout",
+                    "timed out revoking paired computer",
+                )
+            })?
+            .map_err(|error| RpcError::service("exposure_revoke_failed", error.to_string()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let code = if stderr.contains("not found") {
+                "exposure_peer_not_found"
+            } else if stderr.contains("did not finish disconnecting")
+                || stderr.contains("active session disconnect failed")
+            {
+                "exposure_revoke_disconnect_incomplete"
+            } else {
+                "exposure_revoke_failed"
+            };
+            return Err(RpcError::service(
+                code,
+                if stderr.is_empty() {
+                    format!("dim-sharing exited with {}", output.status)
+                } else {
+                    stderr
+                },
+            ));
+        }
+        serde_json::from_slice(&output.stdout).map_err(|error| {
+            RpcError::service(
+                "exposure_revoke_failed",
+                format!("invalid dim-sharing revoke output: {error}"),
+            )
+        })
+    }
+
     async fn shared_peers(&self) -> Result<SharedPeersReply, RpcError> {
         let mounted = {
             let guard = self.mounted.lock().await;
@@ -1984,6 +2138,8 @@ impl DynPlugin for SharedEnvironmentsPlugin {
                 vec![
                     MethodDecl::new("environments.exposure.status", false, Interruption::Report),
                     MethodDecl::new("environments.exposure.set", true, Interruption::Report),
+                    MethodDecl::new("environments.exposure.peers", false, Interruption::Report),
+                    MethodDecl::new("environments.exposure.revoke", true, Interruption::Report),
                 ],
                 Arc::new(move |call, _, _| {
                     let MethodCall {
@@ -2001,6 +2157,14 @@ impl DynPlugin for SharedEnvironmentsPlugin {
                             "environments.exposure.set" => {
                                 let request: ExposureSetParams = params(value)?;
                                 reply(service.exposure_set(request).await?)
+                            }
+                            "environments.exposure.peers" => {
+                                let _: Empty = params(value)?;
+                                reply(service.exposure_peers().await?)
+                            }
+                            "environments.exposure.revoke" => {
+                                let request: ExposureRevokeParams = params(value)?;
+                                reply(service.exposure_revoke(request.id).await?)
                             }
                             other => Err(RpcError::invalid(format!(
                                 "unknown exposure method: {other}"

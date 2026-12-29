@@ -23,15 +23,19 @@ type methodOptions struct {
 
 type settings struct {
 	methodOptions
-	Methods    []string     `json:"methods,omitempty"`
-	Version    int          `json:"version"`
-	Grant      *pairingCode `json:"pairing,omitempty"`
-	Name       string       `json:"name"`
-	LANOff     bool         `json:"lanOff,omitempty"`
-	TailnetOff bool         `json:"tailnetOff,omitempty"`
-	Enabled    bool         `json:"enabled"`
-	Identity   identity     `json:"identity"`
-	Revision   uint64       `json:"revision"`
+	Methods         []string       `json:"methods,omitempty"`
+	Version         int            `json:"version"`
+	Grant           *pairingCode   `json:"pairing,omitempty"`
+	Name            string         `json:"name"`
+	LANOff          bool           `json:"lanOff,omitempty"`
+	TailnetOff      bool           `json:"tailnetOff,omitempty"`
+	Enabled         bool           `json:"enabled"`
+	Identity        identity       `json:"identity"`
+	Revision        uint64         `json:"revision"`
+	PeerCredentials bool           `json:"peerCredentials,omitempty"`
+	LegacyEnabled   bool           `json:"legacyEnabled,omitempty"`
+	Peers           []pairedPeer   `json:"peers,omitempty"`
+	Revoking        []revokingPeer `json:"revoking,omitempty"`
 }
 
 func (s settings) methodEnabled(link string) bool {
@@ -117,6 +121,7 @@ func storedSettings(dir string) (settings, error) {
 	err := load(filepath.Join(dir, "sharing.json"), &s)
 	if errors.Is(err, os.ErrNotExist) {
 		s.Version = 2
+		s.PeerCredentials = true
 		s.Name, err = os.Hostname()
 		if err == nil && !validName(s.Name) {
 			s.Name = strings.SplitN(s.Name, ".", 2)[0]
@@ -132,7 +137,45 @@ func storedSettings(dir string) (settings, error) {
 	return s, err
 }
 func readSettings(dir string) (settings, error) {
-	return editSettings(dir, nil)
+	return withSettingsLock(dir, nil)
+}
+
+func withSettingsLock(dir string, fn func(settings) error) (settings, error) {
+	lock := flock.New(filepath.Join(dir, "settings.lock"))
+	if err := lock.Lock(); err != nil {
+		return settings{}, err
+	}
+	defer lock.Unlock()
+	s, err := storedSettings(dir)
+	if err != nil {
+		return s, err
+	}
+	switch s.Version {
+	case 0:
+		s.Grant = nil
+		s.Identity.Secret, err = randomBytes(secretSize)
+		if err != nil {
+			return s, err
+		}
+		s.Version = 2
+		s.PeerCredentials = true
+		s.LegacyEnabled = false
+		s.Peers = nil
+		s.Revoking = nil
+		s.Revision++
+		if err := writeJSON(filepath.Join(dir, "sharing.json"), s, replaceDurably); err != nil {
+			return s, err
+		}
+	case 2, 3, 4:
+	default:
+		return s, errors.New("unsupported sharing settings version")
+	}
+	if fn != nil {
+		if err := fn(s); err != nil {
+			return s, err
+		}
+	}
+	return s, nil
 }
 
 func editSettings(dir string, edit func(*settings) error) (settings, error) {
@@ -153,10 +196,18 @@ func editSettings(dir string, edit func(*settings) error) (settings, error) {
 			return s, err
 		}
 		s.Version = 2
+		s.PeerCredentials = true
+		s.LegacyEnabled = false
+		s.Peers = nil
+		s.Revoking = nil
 		s.Revision++
 	case 2, 3, 4:
 		if edit == nil {
 			return s, nil
+		}
+		if !s.PeerCredentials && len(s.Identity.Seed) == ed25519.SeedSize {
+			s.PeerCredentials = true
+			s.LegacyEnabled = true
 		}
 	default:
 		return s, errors.New("unsupported sharing settings version")
@@ -172,13 +223,15 @@ func validName(name string) bool {
 	return name != "" && len(name) <= 63 && utf8.ValidString(name) && strings.IndexFunc(name, unicode.IsControl) < 0
 }
 func mutate(dir, op, name string) (settings, error) {
-	return editSettings(dir, func(s *settings) error {
+	s, err := editSettings(dir, func(s *settings) error {
 		var err error
 		if s.Identity.Seed == nil {
 			s.Identity, err = newIdentity()
 			if err != nil {
 				return err
 			}
+			s.PeerCredentials = true
+			s.LegacyEnabled = false
 		}
 		switch op {
 		case "method-on", "method-off":
@@ -231,10 +284,18 @@ func mutate(dir, op, name string) (settings, error) {
 			if err != nil {
 				return err
 			}
+			s.PeerCredentials = true
+			s.LegacyEnabled = false
+			s.Peers = nil
+			s.Revoking = nil
 		default:
 			return fmt.Errorf("unknown sharing setting %q", op)
 		}
 		s.Revision++
 		return nil
 	})
+	if err == nil && op == "reset" {
+		_ = clearPeerActivity(dir)
+	}
+	return s, err
 }

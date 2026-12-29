@@ -77,7 +77,7 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
 import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, ToolSourcesView, ToolSourcesState, ToolSourcesObserveErrorThrown, ToolErrorThrown, ToolMode, Declarations, GuideEntries, GuideEntryErrorThrown, GuideObserveErrorThrown, SubmitChecks, SubmitCheckAnswer, SubmitCheckErrorThrown, SubmitCheckRegistrationErrorThrown, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, ProcessServices, SessionServices, BranchServices, ProcessContext, SessionContext, BranchContext, ProcessPluginSpec, SessionPluginSpec, BranchPluginSpec, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubError, EventHubErrorThrown, EventHubFailedCode, EventHubGoneCode, EventHubPublishReply, EventHubSourcesReply, EventHubSubscribeReply, EventHubSubscriptionsReply, ScheduleDelivery, ScheduleJobDeleteReply, ScheduleJobHistoryReply, ScheduleJobListReply, ScheduleJobReply, ScheduleJobs, SchedulerError, SchedulerErrorThrown, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
-import type { ModalityTasks, ModalityTargets, DimAccount, GoalLine, GoalRead, WorkflowRuns, SessionScope } from 'dimcode/plugin';
+import type { ModalityTasks, ModalityTargets, DimAccount, GoalLine, GoalRead, WorkflowRuns, SessionScope, KnownBranchEvent, ReservedEventDomain, CustomBranchEvent, PluginFileErrorThrown, FileStorage, FileStorageRoot, NamedRoot, WORKSPACE_ROOT, RootRef, RootPathReply } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown, CodeModeLine, RunProgram, CodeModeErrorThrown, CodeModeSlots, CodeModeSlotsErrorThrown } from 'dimcode/plugin';
 import type { AccountErrorThrown } from 'dimcode/branch-services.js';
@@ -434,8 +434,26 @@ void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null 
 const storageReport: Promise<{ databaseBytes: number | bigint; walBytes: number | bigint; reclaimableBytes: number | bigint }> = store.storageReport({});
 void storageReport;
 const listed = await store.catalog({ request: { cwd: '/work' }, agent: null, version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
+const listedDefault = await store.catalog({}, () => new Promise<void>(() => {}));
+const coldFlatQuery = await store.query({
+  scope: { sessionId: at.sessionId, branchId: 'main' },
+  query: { select: { kind: 'events' }, order_by: [] },
+  page: { limit: 50 },
+});
+const coldBound: number | bigint = coldFlatQuery.through;
+const coldNextPage = coldFlatQuery.next
+  ? await store.query({
+      scope: { sessionId: at.sessionId, branchId: 'main', through: coldBound },
+      query: { select: { kind: 'events' }, order_by: [] },
+      page: { limit: 50, after: coldFlatQuery.next },
+    })
+  : null;
+const coldKeyedQuery = await store.query({
+  scope: { key: { sessionId: at.sessionId, branchId: 'main' } },
+  query: { select: { kind: 'count' } },
+});
 const rows: [string, string][] = listed.sessions.map(row => [row.sessionId, row.cwd]);
-void rows;
+void [rows, listedDefault, coldFlatQuery, coldBound, coldNextPage, coldKeyedQuery];
 void store.catalog({ request: { cwd: ['/work', '/other'], limit: 10 }, agent: 'agent', version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
 // @ts-expect-error catalog's optional fields are omitted, not null.
 void store.catalog({ request: { limit: null }, agent: null, version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
@@ -511,6 +529,164 @@ const _createValid: import('dimcode/client-protocol').CreateParams = {
   worktree: { base: 'main', branch: 'experiment' },
   modelPreferences: { reasoningEffort: { action: 'clear' }, serviceTier: 'flex' },
 };
+const _execStopSingleWithBranch: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  branchId: 'main',
+  taskId: 'exec_01',
+};
+const _execStopSingleDefaultBranch: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  taskId: 'exec_01',
+};
+const _execStopAll: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  all: true,
+};
+const _execStopAllBranch: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  branchId: 'main',
+  all: true,
+};
+const _execStopAllPartialErr: import('dimcode/client-protocol').ExecStopAllPartialErrorData = {
+  appError: 'exec_task_running',
+  stoppedTaskIds: ['exec_01'],
+  runningTaskIds: ['exec_02'],
+};
+void _execStopAllPartialErr;
+const _execStopAllResult: import('dimcode/client-protocol').ExecStopAllResult = {
+  stoppedTaskIds: ['exec_01', 'exec_02'],
+};
+// @ts-expect-error all: true cannot be combined with taskId.
+const _execStopConflict: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  all: true,
+  taskId: 'exec_01',
+};
+// @ts-expect-error session.exec.stop requires either taskId or all: true.
+const _execStopIncomplete: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+};
+const _remotePluginSpec: ProcessPluginSpec<unknown, import('dimcode/plugin').RemoteTargetServices<'gpu-box' | 'worker-a'>> = {
+  name: 'RemoteTargetCheck',
+  inject: ['env@gpu-box', 'hostPlatform@gpu-box', 'fileStorage@gpu-box', 'env@worker-a'],
+  apply(ctx) {
+    const envSvc: import('dimcode/plugin').EnvManifestService = ctx.use('env@gpu-box');
+    const hostSvc: import('dimcode/plugin').HostPlatform = ctx.use('hostPlatform@gpu-box');
+    const fileSvc: import('dimcode/plugin').FileStorage = ctx.use('fileStorage@gpu-box');
+    const workerEnv: import('dimcode/plugin').EnvManifestService | undefined = ctx.get('env@worker-a');
+    // @ts-expect-error undeclared target name is rejected by RemoteTargetServices.
+    void ctx.use('env@other-box');
+    // @ts-expect-error env@<target> maps to EnvManifestService, not HostPlatform.
+    const wrongService: import('dimcode/plugin').HostPlatform = ctx.use('env@gpu-box');
+    void [envSvc, hostSvc, fileSvc, workerEnv, wrongService];
+  },
+};
+const _acpMetaDim: import('dimcode/acp').AcpMeta = {
+  dim: {
+    tool: { name: 'exec', risk: 'execute_process' },
+    nativeCancellation: 'unconfirmed',
+  },
+  'dim/history': { through: 42, before: 10, complete: false, replace: true },
+  fileId: 'file_1',
+  'terminal-auth': true,
+  lody: {
+    turnId: 'turn_1',
+    titleSource: 'generated',
+    goal: { objective: 'ship', status: 'active' },
+    goalControl: { version: 1, action: 'set', objective: 'ship' },
+    sessionConfig: {
+      version: 1,
+      modelId: 'provider/model',
+      configOptionValues: { mode: 'workspace-write', effort: 'high' },
+    },
+    forkAtTurn: { version: 1, turnId: 'turn_1' },
+    modelCapabilities: { version: 1, models: { 'provider/model': { effortValues: ['low', 'high'] } } },
+    elicitation: { version: 1, customAnswerFor: 'q0' },
+    usageScopeId: 'scope_1',
+    task: {
+      version: 1,
+      taskId: 'exec_01',
+      kind: 'background',
+      status: 'in_progress',
+      description: 'build',
+      parentToolCallId: 'tool_1',
+      startedAtEpochSeconds: 1700000000,
+    },
+    activity: {
+      version: 1,
+      kind: 'context_compaction',
+      automatic: true,
+      usedTokensBefore: 50000,
+      usedTokensAfter: 12000,
+      durationMs: 320,
+    },
+  },
+  'ai.lody/elicitation': { version: 1 },
+};
+const _acpErrors: import('dimcode/acp').AcpGatewayErrorData[] = [
+  { code: 'frame_too_large', maxBytes: 16777216 },
+  { code: 'no_available_model', nativeAppError: 'provider_failed' },
+  { code: 'native_error', nativeAppError: 'session_closed' },
+  { code: 'unsupported_control', field: 'steer' },
+  { sessionId: 'session' },
+  { uri: 'session' },
+  { code: 'session_closed' },
+  { code: 'unsupported_history_version', version: 2 },
+  { code: 'submission_unknown', sessionId: 's1', submissionId: 'sub1' },
+  { code: 'turn_outcome_unavailable', inputId: 'in1', turnId: 'turn1' },
+  { code: 'daemon_unavailable', sessionId: 's1' },
+  { code: 'invalid_history_cursor', detail: 'bad token' },
+  { code: 'future_gateway_code', detail: 'open envelope' },
+  { requested: 3, supported: [1, 2] },
+];
+const _acpKnownSubset: import('dimcode/acp').AcpKnownGatewayErrorData[] = [
+  { sessionId: 'session' },
+  { uri: 'session' },
+  { code: 'session_closed' },
+  { code: 'unsupported_history_version', version: 2 },
+];
+const _acpNarrowing = (err: import('dimcode/acp').AcpKnownGatewayErrorData): string => {
+  if (err.code === 'frame_too_large') {
+    return String(err.maxBytes);
+  }
+  if (err.code === undefined && 'sessionId' in err) {
+    return err.sessionId;
+  }
+  if (err.code === undefined) {
+    return err.uri;
+  }
+  return err.code;
+};
+void [_acpKnownSubset, _acpNarrowing];
+const _acpBadCancellation: import('dimcode/acp').DimAcpMeta = {
+  // @ts-expect-error nativeCancellation only accepts 'unconfirmed'.
+  nativeCancellation: 'confirmed',
+};
+// @ts-expect-error set requires an objective.
+const _acpBadGoalControl: import('dimcode/acp').LodyGoalControl = {
+  version: 1,
+  action: 'set',
+};
+const _acpBadFrameError: import('dimcode/acp').AcpFrameTooLargeErrorData = {
+  // @ts-expect-error AcpFrameTooLargeErrorData code is fixed to 'frame_too_large'.
+  code: 'request_too_large',
+  maxBytes: 16777216,
+};
+void [
+  _execStopSingleWithBranch,
+  _execStopSingleDefaultBranch,
+  _execStopAll,
+  _execStopAllBranch,
+  _execStopAllResult,
+  _execStopConflict,
+  _execStopIncomplete,
+  _remotePluginSpec,
+  _acpMetaDim,
+  _acpErrors,
+  _acpBadCancellation,
+  _acpBadGoalControl,
+  _acpBadFrameError,
+];
 const _createInvalidWorktree: import('dimcode/client-protocol').CreateParams = {
   // @ts-expect-error CreateWorktree accepts only base and branch.
   worktree: { name: 'experiment' },
@@ -710,8 +886,92 @@ void [forgedServerMetadata, forgedOriginalMetadata];
 // @ts-expect-error C4 does not implement a handoff reply.
 const handoff: Awaited<ReturnType<SessionMethodHandler>> = { kind: 'handedOff' };
 const record: SessionBroadcast = { kind: 'event', branchId: at.branchId, event: {
-  id: 'event', sequence: 1, create_at: 1, type: 'input', name: 'applied', data: {} } };
+  id: 'event', sequence: 1, create_at: 1, type: 'input', name: 'applied', data: { input_id: 'in-1' } } };
 void record;
+const onCoreEvent = (event: BranchEvent) => {
+  if (event.type === 'model' && event.name === 'usage') {
+    const cached: number = event.data.usage.cacheReadTokens ?? 0;
+    // @ts-expect-error TS2551: cache_read_tokens is camelCase cacheReadTokens on ProviderUsage.
+    const badUsageField = event.data.usage.cache_read_tokens;
+    // @ts-expect-error cache_read_tokens does not exist on ModelUsageData.
+    const badFlatField = event.data.cache_read_tokens;
+    void [cached, badUsageField, badFlatField];
+  }
+  if (event.type === 'model' && event.name === 'call') {
+    const modelId: string = event.data.request.modelId;
+    void modelId;
+  }
+  if (event.type === 'step' && event.name === 'model-start') {
+    const requestId: string = event.data.request_id;
+    void requestId;
+  }
+  if (event.type === 'step' && event.name === 'model-output-end' && event.data.status === 'completed') {
+    const finish: 'end_turn' | 'tool_use' | 'stop_sequence' = event.data.finish_reason;
+    void finish;
+  }
+  if (event.type === 'step' && event.name === 'tool-call') {
+    const firstTool: string | undefined = event.data.calls[0]?.name;
+    void firstTool;
+  }
+  if (event.type === 'step' && event.name === 'tool-result') {
+    const firstCallId: string | undefined = event.data.results[0]?.call_id;
+    void firstCallId;
+  }
+  if (event.type === 'turn' && event.name === 'end' && event.data.status === 'failed') {
+    const turnError: string = event.data.error;
+    void turnError;
+  }
+  if (event.type === 'branch' && event.name === 'create') {
+    const branchName: string = event.data.branch;
+    void branchName;
+  }
+  if (event.type === 'attachments' && event.name === 'referenced') {
+    const inputId: string = event.data.inputId;
+    void inputId;
+  }
+  if (event.type === 'goal' && event.name === 'state') {
+    const operation: string = event.data.operation;
+    void operation;
+  }
+  if (event.type === 'auto-review' && event.name === 'decision') {
+    const toolName: string = event.data.toolName;
+    void toolName;
+  }
+};
+type MyPhaseEvent = CustomBranchEvent<'phase', 'changed', { phase: 'plan' | 'act' }>;
+type BadReservedEvent = CustomBranchEvent<'model', 'custom', { ok: boolean }>;
+const reservedDomainCheck: ReservedEventDomain = 'model';
+const knownCheck: KnownBranchEvent = {
+  id: 'e1', sequence: 1, create_at: 1, type: 'turn', name: 'start', data: { turn_id: 't1' },
+};
+const validCustomEvent: MyPhaseEvent = {
+  id: 'e2', sequence: 2, create_at: 2, type: 'phase', name: 'changed', data: { phase: 'plan' },
+};
+// @ts-expect-error reserved domain 'model' collapses CustomBranchEvent to never.
+const invalidReservedEvent: BadReservedEvent = {
+  id: 'e3', sequence: 3, create_at: 3, type: 'model', name: 'custom', data: { ok: true },
+};
+const onPhaseEvent = (event: BranchEvent<MyPhaseEvent>) => {
+  if (event.type === 'phase' && event.name === 'changed') {
+    const phase: 'plan' | 'act' = event.data.phase;
+    void phase;
+  }
+};
+declare const pluginFileErr: PluginFileErrorThrown;
+const pluginFileErrCode: 'closed' | 'cancelled' | 'invalid_path' | 'invalid_data' | 'raw_file_not_versioned_text' | 'versioned_text_not_raw' | 'rejected' | 'unsynced' | 'io' = pluginFileErr.code;
+declare const fileStorage: FileStorage;
+const workspaceRootIndex: WORKSPACE_ROOT = 0;
+const workspaceRootName: NamedRoot = 'workspace';
+const rootByConst: FileStorageRoot = workspaceRootIndex;
+const rootByName: FileStorageRoot = workspaceRootName;
+const rootRefByConst: RootRef = { root: rootByConst };
+const rootRefByName: RootRef = { root: rootByName };
+const rootReplyByConst: Promise<RootPathReply> = fileStorage.rootPath(rootRefByConst);
+const rootReplyByName: Promise<RootPathReply> = fileStorage.rootPath(rootRefByName);
+const rootReplyByZero: Promise<RootPathReply> = fileStorage.rootPath({ root: 0 });
+// @ts-expect-error unknown named fileStorage root is rejected.
+void fileStorage.rootPath({ root: 'unknown' });
+void [onCoreEvent, reservedDomainCheck, knownCheck, validCustomEvent, invalidReservedEvent, onPhaseEvent, pluginFileErrCode, rootReplyByConst, rootReplyByName, rootReplyByZero];
 const failure: MethodReply = { code: 'invalid_params', message: 'Invalid' };
 void failure;
 // @ts-expect-error Rpc chooses the wire code; a method returns its application code.
@@ -913,13 +1173,70 @@ void branch.sessionScope.call({ service: 'toolRegistry', method: 'register', arg
 void branch.sessionScope.call({ service: 'toolRegistry', method: 'adopt', args: [[], []] });
 // @ts-expect-error toolRegistry.run carries cancellation and is not routable.
 void branch.sessionScope.call({ service: 'toolRegistry', method: 'run', args: [{ adoption: 'a', call: { id: 'c', name: 'x', input: {} }, caller: { turnId: 't', requestId: 'r', branchId: 'main' } }] });
+declare const hooksService: import('dimcode/plugin').HooksService;
+await hooksService.registerCallback(
+  {
+    plugin: 'dim-lsp-bridge',
+    event: 'PostToolUse',
+    matcher: 'write|edit',
+    timeoutMs: 3000,
+    onFailure: 'continue',
+  },
+  async (event, cbCancelled) => {
+    const wait: Promise<void> = cbCancelled();
+    const pathValue = event.toolInput?.path;
+    void [wait, pathValue];
+    return { additionalContext: 'ok' };
+  },
+);
+await hooksService.registerCallback(
+  { plugin: 'guard', event: 'PreToolUse', onFailure: 'block' },
+  async () => ({ decision: 'deny', reason: 'nope' }),
+);
+// @ts-expect-error registerCallback only accepts PreToolUse, PostToolUse, SessionStart, or Stop.
+void hooksService.registerCallback({ plugin: 'bad', event: 'Notification' }, async () => ({}));
+// @ts-expect-error registerCallback replies cannot mutate ToolResult via updatedToolOutput.
+void hooksService.registerCallback({ plugin: 'bad', event: 'PostToolUse' }, async () => ({ updatedToolOutput: 'nope' }));
 void [checked, checkErrCode, checkRegErrCode, composedGuide, observedGuide, routedGuide, guideErrCode, guideObsErrCode, sourcesSnapshot, observedSources, routedSourcesView, sourcesObsErrCode, toolDecls, toolSources, toolMode, effectiveToolMode, routedDecls, routedMode, toolErrCode];
 `);
   const uiFixture = path.join(directory, 'ui.mts');
   writeFileSync(uiFixture, `
-import type { PanelError, PanelModule, PanelServices, TimelinePage } from 'dimcode/ui';
+import type { ContextUsage, PanelCapability, PanelDeclaration, PanelError, PanelModule, PanelPlacement, PanelServices, TimelinePage } from 'dimcode/ui';
 const isClosedBinding = (error: PanelError): boolean => error.name === 'PanelError' && error.code === 'binding_closed';
-void isClosedBinding;
+const validPlacement: PanelPlacement = 'session-panel';
+// @ts-expect-error PanelPlacement only allows 'session-panel'.
+const invalidPlacement: PanelPlacement = 'status-line';
+const validCapabilities: PanelCapability[] = [
+  'session.state',
+  'session.history',
+  'session.submit',
+  'session.stop',
+  'session.context.usage',
+  'resources',
+];
+// @ts-expect-error PanelCapability uses 'resources', not 'resources.url'.
+const invalidResourceCapability: PanelCapability = 'resources.url';
+// @ts-expect-error PanelCapability rejects arbitrary capability names.
+const invalidCapability: PanelCapability = 'session.admin';
+const validPanelDeclaration: PanelDeclaration = {
+  id: 'meter',
+  title: { default: 'Context Meter' },
+  entry: 'ui/panel.js',
+  placement: 'session-panel',
+  requires: ['session.state', 'session.context.usage', 'resources'],
+  methods: [],
+};
+const invalidPanelDeclarationPlacement: PanelDeclaration = {
+  ...validPanelDeclaration,
+  // @ts-expect-error PanelDeclaration.placement rejects unsupported placements.
+  placement: 'status-line',
+};
+const invalidPanelDeclarationRequires: PanelDeclaration = {
+  ...validPanelDeclaration,
+  // @ts-expect-error PanelDeclaration.requires rejects unsupported capabilities.
+  requires: ['session.state', 'resources.url'],
+};
+void [isClosedBinding, validPlacement, invalidPlacement, validCapabilities, invalidResourceCapability, invalidCapability, validPanelDeclaration, invalidPanelDeclarationPlacement, invalidPanelDeclarationRequires];
 import type {
   UiResources, PublishFile, ResourceRef, ResourceStat, ResourcePage, ResourceErrorThrown,
   UiExtensions, RegisterRequest, Directory, UiExtensionsErrorThrown,
@@ -974,6 +1291,11 @@ const panel: PanelModule<Required<PanelServices>> = {
     root.append(link);
     void context.services.session.history?.read({ limit: 10 }).then((page: TimelinePage) => page.events[0]?.data);
     void context.services.session.stop?.().then(result => result.sequence);
+    void context.services.session.context?.usage().then((usage: ContextUsage) => usage.estimatedInputTokens / usage.contextWindow);
+    // @ts-expect-error session.context.usage is bound to the panel's sessionId and branchId and accepts no arguments.
+    void context.services.session.context?.usage({ sessionId: 'other' });
+    // @ts-expect-error session.context is read-only and exposes no compact method.
+    void context.services.session.context?.compact();
     // @ts-expect-error panels cannot access a transport or arbitrary RPC.
     context.call('session.close', {});
     // @ts-expect-error panels cannot publish server files.
@@ -986,7 +1308,8 @@ void panel;
   const compiler = path.join(root, 'runtime/node_modules/typescript/bin/tsc');
   const declarations = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    path.join(packageRoot, 'plugin.d.ts')], { encoding: 'utf8' });
+    path.join(packageRoot, 'plugin.d.ts'),
+    path.join(packageRoot, 'acp.d.ts')], { encoding: 'utf8' });
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
@@ -1029,4 +1352,104 @@ void [inputOmitted, inputTrue, inputFalse, inputNull, metadataOmitted, metadataT
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
     fixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+});
+
+test('packed BranchEvent union rejects misspelled usage fields with TS2551 and blocks reserved CustomBranchEvent domains', (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dim branch event sdk '));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const npmCli = path.join(path.dirname(process.execPath), process.platform === 'win32'
+    ? 'node_modules/npm/bin/npm-cli.js' : '../lib/node_modules/npm/bin/npm-cli.js');
+  const packed = spawnSync(process.execPath, [npmCli, 'pack', path.join(root, 'npm'),
+    '--pack-destination', directory, '--offline', '--ignore-scripts', '--json'], { encoding: 'utf8' });
+  assert.equal(packed.status, 0, packed.stderr);
+  const archive = path.join(directory, JSON.parse(packed.stdout)[0].filename);
+  const packageRoot = path.join(directory, 'node_modules/dimcode');
+  mkdirSync(packageRoot, { recursive: true });
+  const extracted = spawnSync('tar', ['-xzf', archive, '--strip-components=1', '-C', packageRoot], { encoding: 'utf8' });
+  assert.equal(extracted.status, 0, extracted.stderr);
+  cpSync(path.join(root, 'runtime/node_modules/@arcships/rutis'),
+    path.join(directory, 'node_modules/@arcships/rutis'), { recursive: true });
+
+  const positiveFixture = path.join(directory, 'branch-events-positive.mts');
+  writeFileSync(positiveFixture, `
+import type { BranchEvent } from 'dimcode/plugin';
+
+function inspectBuiltinExtensions(event: BranchEvent) {
+  if (event.type === 'host-config' && event.name === 'updated') {
+    const tools: string[] | undefined = event.data.settings.tools;
+    return tools ?? null;
+  }
+  if (event.type === 'host-config' && event.name === 'created') {
+    const appendBytes: number | bigint | null = event.data.appendBytes;
+    return appendBytes;
+  }
+  if (event.type === 'host-config' && event.name === 'adopted') {
+    const version: number | bigint = event.data.version;
+    return version;
+  }
+  if (event.type === 'import' && event.name === 'imported') {
+    if ('importedEventCount' in event.data) {
+      const count: number | bigint = event.data.importedEventCount;
+      return count;
+    }
+    const sourceId: string = event.data.sourceId;
+    return sourceId;
+  }
+  if (event.type === 'migration' && event.name === 'imported') {
+    const sourceSessionId: string = event.data.sourceSessionId;
+    return sourceSessionId;
+  }
+  if (event.type === 'prompt-state' && event.name === 'recovered') {
+    return event.data.state.entries.length;
+  }
+  if (event.type === 'context-usage' && event.name === 'covered') {
+    return event.data.result_id;
+  }
+  if (event.type === 'context-usage' && event.name === 'recovered') {
+    return event.data.source_through;
+  }
+  return null;
+}
+void inspectBuiltinExtensions;
+`);
+  const negativeFixture = path.join(directory, 'branch-events-negative.mts');
+  writeFileSync(negativeFixture, `
+import type { BranchEvent, CustomBranchEvent } from 'dimcode/plugin';
+
+function onCoreEvent(event: BranchEvent) {
+  if (event.type === 'model' && event.name === 'usage') {
+    const cached: number = event.data.usage.cacheReadTokens ?? 0;
+    const bad = event.data.usage.cache_read_tokens;
+    return [cached, bad];
+  }
+  if (event.type === 'import' && event.name === 'imported') {
+    return event.data.importedEventCount;
+  }
+  return null;
+}
+
+type BadReservedEvent = CustomBranchEvent<'model', 'custom', { ok: boolean }>;
+const badReserved: BadReservedEvent = {
+  id: 'e1',
+  sequence: 1,
+  create_at: 1,
+  type: 'model',
+  name: 'custom',
+  data: { ok: true },
+};
+void [onCoreEvent, badReserved];
+`);
+  const compiler = path.join(root, 'runtime/node_modules/typescript/bin/tsc');
+  const positiveChecked = spawnSync(process.execPath, [compiler,
+    '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
+    positiveFixture], { encoding: 'utf8' });
+  assert.equal(positiveChecked.status, 0, positiveChecked.stdout + positiveChecked.stderr);
+  const checked = spawnSync(process.execPath, [compiler,
+    '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
+    negativeFixture], { encoding: 'utf8' });
+  const diagnostics = checked.stdout + checked.stderr;
+  assert.notEqual(checked.status, 0, 'expected TypeScript compile failure for misspelled usage field, unnarrowed import count, and reserved domain');
+  assert.match(diagnostics, /TS2551:.*cache_read_tokens.*cacheReadTokens/, diagnostics);
+  assert.match(diagnostics, /TS2339:.*importedEventCount[\s\S]*MigrationImportProvenanceData/, diagnostics);
+  assert.match(diagnostics, /not assignable to type 'never'/, diagnostics);
 });

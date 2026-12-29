@@ -212,7 +212,7 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 		if manualLAN && port != 0 {
 			routes[0].Endpoint = netip.AddrPortFrom(ip, port).String()
 		}
-		input := &pairInput{Code: code}
+		input := &pairInput{Code: code, DeviceName: st.Name}
 		if confirmed != "" {
 			input.Expected, err = encoding.DecodeString(confirmed)
 			if err != nil || len(input.Expected) != pinSize {

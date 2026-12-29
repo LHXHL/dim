@@ -360,16 +360,24 @@ func listenLAN(ctx context.Context, parent, address string, terminalPort int, te
 	}
 	terminal.TLS = &files
 	entryTLS := &tcp.SecurityPolicy{Mode: "tls", ClientAuth: "none", Cert: files.Cert, Key: files.Key}
-	config := linkConfig{BindHost: bind, Admission: &tcp.AdmissionPolicy{Mode: "open"}, CredentialService: "lanCredentials"}
+	dataPort := 0
 	if terminalPort != 0 {
-		config.Port = terminalPort
+		dataPort = terminalPort
 	} else if bound.Port == 65535 {
-		config.Port = 65534
+		dataPort = 65534
 	} else if bound.Port != 0 {
-		config.Port = bound.Port + 1
+		dataPort = bound.Port + 1
 	}
 	terminal.Generation = id.generation()
-	data, err := mountLAN(ctx, ctx, dir, "go:link-tcp-listen", "go:dim-terminal-sessions", config, terminal)
+	dataRows := []linkRow{
+		{
+			ID:     "lan",
+			Name:   "go:dim-lan-terminal",
+			Config: lanTerminalConfig{BindHost: bind, Port: dataPort, ControlService: "lanControl", Terminal: terminal},
+		},
+		{ID: "drain", Name: "go:dim-terminal-drain", Config: terminalDrainConfig{}},
+	}
+	data, err := mountLink(ctx, ctx, dir, "link", dataRows, true, "")
 	if err != nil {
 		return nil, err
 	}

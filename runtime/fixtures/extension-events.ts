@@ -1,6 +1,6 @@
 import { definePlugin } from '@arcships/rutis'
 import { partRow } from './part-row.ts'
-import type { BranchEvent, Services } from '../../npm/plugin.js'
+import type { BranchEvent, CustomBranchEvent, Services } from '../../npm/plugin.js'
 
 export const part = definePlugin({
   name: 'ExtensionEventsFixture',
@@ -22,7 +22,8 @@ export const part = definePlugin({
         return `rejected: ${(error as Error).message}`
       }
     }
-    const step = async (event: BranchEvent, live: boolean) => {
+    type FixtureTurnSeen = CustomBranchEvent<'fixture', 'turn-seen', { turn: unknown; malformed: string; close: string }>
+    const step = async (event: BranchEvent<FixtureTurnSeen>, live: boolean) => {
       const key = `${event.type}/${event.name}`
       if (key === 'fixture/turn-seen') {
         appended = true
@@ -46,7 +47,7 @@ export const part = definePlugin({
         })
       }
     }
-    await dispatcher.consume(
+    await dispatcher.consume<FixtureTurnSeen>(
       'extension-events-fixture',
       ['turn/end', 'fixture/*'],
       async () => {
