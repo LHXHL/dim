@@ -522,7 +522,7 @@ impl FileStorage {
                 }
                 temp.sync_all()?;
                 super::native::replace(&temp, &committing, &name, &parent, &name)?;
-                super::native::sync_replacement(&temp, &committing, &parent)
+                super::sync_replacement_checked(&temp, &committing, &parent, &name)
                     .map_err(FileStorageError::Unsynced)
             })
             .await??;
@@ -920,7 +920,11 @@ impl FileStorage {
         let result = storage
             .replace_stream(&held, request.permissions.mode(), &cancel, move || source())
             .await;
-        if result.is_err() && !exists {
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error, FileError::Unsynced { .. }))
+            && !exists
+        {
             let cleanup_parent = held.parent.try_clone()?;
             let cleanup_name = held.name.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1006,7 +1010,11 @@ impl FileStorage {
                     Ok(())
                 },
             );
-            if result.is_err() && !existed {
+            if result
+                .as_ref()
+                .is_err_and(|error| !matches!(error, FileStorageError::Unsynced(_)))
+                && !existed
+            {
                 let _ = super::remove_format_marker(&parent, &name);
             }
             result

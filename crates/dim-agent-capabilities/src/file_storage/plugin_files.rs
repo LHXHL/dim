@@ -682,3 +682,170 @@ impl DynPlugin for PluginFilesPlugin {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use uuid::Uuid;
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn format_markers_survive_unsynced_rename_and_clean_up_on_pre_rename_error() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("plugin-files-unsynced-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let _fixture = Fixture(root.clone());
+        let storage = FileStorage::open(
+            Arc::new(Mutex::new(vec![root.clone()])),
+            root,
+            true,
+            crate::environment::MountTarget::Local,
+        )
+        .unwrap();
+        let files = PluginFiles::new(storage, 0);
+        let cancel = CancellationToken::new();
+
+        let raw_name = format!("raw-unsynced-{}.json", Uuid::new_v4());
+        let raw_envelope = br#"{"version":1,"text":"raw"}"#.to_vec();
+        super::super::fail_next_sync_replacement(OsStr::new(&raw_name));
+        let raw_err = PluginFiles::replace_bytes_with_cancel(
+            &files,
+            &cancel,
+            WriteRequestBytes {
+                name: raw_name.clone(),
+                bytes: Bytes::new(raw_envelope.clone()),
+            },
+        )
+        .await
+        .expect_err("raw write should surface Unsynced");
+        assert!(
+            matches!(raw_err, PluginFileError::Unsynced(_)),
+            "{raw_err:?}"
+        );
+
+        let lock_on_raw = PluginFiles::with_lock_with_cancel(
+            &files,
+            &cancel,
+            WithLock {
+                name: raw_name.clone(),
+            },
+            |_| Box::pin(async { Ok(None) }),
+        )
+        .await
+        .expect_err("raw file after Unsynced rename must not parse as versioned text");
+        assert!(
+            matches!(lock_on_raw, PluginFileError::RawFileNotVersionedText(_)),
+            "{lock_on_raw:?}"
+        );
+        let read_raw = files
+            .read_bytes(NameRequest { name: raw_name })
+            .await
+            .unwrap()
+            .expect("raw file must remain readable");
+        assert_eq!(read_raw.decode().unwrap(), raw_envelope);
+
+        let locked_name = format!("locked-unsynced-{}.json", Uuid::new_v4());
+        super::super::fail_next_sync_replacement(OsStr::new(&locked_name));
+        let locked_err = PluginFiles::with_lock_with_cancel(
+            &files,
+            &cancel,
+            WithLock {
+                name: locked_name.clone(),
+            },
+            |current| {
+                Box::pin(async move {
+                    assert!(current.is_none());
+                    Ok(Some(WithLockChange {
+                        text: Some("secret".into()),
+                        value: Value::Bool(true),
+                    }))
+                })
+            },
+        )
+        .await
+        .expect_err("versioned write should surface Unsynced");
+        assert!(
+            matches!(locked_err, PluginFileError::Unsynced(_)),
+            "{locked_err:?}"
+        );
+
+        let read_locked = files
+            .read_bytes(NameRequest {
+                name: locked_name.clone(),
+            })
+            .await
+            .expect_err("versioned text after Unsynced rename must not be exposed to readBytes");
+        assert!(
+            matches!(read_locked, PluginFileError::VersionedTextNotRaw(_)),
+            "{read_locked:?}"
+        );
+        let seen = PluginFiles::with_lock_with_cancel(
+            &files,
+            &cancel,
+            WithLock { name: locked_name },
+            |current| {
+                Box::pin(async move {
+                    Ok(Some(WithLockChange {
+                        text: None,
+                        value: Value::String(current.unwrap_or_default()),
+                    }))
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, Value::String("secret".into()));
+
+        let aborted_name = format!("aborted-raw-{}.json", Uuid::new_v4());
+        let aborted_err = PluginFiles::write_with_cancel(
+            &files,
+            &cancel,
+            NameRequest {
+                name: aborted_name.clone(),
+            },
+            || {
+                Box::pin(async {
+                    Err(PluginFileError::Rejected {
+                        reason: "aborted".into(),
+                        message: "stream failed before rename".into(),
+                    })
+                })
+            },
+        )
+        .await
+        .expect_err("aborted raw stream should fail");
+        assert!(
+            matches!(aborted_err, PluginFileError::Rejected { .. }),
+            "{aborted_err:?}"
+        );
+        let created_after_abort = PluginFiles::with_lock_with_cancel(
+            &files,
+            &cancel,
+            WithLock { name: aborted_name },
+            |current| {
+                Box::pin(async move {
+                    assert!(current.is_none());
+                    Ok(Some(WithLockChange {
+                        text: Some("clean".into()),
+                        value: Value::Bool(true),
+                    }))
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_after_abort, Value::Bool(true));
+
+        quiesce(&files).await;
+    }
+}
