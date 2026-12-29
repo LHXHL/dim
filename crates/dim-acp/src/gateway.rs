@@ -1389,6 +1389,7 @@ impl Gateway {
                     "session.history.latestTurn",
                     "session.input.acrossBranches",
                     "session.stop.turnId",
+                    dim_agent_types::TOOL_LIVE_FEATURE,
                     "session.submit.requireDefault",
                     "session.branches",
                 ]

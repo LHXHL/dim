@@ -1,4 +1,4 @@
-use agent_client_protocol::Error;
+use agent_client_protocol::{Error, schema::ProtocolVersion};
 use dim_client::{Client, Message};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -27,15 +27,31 @@ pub(crate) enum Native {
 
 enum Delivery {
     Waiting(oneshot::Sender<()>),
-    Active(mpsc::Sender<Native>),
+    Active {
+        tx: mpsc::Sender<Native>,
+        v2: bool,
+    },
     Closed,
+}
+
+pub(crate) fn is_tool_live_notice(method: &str, params: &Value) -> bool {
+    method == "session.notice"
+        && params["source"] == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
+        && params["kind"] == dim_agent_types::TOOL_LIVE_NOTICE_KIND
 }
 
 impl Delivery {
     fn send(&self, event: Native) -> bool {
         match self {
             Self::Waiting(_) => true,
-            Self::Active(tx) => tx.try_send(event).is_ok(),
+            Self::Active { tx, v2 } => match &event {
+                Native::Notice { method, params }
+                    if !*v2 && is_tool_live_notice(method, params) =>
+                {
+                    true
+                }
+                _ => tx.try_send(event).is_ok(),
+            },
             Self::Closed => false,
         }
     }
@@ -98,6 +114,7 @@ impl Rpc {
         client: Client,
         tasks: &TaskTracker,
         stop: CancellationToken,
+        features: &'static [&'static str],
     ) -> (Self, oneshot::Receiver<()>) {
         let (failure, failed) = oneshot::channel();
         let state = Arc::new(RwLock::new(State {
@@ -111,7 +128,7 @@ impl Rpc {
             state: state.clone(),
             pending: HashMap::new(),
         };
-        tasks.spawn(drive(client, incoming, stop, driver));
+        tasks.spawn(drive(client, incoming, stop, driver, features));
         (Self { calls, state }, failed)
     }
 
@@ -121,13 +138,16 @@ impl Rpc {
             .is_ok_and(|state| matches!(state.delivery, Delivery::Waiting(_)))
     }
 
-    pub(crate) fn subscribe(&self) -> Result<mpsc::Receiver<Native>, Error> {
+    pub(crate) fn subscribe(&self, protocol: ProtocolVersion) -> Result<mpsc::Receiver<Native>, Error> {
         let mut state = self.state.write().map_err(|_| unavailable())?;
         if !matches!(state.delivery, Delivery::Waiting(_)) {
             return Err(unavailable());
         }
         let (notices, events) = mpsc::channel(256);
-        state.delivery = Delivery::Active(notices);
+        state.delivery = Delivery::Active {
+            tx: notices,
+            v2: protocol == ProtocolVersion::V2,
+        };
         Ok(events)
     }
 
@@ -216,6 +236,7 @@ async fn drive(
     mut calls: mpsc::Receiver<Call>,
     stop: CancellationToken,
     mut driver: Driver,
+    features: &'static [&'static str],
 ) {
     let config = client.connection_config().clone();
     let mut attached = HashSet::new();
@@ -286,10 +307,7 @@ async fn drive(
             let mut delay = Duration::from_millis(250);
             loop {
                 tokio::time::sleep(delay).await;
-                if let Ok(client) =
-                    Client::connect_with_features(&config, &[dim_agent_types::USAGE_SOURCE_FEATURE])
-                        .await
-                {
+                if let Ok(client) = Client::connect_with_features(&config, features).await {
                     return client;
                 }
                 delay = (delay * 2).min(Duration::from_secs(2));
