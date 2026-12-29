@@ -2856,6 +2856,9 @@ async fn restart_retires_only_the_stop_for_the_old_manual_compaction() {
         }
         assert!(collect_stops(&mut h, &mut c, 4).await.is_empty());
         c.ok(&tail, page(12, json!([])));
+        let retired = update(&mut h, "compaction_update").await;
+        assert_eq!(retired["compactionId"], r#"["compaction",9]"#);
+        assert_eq!(retired["status"], "cancelled");
         update(&mut h, "config_option_update").await;
         let stops = collect_stops(&mut h, &mut c, 6).await;
         assert_eq!(stops, if cancel_new { vec!["main"] } else { vec![] });
@@ -4874,5 +4877,192 @@ async fn replayed_compaction_matches_live_updates() {
     update(&mut h, "replay_complete").await;
     assert_eq!(update(&mut h, "state_update").await["state"], "idle");
     assert_eq!(h.frame().await["id"], 2);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn branch_switch_cancels_open_compaction_and_announces_target_compaction() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(10));
+    assert_eq!(
+        update(&mut h, "compaction_update").await["compactionId"],
+        r#"["compaction",10]"#
+    );
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.event("main", changed("child", 11));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(5, json!([compacting(5)])))
+        .await;
+    c.directory("child").await;
+    let cancelled = update(&mut h, "compaction_update").await;
+    assert_eq!(cancelled["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["error"], "Cancelled: default branch changed");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    let target = update(&mut h, "compaction_update").await;
+    assert_eq!(target["compactionId"], r#"["compaction","child",5]"#);
+    assert_eq!(target["status"], "in_progress");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.event("main", changed("main", 12));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":12,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(12, json!([]))).await;
+    c.directory("main").await;
+    let child_end = update(&mut h, "compaction_update").await;
+    assert_eq!(child_end["compactionId"], r#"["compaction","child",5]"#);
+    assert_eq!(child_end["status"], "cancelled");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    c.event("main", compacted(13, 10, "completed"));
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn closing_session_cancels_open_compaction_before_idle() {
+    let (mut h, c) = open(false).await;
+    c.event("main", compacting(10));
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "in_progress"
+    );
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
+        .unwrap();
+    let ended = update(&mut h, "compaction_update").await;
+    assert_eq!(ended["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(ended["status"], "cancelled");
+    assert_eq!(ended["error"], "Cancelled: session closed");
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_keeps_same_instance_compaction_and_cancels_restarted_compaction() {
+    for same_instance in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(10));
+        assert_eq!(
+            update(&mut h, "compaction_update").await["status"],
+            "in_progress"
+        );
+        assert_eq!(update(&mut h, "state_update").await["state"], "running");
+        let read = reconnect_read(
+            &mut c,
+            if same_instance {
+                "fixture"
+            } else {
+                "replacement"
+            },
+            10,
+        )
+        .await;
+        c.ok(&read, page(10, json!([])));
+        update(&mut h, "session_info_update").await;
+        if same_instance {
+            update(&mut h, "config_option_update").await;
+            c.event("main", compacted(11, 10, "completed"));
+            let done = update(&mut h, "compaction_update").await;
+            assert_eq!(done["compactionId"], r#"["compaction",10]"#);
+            assert_eq!(done["status"], "completed");
+            assert!(done.get("error").is_none(), "{done}");
+            let idle = update(&mut h, "state_update").await;
+            assert_eq!(idle["state"], "idle");
+            assert_eq!(idle["stopReason"], "end_turn");
+        } else {
+            let ended = update(&mut h, "compaction_update").await;
+            assert_eq!(ended["compactionId"], r#"["compaction",10]"#);
+            assert_eq!(ended["status"], "cancelled");
+            assert_eq!(ended["error"], "Cancelled: App Server restarted");
+            let idle = update(&mut h, "state_update").await;
+            assert_eq!(idle["state"], "idle");
+            assert_eq!(idle["stopReason"], "cancelled");
+            update(&mut h, "config_option_update").await;
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn resume_without_replay_announces_running_compaction_before_reply() {
+    let (mut h, mut c) = initialized().await;
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":10})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":10,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(10, json!([compacting(10)])))
+        .await;
+    c.directory("main").await;
+    let active = update(&mut h, "compaction_update").await;
+    assert_eq!(active["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(active["status"], "in_progress");
+    assert!(active.get("error").is_none(), "{active}");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 2);
+    c.event("main", compacted(11, 10, "completed"));
+    let done = update(&mut h, "compaction_update").await;
+    assert_eq!(done["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(done["status"], "completed");
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "end_turn");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_cancels_unfinished_ancestor_compaction_and_keeps_current_running() {
+    let (mut h, mut c) = initialized().await;
+    h.request(2, "session/resume", replay()).await;
+    c.answer("session.attach", json!({})).await;
+    let tree = json!({"defaultBranchId":"child","branches":[
+        {"branchId":"main","state":"ended","head":18},
+        {"branchId":"child","state":"open","head":5,"parentBranchId":"main","branchPoint":15}
+    ]});
+    c.answer("session.branches", tree.clone()).await;
+    let fence = c.call("session.history").await;
+    c.ok(&fence, page(5, json!([])));
+    let ancestor = c.call("session.history").await;
+    assert_eq!(ancestor["params"]["branchId"], "main");
+    c.ok(&ancestor, page(15, json!([compacting(10)])));
+    let child = c.call("session.history").await;
+    assert_eq!(child["params"]["branchId"], "child");
+    c.ok(&child, page(5, json!([compacting(5)])));
+    c.answer("session.branches", tree).await;
+    let main_start = update(&mut h, "compaction_update").await;
+    assert_eq!(main_start["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(main_start["status"], "in_progress");
+    let main_end = update(&mut h, "compaction_update").await;
+    assert_eq!(main_end["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(main_end["status"], "cancelled");
+    assert_eq!(main_end["error"], "Cancelled: branch ended");
+    let child_start = update(&mut h, "compaction_update").await;
+    assert_eq!(child_start["compactionId"], r#"["compaction","child",5]"#);
+    assert_eq!(child_start["status"], "in_progress");
+    update(&mut h, "replay_complete").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 2);
+    c.event("child", compacted(6, 5, "completed"));
+    let child_end = update(&mut h, "compaction_update").await;
+    assert_eq!(child_end["compactionId"], r#"["compaction","child",5]"#);
+    assert_eq!(child_end["status"], "completed");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
     h.finish().await;
 }

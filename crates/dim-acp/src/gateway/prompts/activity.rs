@@ -23,7 +23,6 @@ pub(in crate::gateway) struct Activity {
     pub(super) pending_manual: Option<u64>,
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, Option<u64>>,
-    compaction_ended: HashSet<u64>,
     retire_through: Option<u64>,
     tools: HashSet<String>,
     requires_action: bool,
@@ -391,35 +390,148 @@ impl Session {
         updates
     }
 
-    pub(in crate::gateway) fn retire_compactions(&mut self) -> Option<Update> {
-        let activity = &mut self.v2.activity;
-        let through = activity.retire_through.take()?;
-        activity.pending_manual = activity.pending_manual.filter(|&id| id > through);
-        if activity.compacting.is_empty() {
-            return None;
-        }
-        activity.compacting.retain(|&start, _| start > through);
-        if !activity.compacting.is_empty() {
-            return None;
-        }
-        self.settle_v2(Reason::Cancelled)
+    pub(in crate::gateway) fn active_compactions(&self, through: Option<u64>) -> Vec<Update> {
+        let mut active: Vec<_> = self
+            .v2
+            .activity
+            .compacting
+            .keys()
+            .copied()
+            .filter(|&start| through.is_none_or(|cut| start <= cut))
+            .collect();
+        active.sort_unstable();
+        active
+            .into_iter()
+            .filter(|&start| {
+                !self
+                    .v2
+                    .compaction_ended
+                    .contains(&compaction_id(&self.projection.branch, start))
+            })
+            .map(|start| {
+                compaction_update(
+                    &self.projection.branch,
+                    start,
+                    v2::CompactionStatus::InProgress,
+                    None,
+                )
+            })
+            .collect()
     }
 
-    pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
+    pub(in crate::gateway) fn cancel_compaction(
+        &mut self,
+        start: u64,
+        reason: &str,
+    ) -> Option<Update> {
+        let id = compaction_id(&self.projection.branch, start);
+        self.v2.compaction_ended.insert(id).then(|| {
+            compaction_update(
+                &self.projection.branch,
+                start,
+                v2::CompactionStatus::Cancelled,
+                Some(reason.into()),
+            )
+        })
+    }
+
+    pub(in crate::gateway) fn cancel_active_compactions(&mut self, reason: &str) -> Vec<Update> {
+        let mut active: Vec<_> = self
+            .v2
+            .activity
+            .compacting
+            .drain()
+            .map(|(k, _)| k)
+            .collect();
+        active.sort_unstable();
+        active
+            .into_iter()
+            .filter_map(|start| self.cancel_compaction(start, reason))
+            .collect()
+    }
+
+    pub(in crate::gateway) fn refresh_compactions(
+        &mut self,
+        incoming: &Activity,
+        updates: &mut Vec<Update>,
+    ) -> Vec<Update> {
+        let mut missing: Vec<_> = self
+            .v2
+            .activity
+            .compacting
+            .keys()
+            .copied()
+            .filter(|start| !incoming.compacting.contains_key(start))
+            .collect();
+        missing.sort_unstable();
+        updates.retain(|update| match update {
+            Update::CompactionUpdate(c) => {
+                let id = c.compaction_id.0.as_ref();
+                !self
+                    .v2
+                    .activity
+                    .compacting
+                    .keys()
+                    .any(|&start| compaction_id(&self.projection.branch, start) == id)
+            }
+            _ => true,
+        });
+        missing
+            .into_iter()
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: default branch changed"))
+            .collect()
+    }
+
+    pub(in crate::gateway) fn retire_compactions(&mut self) -> Vec<Update> {
+        let activity = &mut self.v2.activity;
+        let Some(through) = activity.retire_through.take() else {
+            return Vec::new();
+        };
+        activity.pending_manual = activity.pending_manual.filter(|&id| id > through);
+        if activity.compacting.is_empty() {
+            return Vec::new();
+        }
+        let mut retired: Vec<_> = activity
+            .compacting
+            .keys()
+            .copied()
+            .filter(|&start| start <= through)
+            .collect();
+        if retired.is_empty() {
+            return Vec::new();
+        }
+        retired.sort_unstable();
+        activity.compacting.retain(|&start, _| start > through);
+        let mut updates: Vec<_> = retired
+            .into_iter()
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: App Server restarted"))
+            .collect();
+        if self.v2.activity.compacting.is_empty() {
+            updates.extend(self.settle_v2(Reason::Cancelled));
+        }
+        updates
+    }
+
+    pub(in crate::gateway) fn switch_v2(&mut self) -> Vec<Update> {
         self.images.leave_branch();
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         let previous = std::mem::take(&mut self.v2.activity);
+        let mut active: Vec<_> = previous.compacting.keys().copied().collect();
+        active.sort_unstable();
+        let mut updates: Vec<_> = active
+            .into_iter()
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: default branch changed"))
+            .collect();
         if previous.interrupted {
-            return self.settle_v2(Reason::Cancelled);
-        }
-        if running {
-            return self.settle_v2(failure(
+            updates.extend(self.settle_v2(Reason::Cancelled));
+        } else if running {
+            updates.extend(self.settle_v2(failure(
                 "The default branch changed. Work is still running on the previous branch.",
                 false,
-            ));
+            )));
         }
-        None
+        updates
     }
     pub(in crate::gateway) fn progress_v2(&mut self, progress: Progress) -> Option<Update> {
         let (id, delta) = self.projection.progress_text(progress)?;
@@ -596,7 +708,8 @@ impl Session {
                         .unwrap_or(event.sequence)
                 });
                 let fresh = activity.compacting.insert(event.sequence, manual).is_none();
-                if fresh && !activity.compaction_ended.contains(&event.sequence) {
+                let id = compaction_id(&projection.branch, event.sequence);
+                if fresh && !self.v2.compaction_ended.contains(&id) {
                     updates.push(compaction_update(
                         &projection.branch,
                         event.sequence,
@@ -607,7 +720,8 @@ impl Session {
             }
             EventContent::Compaction(d) => {
                 let start = d.start.unwrap_or(event.sequence);
-                if activity.compaction_ended.insert(start) {
+                let id = compaction_id(&projection.branch, start);
+                if self.v2.compaction_ended.insert(id) {
                     let (status, error) = match &d.outcome {
                         ContextCompactionResult::Completed { .. }
                         | ContextCompactionResult::Skipped { .. } => {
@@ -634,7 +748,8 @@ impl Session {
             }
             EventContent::CompactionSummary(d) => {
                 let start = d.start.unwrap_or(event.sequence);
-                if activity.compaction_ended.insert(start) {
+                let id = compaction_id(&projection.branch, start);
+                if self.v2.compaction_ended.insert(id) {
                     updates.push(compaction_update(
                         &projection.branch,
                         start,

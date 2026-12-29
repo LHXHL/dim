@@ -70,6 +70,9 @@ impl Pending {
         self.held.bytes += size(&update)?;
         self.held.output.push_back(match (sequence, update) {
             (Some(seq), Update::ToolCallUpdate(tool)) => Output::Tool(seq, Box::new(tool)),
+            (Some(seq), Update::CompactionUpdate(compaction)) => {
+                Output::Compaction(seq, Box::new(compaction))
+            }
             (_, update) => Output::Update(Box::new(update)),
         });
         Ok(())
@@ -132,8 +135,20 @@ impl Pending {
         } else {
             None
         };
-        for update in state.into_iter().chain(updates) {
-            self.update(update, Some(seq))?;
+        let updates_first = matches!(
+            &notice.event.content,
+            EventContent::CompactionStart(_)
+                | EventContent::Compaction(_)
+                | EventContent::CompactionSummary(_)
+        );
+        if updates_first {
+            for update in updates.into_iter().chain(state) {
+                self.update(update, Some(seq))?;
+            }
+        } else {
+            for update in state.into_iter().chain(updates) {
+                self.update(update, Some(seq))?;
+            }
         }
         if !current {
             return Ok(true);
@@ -167,6 +182,7 @@ enum Output {
     Content(Box<Event>),
     Usage(Value),
     Tool(u64, Box<v2::ToolCallUpdate>),
+    Compaction(u64, Box<v2::CompactionUpdate>),
     Update(Box<Update>),
 }
 
@@ -438,6 +454,7 @@ impl Session {
             self.v2
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
+        self.v2.compaction_ended.extend(session.v2.compaction_ended);
         self.v2.activity = session.v2.activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
@@ -1067,6 +1084,7 @@ async fn snapshot(
     let (mut updates, mut questions) = read.pending(rpc, &mut session, replaying).await?;
     if !replaying {
         updates = session.v2.tools.calls(false);
+        updates.extend(session.active_compactions(None));
     }
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
@@ -1443,6 +1461,9 @@ impl Replay {
                 publisher.send(id, data, None).await?;
             }
             if ancestor {
+                for update in s.cancel_active_compactions("Cancelled: branch ended") {
+                    publisher.emit(id, update, None).await?;
+                }
                 s.v2.activity = Default::default();
                 s.v2.tools = Default::default();
             }
@@ -1816,8 +1837,8 @@ impl Gateway {
                     for update in s.v2.tools.release() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
-                    if let Some(idle) = s.retire_compactions() {
-                        self.update_v2(&id, idle)?;
+                    for update in s.retire_compactions() {
+                        s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
                     self.update_configured(&id).await?;
                 }
@@ -1851,9 +1872,15 @@ impl Gateway {
                         let configured = s.config.v2_options() != session.config.v2_options();
                         let reopening = s.v2.close_report.take().is_some();
 
-                        let old = if moved { s.switch_v2() } else { None };
                         s.v2.tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
+                        updates.extend(session.active_compactions(None));
+                        let old = if moved {
+                            s.switch_v2()
+                        } else {
+                            s.refresh_compactions(&session.v2.activity, &mut updates)
+                        };
+                        let old_settled = old.iter().any(|u| matches!(u, Update::StateUpdate(_)));
                         s.adopt(*session, questions);
                         if snapshot_is_current {
                             s.interaction_update(
@@ -1863,7 +1890,7 @@ impl Gateway {
                             );
                         }
                         let current = s.snapshot(None);
-                        let current = if old.is_some() {
+                        let current = if old_settled {
                             (s.active_v2() || !updates.is_empty()).then_some(current)
                         } else {
                             (reopening || before != current).then_some(current)
@@ -2100,6 +2127,16 @@ impl Gateway {
                         s.send_update(&self.cx, &self.outbox, id, Update::ToolCallUpdate(*tool))?;
                     }
                 }
+                Output::Compaction(sequence, compaction) => {
+                    if sequence > s.projection.through {
+                        s.send_update(
+                            &self.cx,
+                            &self.outbox,
+                            id,
+                            Update::CompactionUpdate(*compaction),
+                        )?;
+                    }
+                }
                 Output::Update(mut update) => {
                     if let Update::StateUpdate(state) = &mut *update {
                         let list = match state {
@@ -2332,7 +2369,7 @@ impl Gateway {
                 .drain_held(&id, std::mem::take(&mut pending.held))
                 .await?;
         }
-        let mut moved_idle = None;
+        let mut moved_idle = Vec::new();
         let mut resets = Vec::new();
         let updates = match state {
             ResumeState::Live(config) => {
@@ -2346,7 +2383,9 @@ impl Gateway {
                 }
                 s.v2.activity.reported = false;
                 s.title_revision = None;
-                s.v2.tools.calls(false)
+                let mut updates = s.v2.tools.calls(false);
+                updates.extend(s.active_compactions(Some(s.projection.through)));
+                updates
             }
             ResumeState::Snapshot(Snapshot {
                 mut session,
@@ -2357,6 +2396,13 @@ impl Gateway {
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
                     if previous.projection.branch != session.projection.branch {
                         moved_idle = previous.switch_v2();
+                        moved_idle.retain(|update| match update {
+                            Update::CompactionUpdate(c) => !session
+                                .v2
+                                .compaction_ended
+                                .contains(c.compaction_id.0.as_ref()),
+                            _ => true,
+                        });
                     } else if pending.replay {
                         if previous.received_through() >= session.projection.through {
                             let cut = session.v2.activity.config_through;
@@ -2380,6 +2426,7 @@ impl Gateway {
                             .v2
                             .tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
+                        updates.extend(session.active_compactions(None));
                     }
                     previous.adopt(*session, questions);
                     previous.title_revision = None;

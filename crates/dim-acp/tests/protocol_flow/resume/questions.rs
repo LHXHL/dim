@@ -696,6 +696,9 @@ async fn reconnect_overflow_refreshes_other_branches_and_retires_only_old_compac
                 update(&mut h, "compaction_update").await["status"],
                 "in_progress"
             );
+            let retired = update(&mut h, "compaction_update").await;
+            assert_eq!(retired["compactionId"], r#"["compaction",9]"#);
+            assert_eq!(retired["status"], "cancelled");
         }
         update(&mut h, "config_option_update").await;
         let id = popup(&mut h, "child", "missed").await;
