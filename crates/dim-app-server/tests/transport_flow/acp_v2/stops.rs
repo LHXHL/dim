@@ -630,6 +630,7 @@ struct OrderedRelay {
     forward: tokio::task::JoinHandle<()>,
     calls: mpsc::UnboundedReceiver<(Value, oneshot::Sender<()>)>,
     responses: mpsc::UnboundedReceiver<Value>,
+    delay_until_lookup: Arc<AtomicBool>,
 }
 
 impl OrderedRelay {
@@ -651,6 +652,8 @@ impl OrderedRelay {
     fn listen(f: &Fixture, dir: tempfile::TempDir, listener: Arc<UnixListener>) -> Self {
         let (send, calls) = mpsc::unbounded_channel();
         let (resp_tx, responses) = mpsc::unbounded_channel();
+        let delay_until_lookup = Arc::new(AtomicBool::new(false));
+        let delay = delay_until_lookup.clone();
         let server = f.server.unix_path.clone().unwrap();
         let accept = listener.clone();
         let forward = tokio::spawn(async move {
@@ -693,8 +696,26 @@ impl OrderedRelay {
             };
             let downstream = async {
                 let mut lines = BufReader::new(responses_in).lines();
+                let mut deferred = Vec::new();
                 while let Some(line) = lines.next_line().await.unwrap() {
                     let frame: Value = serde_json::from_str(&line).unwrap();
+                    if delay.load(Ordering::SeqCst) {
+                        if frame.get("id").is_none() {
+                            deferred.push(line);
+                            continue;
+                        }
+                        if frame["result"]["status"] == "accepted"
+                            && frame["result"]["state"] == "released"
+                        {
+                            delay.store(false, Ordering::SeqCst);
+                            for notice in deferred.drain(..) {
+                                replies
+                                    .write_all(format!("{notice}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                    }
                     if frame.get("id").is_some() {
                         let _ = resp_tx.send(frame);
                     }
@@ -719,6 +740,7 @@ impl OrderedRelay {
             forward,
             calls,
             responses,
+            delay_until_lookup,
         }
     }
 
@@ -1151,6 +1173,146 @@ async fn refusal_after_disconnect_blocks_only_the_live_connection() {
     f.finish().await;
 }
 
+async fn check_other_turn(
+    f: &mut Fixture,
+    other: &mut Client,
+    from: u64,
+    attached: bool,
+    promoted: &[String],
+) {
+    let session = f.session();
+    let before = session.sequence("main").unwrap();
+    f.model.1.store(true, Ordering::SeqCst);
+    let reply = other
+        .rpc(
+            "session.submit",
+            json!({"sessionId":f.id,"branchId":"main","text":"other-follow-up"}),
+        )
+        .await;
+    assert_ok(&reply);
+    let mid = reply["result"]["event"]["id"].as_str().unwrap();
+    f.call()
+        .await
+        .send(Ok(()))
+        .expect("other client stays running");
+    if attached {
+        f.peer.ended_after_message(mid).await;
+    }
+    settled("other finished", session.idle("main"))
+        .await
+        .unwrap();
+    let events = branch_events(&session, "main", from + 1..).await.unwrap();
+    let mut users = std::collections::HashMap::new();
+    let mut consumed = Vec::new();
+    let mut requests = Vec::new();
+    let mut completed = false;
+    for event in &events {
+        match &event.kind {
+            EventKind::InputMessage(input) => {
+                if let Some(user) = &input.user {
+                    users.insert(event.id.as_str(), user);
+                }
+            }
+            EventKind::InputConsumed(input) => {
+                if let Some(user) = users.get(input.input_id.as_str()) {
+                    consumed.push((event.sequence > before, input.input_id.as_str(), *user));
+                }
+            }
+            EventKind::ModelCall(call) => {
+                let messages = serde_json::to_string(&call.request.messages).unwrap();
+                requests.push((
+                    event.sequence > before,
+                    messages.contains("other-follow-up"),
+                    messages.contains("cancelled-prompt"),
+                ));
+            }
+            EventKind::TurnEnd(end) if event.sequence > before => {
+                completed = matches!(end.outcome, dim_agent_types::TurnOutcome::Completed { .. });
+            }
+            _ => {}
+        }
+    }
+    assert!(completed, "other client's turn did not complete");
+    assert_eq!(
+        (consumed, requests),
+        (vec![(true, mid, users[mid])], vec![(true, true, false)]),
+        "user inputs and model requests (after follow-up, includes other, includes cancelled)"
+    );
+    for id in promoted {
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind, EventKind::InputDeleted(d) if &d.input_id == id && e.sequence <= before
+            )),
+            "promoted input {id} not deleted before follow-up"
+        );
+    }
+}
+
+#[tokio::test]
+async fn close_timeout_keeps_an_unkeyed_prompt_in_checks_out_of_the_model() {
+    let gate = Arc::new(super::super::super::stop_submission::SubmitGate::default());
+    let mut f = Fixture::start_with(|builder| gate.install(builder)).await;
+    let mut relay = OrderedRelay::connect(&mut f).await;
+    let mut other = Client::new_version(&f.server, false, 3).await;
+    assert_ok(&other.rpc("session.attach", json!({"sessionId":f.id})).await);
+    let from = f.session().sequence("main").unwrap();
+    let (mut entered, proceed) = gate.hold();
+    let req = f
+        .peer
+        .send(
+            "session/prompt",
+            json!({
+                "sessionId":f.id,"prompt":[{"type":"text","text":"cancelled-prompt"}]
+            }),
+        )
+        .await;
+    let (submit, send) = relay.next("session.submit").await;
+    send.send(()).unwrap();
+    settled("submit check started", entered.recv())
+        .await
+        .unwrap();
+    gate.clear();
+    let close = f
+        .peer
+        .send("session/close", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert_eq!(
+        f.peer.reply(req).await["error"]["data"]["code"],
+        "submission_unknown"
+    );
+    assert_eq!(f.peer.reply(close).await["error"]["code"], -32001);
+    f.peer.ok("session/list", json!({})).await;
+    if let Ok((stop, send)) = relay.calls.try_recv() {
+        assert_eq!(stop["method"], "session.stop");
+        assert_eq!(
+            stop["params"]["submissionId"],
+            submit["params"]["submissionId"]
+        );
+        send.send(()).unwrap();
+        assert_eq!(
+            relay.response_for(&stop["id"]).await["result"]["outcome"],
+            "refused"
+        );
+    }
+    proceed.add_permits(1);
+    let receipt = relay.response_for(&submit["id"]).await;
+    if receipt["result"]["inserted"] == true {
+        f.call().await.send(Ok(())).unwrap();
+        f.peer.ended(1).await;
+    }
+    let written = f.inputs("main", 0).await;
+    check_other_turn(&mut f, &mut other, from, true, &[]).await;
+    assert_eq!(receipt["error"]["data"]["appError"], "submission_cancelled");
+    assert!(written.is_empty());
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
 #[tokio::test]
 async fn close_timeout_refuses_the_submit_still_in_checks() {
     let gate = Arc::new(super::super::super::stop_submission::SubmitGate::default());
@@ -1330,7 +1492,7 @@ async fn cancelled_promoted_submission_stays_deleted_after_server_restart() {
 mod promotions;
 use super::super::super::branch_context::{CompactionGate, launch_context_with_store};
 
-async fn compacting_fixture() -> (Fixture, OrderedRelay, Client, Arc<CompactionGate>) {
+async fn before_compaction() -> (Fixture, OrderedRelay, Client, Arc<CompactionGate>) {
     let store = super::super::super::deletion::Store::new();
     let (tx, calls) = mpsc::unbounded_channel();
     let model = Arc::new(Model(tx, AtomicBool::new(false)));
@@ -1359,9 +1521,18 @@ async fn compacting_fixture() -> (Fixture, OrderedRelay, Client, Arc<CompactionG
     let relay = OrderedRelay::connect(&mut f).await;
     let mut other = Client::new_version(&f.server, false, 3).await;
     assert_ok(&other.rpc("session.attach", json!({"sessionId":f.id})).await);
+    (f, relay, other, gate)
+}
+
+async fn begin_compaction(f: &mut Fixture, gate: &CompactionGate) {
     let compact = f.send("/compact").await;
     f.peer.accepted(compact).await;
     settled("manual compaction started", gate.ready.notified()).await;
+}
+
+async fn compacting_fixture() -> (Fixture, OrderedRelay, Client, Arc<CompactionGate>) {
+    let (mut f, relay, other, gate) = before_compaction().await;
+    begin_compaction(&mut f, &gate).await;
     (f, relay, other, gate)
 }
 

@@ -30,6 +30,18 @@ async fn queue(f: &mut Fixture, relay: &mut OrderedRelay, text: &str) -> (u64, V
     )
 }
 
+async fn queue_and_promote(
+    f: &mut Fixture,
+    relay: &mut OrderedRelay,
+    other: &mut Client,
+    text: &str,
+) -> (Value, String) {
+    let (request, sid, mid) = queue(f, relay, text).await;
+    let promoted = promote(other, &f.id, &mid, text).await;
+    assert_eq!(f.peer.accepted(request).await, promoted);
+    (sid, promoted)
+}
+
 async fn answer_stop(
     relay: &mut OrderedRelay,
     (stop, send): (Value, oneshot::Sender<()>),
@@ -40,6 +52,187 @@ async fn answer_stop(
     send.send(()).unwrap();
     let reply = relay.response_for(&stop["id"]).await;
     assert_eq!(reply["result"]["outcome"], expected, "{reply}");
+}
+
+async fn stop_compaction(relay: &mut OrderedRelay, id: &str, call: (Value, oneshot::Sender<()>)) {
+    let (stop, send) = call;
+    assert_eq!(stop["params"], json!({"sessionId":id,"branchId":"main"}));
+    send.send(()).unwrap();
+    assert_ok(&relay.response_for(&stop["id"]).await);
+}
+
+async fn finish_cancel(f: &mut Fixture, relay: &mut OrderedRelay, sid: &Value) {
+    let mut call = relay.next("session.stop").await;
+    if call.0["params"]["submissionId"] == *sid {
+        answer_stop(relay, call, sid, "turnStopped").await;
+        call = relay.next("session.stop").await;
+    }
+    stop_compaction(relay, &f.id, call).await;
+    settled("compaction stopped", f.session().idle("main"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_before_promotion_notice_keeps_the_prompt_out_of_the_next_turn() {
+    let (mut f, mut relay, mut other, _gate) = compacting_fixture().await;
+    let from = f.session().sequence("main").unwrap();
+    let (a, opener) = queue_and_promote(&mut f, &mut relay, &mut other, "cancelled-prompt-a").await;
+    let (second, b, mid) = queue(&mut f, &mut relay, "cancelled-prompt-b").await;
+    f.peer.ok("session/list", json!({})).await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let stop = relay.next("session.stop").await;
+    relay.delay_until_lookup.store(true, Ordering::SeqCst);
+    let promoted = promote(&mut other, &f.id, &mid, "cancelled-prompt-b").await;
+    answer_stop(&mut relay, stop, &b, "none").await;
+    assert_eq!(f.peer.accepted(second).await, promoted);
+    let stop = relay.next("session.stop").await;
+    answer_stop(&mut relay, stop, &a, "turnStopped").await;
+    finish_cancel(&mut f, &mut relay, &b).await;
+    check_other_turn(&mut f, &mut other, from, true, &[opener, promoted]).await;
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_during_cancel_keeps_both_promotions_out_of_the_next_turn() {
+    let (mut f, mut relay, mut other, _gate) = compacting_fixture().await;
+    let from = f.session().sequence("main").unwrap();
+    let (a, opener) = queue_and_promote(&mut f, &mut relay, &mut other, "cancelled-prompt-a").await;
+    let (b, promoted) =
+        queue_and_promote(&mut f, &mut relay, &mut other, "cancelled-prompt-b").await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let mut first = relay.next("session.stop").await;
+    let mut second = relay.next("session.stop").await;
+    if first.0["params"]["submissionId"] == b {
+        std::mem::swap(&mut first, &mut second);
+    }
+    answer_stop(&mut relay, second, &b, "none").await;
+    f.peer.ok("session/list", json!({})).await;
+    let close = f
+        .peer
+        .send("session/close", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    answer_stop(&mut relay, first, &a, "turnStopped").await;
+    let next = relay.next("session.stop").await;
+    let (compact, retry) = if next.0["params"]["submissionId"] == b {
+        f.peer.ok("session/list", json!({})).await;
+        if let Ok(compact) = relay.calls.try_recv() {
+            (compact, Some(next))
+        } else {
+            answer_stop(&mut relay, next, &b, "turnStopped").await;
+            (relay.next("session.stop").await, None)
+        }
+    } else {
+        (next, Some(relay.next("session.stop").await))
+    };
+    stop_compaction(&mut relay, &f.id, compact).await;
+    if let Some(retry) = retry {
+        answer_stop(&mut relay, retry, &b, "none").await;
+    }
+    assert!(f.peer.reply(close).await["result"].is_object());
+    settled("compaction stopped", f.session().idle("main"))
+        .await
+        .unwrap();
+    check_other_turn(&mut f, &mut other, from, false, &[opener, promoted]).await;
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+async fn cancel_after_returning_to_compaction(reconnect: bool) {
+    let (mut f, mut relay, mut other, gate) = before_compaction().await;
+    let session = f.session();
+    let child = if reconnect {
+        None
+    } else {
+        let branch = other
+            .rpc(
+                "session.branch_create",
+                json!({
+                    "sessionId":f.id,"parentBranchId":"main",
+                    "at":session.sequence("main").unwrap(),"prompt":"child"
+                }),
+            )
+            .await;
+        assert_ok(&branch);
+        let id = branch["result"]["branch"]["branchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        settled("child idle", session.idle(&id)).await.unwrap();
+        settled("parent idle", session.idle("main")).await.unwrap();
+        Some(id)
+    };
+    begin_compaction(&mut f, &gate).await;
+    let from = session.sequence("main").unwrap();
+    let (sid, promoted) =
+        queue_and_promote(&mut f, &mut relay, &mut other, "cancelled-prompt").await;
+    if let Some(child) = child {
+        for branch in [child.as_str(), "main"] {
+            f.peer.updates.clear();
+            assert_ok(
+                &other
+                    .rpc(
+                        "session.branch_set_default",
+                        json!({
+                            "sessionId":f.id,"branchId":branch
+                        }),
+                    )
+                    .await,
+            );
+            if branch == child {
+                f.peer
+                    .wait_update(|u| {
+                        u["sessionUpdate"] == "compaction_update" && u["status"] == "cancelled"
+                    })
+                    .await;
+                f.peer.updates.clear();
+            }
+            f.peer
+                .wait_update(|u| u["sessionUpdate"] == "usage_update")
+                .await;
+        }
+    } else {
+        relay.forward.abort();
+        assert!(relay.forward.await.unwrap_err().is_cancelled());
+        relay = OrderedRelay::listen(&f, relay._dir, relay.listener);
+        settled("reattached", async {
+            while let Some(reply) = relay.responses.recv().await {
+                if reply["result"]["items"].is_array() || reply["result"]["events"].is_array() {
+                    return;
+                }
+            }
+            panic!("relay ended before replay");
+        })
+        .await;
+        let barrier = f.send("/usage help").await;
+        f.peer.accepted(barrier).await;
+    }
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    finish_cancel(&mut f, &mut relay, &sid).await;
+    check_other_turn(&mut f, &mut other, from, true, &[promoted]).await;
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_after_reconnect_keeps_a_promoted_prompt_out_of_the_next_turn() {
+    cancel_after_returning_to_compaction(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_after_switching_back_keeps_a_promoted_prompt_out_of_the_next_turn() {
+    cancel_after_returning_to_compaction(false).await;
 }
 
 #[derive(PartialEq)]
@@ -54,8 +247,8 @@ async fn promoted_pair(action: Action) {
     let (mut f, mut relay, mut other, gate) = compacting_fixture().await;
     let session = f.session();
     let from = session.sequence("main").unwrap();
-    let a = queue(&mut f, &mut relay, "first").await;
-    let b = queue(&mut f, &mut relay, "second").await;
+    let a = queue(&mut f, &mut relay, "cancelled-prompt-a").await;
+    let b = queue(&mut f, &mut relay, "cancelled-prompt-b").await;
     f.peer.ok("session/list", json!({})).await;
     let mut stops = Vec::new();
     if action == Action::Requests {
@@ -69,7 +262,7 @@ async fn promoted_pair(action: Action) {
         }
     }
     let mut promoted = Vec::new();
-    for ((req, _, mid), text) in [(&a, "first"), (&b, "second")] {
+    for ((req, _, mid), text) in [(&a, "cancelled-prompt-a"), (&b, "cancelled-prompt-b")] {
         let message = promote(&mut other, &f.id, mid, text).await;
         assert_eq!(f.peer.accepted(*req).await, message);
         promoted.push(message);
@@ -133,38 +326,16 @@ async fn promoted_pair(action: Action) {
         .await
         .unwrap();
     let events = branch_events(&session, "main", from + 1..).await.unwrap();
-    for mid in promoted {
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(&e.kind, EventKind::InputDeleted(d) if d.input_id == mid))
-        );
-    }
     assert!(
         !events
             .iter()
             .any(|e| matches!(e.kind, EventKind::TurnStart(_) | EventKind::ModelStart(_)))
     );
-    f.model.1.store(true, Ordering::SeqCst);
-    assert_ok(
-        &other
-            .rpc(
-                "session.submit",
-                json!({"sessionId":f.id,"branchId":"main","text":"other"}),
-            )
-            .await,
-    );
-    f.call()
-        .await
-        .send(Ok(()))
-        .expect("other client stays running");
+    check_other_turn(&mut f, &mut other, from, action != Action::Close, &promoted).await;
     if action != Action::Close {
         f.peer.ended(2).await;
         assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
     }
-    settled("other finished", session.idle("main"))
-        .await
-        .unwrap();
     drop(other);
     f.finish().await;
     relay.forward.await.unwrap();
