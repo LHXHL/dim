@@ -5041,6 +5041,15 @@ impl Gateway {
             }
             session.v2.activity.config_through = sequence;
             let configured = matches!(notice.event.content, EventContent::Configuration(_));
+            let provider = configured
+                .then(|| {
+                    session
+                        .config
+                        .model
+                        .as_ref()
+                        .map(|model| model.provider_id.clone())
+                })
+                .flatten();
             if configured {
                 if sequence <= session.model_through {
                     return Ok(());
@@ -5050,9 +5059,14 @@ impl Gateway {
                 session.policy_revision += 1;
             }
             session.config.event(&notice.event);
+            let provider_moved =
+                configured && provider_changed(provider.as_deref(), &session.config);
             self.update_configured(&notice.session_id).await?;
             if configured {
                 self.usage(&notice.session_id);
+            }
+            if provider_moved {
+                self.rate_limits_refresh(&notice.session_id);
             }
             return Ok(());
         }
@@ -5207,6 +5221,7 @@ impl Gateway {
             self.goal_read(&notice.session_id, None)?;
             if matches!(&notice.event.content, EventContent::TurnEnd(_)) {
                 self.usage(&notice.session_id);
+                self.rate_limits_refresh(&notice.session_id);
             }
             return self.drive_prompts_v2(notice.session_id);
         }
@@ -5523,6 +5538,13 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return false;
         };
+        if self.protocol == ProtocolVersion::V2
+            && (session.v2.switching.is_some()
+                || self.resumes.contains_key(id)
+                || session.config_delivery != resume::ConfigDelivery::Live)
+        {
+            return false;
+        }
         let Some(model) = session.config.model.as_ref() else {
             return false;
         };

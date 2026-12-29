@@ -315,6 +315,7 @@ pub(super) struct Switch {
     deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,
+    provider_moved: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1956,6 +1957,13 @@ impl Gateway {
                     }
                     if moved || refresh {
                         let configured = s.config.v2_options() != session.config.v2_options();
+                        let provider_moved = super::provider_changed(
+                            s.config.model.as_ref().map(|m| m.provider_id.as_str()),
+                            &session.config,
+                        );
+                        if provider_moved {
+                            s.v2.switching.as_mut().unwrap().provider_moved = true;
+                        }
                         let reopening = s.v2.close_report.take().is_some();
 
                         let old = if moved { s.switch_v2() } else { None };
@@ -2005,9 +2013,11 @@ impl Gateway {
             }
             self.dispatch_notice(method, params).await?;
         }
+        let mut provider_moved = false;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
+            provider_moved = finished.provider_moved;
             if s.removal.is_none() {
                 s.v2.destination = None;
             }
@@ -2024,6 +2034,9 @@ impl Gateway {
         }
         self.goal_settle(&id, None, true)?;
         self.usage(&id);
+        if provider_moved {
+            self.rate_limits_refresh(&id);
+        }
         self.questions(&id);
         self.drive_prompts_v2(id)
     }
@@ -2463,12 +2476,17 @@ impl Gateway {
         }
         let mut moved_idle = None;
         let mut resets = Vec::new();
+        let mut provider_moved = false;
         let updates = match state {
             ResumeState::Live(config) => {
                 let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                     return pending.reply.respond_with_error(self.missing(id));
                 };
                 if let Some((config, cut)) = config {
+                    provider_moved = super::provider_changed(
+                        s.config.model.as_ref().map(|m| m.provider_id.as_str()),
+                        &config,
+                    );
                     s.config = *config;
                     s.model_through = cut;
                     s.v2.activity.config_through = cut;
@@ -2484,6 +2502,14 @@ impl Gateway {
                 ..
             }) => {
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
+                    provider_moved = super::provider_changed(
+                        previous
+                            .config
+                            .model
+                            .as_ref()
+                            .map(|m| m.provider_id.as_str()),
+                        &session.config,
+                    );
                     if previous.projection.branch != session.projection.branch {
                         moved_idle = previous.switch_v2();
                     } else if pending.replay {
@@ -2562,6 +2588,9 @@ impl Gateway {
         self.goal_settle(&id, goal, false)?;
         pending.reply.respond(response)?;
         self.usage(&id);
+        if provider_moved {
+            self.rate_limits_refresh(&id);
+        }
         for request in requests {
             self.spawn(request);
         }
