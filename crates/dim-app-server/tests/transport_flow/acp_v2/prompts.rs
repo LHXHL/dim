@@ -3333,25 +3333,25 @@ async fn v2_fork_at_turn_uses_live_and_replayed_turn_ids_on_real_server() {
         )
         .await;
     let fork2_id = fork2["sessionId"].as_str().unwrap().to_owned();
-    observer.finish().await;
-
-    peer.updates.clear();
-    peer.ok(
-        "session/resume",
-        json!({"sessionId": fork2_id, "cwd": cwd, "replayFrom": {"type": "start"}}),
-    )
-    .await;
-    let end2 = peer
+    observer.updates.clear();
+    observer
+        .ok(
+            "session/resume",
+            json!({"sessionId": fork2_id, "cwd": cwd, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    let end2 = observer
         .updates
         .iter()
         .position(|u| u["sessionUpdate"] == "replay_complete")
         .unwrap();
-    let fork2_texts: Vec<_> = peer.updates[..end2]
+    let fork2_texts: Vec<_> = observer.updates[..end2]
         .iter()
         .filter(|u| u["sessionUpdate"] == "user_message")
         .filter_map(|u| u["content"][0]["text"].as_str())
         .collect();
     assert_eq!(fork2_texts, ["first turn", "second turn"]);
+    observer.finish().await;
 
     let mut plain = Peer::connect(&server).await;
     let plain_init = plain.initialize().await;
