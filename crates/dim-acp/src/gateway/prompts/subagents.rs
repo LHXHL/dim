@@ -51,6 +51,12 @@ fn outcome_state(outcome: &dim_agent_types::CollaborationOutcome) -> StateUpdate
     }
 }
 
+struct HeldDelivery {
+    op: String,
+    position: (String, u64),
+    title: Option<String>,
+}
+
 struct Member {
     session: String,
     title: Option<String>,
@@ -58,6 +64,8 @@ struct Member {
     state: Option<StateUpdate>,
     state_op: Option<String>,
     current: Option<String>,
+    confirmed: bool,
+    waiting: Option<HeldDelivery>,
     position: Option<(String, u64)>,
 }
 
@@ -187,6 +195,23 @@ impl Subagents {
                     } else {
                         return;
                     };
+                    if matches!(sink, Sink::Live(_))
+                        && let Some(member) = self.members.get_mut(session_id)
+                        && member.confirmed
+                        && member
+                            .current
+                            .as_ref()
+                            .is_some_and(|op| op != &data.op_event_id)
+                    {
+                        self.ops
+                            .insert(data.op_event_id.clone(), session_id.clone());
+                        member.waiting = Some(HeldDelivery {
+                            op: data.op_event_id.clone(),
+                            position: (branch.to_owned(), event.sequence),
+                            title,
+                        });
+                        return;
+                    }
                     let title_update = self.register(
                         root,
                         branch,
@@ -237,9 +262,20 @@ impl Subagents {
                 let Some(member) = self.members.get_mut(&session_id) else {
                     return;
                 };
+                if member
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|next| next.op == data.request_event_id)
+                {
+                    member.waiting = None;
+                    return;
+                }
                 let missing_reason = member.current.is_none()
                     && member.state_op.as_ref() == Some(&data.request_event_id)
-                    && matches!(&member.state, Some(StateUpdate::Idle(idle)) if idle.stop_reason.is_none());
+                    && matches!(
+                        &member.state,
+                        Some(StateUpdate::Idle(idle)) if idle.stop_reason.is_none()
+                    );
                 if member.current.as_ref() != Some(&data.request_event_id) && !missing_reason {
                     return;
                 }
@@ -248,7 +284,25 @@ impl Subagents {
                 member.position = None;
                 member.state_op = Some(data.request_event_id.clone());
                 match sink {
-                    Sink::Live(sent) => self.report(&session_id, state, title_update, sent),
+                    Sink::Live(sent) => {
+                        let waiting = member.waiting.take();
+                        self.report(&session_id, state, title_update, sent);
+                        if let Some(next) = waiting
+                            && !self.ended.contains(&next.op)
+                        {
+                            let member = self.members.get_mut(&session_id).unwrap();
+                            member.state_op = Some(next.op.clone());
+                            member.current = Some(next.op);
+                            member.position = Some(next.position);
+                            let title = member.set_title(next.title);
+                            self.report(
+                                &session_id,
+                                StateUpdate::Running(v2::RunningStateUpdate::new()),
+                                title,
+                                sent,
+                            );
+                        }
+                    }
                     Sink::Replay(_) => {
                         if let Some(member) = self.members.get_mut(&session_id) {
                             member.state = Some(state);
@@ -345,6 +399,10 @@ impl Subagents {
                     }
                     Some(next) if next.current.is_some() => {
                         let same_op = existing.current == next.current;
+                        existing.confirmed = true;
+                        if !same_op {
+                            existing.waiting = None;
+                        }
                         existing.current = next.current;
                         existing.position = next.position;
                         let title = existing.set_title(next.title);
@@ -369,6 +427,7 @@ impl Subagents {
                                     && !snapshot.pending.contains_key(op)
                         );
                         if ended_offline {
+                            existing.waiting = None;
                             let op = existing.current.take();
                             if let Some(op) = &op {
                                 self.ended.insert(op.clone());
@@ -513,6 +572,8 @@ impl Subagents {
     pub(in crate::gateway) fn disconnected(&mut self) -> Vec<Sent> {
         let mut sent = Vec::new();
         for member in self.members.values_mut() {
+            member.confirmed = false;
+            member.waiting = None;
             if member.announced
                 && matches!(
                     member.state,
@@ -546,6 +607,7 @@ impl Subagents {
         self.ops
             .insert(op_event_id.to_owned(), session_id.to_owned());
         if let Some(member) = self.members.get_mut(session_id) {
+            member.confirmed = true;
             member.current = Some(op_event_id.to_owned());
             member.position = Some((branch.to_owned(), sequence));
             let announced = member.announced;
@@ -559,6 +621,8 @@ impl Subagents {
                 announced: false,
                 state: None,
                 state_op: None,
+                confirmed: true,
+                waiting: None,
                 current: Some(op_event_id.to_owned()),
                 position: Some((branch.to_owned(), sequence)),
             },

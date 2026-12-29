@@ -4134,6 +4134,168 @@ fn assert_resumed_member_active(
     );
 }
 
+async fn check_held_delivery(request_before_read: bool, x_is_new: bool) {
+    let (mut h, mut c) = initialized_subagents().await;
+    open_subagents_session(&mut h, &mut c).await;
+    let child = child_session_id("m");
+    let request = member_request("x", 9, "X");
+    let delivered = collab_delivered_ok(10, "x", "m");
+    let done = collab_result(11, "x", "m", json!({"status":"completed"}));
+    let cut = if request_before_read { 9 } else { 8 };
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence":cut})).await;
+    c.answer("session.branches", tree_with_default(cut, 8, "main"))
+        .await;
+    let (events, requests) = if request_before_read {
+        (
+            json!([request]),
+            json!([member_pending("x", 9, "X", false)]),
+        )
+    } else {
+        (json!([]), json!([]))
+    };
+    c.answer("session.history", page(cut, events)).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"main","through":cut,"requests":requests}),
+    )
+    .await;
+    let read = c.call("session.collaboration.pending").await;
+    assert_eq!(read["params"]["branchId"], "other");
+    if !request_before_read {
+        c.event("main", request.clone());
+    }
+    c.event("main", delivered.clone());
+    if !x_is_new {
+        c.event("main", done.clone());
+    }
+    c.ok(
+        &read,
+        json!({"branchId":"other","through":10,"requests":[member_pending("y",9,"Y",true)]}),
+    );
+    c.answer(
+        "session.branches",
+        tree_with_default(if x_is_new { 10 } else { 11 }, 10, "main"),
+    )
+    .await;
+    let frames = resume_updates(&mut h, 3).await;
+    assert_resumed_member_active(&frames, &child, "", "Y", true);
+    assert!(!frames.iter().any(|f| f["update"]["title"] == "X"
+        || f["sessionId"] == child && f["update"]["state"] == "running"));
+    c.event(
+        "other",
+        collab_result(11, "y", "m", json!({"status":"failed","reason":"Y failed"})),
+    );
+    let failed = session_update(&mut h, &child, "state_update").await;
+    assert_eq!(failed["stopReason"], "error");
+    assert_eq!(failed["error"]["message"], "Y failed");
+    let mirror = session_update(&mut h, "session", "subagent_update").await;
+    assert_eq!(mirror["sessionId"], child);
+    assert_eq!(mirror["state"]["stopReason"], "error");
+    if x_is_new {
+        assert_eq!(
+            session_update(&mut h, &child, "state_update").await["state"],
+            "running"
+        );
+        let mirror = session_update(&mut h, "session", "subagent_update").await;
+        assert_eq!(mirror["sessionId"], child);
+        assert_eq!(mirror["title"], "X");
+        assert_eq!(mirror["state"]["state"], "running");
+        c.event("main", done);
+        assert_member_completes_end_turn(&mut h, &child).await;
+    } else {
+        assert_eq!(
+            session_update(&mut h, "session", "state_update").await["background"],
+            json!([])
+        );
+        let again = replay_main_with_open_other(
+            &mut h,
+            &mut c,
+            4,
+            11,
+            11,
+            json!([request, delivered, done]),
+        )
+        .await;
+        assert_member_idle(post_replay_frames(&again), "error");
+        assert_eq!(last_subagent_title(&again, "Y"), "Y");
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resume_held_delivery_of_pending_request_preserves_newer_failure() {
+    check_held_delivery(true, false).await;
+}
+
+#[tokio::test]
+async fn resume_held_delivery_requested_after_read_preserves_newer_failure() {
+    check_held_delivery(false, false).await;
+}
+
+#[tokio::test]
+async fn resume_held_delivery_starts_after_late_result() {
+    check_held_delivery(false, true).await;
+}
+
+#[tokio::test]
+async fn resume_held_delivery_after_reconnect_supersedes_unchecked_work() {
+    let (mut h, mut c) = initialized_subagents().await;
+    let child = child_session_id("m");
+    open_subagents_session(&mut h, &mut c).await;
+    start_running_member(&mut h, &c).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(
+        session_update(&mut h, &child, "state_update").await["state"],
+        "unknown"
+    );
+    session_update(&mut h, "session", "subagent_update").await;
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":12})).await;
+    c.answer("session.branches", cross_branch_tree(12, 8)).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"other","through":8,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"other","through":8,"requests":[]}),
+    )
+    .await;
+    c.answer("session.branches", cross_branch_tree(12, 8)).await;
+    c.event("other", member_request("x", 9, "X"));
+    c.event("other", collab_delivered_ok(10, "x", "m"));
+    c.event("other", turn("next", 11, None));
+    let mut frames = vec![];
+    loop {
+        let frame = h.frame().await["params"].clone();
+        if frame["sessionId"] == "session" && frame["update"]["state"] == "running" {
+            assert_eq!(
+                frame["update"]["background"],
+                json!([{"type":"subagent","sessionId":child}])
+            );
+            break;
+        }
+        frames.push(frame);
+    }
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["sessionId"] == child && f["update"]["state"] == "running")
+    );
+    assert!(frames.iter().any(|f| f["update"]["sessionId"] == child
+        && f["update"]["title"] == "X"
+        && f["update"]["state"]["state"] == "running"));
+    c.event(
+        "other",
+        collab_result(12, "x", "m", json!({"status":"completed"})),
+    );
+    assert_member_completes_end_turn(&mut h, &child).await;
+    h.finish().await;
+}
+
 async fn resume_handoff_x_to_y(
     h: &mut Harness,
     c: &mut Controls,
