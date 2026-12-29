@@ -1151,12 +1151,14 @@ pub(super) async fn read_open_live(
         if snapshot.branch_id != branch_id {
             return Err(Error::internal_error());
         }
-        let work = Work::LiveRead(session_id.into(), reads.token, snapshot);
+        let (ack, received) = tokio::sync::oneshot::channel();
+        let work = Work::LiveRead(session_id.into(), reads.token, snapshot, ack);
         reads
             .incoming
             .send(Incoming::Work(reads.generation, Box::new(work)))
             .await
             .map_err(|_| rpc::unavailable())?;
+        received.await.map_err(|_| rpc::unavailable())?;
     }
     Ok(())
 }

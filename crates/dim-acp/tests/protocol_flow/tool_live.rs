@@ -66,15 +66,18 @@ async fn start_live_session(daemon: Daemon) -> (Harness, Controls) {
         )
         .await;
     assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
-    create_live_session(&mut h, &mut c).await;
+    create_live_session(&mut h, &mut c, 2, "session").await;
     (h, c)
 }
 
-async fn create_live_session(h: &mut Harness, c: &mut Controls) {
-    h.request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
-        .await;
-    c.answer("session.create", json!({"sessionId":"session"}))
-        .await;
+async fn create_live_session(h: &mut Harness, c: &mut Controls, request: u64, id: &str) {
+    h.request(
+        request,
+        "session/new",
+        json!({"cwd":"/tmp","mcpServers":[]}),
+    )
+    .await;
+    c.answer("session.create", json!({"sessionId":id})).await;
     c.answer(
         "session.attach",
         json!({"sequence":8,"origin":"acp","model":{"providerId":"test","modelId":"model"}}),
@@ -134,7 +137,7 @@ async fn v1_shutdown_detaches_after_session_closed() {
         .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
         .await;
     assert_eq!(init["result"]["protocolVersion"], 1);
-    create_live_session(&mut h, &mut c).await;
+    create_live_session(&mut h, &mut c, 2, "session").await;
     assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
     c.frames
         .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
@@ -903,6 +906,104 @@ async fn read_pair(c: &mut Controls, snapshot: Value) -> Value {
     let child = c.call(TOOL_LIVE_FEATURE).await;
     assert_eq!(child["params"]["branchId"], "child");
     child
+}
+
+#[tokio::test]
+async fn live_reads_during_resume_leave_room_for_cancel_while_gateway_is_busy() {
+    let (mut h, mut c) = open_live().await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    let busy = "busy-live-resume";
+    create_live_session(&mut h, &mut c, 3, busy).await;
+    c.answer(TOOL_LIVE_FEATURE, live_snapshot("main", 0, &[], None))
+        .await;
+    assert_eq!(h.reply(3).await["result"]["sessionId"], busy);
+    h.request(
+        4,
+        "session/prompt",
+        json!({"sessionId":busy,"prompt":[{"type":"text","text":"/compact"}]}),
+    )
+    .await;
+    let compact = c.call("session.context.compact").await;
+    assert!(h.answer(4).await["result"]["messageId"].is_string());
+    h.state("running").await;
+
+    h.request(
+        5,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":9})).await;
+    let mut branches = vec![json!({"branchId":"main","head":9,"state":"open"})];
+    branches.extend(
+        (1..=129).map(|n| json!({"branchId":format!("child-{n}"),"head":2,"state":"open"})),
+    );
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":branches}),
+    )
+    .await;
+    let main = c.call(TOOL_LIVE_FEATURE).await;
+    assert_eq!(main["params"]["branchId"], "main");
+    let (paused, release) = dim_acp::lookup_gate::install(format!("command-reply:{busy}"));
+    c.ok(&compact, json!({"status":"completed","sequence":10}));
+    timeout_at(c.deadline, paused).await.unwrap().unwrap();
+    c.ok(&main, live_snapshot("main", 1, &[], None));
+
+    let quiet = Duration::from_millis(100);
+    let mut children = 0;
+    while let Ok(call) = tokio::time::timeout(quiet, c.call(TOOL_LIVE_FEATURE)).await {
+        children += 1;
+        let branch = format!("child-{children}");
+        assert_eq!(call["params"]["branchId"], branch);
+        c.ok(&call, live_snapshot(&branch, 1, &[], None));
+    }
+    h.cancel().await;
+    h.request(6, "session/list", json!({})).await;
+    let early = tokio::time::timeout(quiet, h.frame()).await;
+    release.send(()).unwrap();
+    assert!(
+        early.is_err(),
+        "reply while paused after {children} children: {early:?}"
+    );
+    assert_eq!(children, 0);
+
+    let mut stopped = false;
+    let mut listed = false;
+    while children < 129 || !listed || !stopped {
+        let call = timeout_at(c.deadline, c.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match call["method"].as_str().unwrap() {
+            TOOL_LIVE_FEATURE => {
+                children += 1;
+                let branch = format!("child-{children}");
+                assert_eq!(call["params"]["branchId"], branch);
+                c.ok(&call, live_snapshot(&branch, 1, &[], None));
+            }
+            "session.list" => {
+                assert!(!listed);
+                listed = true;
+                c.ok(&call, json!([]));
+            }
+            "session.stop" => {
+                assert!(!stopped);
+                stopped = true;
+                assert_eq!(call["params"]["sessionId"], "session");
+                assert_eq!(call["params"]["branchId"], "main");
+                assert_eq!(call["params"]["turnId"], "turn");
+                c.ok(&call, json!({}));
+            }
+            _ => panic!("unexpected {call}"),
+        }
+    }
+    assert_eq!(h.answer(6).await["result"]["sessions"], json!([]));
+    let resumed = h.answer(5).await;
+    assert!(resumed["result"].is_object(), "{resumed}");
+    assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
+    h.finish().await;
 }
 
 #[tokio::test]

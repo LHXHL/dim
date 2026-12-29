@@ -79,7 +79,12 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
-    LiveRead(String, u64, dim_agent_types::ToolLiveSnapshot),
+    LiveRead(
+        String,
+        u64,
+        dim_agent_types::ToolLiveSnapshot,
+        tokio::sync::oneshot::Sender<()>,
+    ),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::SyncResult, Error>),
@@ -3121,10 +3126,11 @@ impl Gateway {
         }
         match work {
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
-            Work::LiveRead(id, token, snapshot) => {
+            Work::LiveRead(id, token, snapshot, ack) => {
                 if self.current_live_read(&id, token) {
                     self.apply_tool_live(&id, snapshot)?;
                 }
+                let _ = ack.send(());
             }
             Work::Switched(id, token, result) => return self.switched(id, token, result).await,
             Work::MemberApprovalDetail(ready) => return self.dispatch_member_approval(ready),
