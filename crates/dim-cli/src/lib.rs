@@ -1000,17 +1000,13 @@ async fn run_acp(
     root: &rutis::Ctx,
     options: &Options,
     agent_id: Option<String>,
+    protocols: dim_acp::Protocols,
     locale: locale::Locale,
 ) -> Result<i32> {
     let mut signals = client::Signals::listen()?;
-    let linked = client::connect_inner_with_features(
-        options,
-        true,
-        locale,
-        &[dim_agent_types::USAGE_SOURCE_FEATURE],
-    )
-    .await?
-    .ok_or("App Server did not start")?;
+    let linked = client::connect_inner_with_features(options, true, locale, protocols.native_features())
+        .await?
+        .ok_or("App Server did not start")?;
     if let Some(notice) = &linked.notice {
         eprintln!("{}", daemon_notice(locale, notice));
     }
@@ -1049,7 +1045,7 @@ async fn run_acp(
         }
     }
     terminal_args.extend(["--directory".into(), directory.clone()]);
-    let gateway = gateway.login(dim_acp::auth::Login {
+    let gateway = gateway.protocols(protocols).login(dim_acp::auth::Login {
         directory,
         redirect_uri: options.redirect_uri.clone(),
         open_browser: if std::env::var("DIMCODE_OAUTH_MANUAL").is_ok_and(|value| value == "1") {
@@ -1139,8 +1135,11 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         options.device = device;
         return commands::login::login(&mut client, &options, Some(&provider)).await;
     }
-    if let Action::Acp { agent_id, .. } = &options.action {
-        return run_acp(root, &options, agent_id.clone(), locale).await;
+    if let Action::Acp {
+        agent_id, protocols, ..
+    } = &options.action
+    {
+        return run_acp(root, &options, agent_id.clone(), protocols.unwrap_or_default(), locale).await;
     }
     let starts_tui = match options.action {
         Action::Tui => true,

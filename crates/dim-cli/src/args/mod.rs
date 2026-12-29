@@ -16,7 +16,10 @@ Commands:
   tui [-p TEXT] [--image PATH ...]
                                   Open the interactive scrollback client;
                                   -p sends TEXT as its first message
-  acp [--agent ID]                Serve ACP over stdin/stdout
+  acp [--agent ID] [--protocol v1|auto]
+                                  Serve ACP over stdin/stdout (default v1)
+                                  auto lets clients request v1 or v2 (preview)
+                                  Remove --protocol auto and reconnect for v1 only
   exec [-p TEXT] [--image PATH ...] [--json] [--permission PRESET]
                                   Run text and/or local images and exit
   exec resume SESSION_ID [-p TEXT] [--image PATH ...] [--json]
@@ -502,6 +505,7 @@ pub enum Action {
     Import(ImportCommand),
     Acp {
         agent_id: Option<String>,
+        protocols: Option<dim_acp::Protocols>,
         auth_setup: Option<String>,
     },
     Export {
@@ -1131,6 +1135,7 @@ impl Options {
                 "acp" if matches!(options.action, Action::Chat) => {
                     options.action = Action::Acp {
                         agent_id: None,
+                        protocols: None,
                         auth_setup: None,
                     };
                 }
@@ -1141,6 +1146,19 @@ impl Options {
                     if agent_id.replace(value(&mut args)?).is_some() {
                         return Err("Supply --agent only once".into());
                     }
+                }
+                "--protocol" => {
+                    let Action::Acp { protocols, .. } = &mut options.action else {
+                        return Err("--protocol requires acp".into());
+                    };
+                    if protocols.is_some() {
+                        return Err("Supply --protocol only once".into());
+                    }
+                    *protocols = Some(match value(&mut args)?.as_str() {
+                        "v1" => dim_acp::Protocols::V1,
+                        "auto" => dim_acp::Protocols::Auto,
+                        raw => return Err(format!("--protocol is v1 or auto, not {raw}").into()),
+                    });
                 }
                 "--auth-setup" => {
                     let Action::Acp { auth_setup, .. } = &mut options.action else {

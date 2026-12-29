@@ -4,6 +4,8 @@ use dim_agent_capabilities::permission::approval::DecideError;
 use std::{net::Shutdown, os::fd::OwnedFd};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "acp/protocol.rs"]
+mod protocol;
 #[path = "acp/usage.rs"]
 mod usage;
 
