@@ -1349,8 +1349,20 @@ fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) ->
     let mut template_braces: Vec<usize> = Vec::new();
     let mut open_calls: Vec<(usize, usize)> = Vec::new();
     let mut spans: Vec<DirectToolsCallSpan> = Vec::new();
+    let mut await_start: Option<usize> = None;
+    let mut member_access = false;
 
     while index < bytes.len() {
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if bytes[index..].starts_with("\u{2028}".as_bytes())
+            || bytes[index..].starts_with("\u{2029}".as_bytes())
+        {
+            index += 3;
+            continue;
+        }
         if bytes[index..].starts_with(b"//") {
             index = skip_js_line_comment(bytes, index + 2);
             continue;
@@ -1359,7 +1371,23 @@ fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) ->
             index = skip_js_block_comment(bytes, index + 2);
             continue;
         }
+        if !member_access && is_js_keyword_at(bytes, index, b"await") {
+            await_start.get_or_insert(index);
+            index += 5;
+            continue;
+        }
+        let span_prefix_start = await_start.take();
+        let is_member_access = member_access;
+        member_access = false;
+        if bytes[index..].starts_with(b"...") {
+            index += 3;
+            continue;
+        }
         match bytes[index] {
+            b'.' => {
+                member_access = true;
+                index += 1;
+            }
             b'\'' | b'"' => {
                 index = skip_quoted_js_string(bytes, index);
             }
@@ -1399,12 +1427,12 @@ fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) ->
                 paren_depth = paren_depth.saturating_sub(1);
                 index += 1;
             }
-            b't' if bytes[index..].starts_with(b"tools") => {
+            b't' if !is_member_access && bytes[index..].starts_with(b"tools") => {
                 if let Some((name, open_paren)) = parse_direct_tools_callee(bytes, index) {
                     paren_depth += 1;
                     let span_idx = spans.len();
                     spans.push(DirectToolsCallSpan {
-                        start: direct_tools_span_start(bytes, index),
+                        start: span_prefix_start.unwrap_or(index),
                         end: bytes.len().saturating_sub(1),
                         name,
                     });
@@ -1497,18 +1525,12 @@ fn advance_template_static(
     bytes.len()
 }
 
-fn direct_tools_span_start(bytes: &[u8], tools_start: usize) -> usize {
-    let mut start = tools_start;
-    while start > 0 && bytes[start - 1].is_ascii_whitespace() {
-        start -= 1;
-    }
-    if start >= 5
-        && &bytes[start - 5..start] == b"await"
-        && (start == 5 || (!is_js_ident_continue(bytes[start - 6]) && bytes[start - 6] != b'.'))
-    {
-        start -= 5;
-    }
-    start
+fn is_js_keyword_at(bytes: &[u8], index: usize, keyword: &[u8]) -> bool {
+    bytes[index..].starts_with(keyword)
+        && (index == 0 || !is_js_ident_continue(bytes[index - 1]))
+        && !bytes
+            .get(index + keyword.len())
+            .is_some_and(|b| is_js_ident_continue(*b))
 }
 
 fn parse_direct_tools_callee(bytes: &[u8], start: usize) -> Option<(String, usize)> {
@@ -1632,4 +1654,78 @@ fn error_json(code: &str, message: &str) -> String {
         data: None,
     })
     .expect("child error serializes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UserLocation, direct_tools_call_name, split_source_lines};
+
+    #[test]
+    fn direct_tools_call_span_does_not_bleed_into_previous_line_without_await() {
+        let code = "bad();\ntools.write({});";
+        let lines = split_source_lines(code);
+        assert_eq!(
+            direct_tools_call_name(code, &lines, UserLocation { line: 1, col: None }),
+            None
+        );
+        assert_eq!(
+            direct_tools_call_name(
+                code,
+                &lines,
+                UserLocation {
+                    line: 1,
+                    col: Some(7),
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            direct_tools_call_name(code, &lines, UserLocation { line: 2, col: None }),
+            Some("write".into())
+        );
+
+        let commented_await = "bad(); // await\ntools.write({});";
+        let commented_lines = split_source_lines(commented_await);
+        assert_eq!(
+            direct_tools_call_name(
+                commented_await,
+                &commented_lines,
+                UserLocation { line: 1, col: None },
+            ),
+            None
+        );
+
+        let member_await = "obj.await\ntools.write({});";
+        let member_lines = split_source_lines(member_await);
+        assert_eq!(
+            direct_tools_call_name(
+                member_await,
+                &member_lines,
+                UserLocation { line: 1, col: None },
+            ),
+            None
+        );
+
+        let next_line_await = "bad();\nawait tools.write({});";
+        let next_line_await_lines = split_source_lines(next_line_await);
+        assert_eq!(
+            direct_tools_call_name(
+                next_line_await,
+                &next_line_await_lines,
+                UserLocation { line: 1, col: None },
+            ),
+            None
+        );
+
+        let multiline_await = "await\n  tools[\"echo\"]({ text: \"hi\" });";
+        let multiline_await_lines = split_source_lines(multiline_await);
+        assert_eq!(
+            direct_tools_call_name(
+                multiline_await,
+                &multiline_await_lines,
+                UserLocation { line: 1, col: None },
+            ),
+            Some("echo".into())
+        );
+    }
 }

@@ -5651,6 +5651,17 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     assert!(msg.contains("TypeError: not a function"), "{msg}");
     assert!(!msg.contains("tools.call("), "{msg}");
 
+    let previous_line_without_col = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const err = new TypeError(\"not a function\"); err.stack = \"    at program.js:1\\n\"; throw err;\ntools.write({});",
+    )
+    .await;
+    let msg = text(&previous_line_without_col);
+    assert_eq!(previous_line_without_col.is_error, Some(true));
+    assert!(msg.contains("TypeError: not a function"), "{msg}");
+    assert!(!msg.contains("tools.call("), "{msg}");
+
     let return_tools = run_one(&fixture, vec!["run_js", "echo"], "return tools;").await;
     assert_eq!(return_tools.is_error, None, "{}", text(&return_tools));
     assert_eq!(text(&return_tools), "{}");
