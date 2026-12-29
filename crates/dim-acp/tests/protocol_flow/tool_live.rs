@@ -56,7 +56,7 @@ fn send_live(c: &Controls, snapshot: Value) {
         .unwrap();
 }
 
-async fn open_live() -> (Harness, Controls) {
+async fn start_live_session() -> (Harness, Controls) {
     let (mut h, mut c) = start_with(Daemon::ToolLive, true, 64 * 1024, String::new()).await;
     let init = h
         .initialize(
@@ -87,6 +87,11 @@ async fn open_live() -> (Harness, Controls) {
         json!({"branchId":"main","through":8,"turn":null}),
     )
     .await;
+    (h, c)
+}
+
+async fn open_live() -> (Harness, Controls) {
+    let (mut h, mut c) = start_live_session().await;
     c.answer(TOOL_LIVE_FEATURE, live_snapshot("main", 0, &[], None))
         .await;
     assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
@@ -98,6 +103,34 @@ async fn expect_no_frames(h: &mut Harness, c: &mut Controls, id: u64) {
     c.answer("session.list", json!([])).await;
     let reply = h.frame().await;
     assert_eq!(reply["id"], id, "unexpected frame before barrier: {reply}");
+}
+
+#[tokio::test]
+async fn loading_coalesces_live_snapshots_without_losing_turn_or_question() {
+    let (mut h, mut c) = start_live_session().await;
+    let read = c.call(TOOL_LIVE_FEATURE).await;
+    c.event("main", turn("turn", 9, None));
+    for revision in 1..=256 {
+        send_live(&c, live_snapshot("main", revision, &[], None));
+        if revision % 16 == 0 {
+            expect_no_frames(&mut h, &mut c, 100 + revision).await;
+        }
+    }
+    c.event(
+        "main",
+        batch_event(10, "b1", "r1", json!([ask("q1", "First?")])),
+    );
+    send_live(&c, live_snapshot("main", 258, &[("r1", "q1")], None));
+    send_live(&c, live_snapshot("main", 257, &[], None));
+    expect_no_frames(&mut h, &mut c, 400).await;
+    c.ok(&read, live_snapshot("main", 0, &[], None));
+    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+    h.state("running").await;
+    h.state("requires_action").await;
+    assert_eq!(h.frame().await["params"]["update"]["status"], "pending");
+    assert_eq!(h.frame().await["method"], FORM);
+    expect_no_frames(&mut h, &mut c, 401).await;
+    h.finish().await;
 }
 
 #[tokio::test]
