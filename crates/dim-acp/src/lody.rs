@@ -178,6 +178,55 @@ pub(crate) fn goal_control_v2(
     parse_goal_control(value).map(Some)
 }
 
+fn parse_fork_turn(value: &Value) -> Result<Option<String>, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Anchor {
+        version: u32,
+        turn_id: Option<String>,
+    }
+    let anchor: Anchor =
+        serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
+    if anchor.version != 1 || anchor.turn_id.as_ref().is_some_and(String::is_empty) {
+        return Err(Error::invalid_params());
+    }
+    Ok(anchor.turn_id)
+}
+
+pub(crate) fn fork_turn_v2(
+    meta: Option<&v2::Meta>,
+    declared: bool,
+) -> Result<Option<String>, Error> {
+    if !declared {
+        return Ok(None);
+    }
+    let Some(meta) = meta else {
+        return Ok(None);
+    };
+    let top = format!(
+        "{}{}",
+        crate::protocol::LODY_PREFIX,
+        crate::protocol::FORK_AT_TURN
+    );
+    let value = match meta.get(&top) {
+        Some(value) => Some(value),
+        None => meta
+            .get(crate::protocol::LODY)
+            .and_then(Value::as_object)
+            .and_then(|lody| lody.get("forkAtTurn")),
+    };
+    match value {
+        Some(value) => parse_fork_turn(value),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn turn_meta_v2(turn: &str) -> acp::Meta {
+    let mut meta = crate::protocol::named([(crate::protocol::TURN_ID, json!(turn))]);
+    meta.insert(crate::protocol::LODY.to_owned(), json!({"turnId": turn}));
+    meta
+}
+
 pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Controls, Error> {
     let Some(lody) = value.get("_meta").and_then(|meta| meta.get("lody")) else {
         return Ok(Controls::default());
@@ -266,21 +315,11 @@ pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Contr
         };
     }
     if let Some(value) = meta.get("forkAtTurn") {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Anchor {
-            version: u32,
-            turn_id: Option<String>,
-        }
-        let anchor: Anchor =
-            serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
-        if anchor.version != 1 || anchor.turn_id.as_ref().is_some_and(String::is_empty) {
-            return Err(Error::invalid_params());
-        }
+        let turn_id = parse_fork_turn(value)?;
         if method != "session/fork" {
             return Err(unsupported("forkAtTurn"));
         }
-        controls.fork_turn = anchor.turn_id;
+        controls.fork_turn = turn_id;
     }
     Ok(controls)
 }
@@ -421,6 +460,7 @@ fn goal_capability() -> Value {
 }
 
 pub(crate) fn capabilities_v2(
+    fork: bool,
     declarations: &Declarations,
     session_title: bool,
     rate_limits: bool,
@@ -435,6 +475,9 @@ pub(crate) fn capabilities_v2(
     }
     if declarations.usage {
         entries.push((crate::protocol::USAGE_V2, json!({"version":1})));
+    }
+    if declarations.lody && fork {
+        entries.push((crate::protocol::FORK_AT_TURN, json!({"version":1})));
     }
     if declarations.lody && rate_limits {
         entries.push((

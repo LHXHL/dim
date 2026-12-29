@@ -15,6 +15,8 @@ pub(crate) const TITLE_SOURCE: &str = "title_source";
 pub(crate) const USAGE_V2: &str = "usage";
 pub(crate) const ELICITATION_NAME: &str = "elicitation";
 pub(crate) const GOAL_CONTROL: &str = "goal_control";
+pub(crate) const FORK_AT_TURN: &str = "fork_at_turn";
+pub(crate) const TURN_ID: &str = "turn_id";
 
 pub(crate) fn lody(value: Value) -> acp::Meta {
     acp::Meta::from_iter([(LODY.to_owned(), value)])

@@ -772,11 +772,11 @@ impl Session {
         let background = self.v2.tools.release();
         let announced = !background.is_empty();
         updates.extend(background);
-        updates.extend(
-            self.v2
-                .tools
-                .finish_foreground(None, v2::ToolCallStatus::Cancelled),
-        );
+        updates.extend(self.v2.tools.finish_foreground(
+            None,
+            v2::ToolCallStatus::Cancelled,
+            self.turn_ids,
+        ));
         let report = self.v2.close_report.take();
         let running = report
             .as_ref()
@@ -1498,10 +1498,18 @@ impl Gateway {
                                         && r.replaced_by.is_none()
                                         && v.activity.echoed.insert(mid.clone())
                                     {
-                                        notify(v2::SessionUpdate::UserMessage(
-                                            v2::UserMessage::new(mid.clone())
-                                                .content(std::mem::take(&mut p.blocks)),
-                                        ))?;
+                                        let mut message = v2::UserMessage::new(mid.clone())
+                                            .content(std::mem::take(&mut p.blocks));
+                                        if self.declarations.lody {
+                                            if let Some(turn) = s.projection.turn.as_deref() {
+                                                message =
+                                                    message.meta(crate::lody::turn_meta_v2(turn));
+                                            }
+                                            v.activity
+                                                .user_turns
+                                                .insert(mid.clone(), s.projection.turn.clone());
+                                        }
+                                        notify(v2::SessionUpdate::UserMessage(message))?;
                                     }
                                     v.discard_compaction_stop(&r.branch_id, |operation| {
                                         unseen || r.event.sequence > operation.unwrap_or(received)

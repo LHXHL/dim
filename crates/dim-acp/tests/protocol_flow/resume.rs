@@ -5938,3 +5938,377 @@ async fn v2_fork_post_creation_failures_include_created_session_id() {
     );
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let models = json!({"models":[{"providerId":"plain","model":{"id":"beta","name":"Beta"}}]});
+
+    let (mut h, mut c, init) = parity_client(false).await;
+    assert!(init["result"]["capabilities"].get("_meta").is_none(), "{init}");
+    h.request(
+        2,
+        "session/fork",
+        json!({
+            "sessionId": "src",
+            "cwd": cwd,
+            "_meta": {"ai.lody/fork_at_turn": {"version": 1, "turnId": "t1"}}
+        }),
+    )
+    .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    let turn_read = c.call("session.turn.get").await;
+    assert!(
+        turn_read["params"].get("turnId").is_none(),
+        "undeclared client must ignore ai.lody/fork_at_turn: {turn_read}"
+    );
+    c.ok(&turn_read, json!({"branchId":"main","through":9,"turn":null}));
+    let fork_call = c.call("session.fork").await;
+    assert_eq!(fork_call["params"], json!({"sessionId":"src","at":9}));
+    c.ok(&fork_call, json!({"sessionId":"fork-undeclared"}));
+    c.answer(
+        "session.attach",
+        json!({"sequence":9,"model":{"providerId":"plain","modelId":"beta"}}),
+    )
+    .await;
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":9}]});
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([])).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":9,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree).await;
+    assert_eq!(h.answer(2).await["result"]["sessionId"], "fork-undeclared");
+    h.finish().await;
+
+    let (mut h, mut c, init) = parity_client(true).await;
+    assert_eq!(
+        init["result"]["capabilities"]["_meta"]["ai.lody/fork_at_turn"],
+        json!({"version": 1}),
+        "{init}"
+    );
+
+    for (id, meta) in [
+        (
+            2,
+            json!({
+                "ai.lody/fork_at_turn": null,
+                "lody": {"forkAtTurn": {"version": 1, "turnId": "t1"}}
+            }),
+        ),
+        (
+            3,
+            json!({
+                "ai.lody/fork_at_turn": {"version": 2, "turnId": "t1"},
+                "lody": {"forkAtTurn": {"version": 1, "turnId": "t1"}}
+            }),
+        ),
+        (4, json!({"ai.lody/fork_at_turn": {"version": 1, "turnId": ""}})),
+    ] {
+        h.request(
+            id,
+            "session/fork",
+            json!({"sessionId":"src","cwd":cwd,"_meta":meta}),
+        )
+        .await;
+        assert_eq!(h.answer(id).await["error"]["code"], -32602, "id={id}");
+    }
+
+    for (id, turn_id, turn_state) in [
+        (5, "t-open", json!({"turnId":"t-open","sequence":4,"ended":false})),
+        (6, "t-missing", Value::Null),
+    ] {
+        h.request(
+            id,
+            "session/fork",
+            json!({
+                "sessionId":"src",
+                "cwd":cwd,
+                "_meta":{"ai.lody/fork_at_turn":{"version":1,"turnId":turn_id}}
+            }),
+        )
+        .await;
+        c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+            .await;
+        let turn_read = c.call("session.turn.get").await;
+        assert_eq!(turn_read["params"]["turnId"], turn_id);
+        c.ok(
+            &turn_read,
+            json!({"branchId":"main","through":10,"turn":turn_state}),
+        );
+        assert_eq!(h.answer(id).await["error"]["code"], -32602, "id={id}");
+    }
+
+    for (id, meta, turn_id, seq, forked_id) in [
+        (
+            7,
+            json!({"ai.lody/fork_at_turn":{"version":1,"turnId":"t1"}}),
+            "t1",
+            5u64,
+            "fork-middle",
+        ),
+        (
+            8,
+            json!({"lody":{"forkAtTurn":{"version":1,"turnId":"t2"}}}),
+            "t2",
+            10u64,
+            "fork-last",
+        ),
+    ] {
+        h.request(
+            id,
+            "session/fork",
+            json!({"sessionId":"src","cwd":cwd,"_meta":meta}),
+        )
+        .await;
+        c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+            .await;
+        let turn_read = c.call("session.turn.get").await;
+        assert_eq!(turn_read["params"]["turnId"], turn_id);
+        c.ok(
+            &turn_read,
+            json!({"branchId":"main","through":10,"turn":{"turnId":turn_id,"sequence":seq,"ended":true}}),
+        );
+        let fork_call = c.call("session.fork").await;
+        assert_eq!(fork_call["params"], json!({"sessionId":"src","at":seq}));
+        c.ok(&fork_call, json!({"sessionId":forked_id}));
+        c.answer(
+            "session.attach",
+            json!({"sequence":seq,"model":{"providerId":"plain","modelId":"beta"}}),
+        )
+        .await;
+        let tree = json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":seq}]});
+        c.answer("session.branches", tree.clone()).await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.answer("provider.models.query", models.clone()).await;
+        c.answer("account.providers", json!([])).await;
+        c.answer(
+            "session.model.get",
+            json!({"branchId":"main","through":seq,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+        )
+        .await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.answer("session.branches", tree).await;
+        assert_eq!(h.answer(id).await["result"]["sessionId"], forked_id);
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared() {
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let models = json!({"models":[{"providerId":"plain","model":{"id":"beta","name":"Beta"}}]});
+    let expected_meta = json!({"ai.lody/turn_id": "t1", "lody": {"turnId": "t1"}});
+
+    let events = vec![
+        json!({
+            "id":"u1","sequence":1,"create_at":1,"type":"input","name":"message",
+            "data":{"user":{"content":[{"type":"text","text":"ask"}]}}
+        }),
+        terminal("u1", 2, "applied"),
+        turn("t1", 3, None),
+        json!({"id":"cons1","sequence":4,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"u1"}}),
+        json!({"id":"th1","sequence":5,"create_at":1,"type":"step","name":"thinking","data":{"turn_id":"t1","request_id":"r1","delta":"plan"}}),
+        json!({"id":"tx1","sequence":6,"create_at":1,"type":"step","name":"text","data":{"turn_id":"t1","request_id":"r1","delta":"answer"}}),
+        json!({"id":"tc1","sequence":7,"create_at":1,"type":"step","name":"tool-call","data":{"turn_id":"t1","request_id":"r1","calls":[{"id":"c1","name":"read","input":{"path":"a.rs"}}]}}),
+        json!({"id":"tr1","sequence":8,"create_at":1,"type":"step","name":"tool-result","data":{"turn_id":"t1","request_id":"r1","results":[{"call_id":"c1","result":{"content":"ok"}}]}}),
+        json!({"id":"me1","sequence":9,"create_at":1,"type":"step","name":"model-output-end","data":{"turn_id":"t1","request_id":"r1","status":"completed","finish_reason":"end_turn"}}),
+        json!({"id":"cs1","sequence":10,"create_at":1,"type":"context","name":"compaction-start","data":{"trigger":"threshold","strategy":"summary","through":9,"turn_id":"t1"}}),
+        compacted(11, 10, "completed"),
+        turn("t1", 12, Some("done")),
+        compacting(13),
+        compacted(14, 13, "completed"),
+    ];
+
+    let (mut h, mut c, _) = parity_client(true).await;
+    h.request(2, "session/new", json!({"cwd": cwd})).await;
+    loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.create" => c.ok(&call, json!({"sessionId": "session"})),
+                    "session.attach" => c.ok(&call, json!({"sequence":0,"model":{"providerId":"plain","modelId":"beta"}})),
+                    "session.branches" => c.ok(&call, json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":0}]})),
+                    "session.permission.get" => c.ok(&call, policy("workspace-write")),
+                    "provider.models.query" => c.ok(&call, models.clone()),
+                    "account.providers" => c.ok(&call, json!([])),
+                    "session.history" => c.ok(&call, page(0, json!([]))),
+                    "session.turn.get" => c.ok(&call, json!({"branchId":"main","through":0,"turn":null})),
+                    other => panic!("unexpected call {other}: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                if frame.get("id") == Some(&json!(2)) {
+                    assert_eq!(frame["result"]["sessionId"], "session");
+                    break;
+                }
+            }
+        }
+    }
+
+    for event in &events {
+        c.event("main", event.clone());
+    }
+    let mut live_updates = Vec::new();
+    loop {
+        let frame = h.frame().await;
+        if frame["method"] == "session/update" {
+            let u = frame["params"]["update"].clone();
+            let done = u["sessionUpdate"] == "compaction_update"
+                && u["compactionId"] == json!(["compaction", 13]).to_string()
+                && u["status"] == "completed";
+            live_updates.push(u);
+            if done {
+                break;
+            }
+        }
+    }
+    assert!(
+        live_updates.iter().any(|u| {
+            u["sessionUpdate"] == "user_message"
+                && u["messageId"] == "u1"
+                && u["_meta"] == expected_meta
+        }),
+        "missing user_message turn_id: {live_updates:?}"
+    );
+    assert!(
+        live_updates.iter().any(|u| {
+            u["sessionUpdate"] == "agent_thought_chunk" && u["_meta"] == expected_meta
+        }),
+        "missing thought turn_id: {live_updates:?}"
+    );
+    assert!(
+        live_updates.iter().any(|u| {
+            u["sessionUpdate"] == "agent_message_chunk" && u["_meta"] == expected_meta
+        }),
+        "missing message turn_id: {live_updates:?}"
+    );
+    assert!(
+        live_updates.iter().any(|u| {
+            u["sessionUpdate"] == "tool_call_update" && u["_meta"] == expected_meta
+        }),
+        "missing tool_call_update turn_id: {live_updates:?}"
+    );
+    assert!(
+        live_updates.iter().any(|u| {
+            u["sessionUpdate"] == "compaction_update"
+                && u["compactionId"] == json!(["compaction", 10]).to_string()
+                && u["_meta"] == expected_meta
+        }),
+        "missing in-turn compaction turn_id: {live_updates:?}"
+    );
+    for u in live_updates.iter().filter(|u| {
+        u["sessionUpdate"] == "compaction_update"
+            && u["compactionId"] == json!(["compaction", 13]).to_string()
+    }) {
+        assert!(u.get("_meta").is_none(), "manual compaction has meta: {u}");
+    }
+    h.finish().await;
+
+    for declared in [true, false] {
+        let (mut h, mut c, _) = parity_client(declared).await;
+        h.request(
+            2,
+            "session/resume",
+            json!({"sessionId":"session","cwd":cwd,"replayFrom":{"type":"start"}}),
+        )
+        .await;
+        c.answer(
+            "session.attach",
+            json!({"sequence":14,"model":{"providerId":"plain","modelId":"beta"}}),
+        )
+        .await;
+        let tree = json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":14}]});
+        c.answer("session.branches", tree.clone()).await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.answer("provider.models.query", models.clone()).await;
+        c.answer("account.providers", json!([])).await;
+        let hist = c.call("session.history").await;
+        c.ok(&hist, page(14, Value::Array(events.clone())));
+        let mut replayed = Vec::new();
+        loop {
+            tokio::select! {
+                call = timeout_at(c.deadline, c.native.recv()) => {
+                    let call = call.unwrap().unwrap();
+                    match call["method"].as_str().unwrap_or_default() {
+                        "session.model.get" => c.ok(&call, json!({"branchId":"main","through":14,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}})),
+                        "session.permission.get" => c.ok(&call, policy("workspace-write")),
+                        "session.branches" => c.ok(&call, tree.clone()),
+                        other => panic!("unexpected call {other}: {call}"),
+                    }
+                }
+                frame = h.frame() => {
+                    if frame.get("id") == Some(&json!(2)) {
+                        break;
+                    }
+                    if frame["method"] == "session/update" {
+                        replayed.push(frame["params"]["update"].clone());
+                    }
+                }
+            }
+        }
+        if declared {
+            assert!(
+                replayed.iter().any(|u| {
+                    u["sessionUpdate"] == "user_message"
+                        && u["messageId"] == "u1"
+                        && u["_meta"] == expected_meta
+                }),
+                "missing replayed user_message turn_id: {replayed:?}"
+            );
+            assert!(
+                replayed.iter().any(|u| {
+                    u["sessionUpdate"] == "agent_thought" && u["_meta"] == expected_meta
+                }),
+                "missing replayed thought turn_id: {replayed:?}"
+            );
+            assert!(
+                replayed.iter().any(|u| {
+                    u["sessionUpdate"] == "agent_message" && u["_meta"] == expected_meta
+                }),
+                "missing replayed message turn_id: {replayed:?}"
+            );
+            assert!(
+                replayed.iter().any(|u| {
+                    u["sessionUpdate"] == "tool_call_update" && u["_meta"] == expected_meta
+                }),
+                "missing replayed tool_call_update turn_id: {replayed:?}"
+            );
+            assert!(
+                replayed.iter().any(|u| {
+                    u["sessionUpdate"] == "compaction_update"
+                        && u["compactionId"] == json!(["compaction", 10]).to_string()
+                        && u["_meta"] == expected_meta
+                }),
+                "missing replayed in-turn compaction turn_id: {replayed:?}"
+            );
+            for u in replayed.iter().filter(|u| {
+                u["sessionUpdate"] == "compaction_update"
+                    && u["compactionId"] == json!(["compaction", 13]).to_string()
+            }) {
+                assert!(u.get("_meta").is_none(), "replayed manual compaction has meta: {u}");
+            }
+        } else {
+            for u in &replayed {
+                assert!(
+                    u.get("_meta").is_none(),
+                    "undeclared client must not receive turn_id metadata: {u}"
+                );
+            }
+        }
+        h.finish().await;
+    }
+}

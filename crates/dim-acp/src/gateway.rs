@@ -644,6 +644,7 @@ enum Removal {
 
 struct Session {
     v2: prompts::State,
+    turn_ids: bool,
     suggestion: suggestion::State,
     goal: goal::State,
     cwd: String,
@@ -931,8 +932,8 @@ impl Gateway {
         session.delete = rpc
             .supports("session.delete")
             .then(v2::SessionDeleteCapabilities::new);
-        session.fork = (rpc.supports("session.fork") && rpc.supports("session.turn.get"))
-            .then(v2::SessionForkCapabilities::new);
+        let fork = rpc.supports("session.fork") && rpc.supports("session.turn.get");
+        session.fork = fork.then(v2::SessionForkCapabilities::new);
         v2::InitializeResponse::new(
             self.protocol,
             v2::Implementation::new("dimcode", &self.version),
@@ -946,6 +947,7 @@ impl Gateway {
         .capabilities(
             v2::AgentCapabilities::new()
                 .meta(crate::lody::capabilities_v2(
+                    fork,
                     &self.declarations,
                     session_title,
                     self.rate_limits_supported(),
@@ -1133,7 +1135,10 @@ impl Gateway {
             return None;
         }
         if self.protocol == ProtocolVersion::V2 {
-            session.v2.tools.approval(&token, &approval);
+            session
+                .v2
+                .tools
+                .approval(&token, &approval, session.turn_ids);
         }
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
         Some(async move {
@@ -3155,6 +3160,7 @@ impl Gateway {
                         }
                         let mut session = Session {
                             v2: prompts::State::default(),
+                            turn_ids: self.declarations.lody,
                             suggestion: suggestion::State::Idle,
                             goal: goal::State::new(preparation),
                             cwd: loading.cwd.clone(),
