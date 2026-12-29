@@ -15,6 +15,12 @@ pub(in crate::gateway) enum InteractionChange<'a> {
     Resumed,
 }
 
+#[derive(Clone)]
+pub(super) struct ActiveCompaction {
+    manual: Option<u64>,
+    turn: Option<String>,
+}
+
 #[derive(Default)]
 pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) reported: bool,
@@ -22,7 +28,8 @@ pub(in crate::gateway) struct Activity {
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
     pub(super) echoed: HashSet<String>,
-    pub(super) compacting: HashMap<u64, Option<u64>>,
+    pub(super) user_messages: HashSet<String>,
+    pub(super) compacting: HashMap<u64, ActiveCompaction>,
     retire_through: Option<u64>,
     tools: HashSet<String>,
     requires_action: bool,
@@ -33,7 +40,10 @@ pub(in crate::gateway) struct Activity {
 
 impl Activity {
     pub(super) fn manual(&self) -> Option<u64> {
-        self.compacting.values().flatten().copied().max()
+        self.compacting
+            .values()
+            .filter_map(|active| active.manual)
+            .max()
     }
 
     pub(in crate::gateway) fn mark_compactions_for_retirement(&mut self) {
@@ -53,7 +63,7 @@ impl Session {
         if command == activity.pending_manual {
             activity.pending_manual = None;
         }
-        if command.is_some() || operation.flatten().is_some() {
+        if command.is_some() || operation.as_ref().and_then(|a| a.manual).is_some() {
             self.v2
                 .discard_compaction_stop(&self.projection.branch, |_| true);
         }
@@ -70,22 +80,29 @@ fn compaction_update(
     start: u64,
     status: v2::CompactionStatus,
     error: Option<String>,
+    turn: Option<&str>,
 ) -> Update {
     let mut update = v2::CompactionUpdate::new(compaction_id(branch, start)).status(status);
     if let Some(error) = error {
         update = update.error(error);
     }
+    if let Some(turn) = turn {
+        update = update.meta(crate::lody::turn_meta_v2(turn));
+    }
     Update::CompactionUpdate(update)
 }
 
-fn chunk(id: String, delta: String, thought: bool) -> Option<Update> {
+fn chunk(id: String, delta: String, thought: bool, turn: Option<&str>) -> Option<Update> {
     if delta.is_empty() {
         return None;
     }
+    let meta = turn.map(crate::lody::turn_meta_v2);
     Some(if thought {
-        Update::AgentThoughtChunk(v2::ContentChunk::new(text(delta), format!("thought:{id}")))
+        Update::AgentThoughtChunk(
+            v2::ContentChunk::new(text(delta), format!("thought:{id}")).meta(meta),
+        )
     } else {
-        Update::AgentMessageChunk(v2::ContentChunk::new(text(delta), id))
+        Update::AgentMessageChunk(v2::ContentChunk::new(text(delta), id).meta(meta))
     })
 }
 
@@ -381,11 +398,12 @@ impl Session {
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
             ),
         };
-        updates.extend(
-            self.v2
-                .tools
-                .finish_turn(&self.projection.branch, id, outcome),
-        );
+        updates.extend(self.v2.tools.finish_turn(
+            &self.projection.branch,
+            id,
+            outcome,
+            self.turn_ids,
+        ));
         updates.extend(self.settle_v2(reason));
         updates
     }
@@ -399,24 +417,25 @@ impl Session {
             .v2
             .activity
             .compacting
-            .keys()
-            .copied()
-            .filter(|&start| through.is_none_or(|cut| start <= cut))
+            .iter()
+            .filter(|&(&start, _)| through.is_none_or(|cut| start <= cut))
+            .map(|(&start, entry)| (start, entry.turn.as_deref()))
             .collect();
-        active.sort_unstable();
+        active.sort_unstable_by_key(|(start, _)| *start);
         active
             .into_iter()
-            .filter(|&start| {
+            .filter(|&(start, _)| {
                 let id = compaction_id(&self.projection.branch, start);
                 !self.v2.compaction_ended.contains(&id)
                     && !ended.is_some_and(|set| set.contains(&id))
             })
-            .map(|start| {
+            .map(|(start, turn)| {
                 compaction_update(
                     &self.projection.branch,
                     start,
                     v2::CompactionStatus::InProgress,
                     None,
+                    self.turn_ids.then_some(turn).flatten(),
                 )
             })
             .collect()
@@ -426,6 +445,7 @@ impl Session {
         &mut self,
         start: u64,
         reason: &str,
+        turn: Option<&str>,
     ) -> Option<Update> {
         let id = compaction_id(&self.projection.branch, start);
         self.v2.compaction_ended.insert(id).then(|| {
@@ -434,6 +454,7 @@ impl Session {
                 start,
                 v2::CompactionStatus::Cancelled,
                 Some(reason.into()),
+                self.turn_ids.then_some(turn).flatten(),
             )
         })
     }
@@ -444,12 +465,12 @@ impl Session {
             .activity
             .compacting
             .drain()
-            .map(|(k, _)| k)
+            .map(|(start, entry)| (start, entry.turn))
             .collect();
-        active.sort_unstable();
+        active.sort_unstable_by_key(|(start, _)| *start);
         active
             .into_iter()
-            .filter_map(|start| self.cancel_compaction(start, reason))
+            .filter_map(|(start, turn)| self.cancel_compaction(start, reason, turn.as_deref()))
             .collect()
     }
 
@@ -462,11 +483,11 @@ impl Session {
             .v2
             .activity
             .compacting
-            .keys()
-            .copied()
-            .filter(|start| !incoming.compacting.contains_key(start))
+            .iter()
+            .filter(|(start, _)| !incoming.compacting.contains_key(start))
+            .map(|(&start, entry)| (start, entry.turn.clone()))
             .collect();
-        missing.sort_unstable();
+        missing.sort_unstable_by_key(|(start, _)| *start);
         updates.retain(|update| match update {
             Update::CompactionUpdate(c) => {
                 let id = c.compaction_id.0.as_ref();
@@ -481,7 +502,9 @@ impl Session {
         });
         missing
             .into_iter()
-            .filter_map(|start| self.cancel_compaction(start, "Cancelled: default branch changed"))
+            .filter_map(|(start, turn)| {
+                self.cancel_compaction(start, "Cancelled: default branch changed", turn.as_deref())
+            })
             .collect()
     }
 
@@ -496,18 +519,20 @@ impl Session {
         }
         let mut retired: Vec<_> = activity
             .compacting
-            .keys()
-            .copied()
-            .filter(|&start| start <= through)
+            .iter()
+            .filter(|&(&start, _)| start <= through)
+            .map(|(&start, entry)| (start, entry.turn.clone()))
             .collect();
         if retired.is_empty() {
             return Vec::new();
         }
-        retired.sort_unstable();
+        retired.sort_unstable_by_key(|(start, _)| *start);
         activity.compacting.retain(|&start, _| start > through);
         let mut updates: Vec<_> = retired
             .into_iter()
-            .filter_map(|start| self.cancel_compaction(start, "Cancelled: App Server restarted"))
+            .filter_map(|(start, turn)| {
+                self.cancel_compaction(start, "Cancelled: App Server restarted", turn.as_deref())
+            })
             .collect();
         if self.v2.activity.compacting.is_empty() {
             updates.extend(self.settle_v2(Reason::Cancelled));
@@ -520,11 +545,17 @@ impl Session {
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         let previous = std::mem::take(&mut self.v2.activity);
-        let mut active: Vec<_> = previous.compacting.keys().copied().collect();
-        active.sort_unstable();
+        let mut active: Vec<_> = previous
+            .compacting
+            .into_iter()
+            .map(|(start, entry)| (start, entry.turn))
+            .collect();
+        active.sort_unstable_by_key(|(start, _)| *start);
         let mut updates: Vec<_> = active
             .into_iter()
-            .filter_map(|start| self.cancel_compaction(start, "Cancelled: default branch changed"))
+            .filter_map(|(start, turn)| {
+                self.cancel_compaction(start, "Cancelled: default branch changed", turn.as_deref())
+            })
             .collect();
         if previous.interrupted {
             updates.extend(self.settle_v2(Reason::Cancelled));
@@ -534,11 +565,24 @@ impl Session {
                 false,
             )));
         }
+        if let Some(read) = &mut self.goal.read {
+            read.through = 0;
+            if read.goal.take().is_some() {
+                updates.push(crate::lody::goal_update_v2(None));
+            }
+        }
         updates
     }
     pub(in crate::gateway) fn progress_v2(&mut self, progress: Progress) -> Option<Update> {
         let (id, delta) = self.projection.progress_text(progress)?;
-        chunk(id, delta, false)
+        chunk(
+            id,
+            delta,
+            false,
+            self.turn_ids
+                .then_some(self.projection.turn.as_deref())
+                .flatten(),
+        )
     }
     pub(in crate::gateway) fn active_v2(&self) -> bool {
         self.projection.turn.is_some()
@@ -595,6 +639,7 @@ impl Session {
             event.sequence,
             view,
             images,
+            self.turn_ids,
         );
         if before != self.v2.tools.background() {
             updates.extend(self.background_changed());
@@ -641,13 +686,19 @@ impl Session {
         event: &Event,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
-        let mut updates = self.content_v2(event);
+        let turn = self.projection.turn.clone();
+        let mut updates = self.content_v2(event, turn.as_deref());
         updates.extend(self.activity_v2(event, images));
         updates
     }
 
-    pub(in crate::gateway) fn content_v2(&mut self, event: &Event) -> Vec<Update> {
+    pub(in crate::gateway) fn content_v2(
+        &mut self,
+        event: &Event,
+        turn: Option<&str>,
+    ) -> Vec<Update> {
         let mut updates = Vec::new();
+        let turn_ids = self.turn_ids;
         let activity = &mut self.v2.activity;
         let projection = &mut self.projection;
         match &event.content {
@@ -657,19 +708,30 @@ impl Session {
                 }
             }
             EventContent::InputConsumed(d) => {
-                if let Some(content) = projection
+                let emitted = activity.user_messages.remove(&d.input_id);
+                let content = projection
                     .inputs
                     .remove(&d.input_id)
                     .map(external)
-                    .filter(|b| !b.is_empty())
-                {
-                    updates.push(Update::UserMessage(
-                        v2::UserMessage::new(d.input_id.clone()).content(content),
-                    ));
+                    .filter(|b| !b.is_empty());
+                if emitted {
+                    if turn_ids && let Some(turn) = turn {
+                        updates.push(Update::UserMessage(
+                            v2::UserMessage::new(d.input_id.clone())
+                                .meta(crate::lody::turn_meta_v2(turn)),
+                        ));
+                    }
+                } else if let Some(content) = content {
+                    let mut message = v2::UserMessage::new(d.input_id.clone()).content(content);
+                    if turn_ids && let Some(turn) = turn {
+                        message = message.meta(crate::lody::turn_meta_v2(turn));
+                    }
+                    updates.push(Update::UserMessage(message));
                 }
             }
             EventContent::InputDeleted(d) => {
                 projection.inputs.remove(&d.input_id);
+                activity.user_messages.remove(&d.input_id);
             }
             EventContent::InputApplied(d) => {
                 let user = projection.inputs.remove(&d.input_id);
@@ -688,6 +750,9 @@ impl Session {
                     .map(|p| p.blocks.clone())
                     .or_else(|| user.map(external));
                 if let Some(content) = blocks.filter(|b| !b.is_empty()) {
+                    if turn_ids {
+                        activity.user_messages.insert(d.input_id.clone());
+                    }
                     updates.push(Update::UserMessage(
                         v2::UserMessage::new(d.input_id.clone()).content(content),
                     ));
@@ -697,11 +762,13 @@ impl Session {
                 d.request_id.clone(),
                 projection.committed_text(&d.request_id, &d.delta, false),
                 false,
+                turn_ids.then_some(d.turn_id.as_str()),
             )),
             EventContent::Thinking(d) => updates.extend(chunk(
                 d.request_id.clone(),
                 projection.committed_text(&d.request_id, &d.delta, true),
                 true,
+                turn_ids.then_some(d.turn_id.as_str()),
             )),
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
             _ => {}
@@ -749,7 +816,16 @@ impl Session {
                         .or(activity.pending_manual.take())
                         .unwrap_or(event.sequence)
                 });
-                let fresh = activity.compacting.insert(event.sequence, manual).is_none();
+                let fresh = activity
+                    .compacting
+                    .insert(
+                        event.sequence,
+                        ActiveCompaction {
+                            manual,
+                            turn: data.turn_id.clone(),
+                        },
+                    )
+                    .is_none();
                 let id = compaction_id(&projection.branch, event.sequence);
                 if fresh && !self.v2.compaction_ended.contains(&id) {
                     updates.push(compaction_update(
@@ -757,6 +833,7 @@ impl Session {
                         event.sequence,
                         v2::CompactionStatus::InProgress,
                         None,
+                        self.turn_ids.then_some(data.turn_id.as_deref()).flatten(),
                     ));
                 }
             }
@@ -777,7 +854,13 @@ impl Session {
                             Some(format!("Cancelled: {reason}")),
                         ),
                     };
-                    updates.push(compaction_update(&projection.branch, start, status, error));
+                    updates.push(compaction_update(
+                        &projection.branch,
+                        start,
+                        status,
+                        error,
+                        self.turn_ids.then_some(d.turn_id.as_deref()).flatten(),
+                    ));
                 }
                 if !self.finish_compaction(d.start, d.command) {
                     return updates;
@@ -791,12 +874,17 @@ impl Session {
             EventContent::CompactionSummary(d) => {
                 let start = d.start.unwrap_or(event.sequence);
                 let id = compaction_id(&projection.branch, start);
+                let turn = self
+                    .turn_ids
+                    .then_some(projection.turn.as_deref())
+                    .flatten();
                 if self.v2.compaction_ended.insert(id) {
                     updates.push(compaction_update(
                         &projection.branch,
                         start,
                         v2::CompactionStatus::Completed,
                         None,
+                        turn,
                     ));
                 }
                 settled = self

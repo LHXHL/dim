@@ -2651,6 +2651,7 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
         "_meta": {
             "ai.lody/session_title": {"version": 1},
             "ai.lody/goal": {"version": 1},
+            "ai.lody/fork_at_turn": {"version": 1},
             "ai.lody/usage": {"version": 1}
         }
     });
@@ -2662,7 +2663,19 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
         )
         .await;
     assert_eq!(init["protocolVersion"], 2, "{init}");
-    assert!(init["capabilities"]["_meta"].get("ai.lody/goal").is_none());
+    assert_eq!(
+        init["capabilities"]["_meta"]["ai.lody/goal"],
+        json!({
+            "version": 1,
+            "actions": ["set", "pause", "resume", "clear"],
+            "controlActions": ["pause", "clear"],
+            "promptActions": ["set", "pause", "resume", "clear"],
+        })
+    );
+    assert_eq!(
+        init["capabilities"]["_meta"]["ai.lody/fork_at_turn"],
+        json!({"version": 1})
+    );
     assert!(init["capabilities"]["_meta"].get("lody").is_none());
 
     let opened = peer.ok("session/new", json!({"cwd": store.0})).await;

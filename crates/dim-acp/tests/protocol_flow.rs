@@ -201,6 +201,7 @@ async fn greeted(
             if daemon == Daemon::V2Extensions {
                 features.extend([
                     "settings.read",
+                    "session.fork",
                     "session.goal",
                     "session.rename",
                     "account.providers",
@@ -304,12 +305,16 @@ async fn start_with(
                             let methods = [
                                 "session.context.usage",
                                 "session.goal.get",
+                                "session.goal.set",
+                                "session.goal.pause",
+                                "session.goal.resume",
+                                "session.goal.clear",
                                 "session.suggestion.request",
                                 "session.question.pending",
                                 "session.question.respond",
                                 "session.context.compact",
                             ]
-                            .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")}));
+                            .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::ToolRead {
                             let methods = ["session.exec.pending", "session.tool.get"]

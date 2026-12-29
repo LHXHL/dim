@@ -653,6 +653,7 @@ enum Removal {
 
 struct Session {
     v2: prompts::State,
+    turn_ids: bool,
     suggestion: suggestion::State,
     goal: goal::State,
     cwd: String,
@@ -940,8 +941,8 @@ impl Gateway {
         session.delete = rpc
             .supports("session.delete")
             .then(v2::SessionDeleteCapabilities::new);
-        session.fork = (rpc.supports("session.fork") && rpc.supports("session.turn.get"))
-            .then(v2::SessionForkCapabilities::new);
+        let fork = rpc.supports("session.fork") && rpc.supports("session.turn.get");
+        session.fork = fork.then(v2::SessionForkCapabilities::new);
         v2::InitializeResponse::new(
             self.protocol,
             v2::Implementation::new("dimcode", &self.version),
@@ -955,9 +956,11 @@ impl Gateway {
         .capabilities(
             v2::AgentCapabilities::new()
                 .meta(crate::lody::capabilities_v2(
+                    fork,
                     &self.declarations,
                     session_title,
                     self.rate_limits_supported(),
+                    self.goals(),
                 ))
                 .session(session)
                 .providers(crate::providers::supported(rpc).then(v2::ProvidersCapabilities::new)),
@@ -1143,7 +1146,10 @@ impl Gateway {
         let v2_member = self.protocol == ProtocolVersion::V2
             && approval.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW;
         if self.protocol == ProtocolVersion::V2 && !v2_member {
-            session.v2.tools.approval(&token, &approval);
+            session
+                .v2
+                .tools
+                .approval(&token, &approval, session.turn_ids);
         }
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
         Some(async move {
@@ -1236,7 +1242,10 @@ impl Gateway {
                 (child, false)
             }
             _ => {
-                session.v2.tools.approval(&token, &ready.approval);
+                session
+                    .v2
+                    .tools
+                    .approval(&token, &ready.approval, session.turn_ids);
                 (root.clone(), true)
             }
         };
@@ -1712,6 +1721,7 @@ impl Gateway {
                 {
                     crate::lody::Controls::default()
                 }
+                "_lody/session/goal" if self.goals() => crate::lody::Controls::default(),
                 "auth/login" | "auth/logout" if !self.auth_methods.is_empty() => {
                     crate::lody::Controls::default()
                 }
@@ -2695,14 +2705,23 @@ impl Gateway {
                     Err(error) => return reply.respond_with_error(error),
                 };
                 let id = args.session_id;
-                if id.trim().is_empty() || args.action.driving() {
+                if id.trim().is_empty()
+                    || args.action.driving()
+                    || self.protocol == ProtocolVersion::V2 && self.is_child_session(&id)
+                {
                     return reply.respond_with_error(Error::invalid_params());
                 }
                 let session = match self.sessions.get(&id) {
-                    Some(Slot::Ready(session)) if session.removal.is_none() => session,
+                    Some(Slot::Ready(session))
+                        if session.removal.is_none()
+                            && session.v2.switching.is_none()
+                            && !self.resumes.contains_key(&id) =>
+                    {
+                        session
+                    }
                     Some(_) => return reply.respond_with_error(busy()),
                     None => {
-                        return reply.respond_with_error(crate::protocol::session_not_found(id));
+                        return reply.respond_with_error(self.missing(id));
                     }
                 };
                 if !session.config.methods.contains(args.action.method())
@@ -2713,10 +2732,11 @@ impl Gateway {
                 let rpc = self.rpc.clone();
                 let branch = session.projection.branch.clone();
                 let owner = session.goal.owner;
+                let v2 = self.protocol == ProtocolVersion::V2;
                 self.spawn(async move {
                     let result = async {
                         let at = change_goal(&rpc, &id, &branch, args.action, None).await?;
-                        read_goal(&rpc, &id, &branch, at).await
+                        read_goal_for(v2, &rpc, &id, &branch, at).await
                     }
                     .await;
                     Work::Goal(id, owner, Some(reply), result)
@@ -3100,9 +3120,13 @@ impl Gateway {
                 let Some(at) = state.reading.take() else {
                     return Ok(());
                 };
-                if self.protocol == ProtocolVersion::V2
-                    && (session.v2.switching.is_some() || self.resumes.contains_key(&id))
-                {
+                if self.protocol == ProtocolVersion::V2 {
+                    if session.v2.switching.is_none()
+                        && !self.resumes.contains_key(&id)
+                        && (result.is_ok() || state.dirty > at)
+                    {
+                        self.goal_read(&id, result.ok())?;
+                    }
                     return Ok(());
                 }
                 if let Err(error) = &result
@@ -3319,6 +3343,7 @@ impl Gateway {
                         }
                         let mut session = Session {
                             v2: prompts::State::default(),
+                            turn_ids: self.declarations.fork_at_turn,
                             suggestion: suggestion::State::Idle,
                             goal: goal::State::new(preparation),
                             cwd: loading.cwd.clone(),
@@ -5822,8 +5847,9 @@ impl Gateway {
             let rpc = self.rpc.clone();
             let branch = session.projection.branch.clone();
             let id = id.to_owned();
+            let v2 = self.protocol == ProtocolVersion::V2;
             self.spawn(async move {
-                let result = read_goal(&rpc, &id, &branch, at).await;
+                let result = read_goal_for(v2, &rpc, &id, &branch, at).await;
                 Work::Goal(id, owner, None, result)
             });
         }
@@ -6005,10 +6031,10 @@ impl Gateway {
                             if self.protocol == ProtocolVersion::V2
                                 && self.initialized
                                 && self.rpc.ready()
-                                && matches!(
+                                && (matches!(
                                     request.method.as_str(),
                                     "session/resume" | "session/set_config_option"
-                                )
+                                ) || request.method == "_lody/session/goal" && self.goals())
                                 && let Some(id) =
                                     request.params.get("sessionId").and_then(Value::as_str)
                                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
@@ -6403,7 +6429,7 @@ async fn read_chain_page(
     }
 }
 
-async fn change_goal(
+pub(super) async fn change_goal(
     rpc: &Rpc,
     id: &str,
     branch: &str,
@@ -6479,16 +6505,29 @@ pub(super) async fn read_goal(
     Ok(read)
 }
 
+pub(super) async fn read_goal_for(
+    v2: bool,
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    at: u64,
+) -> Result<GoalRead, Error> {
+    let read = read_goal(rpc, id, branch, at);
+    if !v2 {
+        return read.await;
+    }
+    tokio::time::timeout(OPTIONAL_GOAL_TIMEOUT, read)
+        .await
+        .map_err(|_| Error::new(-32001, "Timed out reading session goal"))?
+}
+
 pub(super) async fn read_goal_optional(
     rpc: &Rpc,
     id: &str,
     branch: &str,
     at: u64,
 ) -> Option<GoalRead> {
-    tokio::time::timeout(OPTIONAL_GOAL_TIMEOUT, read_goal(rpc, id, branch, at))
-        .await
-        .ok()?
-        .ok()
+    read_goal_for(true, rpc, id, branch, at).await.ok()
 }
 
 async fn attach_session(
