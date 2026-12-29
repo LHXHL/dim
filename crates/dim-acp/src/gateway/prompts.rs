@@ -997,6 +997,13 @@ impl State {
         Ok(())
     }
     pub(super) fn close_timeout(&mut self, id: &str) -> Result<(), Error> {
+        for r in &mut self.submissions {
+            if self.awaiting_receipt.contains_key(&r.token)
+                && matches!(r.stop, SubmissionStop::Idle)
+            {
+                r.stop = SubmissionStop::Wanted;
+            }
+        }
         for receipt in self.awaiting_receipt.values_mut() {
             receipt.timed_out = true;
         }

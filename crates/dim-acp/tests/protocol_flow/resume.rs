@@ -2281,6 +2281,41 @@ async fn shared_close_waits_for_the_receipt_and_tracks_edits() {
 }
 
 #[tokio::test]
+async fn close_deadline_stops_a_promoted_keyed_prompt_already_answered_without_a_receipt() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compact_command(9));
+    c.event("main", compacting(10));
+    h.state("running").await;
+    h.prompt(3, "slow").await;
+    c.unseen().await;
+    let submit = c.call("session.submit").await;
+    let original = input(&submit, "queued", 11);
+    c.event("main", original.clone());
+    c.event("main", message("steer", 12));
+    c.event("main", replaced("queued", "steer", 13));
+    c.event("main", terminal("steer", 14, "applied"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "steer");
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 5).await;
+    advance_close_clock(&mut h, &mut c, 31).await;
+    assert_eq!(h.answer(4).await["error"]["code"], -32001);
+    h.unkeyed(6, "next").await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.event("main", terminal("steer", 15, "deleted"));
+    c.ok(&stop, turn_stopped(15));
+    c.ok(&submit, inserted(&submit, original));
+    let after = c.call("session.submit").await;
+    c.reject(&after, "input_blocked");
+    assert!(h.answer(6).await["error"].is_object());
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn a_missing_submit_receipt_bounds_close_and_allows_retry() {
     for released in [false, true] {
         let (mut h, mut c) = open(false).await;
@@ -2302,19 +2337,26 @@ async fn a_missing_submit_receipt_bounds_close_and_allows_retry() {
             let reply = h.answer(3).await;
             assert_eq!(reply["error"]["code"], -32001);
             assert_eq!(reply["error"]["data"]["code"], "submission_unknown");
-            let stop = c.stop_submission().await;
-            assert_eq!(
-                stop["params"]["submissionId"],
-                submit["params"]["submissionId"]
-            );
-            c.ok(&stop, refused());
         }
+        let stop = c.stop_submission().await;
+        assert_eq!(
+            stop["params"]["submissionId"],
+            submit["params"]["submissionId"]
+        );
+        c.ok(
+            &stop,
+            if released {
+                turn_stopped(11)
+            } else {
+                refused()
+            },
+        );
         assert_eq!(h.answer(4).await["error"]["code"], -32001);
         h.unkeyed(6, "alive").await;
         let next = c.call("session.submit").await;
         c.ok(
             &next,
-            receipt("main", input(&next, "alive", 11), "released"),
+            receipt("main", input(&next, "alive", 12), "released"),
         );
         assert_eq!(h.answer(6).await["result"]["messageId"], "alive");
         h.request(7, "session/close", json!({"sessionId":"session"}))
