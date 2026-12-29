@@ -274,14 +274,14 @@ impl Subagents {
             match &delegation.delivery {
                 Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) => {
                     if preserve_existing
-                        && self
-                            .members
-                            .get(session_id)
-                            .is_some_and(|member| member.current.is_some())
+                        && let Some(member) = self.members.get(session_id)
+                        && let Some(current) = member.current.as_deref()
                     {
-                        self.ops
-                            .entry(delegation.event_id.clone())
-                            .or_insert_with(|| session_id.clone());
+                        if current != delegation.event_id {
+                            self.pending
+                                .entry(delegation.event_id.clone())
+                                .or_insert_with(|| delegation.request.title.clone());
+                        }
                         continue;
                     }
                     self.register(
@@ -424,6 +424,7 @@ impl Subagents {
             }
         }
         for (op, member_id) in snapshot.ops {
+            self.pending.remove(&op);
             self.ops.entry(op).or_insert(member_id);
         }
         for (op, title) in snapshot.pending {
@@ -535,6 +536,7 @@ impl Subagents {
         op_event_id: &str,
         title: Option<String>,
     ) -> Option<String> {
+        self.pending.remove(op_event_id);
         self.ops
             .insert(op_event_id.to_owned(), session_id.to_owned());
         if let Some(member) = self.members.get_mut(session_id) {
