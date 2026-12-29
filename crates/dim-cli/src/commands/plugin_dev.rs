@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 const RUNTIME_PACKAGE_JSON: &str = include_str!("../../../../runtime/package.json");
 const SCHEMA_REF: &str = "./node_modules/dimcode/schemas/dim-plugin.schema.json";
-const PACK_WINDOWS_GUARD_COMMAND: &str = "powershell -NoLogo -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -Command \"Set-Variable ErrorActionPreference Stop; & (Join-Path (Join-Path (Get-Item env:DIM_PLUGIN_ROOT).Value scripts) guard.ps1); exit (Get-Variable LASTEXITCODE -ValueOnly -ErrorAction Ignore)\"";
+const PACK_WINDOWS_GUARD_COMMAND: &str = "powershell -NoLogo -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -EncodedCommand JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJgAoAEoAbwBpAG4ALQBQAGEAdABoACAAKABKAG8AaQBuAC0AUABhAHQAaAAgACQAZQBuAHYAOgBEAEkATQBfAFAATABVAEcASQBOAF8AUgBPAE8AVAAgAHMAYwByAGkAcAB0AHMAKQAgAGcAdQBhAHIAZAAuAHAAcwAxACkAOwBpAGYAKABUAGUAcwB0AC0AUABhAHQAaAAgAHYAYQByAGkAYQBiAGwAZQA6AEwAQQBTAFQARQBYAEkAVABDAE8ARABFACkAewBlAHgAaQB0ACAAJABMAEEAUwBUAEUAWABJAFQAQwBPAEQARQB9ACAA";
 
 const MANIFEST_FIELDS: [&str; 10] = [
     "$schema",
@@ -2788,6 +2788,13 @@ mod tests {
             .as_str()
             .unwrap();
         assert_eq!(command_windows, PACK_WINDOWS_GUARD_COMMAND);
+        assert!(
+            command_windows
+                .split_whitespace()
+                .last()
+                .is_some_and(|token| token.chars().all(|c| c.is_ascii_alphanumeric())),
+            "Windows guard launcher must avoid shell-sensitive characters: {command_windows}"
+        );
         assert!(dir.join("scripts/guard.ps1").is_file());
 
         std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -2919,10 +2926,17 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            let recorded = std::fs::read_to_string(&probe).unwrap_or_else(|error| {
+                panic!(
+                    "{label} did not execute guard.ps1 ({error}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
             assert_eq!(
-                std::fs::read_to_string(&probe).unwrap().trim(),
+                recorded.trim(),
                 "ran",
-                "{label} did not execute guard.ps1"
+                "{label} unexpected probe output: {recorded:?}"
             );
         }
 
