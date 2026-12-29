@@ -2479,4 +2479,253 @@ impl Gateway {
         self.questions(&id);
         self.drive_prompts_v2(id)
     }
+
+    pub(super) fn fork_v2(&mut self, raw: Value, reply: Responder) -> Result<(), Error> {
+        if raw.get("cursorId").is_some_and(|value| !value.is_null()) {
+            return reply.respond_with_error(Error::invalid_params());
+        }
+        let args = match params::<v2::ForkSessionRequest>(raw) {
+            Ok(args) => args,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        let mut ids = HashSet::new();
+        if let Err(error) = establishment(&args.cwd.0, args.additional_directories.len()) {
+            return reply.respond_with_error(error);
+        }
+        if args.system_prompt.is_some()
+            || !args.config_options.is_empty() && !self.options_supported()
+            || args.config_options.iter().any(|item| {
+                !ids.insert(&item.config_id)
+                    || matches!(item.value, v2::SessionConfigOptionValue::Other(_))
+            })
+            || !args.mcp_servers.is_empty() && !self.mcp.supported()
+        {
+            return reply.respond_with_error(Error::invalid_params());
+        }
+        let servers = match crate::mcp::v2_servers(
+            args.mcp_servers,
+            self.rpc.supports("mcp.temporary.stdio"),
+        ) {
+            Ok(servers) => servers,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        if self.sessions.len() + self.resumes.len() + self.creating >= 128 {
+            return reply.respond_with_error(busy());
+        }
+        self.creating += 1;
+        let rpc = self.rpc.clone();
+        let admission = self.provider_route_admission.clone();
+        let mcp = self.mcp.clone();
+        let source = args.session_id.to_string();
+        let path = args.cwd.into_inner();
+        let options = args.config_options;
+        self.spawn(async move {
+            let result = async {
+                let cwd = canonical(&path).await?;
+                let listed: Vec<SessionInfo> = rpc
+                    .typed(
+                        if rpc.supports("session.summaries") {
+                            "session.summaries"
+                        } else {
+                            "session.list"
+                        },
+                        json!({}),
+                    )
+                    .await?;
+                let Some(found) = listed.into_iter().find(|s| s.session_id == source) else {
+                    return Err(v2::Error::session_not_found(source).into());
+                };
+                if found.cwd != cwd {
+                    return Err(Error::invalid_params());
+                }
+                let state: Value = rpc
+                    .call(
+                        "session.turn.get",
+                        json!({"sessionId": source, "branchId": ROOT_BRANCH_ID}),
+                    )
+                    .await?;
+                let at = state["through"]
+                    .as_u64()
+                    .ok_or_else(Error::internal_error)?;
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Fork {
+                    session_id: String,
+                    at: u64,
+                }
+                let _route_admission = admission.read_owned().await;
+                let created: Created = rpc
+                    .typed(
+                        "session.fork",
+                        encode_native(Fork {
+                            session_id: source,
+                            at,
+                        })?,
+                    )
+                    .await?;
+                let id = created.session_id;
+                let attached = attach_session(&rpc, &id, None, None).await?;
+                let setup = async {
+                    let tree = if rpc.supports("session.branches") {
+                        Some(directory(&rpc, &id).await?)
+                    } else {
+                        None
+                    };
+                    let branch = default_branch(tree.as_ref(), &attached).to_owned();
+                    let mut config = branch_config(&rpc, &id, &branch, Some(&attached)).await?;
+                    for option in options {
+                        if let Some(value) = option.value.as_id() {
+                            match step(config.clone().set(
+                                &rpc,
+                                &id,
+                                &branch,
+                                &option.config_id.0,
+                                &value.0,
+                                true,
+                            ))
+                            .await
+                            {
+                                Ok(updated) => config = updated.config,
+                                Err(error)
+                                    if error.code
+                                        == agent_client_protocol::ErrorCode::INVALID_PARAMS
+                                        && error.data.is_none() => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                    let cut =
+                        if rpc.supports("session.model.get") || rpc.supports("session.branches") {
+                            refresh_config(&rpc, &id, &branch, &mut config, None).await?
+                        } else {
+                            let state: TurnRead = step(rpc.typed(
+                                "session.turn.get",
+                                encode_native(Target {
+                                    session_id: &id,
+                                    branch_id: &branch,
+                                })?,
+                            ))
+                            .await?;
+                            if config.preset.is_some() {
+                                config.preset = Some(
+                                    step(crate::config::permission(&rpc, &id, &branch))
+                                        .await?
+                                        .policy
+                                        .preset,
+                                );
+                            }
+                            state.through
+                        };
+                    let tree = if rpc.supports("session.branches") {
+                        Some(directory(&rpc, &id).await?)
+                    } else {
+                        tree
+                    };
+                    let staged = mcp.stage(&id, servers)?;
+                    if let Err(error) = step(staged.ensure(&id)).await {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), staged.release(&id)).await;
+                        return Err(error);
+                    }
+                    let mut session = Box::new(Session {
+                        v2: prompts::State::default(),
+                        suggestion: suggestion::State::Idle,
+                        goal: goal::State::default(),
+                        grantable: attached.origin.as_deref().is_some_and(|o| o != "internal")
+                            && attached.parent_session_id.is_none(),
+                        projection: Projection::new(&branch, cwd.clone(), false),
+                        cwd,
+                        config,
+                        agent_id: attached.agent_id.clone(),
+                        prompt: None,
+                        command: None,
+                        configuring: false,
+                        config_delivery: ConfigDelivery::Live,
+                        images: Default::default(),
+                        policy_revision: 0,
+                        model_through: cut,
+                        questions: Default::default(),
+                        question_through: HashMap::new(),
+                        usage_pending: false,
+                        usage_scope: None,
+                        title_revision: (attached.title_revision > 0)
+                            .then_some(attached.title_revision),
+                        subagents: Default::default(),
+                        stopping: false,
+                        removal: None,
+                        pending_remove: None,
+                        recovery: None,
+                        chain: None,
+                        before: None,
+                    });
+                    session.projection.through = cut;
+                    session.v2.activity.config_through = cut;
+                    if let Some(tree) = &tree {
+                        session.v2.default_through = default_through(tree);
+                    }
+                    Ok(Forked {
+                        id: id.clone(),
+                        session,
+                        mcp: staged,
+                        tree,
+                    })
+                }
+                .await;
+                if setup.is_err() {
+                    let _ = rpc
+                        .call(
+                            "session.detach",
+                            encode_native(SessionId { session_id: &id })?,
+                        )
+                        .await;
+                }
+                setup
+            }
+            .await;
+            Work::Forked { reply, result }
+        });
+        Ok(())
+    }
+
+    pub(super) fn finish_fork_v2(
+        &mut self,
+        reply: Responder,
+        result: Result<Forked, Error>,
+    ) -> Result<(), Error> {
+        match result {
+            Ok(Forked {
+                id,
+                mut session,
+                mcp,
+                tree,
+            }) => {
+                let retired = self.mcp.replace(&id, mcp);
+                self.tasks.spawn(retired);
+                if self.declarations.usage {
+                    let mut scope = crate::lody::UsageScope::new();
+                    scope.resume(tree, &session.projection.branch, session.projection.through);
+                    session.usage_scope = Some(scope);
+                }
+                let response = v2::ForkSessionResponse::new(id.clone())
+                    .config_options(session.config.v2_options())
+                    .available_commands(crate::commands::v2_commands(&session.config));
+                self.sessions.insert(id, Slot::Ready(session));
+                reply.respond(response)
+            }
+            Err(error) => reply.respond_with_error(error),
+        }
+    }
+}
+
+pub(crate) struct Forked {
+    id: String,
+    session: Box<Session>,
+    mcp: crate::mcp::Bindings,
+    tree: Option<BranchDirectory>,
+}
+
+impl Forked {
+    pub(super) fn session_id(&self) -> &str {
+        &self.id
+    }
 }

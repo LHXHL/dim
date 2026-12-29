@@ -257,14 +257,14 @@ async fn session_configuration_title_listing_close_and_delete() {
     let mut peer = Peer::connect(&server).await;
     let init = peer.initialize().await;
     let capabilities = &init["capabilities"]["session"];
-    for feature in ["title", "delete", "options"] {
+    for feature in ["title", "delete", "options", "fork"] {
         assert_eq!(capabilities[feature], json!({}), "{init}");
     }
     assert_eq!(
         capabilities["prompt"],
         json!({"image":{},"embeddedContext":{}})
     );
-    for absent in ["resume", "fork", "systemPrompt", "additionalDirectories"] {
+    for absent in ["resume", "systemPrompt", "additionalDirectories"] {
         assert!(capabilities.get(absent).is_none(), "{init}");
     }
     assert!(!init.to_string().contains("goalControl"));

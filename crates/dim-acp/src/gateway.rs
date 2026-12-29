@@ -107,6 +107,10 @@ pub(crate) enum Work {
         servers: crate::mcp::Servers,
         result: Result<(Created, OwnedRwLockReadGuard<()>), Error>,
     },
+    Forked {
+        reply: Responder,
+        result: Result<resume::Forked, Error>,
+    },
     History {
         id: String,
         reply: Responder,
@@ -896,6 +900,8 @@ impl Gateway {
         session.delete = rpc
             .supports("session.delete")
             .then(v2::SessionDeleteCapabilities::new);
+        session.fork = (rpc.supports("session.fork") && rpc.supports("session.turn.get"))
+            .then(v2::SessionForkCapabilities::new);
         v2::InitializeResponse::new(
             self.protocol,
             v2::Implementation::new("dimcode", &self.version),
@@ -1495,6 +1501,11 @@ impl Gateway {
                 "session/delete" if !rpc.supports("session.delete") => {
                     return reply.respond_with_error(Error::method_not_found());
                 }
+                "session/fork"
+                    if !rpc.supports("session.fork") || !rpc.supports("session.turn.get") =>
+                {
+                    return reply.respond_with_error(Error::method_not_found());
+                }
                 "auth/login" | "auth/logout" if !self.auth_methods.is_empty() => {
                     crate::lody::Controls::default()
                 }
@@ -1502,6 +1513,7 @@ impl Gateway {
                 | "providers/set"
                 | "providers/disable"
                 | "session/new"
+                | "session/fork"
                 | "session/list"
                 | "session/close"
                 | "session/delete"
@@ -1891,6 +1903,9 @@ impl Gateway {
                 }
             }
             "session/fork" if self.rpc.supports("session.fork") => {
+                if v2 {
+                    return self.fork_v2(request.params, reply);
+                }
                 let expected_config = (controls.configuration
                     != SessionConfigExpectation::default())
                 .then_some(controls.configuration);
@@ -2795,6 +2810,16 @@ impl Gateway {
                     }
                     return reply.respond_with_error(error);
                 }
+                Work::Forked { reply, result } => {
+                    self.creating -= 1;
+                    let mut error = rpc::unavailable();
+                    if let Ok(forked) = result {
+                        error = error.data(
+                            json!({"code":"daemon_unavailable","sessionId":forked.session_id()}),
+                        );
+                    }
+                    return reply.respond_with_error(error);
+                }
                 Work::Initialized { reply, .. } => {
                     self.initializing = false;
                     return reply.respond_with_error(rpc::unavailable());
@@ -2942,6 +2967,10 @@ impl Gateway {
                     }
                     Err(error) => reply.respond_with_error(error)?,
                 }
+            }
+            Work::Forked { reply, result } => {
+                self.creating -= 1;
+                self.finish_fork_v2(reply, result)?;
             }
             Work::History {
                 id,

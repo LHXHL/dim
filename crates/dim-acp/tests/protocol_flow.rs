@@ -52,6 +52,7 @@ enum Daemon {
     CloseCommands,
     ToolRead,
     ResumeConfig,
+    V2Parity,
     Questions,
     Script,
     HoldFirstDetach,
@@ -125,6 +126,7 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::ResumeConfig
+            | Daemon::V2Parity
             | Daemon::CloseCommands
             | Daemon::ToolRead
             | Daemon::Questions
@@ -142,11 +144,12 @@ async fn greeted(
         Daemon::Script
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
+        | Daemon::V2Parity
         | Daemon::CloseCommands
         | Daemon::ToolRead
         | Daemon::Questions => {
             features.retain(|name| name.starts_with("session."));
-            if daemon == Daemon::Script {
+            if matches!(daemon, Daemon::Script | Daemon::V2Parity) {
                 features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
             }
             features.push("mcp.temporary.capabilities");
@@ -155,13 +158,24 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
-            if daemon == Daemon::ResumeConfig {
+            if matches!(daemon, Daemon::ResumeConfig | Daemon::V2Parity) {
                 features.extend([
                     "session.permission.get",
                     "session.permission.update",
                     "session.model.preview",
                     "provider.models.query",
                     "session.model.update",
+                ]);
+            }
+            if daemon == Daemon::V2Parity {
+                features.extend([
+                    "session.fork",
+                    "session.summaries",
+                    "session.model.get",
+                    "session.model.update.requireExpiredRoute",
+                    "mcp.temporary.stdio",
+                    "account.providers",
+                    "account.usage",
                 ]);
             }
             if daemon == Daemon::CloseCommands {
@@ -233,6 +247,7 @@ async fn start_with(
             Daemon::Script
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
+                | Daemon::V2Parity
                 | Daemon::CloseCommands
                 | Daemon::ToolRead
                 | Daemon::Questions
