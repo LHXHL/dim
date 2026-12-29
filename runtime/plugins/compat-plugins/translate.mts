@@ -125,6 +125,15 @@ export async function translateMcpConfig(
     return { document: null, warnings }
   }
 
+  return await translateMcpServers(serversRaw, bundleRealRoot, pluginDataDir)
+}
+
+export async function translateMcpServers(
+  serversRaw: Record<string, unknown>,
+  bundleRealRoot: string,
+  pluginDataDir?: string,
+): Promise<TranslationResult<{ mcpServers: Record<string, Record<string, unknown>> }>> {
+  const warnings: string[] = []
   const validServers: Record<string, Record<string, unknown>> = {}
 
   for (const [id, entry] of Object.entries(serversRaw)) {

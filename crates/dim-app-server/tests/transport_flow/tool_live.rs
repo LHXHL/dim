@@ -130,7 +130,9 @@ async fn hello_omits_tool_live_when_only_tool_methods_are_installed() {
     let store = Store::new();
     let mut parts = None;
     let (server, _) = launch_with(Arc::new(MockTools), store.config(), |builder| {
-        builder.feature(Feature::new("ToolLive")).exclude_part("ToolLive");
+        builder
+            .feature(Feature::new("ToolLive"))
+            .exclude_part("ToolLive");
         parts = Some(builder.parts());
     })
     .await;
@@ -1502,7 +1504,8 @@ async fn slow_live_observer_coalesces_snapshots_without_disconnecting() {
         "plain client failed: {:?}",
         plain_result.err()
     );
-    let (mut slow, mut live_snapshots) = live_result.expect("slow live observer must not disconnect");
+    let (mut slow, mut live_snapshots) =
+        live_result.expect("slow live observer must not disconnect");
     settled("slow observer received the final live snapshot", async {
         while live_snapshots
             .last()

@@ -73,6 +73,20 @@ impl Live {
         })
     }
 
+    pub(in crate::gateway) fn withdraws(
+        &self,
+        current: &Self,
+        call: &dim_client::question::Call,
+    ) -> bool {
+        self.snapshots.get(&call.branch_id).is_some_and(|held| {
+            current
+                .snapshots
+                .get(&call.branch_id)
+                .is_some_and(|applied| held.revision > applied.revision)
+                && !self.is_waiting(call)
+        })
+    }
+
     pub(in crate::gateway) fn is_waiting(&self, call: &dim_client::question::Call) -> bool {
         self.waiting_contains(&call.branch_id, &call.request_id, &call.call_id)
     }

@@ -2312,5 +2312,106 @@ async fn v1_idle_released_prompt_cancel_before_turn_start_still_stops() {
     }
 }
 
+#[tokio::test]
+async fn oversized_frame_returns_frame_too_large_and_keeps_serving_session_list() {
+    let (mut harness, mut controls) = start(Daemon::Script).await;
+    let init = harness.initialize(1, json!({"protocolVersion": 1})).await;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let payload = "x".repeat(16 * 1024 * 1024 + 1024);
+    let oversized = format!(
+        concat!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",",
+            "\"params\":{{\"huge\":\"{}\"}}}}\n",
+        ),
+        payload,
+    );
+    harness
+        .writer
+        .write_all(oversized.as_bytes())
+        .await
+        .unwrap();
+    harness.writer.flush().await.unwrap();
+
+    let too_large = harness.frame().await;
+    assert_eq!(
+        too_large,
+        json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32600,
+                "message": "ACP frame exceeds 16 MiB limit",
+                "data": {
+                    "code": "frame_too_large",
+                    "maxBytes": 16_777_216
+                }
+            }
+        })
+    );
+
+    harness.request(4, "session/list", json!({})).await;
+    let native = timeout_at(controls.deadline, controls.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(native["method"], "session.list");
+    controls
+        .frames
+        .send(json!({"jsonrpc": "2.0", "id": native["id"], "result": []}))
+        .unwrap();
+    let listed = harness.reply(4).await;
+    assert_eq!(listed["result"], json!({"sessions": []}), "{listed}");
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn no_available_model_returns_actionable_setup_guidance() {
+    let (mut harness, mut controls) = start(Daemon::Script).await;
+    let init = harness.initialize(1, json!({"protocolVersion": 1})).await;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let cwd = harness._home.path().canonicalize().unwrap();
+    harness
+        .request(2, "session/new", json!({"cwd": cwd, "mcpServers": []}))
+        .await;
+    let create = timeout_at(controls.deadline, controls.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(create["method"], "session.create");
+    controls
+        .frames
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": create["id"],
+            "error": {
+                "code": -32000,
+                "message": "No available model",
+                "data": { "appError": "provider_failed" }
+            }
+        }))
+        .unwrap();
+
+    let reply = harness.reply(2).await;
+    let expected_message = concat!(
+        "No available model; configure a provider with 'dimcode login' ",
+        "or pass '--model-config PATH'",
+    );
+    assert_eq!(
+        reply["error"],
+        json!({
+            "code": -32001,
+            "message": expected_message,
+            "data": {
+                "code": "no_available_model",
+                "nativeAppError": "provider_failed"
+            }
+        }),
+        "{reply}"
+    );
+    harness.finish().await;
+}
+
 #[path = "protocol_flow/prompts.rs"]
 mod prompts;

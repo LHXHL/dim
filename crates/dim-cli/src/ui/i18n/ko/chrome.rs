@@ -22,6 +22,27 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Revoke access" => "접근 권한 취소",
         "Device authorization" => "기기 승인",
         "Revoke access?" => "접근 권한을 취소할까요?",
+        "Paired computers" => "페어링된 컴퓨터",
+        "Paired computer" => "페어링된 컴퓨터",
+        "Pre-upgrade pairings (shared credential)" => "업그레이드 전 페어링(공용 자격 증명)",
+        "Online" => "온라인",
+        "Offline" => "오프라인",
+        "Removing" => "제거 중",
+        "Never" => "없음",
+        "LAN / Tailscale" => "LAN / Tailscale",
+        "Lists computers paired via LAN or Tailscale." => {
+            "LAN 또는 Tailscale로 페어링된 컴퓨터를 표시합니다."
+        }
+        "No paired computers" => "페어링된 컴퓨터가 없습니다",
+        "Method: {method}" => "연결 방식: {method}",
+        "Status: {status}" => "상태: {status}",
+        "Paired: {time}" => "페어링 시간: {time}",
+        "Last connected: {time}" => "마지막 연결: {time}",
+        "Remove computer" => "컴퓨터 제거",
+        "Remove computer?" => "컴퓨터를 제거할까요?",
+        "Disconnects this computer and requires pairing again. Other paired computers stay connected." => {
+            "이 컴퓨터의 연결을 끊고 다시 페어링해야 합니다. 다른 페어링된 컴퓨터는 유지됩니다."
+        }
         "Show QR code" => "QR 코드 표시",
         "Account invitation" => "계정 초대",
         "Generate a new code" => "새 코드 생성",

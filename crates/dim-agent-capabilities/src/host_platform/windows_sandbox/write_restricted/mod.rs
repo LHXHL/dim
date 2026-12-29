@@ -6,9 +6,11 @@ pub(crate) mod token;
 
 use super::{WindowsBackend, WindowsSandboxPlan, normalize_path_key, strip_verbatim_prefix};
 use crate::host_platform::{
-    ProcessSpec, ProcessTree, PtyProcessTree, PtySize, SpawnStdin,
-    WRITE_ONLY_NETWORK_OFF_UNSUPPORTED, WRITE_ONLY_STRICT_UNSUPPORTED, native,
+    ProcessSpec, ProcessTree, SpawnStdin, WRITE_ONLY_NETWORK_OFF_UNSUPPORTED,
+    WRITE_ONLY_STRICT_UNSUPPORTED, native,
 };
+#[cfg(feature = "pty")]
+use crate::host_platform::{PtyProcessTree, PtySize};
 use std::{
     io,
     os::windows::{fs::MetadataExt, io::OwnedHandle},
@@ -114,6 +116,7 @@ pub(crate) fn spawn_tree(
     Ok(ProcessTree::from_windows_sandboxed(sandboxed, job))
 }
 
+#[cfg(feature = "pty")]
 pub(crate) fn spawn_pty(
     spec: ProcessSpec,
     plan: WindowsSandboxPlan,

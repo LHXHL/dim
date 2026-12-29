@@ -138,9 +138,20 @@ func (c *listenerCredentials) Acquire(_ context.Context, role string) (tlsMateri
 	return c.material, nil
 }
 
+type terminalPeerStarter func(row *rutis.Ctx, ctx context.Context, cancel context.CancelFunc, far tcp.Far, limit int, detached bool, args ...string) (func(context.Context, []byte) error, <-chan struct{}, error)
+
 type terminalSessions struct {
-	row    *rutis.Ctx
-	config terminalSessionConfig
+	row       *rutis.Ctx
+	ctx       context.Context
+	config    terminalSessionConfig
+	startPeer terminalPeerStarter
+}
+
+func (s *terminalSessions) context() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return s.row
 }
 
 var terminalSessionRow = rutis.Define(rutis.Plugin[terminalSessionConfig]{
@@ -164,33 +175,77 @@ var terminalSessionRow = rutis.Define(rutis.Plugin[terminalSessionConfig]{
 			}
 			row.Provide("lanCredentials", creds)
 		}
-		row.Provide("rutis/sessions", &terminalSessions{row, cfg})
+		row.Provide("rutis/sessions", &terminalSessions{row: row, config: cfg})
 		return nil
 	},
 })
 
 func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error) {
-	return s.open(far, maxFrame, false)
+	return s.openWithPeer(far, maxFrame, false, nil, nil)
+}
+
+func (s *terminalSessions) openForPeer(connCtx context.Context, lease *peerSessionLease) func(context.Context, tcp.Far) (tcp.Near, error) {
+	return func(_ context.Context, far tcp.Far) (tcp.Near, error) {
+		return s.openWithPeer(far, maxFrame, false, connCtx, lease)
+	}
 }
 
 func (s *terminalSessions) open(far tcp.Far, limit int, accountAdmitted bool) (tcp.Near, error) {
+	return s.openWithPeer(far, limit, accountAdmitted, nil, nil)
+}
+
+func (s *terminalSessions) openWithPeer(far tcp.Far, limit int, accountAdmitted bool, connCtx context.Context, lease *peerSessionLease) (tcp.Near, error) {
 	cfg := s.config
-	parent := context.Context(s.row)
+	parent := s.context()
 	if cfg.SettingsDir != "" {
-		parent = context.WithoutCancel(s.row)
+		parent = context.WithoutCancel(parent)
 	}
 	ctx, cancel := context.WithCancel(parent)
+	var stopConn func() bool
+	if connCtx != nil {
+		stopConn = context.AfterFunc(connCtx, cancel)
+	}
+	cleanupConn := func() {
+		if stopConn != nil {
+			stopConn()
+		}
+	}
+	start := s.startPeer
+	if start == nil {
+		start = startTerminalPeer
+	}
 	var deliver func(context.Context, []byte) error
 	var settled <-chan struct{}
 	if cfg.SettingsDir != "" {
-		st, err := readSettings(cfg.SettingsDir)
-		if err != nil {
-			cancel()
-			return tcp.Near{}, err
-		}
 		decision := terminalAdmission{}
-		if !accountAdmitted {
-			decision.Error = st.admissionError(cfg.Generation, cfg.Link)
+		var st settings
+		var err error
+		if lease != nil {
+			st, err = lease.authorizeTerminal(connCtx)
+			if err != nil {
+				var refusal admissionRefusal
+				if errors.As(err, &refusal) {
+					decision.Error = string(refusal)
+					err = nil
+				} else {
+					cleanupConn()
+					cancel()
+					return tcp.Near{}, err
+				}
+			}
+		} else {
+			st, err = readSettings(cfg.SettingsDir)
+			if err != nil {
+				cleanupConn()
+				cancel()
+				return tcp.Near{}, err
+			}
+			if !accountAdmitted {
+				decision.Error = st.admissionError(cfg.Generation, cfg.Link)
+			}
+		}
+		if decision.Error == "" && connCtx != nil && connCtx.Err() != nil {
+			decision.Error = "revoked"
 		}
 		if decision.Error == "" {
 			decision.Target = &targetInfo{Name: st.Name, WorkingDirectory: cfg.WorkingDirectory, Link: cfg.Link}
@@ -202,17 +257,33 @@ func (s *terminalSessions) open(far tcp.Far, limit int, accountAdmitted bool) (t
 		if err == nil && decision.Error != "" {
 			err = errors.New(decision.Error)
 		}
+		if err == nil && connCtx != nil && connCtx.Err() != nil {
+			err = connCtx.Err()
+		}
 		if err == nil {
-			deliver, settled, err = startTerminalPeer(s.row, ctx, cancel, far, limit, true, "serve", cfg.Endpoint)
+			deliver, settled, err = start(s.row, ctx, cancel, far, limit, true, "serve", cfg.Endpoint)
 			if err == nil {
+				if lease != nil {
+					lease.attachTerminal(settled)
+				}
+				if connCtx != nil && connCtx.Err() != nil {
+					cancel()
+					if settled != nil {
+						<-settled
+					}
+					cleanupConn()
+					return tcp.Near{}, connCtx.Err()
+				}
 				id := servingSessions.add(cancel)
 				go func() {
 					<-settled
+					cleanupConn()
 					servingSessions.done(id)
 				}()
 			}
 		}
 		if err != nil {
+			cleanupConn()
 			cancel()
 			return tcp.Near{}, err
 		}
@@ -235,12 +306,15 @@ func (s *terminalSessions) open(far tcp.Far, limit int, accountAdmitted bool) (t
 			return errors.New(decision.Error)
 		}
 		var err error
-		deliver, settled, err = startTerminalPeer(s.row, ctx, cancel, far, limit, false, "connect", cfg.Endpoint, cfg.Ready)
+		deliver, settled, err = start(s.row, ctx, cancel, far, limit, false, "connect", cfg.Endpoint, cfg.Ready)
 		return err
 	}, End: func(context.Context, tcp.CloseReason) error {
 		cancel()
-		if accountAdmitted && cfg.Ready != "" && settled != nil {
+		if settled != nil && (cfg.SettingsDir != "" || (accountAdmitted && cfg.Ready != "")) {
 			<-settled
+		}
+		cleanupConn()
+		if accountAdmitted && cfg.Ready != "" && settled != nil {
 			os.Remove(cfg.Ready)
 			if runtime.GOOS != "windows" {
 				os.Remove(cfg.Endpoint)
@@ -257,6 +331,7 @@ func startTerminalPeer(row *rutis.Ctx, ctx context.Context, cancel context.Cance
 		args = append(args, "--max-message", strconv.Itoa(limit))
 	}
 	cmd := exec.CommandContext(ctx, sibling("dim-terminal-transport"), args...)
+	cmd.WaitDelay = 3 * time.Second
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
 	if err != nil {

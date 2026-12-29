@@ -116,6 +116,23 @@ pub fn install_fixed(
     host: Arc<dyn LoadPrompt>,
     initial: Option<ConfigureUpdate>,
 ) {
+    install_fixed_inner(builder, host, initial, true);
+}
+
+pub(crate) fn install_fixed_raw(
+    builder: &mut AgentBuilder,
+    host: Arc<dyn LoadPrompt>,
+    initial: Option<ConfigureUpdate>,
+) {
+    install_fixed_inner(builder, host, initial, false);
+}
+
+fn install_fixed_inner(
+    builder: &mut AgentBuilder,
+    host: Arc<dyn LoadPrompt>,
+    initial: Option<ConfigureUpdate>,
+    default_initial: bool,
+) {
     crate::register_names(builder);
     builder.require_feature(dim_agent_runtime::Feature::new("PromptSources").session(
         "PromptSources",
@@ -126,6 +143,7 @@ pub fn install_fixed(
                 environments: names.key()?,
                 host: host.clone(),
                 initial: initial.clone(),
+                default_initial,
             }))
         },
     ));
@@ -1240,6 +1258,7 @@ struct FixedPromptSourcesPlugin {
     environments: Key<SessionEnvironments>,
     host: Arc<dyn LoadPrompt>,
     initial: Option<ConfigureUpdate>,
+    default_initial: bool,
 }
 
 impl DynPlugin for FixedPromptSourcesPlugin {
@@ -1252,12 +1271,35 @@ impl DynPlugin for FixedPromptSourcesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let scope = ctx.require_at(&self.config)?;
+            let initial = match &self.initial {
+                Some(initial) => Some(initial.clone()),
+                None if self.default_initial => {
+                    let names = self.host.default_sources();
+                    if names.is_empty() {
+                        None
+                    } else {
+                        let config = scope
+                            .describe()
+                            .map_err(|error| {
+                                rutis::Error::msg(format!(
+                                    "Session description unavailable: {error}"
+                                ))
+                            })?
+                            .config;
+                        Some(ConfigureUpdate {
+                            sources: targets(names.iter().map(String::as_str)),
+                            model: Some(config.model),
+                        })
+                    }
+                }
+                None => None,
+            };
             let environments = resolve_managed_session_environments(ctx, &scope.session_id())?;
             ctx.provide_at(
                 self.sources.clone(),
                 Arc::new(PromptSources::over(
                     self.host.clone(),
-                    self.initial.clone(),
+                    initial,
                     ctx.cancellation_token(),
                 )),
             )?;

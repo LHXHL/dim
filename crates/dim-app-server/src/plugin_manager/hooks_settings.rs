@@ -9,9 +9,13 @@ use crate::{
 use dim_agent_capabilities::{
     file_storage::{FileError, FileStorage, ReadRequest},
     hooks::{
-        HookGroup, HookSourceId, HookSourceSnapshot, HookSourceState, HookSources,
-        HookSourcesSnapshot, HooksDocument, ReadHookSources, entries,
+        HookCallbackCancelled, HookCallbackEvent, HookCallbackFn, HookCallbackRegistration,
+        HookCallbackReply, HookGroup, HookSourceId, HookSourceSnapshot, HookSourceState,
+        HookSources, HookSourcesSnapshot, HookTruncationEvent, HookTruncationSummary,
+        HooksDocument, ReadHookSources, RegisterHookCallback, callback_entries, entries,
+        validate_matcher,
     },
+    host::HostError,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
 };
 use dim_agent_runtime::{AgentBuilder, Feature, Names};
@@ -21,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio_util::sync::CancellationToken;
 
@@ -153,6 +160,8 @@ pub struct HooksPlugins {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HooksPluginDocument {
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     pub dir: PathBuf,
     pub hooks: BTreeMap<String, Vec<HookGroup>>,
 }
@@ -203,11 +212,17 @@ fn plugin_sources(documents: HooksPlugins) -> Vec<HookSourceSnapshot> {
             enabled: true,
             state: HookSourceState::Ok,
             document: Some(HooksDocument {
+                schema: registration.schema,
                 hooks: registration.hooks,
                 disable_all_hooks: false,
             }),
         })
         .collect()
+}
+
+struct RegisteredCallbackEntry {
+    id: u64,
+    registration: HookCallbackRegistration,
 }
 
 struct SettingsHookSources {
@@ -216,6 +231,9 @@ struct SettingsHookSources {
     home: Option<PathBuf>,
     runtime_plugins: Arc<Mutex<BTreeMap<(String, String), HooksPluginDocument>>>,
     runtime_disposers: Arc<Mutex<HashSet<InstanceId>>>,
+    runtime_callbacks: Arc<Mutex<Vec<RegisteredCallbackEntry>>>,
+    next_callback_id: AtomicU64,
+    truncations: Arc<Mutex<HookTruncationSummary>>,
 }
 
 impl SettingsHookSources {
@@ -263,28 +281,113 @@ impl SettingsHookSources {
             .remove(&(plugin.to_owned(), caller.instance().to_string()));
     }
 
+    fn register_callback(
+        &self,
+        caller: &Ctx,
+        declaration: RegisterHookCallback,
+        callback: HookCallbackFn,
+    ) -> std::result::Result<(), HooksFaceError> {
+        if declaration.plugin.trim().is_empty() {
+            return Err(HooksFaceError::Invalid {
+                message: "hook callback plugin name must not be empty".into(),
+            });
+        }
+        if let Err(error) = validate_matcher(declaration.matcher.as_deref()) {
+            return Err(HooksFaceError::Invalid {
+                message: format!("invalid hook matcher: {error}"),
+            });
+        }
+        if declaration.timeout_ms == Some(0) {
+            return Err(HooksFaceError::Invalid {
+                message: "hook callback timeoutMs must be positive".into(),
+            });
+        }
+        let id = self.next_callback_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let lifetime = CancellationToken::new();
+        let registration = HookCallbackRegistration {
+            id,
+            plugin: declaration.plugin,
+            event: declaration.event,
+            matcher: declaration.matcher,
+            timeout_ms: declaration.timeout_ms,
+            on_failure: declaration.on_failure.unwrap_or_default(),
+            lifetime: lifetime.clone(),
+            callback,
+        };
+        self.runtime_callbacks
+            .lock()
+            .unwrap()
+            .push(RegisteredCallbackEntry { id, registration });
+        let callbacks = Arc::downgrade(&self.runtime_callbacks);
+        let effect_lifetime = lifetime.clone();
+        if caller
+            .effect(move || async move {
+                effect_lifetime.cancel();
+                if let Some(callbacks) = callbacks.upgrade() {
+                    callbacks.lock().unwrap().retain(|entry| entry.id != id);
+                }
+                Ok(())
+            })
+            .is_err()
+        {
+            lifetime.cancel();
+            self.runtime_callbacks
+                .lock()
+                .unwrap()
+                .retain(|entry| entry.id != id);
+            return Err(HooksFaceError::Closed {
+                message: "caller context is closed".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn truncations(&self) -> HookTruncationSummary {
+        self.truncations.lock().unwrap().clone()
+    }
+
     fn merge_runtime_sources(&self, sources: &mut Vec<HookSourceSnapshot>) {
-        let existing: BTreeSet<String> = sources
+        let persisted: BTreeSet<String> = sources
             .iter()
             .filter_map(|source| match &source.id {
                 HookSourceId::Plugin(plugin) => Some(plugin.clone()),
                 _ => None,
             })
             .collect();
+        let mut present = persisted.clone();
         let runtime = self.runtime_plugins.lock().unwrap();
         for ((plugin, _), registration) in runtime.iter() {
-            if existing.contains(plugin) {
+            if persisted.contains(plugin) {
                 continue;
             }
+            present.insert(plugin.clone());
             sources.push(HookSourceSnapshot {
                 id: HookSourceId::Plugin(plugin.clone()),
                 path: Some(registration.dir.clone()),
                 enabled: true,
                 state: HookSourceState::Ok,
                 document: Some(HooksDocument {
+                    schema: registration.schema.clone(),
                     hooks: registration.hooks.clone(),
                     disable_all_hooks: false,
                 }),
+            });
+        }
+        drop(runtime);
+        let callbacks = self.runtime_callbacks.lock().unwrap();
+        for entry in callbacks.iter() {
+            if entry.registration.lifetime.is_cancelled() {
+                continue;
+            }
+            if !present.insert(entry.registration.plugin.clone()) {
+                continue;
+            }
+            sources.push(HookSourceSnapshot {
+                id: HookSourceId::Plugin(entry.registration.plugin.clone()),
+                path: None,
+                enabled: true,
+                state: HookSourceState::Ok,
+                document: None,
             });
         }
     }
@@ -341,6 +444,21 @@ impl ReadHookSources for SettingsHookSources {
 
     fn home(&self) -> Option<PathBuf> {
         self.home.clone()
+    }
+
+    fn callbacks(&self) -> Vec<HookCallbackRegistration> {
+        self.runtime_callbacks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.registration.clone())
+            .collect()
+    }
+
+    fn record_truncation(&self, truncation: HookTruncationEvent) {
+        let mut stats = self.truncations.lock().unwrap();
+        stats.count += 1;
+        stats.last = Some(truncation);
     }
 }
 
@@ -528,6 +646,7 @@ struct Catalog {
     disable_all_hooks: bool,
     sources: Vec<SourceView>,
     hooks: Vec<dim_agent_capabilities::hooks::HookEntry>,
+    truncations: HookTruncationSummary,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -720,6 +839,14 @@ impl ReadHookSources for HooksService {
     fn home(&self) -> Option<PathBuf> {
         self.reader.home()
     }
+
+    fn callbacks(&self) -> Vec<HookCallbackRegistration> {
+        self.reader.callbacks()
+    }
+
+    fn record_truncation(&self, truncation: HookTruncationEvent) {
+        self.reader.record_truncation(truncation);
+    }
 }
 
 #[derive(Deserialize)]
@@ -780,6 +907,7 @@ fn validate_hooks_plugin(
                 }
             }
             let registration = HooksPluginDocument {
+                schema: document.schema,
                 dir,
                 hooks: document.hooks,
             };
@@ -863,6 +991,23 @@ impl HooksService {
     ) -> std::result::Result<(), HooksFaceError> {
         self.reader.withdraw_runtime(caller, &request.plugin);
         Ok(())
+    }
+
+    pub fn register_callback(
+        &self,
+        caller: &Ctx,
+        declaration: RegisterHookCallback,
+        handler: impl Fn(
+            HookCallbackEvent,
+            HookCallbackCancelled,
+        )
+            -> BoxFuture<'static, std::result::Result<HookCallbackReply, HostError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), HooksFaceError> {
+        self.reader
+            .register_callback(caller, declaration, Arc::new(handler))
     }
 
     pub async fn plugins(&self) -> std::result::Result<Vec<String>, HooksFaceError> {
@@ -989,6 +1134,9 @@ impl DynPlugin for HooksSettingsPlugin {
                 home: self.product_home.clone(),
                 runtime_plugins: Arc::default(),
                 runtime_disposers: Arc::default(),
+                runtime_callbacks: Arc::default(),
+                next_callback_id: AtomicU64::new(0),
+                truncations: Arc::default(),
             });
             ctx.provide_as::<HooksService>(Arc::new(HooksService {
                 settings: settings.clone(),
@@ -1080,13 +1228,16 @@ impl DynPlugin for HooksSettingsPlugin {
                                     .find(|source| source.id == HookSourceId::User)
                                     .and_then(|source| source.document.as_ref())
                                     .is_some_and(|document| document.disable_all_hooks);
+                                let mut hooks = entries(&snapshot);
+                                hooks.extend(callback_entries(&reader.callbacks()));
                                 reply(Catalog {
                                     user_revision: user.revision,
                                     user_document: user.document,
                                     projects_revision: projects.revision,
                                     disable_all_hooks,
                                     sources: snapshot.sources.iter().map(SourceView::of).collect(),
-                                    hooks: entries(&snapshot),
+                                    hooks,
+                                    truncations: reader.truncations(),
                                 })
                             }
                             "hooks.save" => {
@@ -1216,6 +1367,9 @@ mod tests {
             home: Some(home.clone()),
             runtime_plugins: Arc::default(),
             runtime_disposers: Arc::default(),
+            runtime_callbacks: Arc::default(),
+            next_callback_id: AtomicU64::new(0),
+            truncations: Arc::default(),
         };
         let snapshot = sources.sources(&project, cancel.clone()).await.unwrap();
         assert_eq!(

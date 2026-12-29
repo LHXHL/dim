@@ -224,9 +224,14 @@ Commands:
 
   plugin list                     List plugins by name, the one in use
                                   and its status
-  plugin install PATH|GIT_URL [--ref R] [--id ID] [--no-enable]
+  plugin slots [--json]           List replaceable built-in and default slots
+  plugin init DIR [--template tool|slot|ui|pack] [--slot SLOT] [--force]
+                                  Generate a zero-build TypeScript scaffold
+  plugin check [DIR] [--json]     Validate a local plugin directory offline
+  plugin install PATH|GIT_URL [--ref R] [--id ID] [--replace SLOT]
+                 [--overwrite] [--no-enable]
                                   Install a plugin and turn it on
-  plugin install --optional NAME [--id ID] [--no-enable]
+  plugin install --optional NAME [--id ID] [--overwrite] [--no-enable]
                                   Install an optional plugin the release ships
   plugin enable NAME [--use ID|builtin|default]
   plugin disable NAME
@@ -234,7 +239,11 @@ Commands:
   plugin update ID                Load the latest commit of a Git plugin
   plugin remove ID
   runtime list                    List the plugin runtimes and their state
-  runtime install node|python|uv  Turn a plugin runtime on and acquire it
+  runtime install node|python|uv  Acquire a plugin runtime and persist auto=on
+  runtime enable NAME             Enable auto-start for a runtime (alias for
+                                  runtime config NAME --auto on)
+  runtime disable NAME            Disable auto-start for a runtime (alias for
+                                  runtime config NAME --auto off)
   runtime config NAME             Set a runtime's --source or --auto
                                   and apply it
 
@@ -265,6 +274,8 @@ Commands:
   migration retry TASK [--source OLD_HOME]
                                   Resume a task, reconciling imported objects
   share status|enable|disable|rename NAME|pair-code|reset|discover
+  share peers [--json]            List computers paired via LAN or Tailscale
+  share revoke ID [--json]        Revoke a single paired computer by ID
   share account claim              Claim a Dim account invitation
   share account computers          List computers authorized for this device
   share account connect SELECTOR   Connect to an authorized computer
@@ -408,6 +419,21 @@ Exit codes:
   a cleanup in which a delete failed or a result file that already exists,
   2 model/turn failure or a failed Modality task,
   3 interactive approval or answer required, 130 interrupted.
+"#;
+
+pub const ACP_HELP: &str = r#"Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID]
+
+Run the Agent Client Protocol (ACP) stdio NDJSON gateway for editors and IDEs.
+
+Protocol & framing:
+  - Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (logs go to stderr only)
+  - Negotiated version: ACP v1 (initialize -> session/new or session/load -> session/prompt)
+  - Max single frame size: 16 MiB (oversized lines return JSON-RPC -32600 frame_too_large)
+
+Options:
+  --agent ID             Default agent profile ID for new ACP sessions
+  --home PATH            Isolated Dim state directory (defaults to ~/.dimcode)
+  --model-config PATH    Explicit model configuration JSON for this daemon profile
 "#;
 
 const USAGE_TASK: &str = "Use modality task list | status ID | wait ID [--out DIR] | cancel ID";
@@ -607,6 +633,7 @@ pub enum Action {
         fullscreen: bool,
     },
     Help,
+    AcpHelp,
     Version,
 }
 
@@ -742,7 +769,11 @@ impl Options {
             };
             match arg.as_str() {
                 "-h" | "--help" => {
-                    options.action = Action::Help;
+                    options.action = if matches!(options.action, Action::Acp { .. }) {
+                        Action::AcpHelp
+                    } else {
+                        Action::Help
+                    };
                     return Ok(options);
                 }
                 "-V" | "--version" => {
@@ -1330,6 +1361,16 @@ impl Options {
                     options.action = match value(&mut args)?.as_str() {
                         "list" => Action::RuntimeList,
                         "install" => Action::RuntimeInstall(value(&mut args)?),
+                        "enable" => Action::RuntimeConfig {
+                            name: value(&mut args)?,
+                            source: None,
+                            auto: Some(true),
+                        },
+                        "disable" => Action::RuntimeConfig {
+                            name: value(&mut args)?,
+                            source: None,
+                            auto: Some(false),
+                        },
                         "config" => {
                             let name = value(&mut args)?;
                             let (mut source, mut auto) = (None, None);
@@ -1370,7 +1411,7 @@ impl Options {
                         }
                         _ => {
                             return Err(
-                                "Use runtime list, runtime install or runtime config".into()
+                                "Use runtime list, runtime install, runtime enable, runtime disable or runtime config".into(),
                             );
                         }
                     };
@@ -2269,12 +2310,17 @@ impl Options {
         }
         if options.json
             && !matches!(
-                options.action,
+                &options.action,
                 Action::Exec
                     | Action::Migration(_)
                     | Action::Modality(_)
                     | Action::Worktree(_)
                     | Action::Env(_)
+            )
+            && !matches!(
+                &options.action,
+                Action::Plugin { method, .. }
+                    if matches!(method.as_str(), "plugin.slots" | "plugin.check")
             )
         {
             return Err(
@@ -2706,6 +2752,7 @@ impl Options {
             | Action::WebInstall
             | Action::DefaultTerminalMode { .. }
             | Action::Help
+            | Action::AcpHelp
             | Action::Version => false,
         }
     }
@@ -3583,5 +3630,96 @@ mod worktree_tests {
             crate::commands::env::normalize_link_plugin_name("go:link-tailscale"),
             "go:link-tailscale"
         );
+    }
+
+    #[test]
+    fn runtime_enable_disable_and_plugin_json_flags_parse() {
+        let enabled = parse(&["runtime", "enable", "node"]).unwrap();
+        assert!(matches!(
+            enabled.action,
+            Action::RuntimeConfig {
+                ref name,
+                source: None,
+                auto: Some(true),
+            } if name == "node"
+        ));
+
+        let disabled = parse(&["runtime", "disable", "python"]).unwrap();
+        assert!(matches!(
+            disabled.action,
+            Action::RuntimeConfig {
+                ref name,
+                source: None,
+                auto: Some(false),
+            } if name == "python"
+        ));
+
+        let slots_prefix_json = parse(&["--json", "plugin", "slots"]).unwrap();
+        assert!(slots_prefix_json.json);
+        assert!(matches!(
+            slots_prefix_json.action,
+            Action::Plugin { ref method, .. } if method == "plugin.slots"
+        ));
+
+        let slots_suffix_json = parse(&["plugin", "slots", "--json"]).unwrap();
+        assert!(matches!(
+            slots_suffix_json.action,
+            Action::Plugin { ref method, ref params }
+                if method == "plugin.slots" && params["__json"] == true
+        ));
+
+        let check_prefix_json = parse(&["--json", "plugin", "check", "./demo"]).unwrap();
+        assert!(check_prefix_json.json);
+        assert!(matches!(
+            check_prefix_json.action,
+            Action::Plugin { ref method, .. } if method == "plugin.check"
+        ));
+
+        assert!(parse(&["--json", "plugin", "list"]).is_err());
+    }
+
+    #[test]
+    fn acp_help_parses_to_dedicated_help_without_affecting_top_level_help() {
+        let parse_raw = |arguments: &[&str]| {
+            Options::parse(arguments.iter().map(|argument| (*argument).to_owned()))
+        };
+        assert!(matches!(
+            parse_raw(&["acp", "--help"]).unwrap().action,
+            Action::AcpHelp
+        ));
+        assert!(matches!(
+            parse_raw(&["acp", "-h"]).unwrap().action,
+            Action::AcpHelp
+        ));
+        assert!(matches!(
+            parse_raw(&[
+                "--home",
+                "/tmp/isolated-acp-home",
+                "--model-config",
+                "/tmp/nonexistent-model.json",
+                "acp",
+                "--agent",
+                "ops",
+                "--help",
+            ])
+            .unwrap()
+            .action,
+            Action::AcpHelp
+        ));
+        assert!(matches!(
+            parse_raw(&["--help"]).unwrap().action,
+            Action::Help
+        ));
+        assert!(
+            ACP_HELP.starts_with(
+                "Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID]\n"
+            )
+        );
+        assert!(ACP_HELP.contains("Protocol & framing:"));
+        assert!(ACP_HELP.contains("Max single frame size: 16 MiB"));
+        assert!(ACP_HELP.contains("frame_too_large"));
+        assert!(ACP_HELP.contains("--agent ID"));
+        assert!(ACP_HELP.contains("--home PATH"));
+        assert!(ACP_HELP.contains("--model-config PATH"));
     }
 }

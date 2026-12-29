@@ -10,6 +10,28 @@ use crate::ui::i18n::{t, tf};
 
 pub const PROJECT: &str = "project";
 
+fn default_hook_kind() -> String {
+    "command".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TruncationEvent {
+    pub source: String,
+    pub event: String,
+    pub bytes: usize,
+    pub limit_bytes: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TruncationSummary {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub last: Option<TruncationEvent>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Catalog {
@@ -21,6 +43,8 @@ pub struct Catalog {
     pub disable_all_hooks: bool,
     pub sources: Vec<Source>,
     pub hooks: Vec<Hook>,
+    #[serde(default)]
+    pub truncations: Option<TruncationSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,8 +62,12 @@ pub struct Hook {
     pub source: String,
     pub event: String,
     pub matcher: Option<String>,
+    #[serde(default = "default_hook_kind")]
+    pub kind: String,
     pub command: Option<String>,
     pub timeout: u64,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
     pub on_failure: String,
     pub r#async: bool,
     pub state: String,

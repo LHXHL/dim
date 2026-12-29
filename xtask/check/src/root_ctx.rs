@@ -17,7 +17,7 @@ const ROOT_OWNERS: [&str; 2] = ["Ctx", "CtxHost"];
 const ROOT_METHODS: [&str; 3] = ["root", "root_with", "root_with_sink"];
 
 const ALLOWED_ROOT_OWNERS: [(&str, usize); 9] = [
-    ("crates/dim-agent-runtime/src/testing.rs", 1),
+    ("crates/dim-agent-runtime/src/agent.rs", 1),
     ("crates/dim-app-server/src/lib.rs", 1),
     (
         "crates/dim-app-server/src/provider/managed_provider/dim_oauth/remote_host.rs",

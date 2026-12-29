@@ -545,3 +545,454 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
     fixture.root.shutdown().await.unwrap();
     fs::remove_dir_all(&fixture.home).unwrap();
 }
+
+#[tokio::test]
+async fn register_callback_binds_lifetime_to_caller_ctx_and_lists_kind_and_truncations_in_catalog()
+{
+    use dim_agent_capabilities::hooks::{
+        CallbackHookEvent, HookCallbackCancelled, HookCallbackEvent, HookCallbackReply,
+        HookSourceId, HookTruncationEvent, OnFailure, ReadHookSources, RegisterHookCallback,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let fixture = Fixture::new().await;
+    let service = fixture.root.get::<HooksService>().unwrap();
+    let dir = fixture.home.join("plugins/security-pack");
+    fs::create_dir_all(&dir).unwrap();
+    service
+        .register(RegisterHooksPlugin {
+            plugin: "security-pack".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            document: documents(json!({
+                "PreToolUse": [{
+                    "matcher": "exec",
+                    "hooks": [{"type": "command", "command": "$DIM_PLUGIN_ROOT/guard.sh", "timeout": 10, "onFailure": "block"}],
+                }],
+            })),
+        })
+        .await
+        .unwrap();
+
+    let face = fixture
+        .root
+        .get_at::<dyn HostDispatch>(&host_key("hooksService"))
+        .unwrap();
+    let methods = face.methods().unwrap();
+    assert!(
+        methods.get("registerCallback").is_some(),
+        "missing registerCallback on HostDispatch: {methods}"
+    );
+    let wire_no_caller = face
+        .invoke(
+            "registerCallback",
+            RpcValue::List(vec![
+                json!({
+                    "plugin": "wire-plugin",
+                    "event": "PostToolUse",
+                    "matcher": "write|edit",
+                    "timeoutMs": 3000,
+                    "onFailure": "continue",
+                })
+                .into(),
+                RpcValue::callback(|_| Ok(json!({}).into())),
+            ]),
+        )
+        .unwrap_err();
+    assert!(
+        wire_no_caller
+            .to_string()
+            .contains("registerCallback needs the calling row's context"),
+        "{wire_no_caller}"
+    );
+
+    let first_ctx = Ctx::root_with(tokio::runtime::Handle::current());
+    let second_cmd_ctx = Ctx::root_with(tokio::runtime::Handle::current());
+    let dual_dir_a = fixture.home.join("plugins/shared-pack-a");
+    let dual_dir_b = fixture.home.join("plugins/shared-pack-b");
+    fs::create_dir_all(&dual_dir_a).unwrap();
+    fs::create_dir_all(&dual_dir_b).unwrap();
+    service
+        .register_runtime(
+            &first_ctx,
+            RegisterHooksPlugin {
+                plugin: "shared-pack".into(),
+                dir: dual_dir_a.to_string_lossy().into_owned(),
+                document: documents(json!({
+                    "PreToolUse": [{
+                        "matcher": "exec",
+                        "hooks": [{"type": "command", "command": "echo pre-caller-a"}],
+                    }],
+                })),
+            },
+        )
+        .unwrap();
+    service
+        .register_runtime(
+            &second_cmd_ctx,
+            RegisterHooksPlugin {
+                plugin: "shared-pack".into(),
+                dir: dual_dir_b.to_string_lossy().into_owned(),
+                document: documents(json!({
+                    "Stop": [{
+                        "hooks": [{"type": "command", "command": "echo stop-caller-b"}],
+                    }],
+                })),
+            },
+        )
+        .unwrap();
+    let dual_catalog = fixture.call("hooks.catalog", json!({})).await.unwrap();
+    let dual_hooks = dual_catalog["hooks"].as_array().unwrap();
+    assert!(
+        dual_hooks.iter().any(|entry| {
+            entry["source"] == "plugin:shared-pack"
+                && entry["event"] == "PreToolUse"
+                && entry["command"] == "echo pre-caller-a"
+        }),
+        "first caller command hook missing from catalog: {dual_hooks:?}"
+    );
+    assert!(
+        dual_hooks.iter().any(|entry| {
+            entry["source"] == "plugin:shared-pack"
+                && entry["event"] == "Stop"
+                && entry["command"] == "echo stop-caller-b"
+        }),
+        "second distinct caller command hook disappeared from catalog: {dual_hooks:?}"
+    );
+    second_cmd_ctx.shutdown().await.unwrap();
+
+    let invalid_empty = service
+        .register_callback(
+            &first_ctx,
+            RegisterHookCallback {
+                plugin: "  ".into(),
+                event: CallbackHookEvent::PostToolUse,
+                matcher: None,
+                timeout_ms: None,
+                on_failure: None,
+            },
+            |_, _| Box::pin(async { Ok(HookCallbackReply::default()) }),
+        )
+        .unwrap_err();
+    assert!(
+        invalid_empty.to_string().contains("plugin name"),
+        "{invalid_empty}"
+    );
+    let invalid_regex = service
+        .register_callback(
+            &first_ctx,
+            RegisterHookCallback {
+                plugin: "dim-lsp-bridge".into(),
+                event: CallbackHookEvent::PostToolUse,
+                matcher: Some("[unclosed".into()),
+                timeout_ms: Some(3000),
+                on_failure: None,
+            },
+            |_, _| Box::pin(async { Ok(HookCallbackReply::default()) }),
+        )
+        .unwrap_err();
+    assert!(
+        invalid_regex.to_string().contains("invalid hook matcher"),
+        "{invalid_regex}"
+    );
+    let invalid_timeout = service
+        .register_callback(
+            &first_ctx,
+            RegisterHookCallback {
+                plugin: "dim-lsp-bridge".into(),
+                event: CallbackHookEvent::PostToolUse,
+                matcher: Some("write|edit".into()),
+                timeout_ms: Some(0),
+                on_failure: None,
+            },
+            |_, _| Box::pin(async { Ok(HookCallbackReply::default()) }),
+        )
+        .unwrap_err();
+    assert!(
+        invalid_timeout.to_string().contains("timeoutMs"),
+        "{invalid_timeout}"
+    );
+
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let first_counter = first_calls.clone();
+    service
+        .register_callback(
+            &first_ctx,
+            RegisterHookCallback {
+                plugin: "dim-lsp-bridge".into(),
+                event: CallbackHookEvent::PostToolUse,
+                matcher: Some("write|edit".into()),
+                timeout_ms: Some(3000),
+                on_failure: Some(OnFailure::Continue),
+            },
+            move |_event, _cancelled| {
+                let first_counter = first_counter.clone();
+                Box::pin(async move {
+                    first_counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(HookCallbackReply {
+                        additional_context: Some("v1".into()),
+                        ..HookCallbackReply::default()
+                    })
+                })
+            },
+        )
+        .unwrap();
+
+    let catalog = fixture.call("hooks.catalog", json!({})).await.unwrap();
+    let hooks = catalog["hooks"].as_array().unwrap();
+    let cmd_hook = hooks
+        .iter()
+        .find(|entry| entry["source"] == "plugin:security-pack")
+        .expect("command hook entry");
+    assert_eq!(cmd_hook["kind"], "command");
+    assert_eq!(cmd_hook["timeout"], 10);
+    assert_eq!(cmd_hook["onFailure"], "block");
+
+    let cb_hook = hooks
+        .iter()
+        .find(|entry| entry["source"] == "plugin:dim-lsp-bridge")
+        .expect("callback hook entry");
+    assert_eq!(cb_hook["kind"], "callback");
+    assert_eq!(cb_hook["event"], "PostToolUse");
+    assert_eq!(cb_hook["matcher"], "write|edit");
+    assert_eq!(cb_hook["timeout"], 3);
+    assert_eq!(cb_hook["timeoutMs"], 3000);
+    assert_eq!(cb_hook["onFailure"], "continue");
+    assert_eq!(cb_hook["state"], "ok");
+    assert!(cb_hook["command"].is_null());
+
+    let cb_source = catalog["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["source"] == "plugin:dim-lsp-bridge")
+        .expect("callback plugin source");
+    assert_eq!(cb_source["enabled"], true);
+    assert_eq!(cb_source["state"], "ok");
+    assert_eq!(catalog["truncations"]["count"], 0);
+
+    service.record_truncation(HookTruncationEvent {
+        source: HookSourceId::Plugin("superpowers".into()),
+        event: "SessionStart".into(),
+        bytes: 20_480,
+        limit_bytes: 16_384,
+    });
+    let after_truncation = fixture.call("hooks.catalog", json!({})).await.unwrap();
+    assert_eq!(after_truncation["truncations"]["count"], 1);
+    assert_eq!(
+        after_truncation["truncations"]["last"],
+        json!({
+            "source": "plugin:superpowers",
+            "event": "SessionStart",
+            "bytes": 20480,
+            "limitBytes": 16384,
+        })
+    );
+
+    let before_unload = service.callbacks();
+    assert_eq!(before_unload.len(), 1);
+    let first_lifetime = before_unload[0].lifetime.clone();
+    assert!(!first_lifetime.is_cancelled());
+    first_ctx.shutdown().await.unwrap();
+    assert!(
+        first_lifetime.is_cancelled(),
+        "callback lifetime token must cancel on caller Ctx unload"
+    );
+    assert!(
+        service.callbacks().is_empty(),
+        "callback must auto-unregister when caller Ctx unloads"
+    );
+
+    let second_ctx = Ctx::root_with(tokio::runtime::Handle::current());
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let second_counter = second_calls.clone();
+    service
+        .register_callback(
+            &second_ctx,
+            RegisterHookCallback {
+                plugin: "dim-lsp-bridge".into(),
+                event: CallbackHookEvent::PostToolUse,
+                matcher: Some("write|edit".into()),
+                timeout_ms: Some(3000),
+                on_failure: Some(OnFailure::Continue),
+            },
+            move |_event, _cancelled| {
+                let second_counter = second_counter.clone();
+                Box::pin(async move {
+                    second_counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(HookCallbackReply {
+                        additional_context: Some("v2".into()),
+                        ..HookCallbackReply::default()
+                    })
+                })
+            },
+        )
+        .unwrap();
+
+    let active = service.callbacks();
+    assert_eq!(active.len(), 1, "reload must not leave duplicate callbacks");
+    let reply = (active[0].callback)(
+        HookCallbackEvent {
+            event: CallbackHookEvent::PostToolUse,
+            session_id: "s1".into(),
+            cwd: fixture.project.to_string_lossy().into_owned(),
+            permission_mode: "workspace-write".into(),
+            branch_id: "main".into(),
+            collaboration_role: "leader".into(),
+            dim_source: "plugin:dim-lsp-bridge".into(),
+            source: None,
+            tool_name: Some("write".into()),
+            tool_input: None,
+            tool_use_id: None,
+            turn_id: None,
+            risk: None,
+            permission_decision: None,
+            tool_response: None,
+            stop_hook_active: None,
+        },
+        HookCallbackCancelled::new(CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.additional_context.as_deref(), Some("v2"));
+    assert_eq!(first_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+
+    second_ctx.shutdown().await.unwrap();
+    assert!(service.callbacks().is_empty());
+    let after_unload = fixture.call("hooks.catalog", json!({})).await.unwrap();
+    assert!(
+        !after_unload["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["source"] == "plugin:dim-lsp-bridge")
+    );
+
+    fixture.root.shutdown().await.unwrap();
+    fs::remove_dir_all(&fixture.home).unwrap();
+}
+
+#[tokio::test]
+async fn hooks_schema_validates_documents_and_plugin_registration_accepts_dollar_schema() {
+    let schema_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../npm/schemas/hooks.schema.json");
+    let schema: Value =
+        serde_json::from_slice(&fs::read(&schema_path).expect("hooks.schema.json exists"))
+            .expect("hooks.schema.json parses as JSON");
+    let validator = jsonschema::draft202012::new(&schema)
+        .expect("hooks.schema.json is a valid draft 2020-12 schema");
+
+    let plugin_doc = json!({
+        "$schema": "https://raw.githubusercontent.com/arcships/dim/main/npm/schemas/hooks.schema.json",
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "exec",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "$DIM_PLUGIN_ROOT/scripts/guard.sh",
+                            "onFailure": "block"
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    assert!(
+        validator.is_valid(&plugin_doc),
+        "valid plugin hooks.json failed schema validation: {:?}",
+        validator.validate(&plugin_doc)
+    );
+
+    let full_doc = json!({
+        "$schema": "https://raw.githubusercontent.com/arcships/dim/main/npm/schemas/hooks.schema.json",
+        "disableAllHooks": false,
+        "hooks": {
+            "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi", "timeout": 15}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "check-prompt", "onFailure": "block"}]}],
+            "PreToolUse": [{"matcher": "write|edit", "hooks": [{"type": "command", "command": "guard", "commandWindows": "guard.cmd"}]}],
+            "PermissionRequest": [{"matcher": "*", "hooks": [{"type": "command", "command": "policy"}]}],
+            "PostToolUse": [{"matcher": "write", "hooks": [{"type": "command", "command": "lint", "async": true}]}],
+            "PostToolUseFailure": [{"hooks": [{"type": "command", "command": "report"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "verify", "onFailure": "continue"}]}],
+            "Notification": [{"matcher": "permission_prompt", "hooks": [{"type": "command", "command": "notify"}]}]
+        }
+    });
+    assert!(
+        validator.is_valid(&full_doc),
+        "full valid hooks.json failed schema validation: {:?}",
+        validator.validate(&full_doc)
+    );
+    assert!(validator.is_valid(&json!({"disableAllHooks": true})));
+
+    for invalid in [
+        json!({"hooks": []}),
+        json!({"hooks": {"UnknownEvent": [{"hooks": [{"type": "command", "command": "true"}]}]}}),
+        json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "callback", "command": "true"}]}]}}),
+        json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": ""}]}]}}),
+        json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command"}]}]}}),
+        json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "true", "timeout": 0}]}]}}),
+        json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "true", "onFailure": "warn"}]}]}}),
+        json!({"$schema": 42, "hooks": {}}),
+        json!({"unexpected": true, "hooks": {}}),
+        json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true", "extra": 1}]}]}}),
+    ] {
+        assert!(
+            !validator.is_valid(&invalid),
+            "invalid hooks document unexpectedly passed schema validation: {invalid}"
+        );
+    }
+
+    let fixture = Fixture::new().await;
+    let service = fixture.root.get::<HooksService>().unwrap();
+    let dir = fixture.home.join("plugins/schema-kit");
+    fs::create_dir_all(&dir).unwrap();
+    service
+        .register(RegisterHooksPlugin {
+            plugin: "schema-kit".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            document: plugin_doc.clone(),
+        })
+        .await
+        .unwrap();
+    let catalog = fixture.call("hooks.catalog", json!({})).await.unwrap();
+    assert!(
+        catalog["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["source"] == "plugin:schema-kit" && entry["kind"] == "command"),
+        "{catalog}"
+    );
+    let stored: Value =
+        serde_json::from_slice(&fs::read(fixture.home.join("hooks-plugins.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        stored["plugins"]["schema-kit"]["$schema"],
+        "https://raw.githubusercontent.com/arcships/dim/main/npm/schemas/hooks.schema.json"
+    );
+
+    let saved = fixture
+        .call(
+            "hooks.save",
+            json!({
+                "expectedRevision": catalog["userRevision"],
+                "document": plugin_doc,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(saved["revision"].is_string());
+    let catalog_after_save = fixture.call("hooks.catalog", json!({})).await.unwrap();
+    assert_eq!(
+        catalog_after_save["userDocument"]["$schema"],
+        "https://raw.githubusercontent.com/arcships/dim/main/npm/schemas/hooks.schema.json"
+    );
+
+    fixture.root.shutdown().await.unwrap();
+    fs::remove_dir_all(&fixture.home).unwrap();
+}

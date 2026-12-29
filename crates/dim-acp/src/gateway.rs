@@ -430,6 +430,7 @@ struct Loading {
     expected_config: Option<SessionConfigExpectation>,
     waiters: Vec<Waiter>,
     buffered: Vec<(String, Value)>,
+    live: prompts::Live,
     previous: Option<Box<Session>>,
 }
 type PromptResult = Result<acp::PromptResponse, Error>;
@@ -1482,6 +1483,7 @@ impl Gateway {
                 expected_config: expected_config.clone(),
                 waiters: vec![waiter],
                 buffered: Vec::new(),
+                live: prompts::Live::default(),
                 previous,
             }),
         );
@@ -3614,18 +3616,11 @@ impl Gateway {
                             }
                         }
                         let mut live = prepared.live;
-                        let mut buffered = Vec::with_capacity(loading.buffered.len());
-                        for (method, params) in loading.buffered {
-                            if self.protocol == ProtocolVersion::V2
-                                && rpc::is_tool_live_notice(&method, &params)
-                            {
-                                live.accept(decode_native(params["data"].clone())?);
-                            } else {
-                                buffered.push((method, params));
-                            }
+                        for snapshot in loading.live.into_snapshots() {
+                            live.accept(snapshot);
                         }
                         self.apply_live_set(&id, live);
-                        for (method, params) in buffered {
+                        for (method, params) in loading.buffered {
                             self.notice(method, params).await?;
                         }
                         self.interaction_state(&id)?;
@@ -3648,6 +3643,7 @@ impl Gateway {
                             previous.goal.owner = preparation;
                             previous.goal.reading = None;
                             self.sessions.insert(id.clone(), Slot::Ready(previous));
+                            self.apply_live_set(&id, loading.live);
                             self.goal_read(&id, None)?;
                         } else if error.code != agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
                             && !error.data.as_ref().is_some_and(|data| {
@@ -4677,6 +4673,10 @@ impl Gateway {
     async fn deliver_notice(&mut self, method: String, params: Value) -> Result<(), Error> {
         let id = params.get("sessionId").and_then(Value::as_str);
         if let Some(Slot::Loading(loading)) = id.and_then(|id| self.sessions.get_mut(id)) {
+            if self.protocol == ProtocolVersion::V2 && rpc::is_tool_live_notice(&method, &params) {
+                loading.live.accept(decode_native(params["data"].clone())?);
+                return Ok(());
+            }
             if loading.buffered.len() >= 256 {
                 return Err(Error::new(-32001, "Native replay buffer overflow"));
             }
@@ -5816,7 +5816,15 @@ impl Gateway {
         let calls: Vec<_> = session
             .questions
             .calls()
-            .filter(|call| !live_questions || session.v2.live.is_waiting(call))
+            .filter(|call| {
+                !live_questions
+                    || session.v2.live.is_waiting(call)
+                        && !session
+                            .v2
+                            .switching
+                            .as_ref()
+                            .is_some_and(|sw| sw.held.live.withdraws(&session.v2.live, call))
+            })
             .cloned()
             .collect();
         for call in calls {

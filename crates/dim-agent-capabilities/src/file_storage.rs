@@ -22,9 +22,9 @@ use crate::workspace_tools::files::WorkspaceFs;
 use crate::workspace_tools::mentions::MentionIndex;
 pub use service::{
     AddRoot, AddedRoot, Bytes, CHUNK_LIMIT, Entry, FileError, FileStorageRoots, ImportRequest,
-    Listing, Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, RemoveTarget,
-    RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT, WriteRequest,
-    Written,
+    Listing, Name, NamedRoot, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest,
+    RemoveTarget, RootId, RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated,
+    WHOLE_LIMIT, WORKSPACE_ROOT, WriteRequest, Written,
 };
 pub use workspace::{
     DirectoryIdentity, MAX_STAGED_SESSION_FILE_BYTES, MentionCandidate, MentionsReply,
@@ -88,6 +88,78 @@ pub mod testing {
 const RESOURCE_PREFIX: &str = ".dim-file-storage-";
 const LOCK_DIRECTORY: &str = ".dim-file-storage-locks";
 const TEMPORARY_DIRECTORY: &str = ".dim-file-storage-temps";
+const FORMAT_DIRECTORY: &str = ".dim-file-storage-formats";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StoredFormat {
+    Raw,
+    VersionedText,
+}
+
+fn read_format_marker(parent: &File, name: &OsString) -> Result<Option<StoredFormat>> {
+    let Some(formats) = native::reserved_directory(parent, OsStr::new(FORMAT_DIRECTORY))? else {
+        return Ok(None);
+    };
+    let mut file = match native::read_user_file(&formats, name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let mut buf = [0u8; 16];
+    let len = file.read(&mut buf)?;
+    Ok(match &buf[..len] {
+        b"raw" => Some(StoredFormat::Raw),
+        b"vtext" => Some(StoredFormat::VersionedText),
+        _ => None,
+    })
+}
+
+fn write_format_marker(
+    parent: &File,
+    name: &OsString,
+    format: StoredFormat,
+    owner: &Arc<FileStorage>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    native::create_directory(parent, OsStr::new(FORMAT_DIRECTORY))?;
+    native::sync_directory(parent).map_err(FileStorageError::Unsynced)?;
+    let formats = native::reserved_directory(parent, OsStr::new(FORMAT_DIRECTORY))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "format directory missing"))?;
+    let tag: &[u8] = match format {
+        StoredFormat::Raw => b"raw",
+        StoredFormat::VersionedText => b"vtext",
+    };
+    #[cfg(test)]
+    struct FormatMarkerGuard;
+    #[cfg(test)]
+    impl Drop for FormatMarkerGuard {
+        fn drop(&mut self) {
+            IN_FORMAT_MARKER.with(|flag| flag.set(false));
+        }
+    }
+    #[cfg(test)]
+    let _guard = {
+        IN_FORMAT_MARKER.with(|flag| flag.set(true));
+        FormatMarkerGuard
+    };
+    replace_file(
+        &formats,
+        name,
+        Permissions::Private.mode(),
+        owner,
+        cancel,
+        |temp, _, _| {
+            temp.write_all(tag)?;
+            Ok(())
+        },
+    )
+}
+
+fn remove_format_marker(parent: &File, name: &OsStr) -> Result<()> {
+    let Some(formats) = native::reserved_directory(parent, OsStr::new(FORMAT_DIRECTORY))? else {
+        return Ok(());
+    };
+    absent_is_removed(native::remove(&formats, name))
+}
 
 pub(crate) type Result<T> = std::result::Result<T, FileStorageError>;
 
@@ -869,7 +941,7 @@ fn replace_file(
         }
         temp.sync_all()?;
         native::replace(&temp, &temporary_directory, name, parent, name)?;
-        native::sync_replacement(&temp, &temporary_directory, parent)
+        sync_replacement_checked(&temp, &temporary_directory, parent, name)
             .map_err(FileStorageError::Unsynced)
     })();
     if result
@@ -1150,7 +1222,9 @@ fn remove_entry(
     match physical_lock_waiting(parent, name, owner, cancel) {
         Ok((name, _lock)) => {
             owner.check(cancel)?;
-            Ok(native::remove(parent, &name)?)
+            native::remove(parent, &name)?;
+            let _ = remove_format_marker(parent, &name);
+            Ok(())
         }
         Err(error)
             if !matches!(
@@ -2347,6 +2421,40 @@ mod native {
         );
         assert_eq!(contents.unwrap(), b"private contents");
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static IN_FORMAT_MARKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+static FAIL_SYNC_REPLACEMENT: Mutex<Vec<OsString>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn fail_next_sync_replacement(name: &OsStr) {
+    FAIL_SYNC_REPLACEMENT
+        .lock()
+        .unwrap()
+        .push(name.to_os_string());
+}
+
+fn sync_replacement_checked(
+    file: &File,
+    source: &File,
+    target: &File,
+    name: &OsStr,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if !IN_FORMAT_MARKER.with(std::cell::Cell::get) {
+        let mut names = FAIL_SYNC_REPLACEMENT.lock().unwrap();
+        if let Some(index) = names.iter().position(|hooked| hooked == name) {
+            names.swap_remove(index);
+            return Err(io::Error::other("injected sync_replacement failure"));
+        }
+    }
+    let _ = name;
+    native::sync_replacement(file, source, target)
 }
 
 #[cfg(test)]

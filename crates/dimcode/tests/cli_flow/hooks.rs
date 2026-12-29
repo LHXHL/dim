@@ -30,7 +30,10 @@ fn hooks_list_prints_the_catalog_and_its_source_states() {
         assert!(request["params"]["cwd"].is_string());
         let mut listed = catalog();
         listed["sources"].as_array_mut().unwrap().push(json!({"source":"plugin:kit","path":"/work/plugins/kit","enabled":true,"state":"ok"}));
-        listed["hooks"].as_array_mut().unwrap().push(json!({"source":"plugin:kit","event":"Stop","matcher":null,"command":"guard","timeout":600,"onFailure":"continue","async":false,"state":"ok"}));
+        listed["sources"].as_array_mut().unwrap().push(json!({"source":"plugin:dim-lsp-bridge","enabled":true,"state":"ok"}));
+        listed["hooks"].as_array_mut().unwrap().push(json!({"source":"plugin:kit","event":"Stop","matcher":null,"kind":"command","command":"guard","timeout":600,"onFailure":"continue","async":false,"state":"ok"}));
+        listed["hooks"].as_array_mut().unwrap().push(json!({"source":"plugin:dim-lsp-bridge","event":"PostToolUse","matcher":"write|edit","kind":"callback","command":null,"timeout":3,"timeoutMs":3000,"onFailure":"continue","async":false,"state":"ok"}));
+        listed["truncations"] = json!({"count":1,"last":{"source":"plugin:superpowers","event":"SessionStart","bytes":20480,"limitBytes":16384}});
         wire.reply(&request, listed);
     });
     let output = home.command().args(["hooks", "list"]).output().unwrap();
@@ -42,15 +45,25 @@ fn hooks_list_prints_the_catalog_and_its_source_states() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "SessionStart\t*\tuser\tenabled\tok\t600s\tcontinue\tsync\twelcome\n\
-         UnknownEvent\tread\tproject\tdisabled\tunsupported\t600s\tcontinue\tsync\tguard\n\
-         Stop\t*\tplugin:kit\tenabled\tok\t600s\tcontinue\tsync\tguard\n"
+        "SessionStart\t*\tuser\tcommand\tenabled\tok\t600s\tcontinue\tsync\twelcome\n\
+         UnknownEvent\tread\tproject\tcommand\tdisabled\tunsupported\t600s\tcontinue\tsync\tguard\n\
+         Stop\t*\tplugin:kit\tcommand\tenabled\tok\t600s\tcontinue\tsync\tguard\n\
+         PostToolUse\twrite|edit\tplugin:dim-lsp-bridge\tcallback\tenabled\tok\t3s\tcontinue\tsync\t—\n"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Columns: event, matcher, source, kind, enablement"),
+        "{stderr}"
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("project hooks (/work/.dimcode/hooks.json): disabled"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("project hooks (/work/.dimcode/hooks.json): disabled"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Last hook output truncation (1 total): plugin:superpowers SessionStart (20480 bytes, limit 16384 bytes)."
+        ),
+        "{stderr}"
     );
 }
 
@@ -444,7 +457,7 @@ fn project_hooks_start_disabled_and_the_user_enables_them() {
     };
     assert_eq!(
         list(),
-        "Stop\t*\tproject\tdisabled\tok\t600s\tcontinue\tsync\tprintf 'seen' > hook-ran.txt\n"
+        "Stop\t*\tproject\tcommand\tdisabled\tok\t600s\tcontinue\tsync\tprintf 'seen' > hook-ran.txt\n"
     );
     assert!(String::from_utf8_lossy(&run(&["hooks", "list"]).stderr).contains("disabled"));
     let enabled = run(&["hooks", "enable"]);
@@ -456,7 +469,7 @@ fn project_hooks_start_disabled_and_the_user_enables_them() {
     assert!(String::from_utf8_lossy(&enabled.stdout).starts_with("Enabled project hooks for "));
     assert_eq!(
         list(),
-        "Stop\t*\tproject\tenabled\tok\t600s\tcontinue\tsync\tprintf 'seen' > hook-ran.txt\n"
+        "Stop\t*\tproject\tcommand\tenabled\tok\t600s\tcontinue\tsync\tprintf 'seen' > hook-ran.txt\n"
     );
     fs::write(
         project.join(".dimcode/hooks.json"),
@@ -466,12 +479,12 @@ fn project_hooks_start_disabled_and_the_user_enables_them() {
     .unwrap();
     assert_eq!(
         list(),
-        "Stop\t*\tproject\tenabled\tok\t600s\tcontinue\tsync\tprintf 'later' > hook-ran.txt\n"
+        "Stop\t*\tproject\tcommand\tenabled\tok\t600s\tcontinue\tsync\tprintf 'later' > hook-ran.txt\n"
     );
     assert!(run(&["hooks", "disable"]).status.success());
     assert_eq!(
         list(),
-        "Stop\t*\tproject\tdisabled\tok\t600s\tcontinue\tsync\tprintf 'later' > hook-ran.txt\n"
+        "Stop\t*\tproject\tcommand\tdisabled\tok\t600s\tcontinue\tsync\tprintf 'later' > hook-ran.txt\n"
     );
     fs::write(project.join(".dimcode/hooks.json"), "{broken").unwrap();
     let broken = run(&["hooks", "list"]);
@@ -512,7 +525,7 @@ fn project_hooks_start_disabled_and_the_user_enables_them() {
     let listed = list();
     assert!(
         listed.contains(
-            "SessionStart\t*\tuser\tenabled\tok\t600s\tcontinue\tsync\tprintf 'user-one' > user-ran.txt"
+            "SessionStart\t*\tuser\tcommand\tenabled\tok\t600s\tcontinue\tsync\tprintf 'user-one' > user-ran.txt"
         ),
         "{listed}"
     );

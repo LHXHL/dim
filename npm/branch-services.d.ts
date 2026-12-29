@@ -380,6 +380,8 @@ export type PluginFileError =
   | { code: "cancelled" }
   | { code: "invalid_path" }
   | { code: "invalid_data" }
+  | { code: "raw_file_not_versioned_text"; message: string }
+  | { code: "versioned_text_not_raw"; message: string }
   | { code: "rejected"; message: { reason: string; message: string } }
   | { code: "unsynced"; message: string }
   | { code: "io"; message: string }
@@ -458,10 +460,6 @@ export type FileError =
   | { code: "unsynced"; message: string }
   | { code: "cancelled"; message: string }
   | { code: "closed"; message: string }
-
-export type RootRef = {
-  root: number | bigint
-}
 
 export type RootPathReply = {
   path: string
@@ -647,7 +645,7 @@ export interface FileStorage {
   /** @throws {FileErrorThrown} */
   read(request: ReadRequest): Promise<ReadReply2>
   /** @throws {FileErrorThrown} */
-  rootPath(request: RootRef): Promise<RootPathReply>
+  rootPath(request: import('./plugin.js').RootRef): Promise<RootPathReply>
   /** @throws {FileErrorThrown} */
   stat(request: PathRequest): Promise<Stat>
   /** @throws {FileErrorThrown} */
@@ -2830,9 +2828,9 @@ export type DispatchSnapshot = {
 
 export interface Dispatcher {
   /** @throws {AgentErrorThrown} */
-  consume(name: string, keys: string[], rebuild: () => number | bigint | Promise<number | bigint>, handler: (arg0: import('./plugin.js').BranchEvent) => void | Promise<void>): Promise<void>
+  consume<Extra = never>(name: string, keys: string[], rebuild: () => number | bigint | Promise<number | bigint>, handler: (event: import('./plugin.js').BranchEvent<Extra>) => void | Promise<void>): Promise<void>
   /** @throws {AgentErrorThrown} */
-  listen(name: string, keys: string[], handler: (arg0: import('./plugin.js').BranchEvent) => void | Promise<void>): Promise<void>
+  listen<Extra = never>(name: string, keys: string[], handler: (event: import('./plugin.js').BranchEvent<Extra>) => void | Promise<void>): Promise<void>
   committed(): Promise<number | bigint>
   sequence(): Promise<number | bigint>
   fail(fault: SessionFault): Promise<void>
@@ -3750,6 +3748,50 @@ export type HooksPluginRequest = {
   plugin: string
 }
 
+export type CallbackHookEvent = "PreToolUse" | "PostToolUse" | "SessionStart" | "Stop"
+
+export type OnFailure = "continue" | "block"
+
+export type RegisterHookCallback = {
+  plugin: string
+  event: CallbackHookEvent
+  matcher?: string | null
+  timeoutMs?: number | bigint | null
+  onFailure?: OnFailure | null
+}
+
+export type HookCallbackToolResponse = {
+  content: ToolContent
+  isError: boolean
+}
+
+export type HookCallbackEvent = {
+  event: CallbackHookEvent
+  sessionId: string
+  cwd: string
+  permissionMode: string
+  branchId: string
+  collaborationRole: string
+  dimSource: string
+  source?: string | null
+  toolName?: string | null
+  toolInput?: import('./plugin.js').BridgeJsonObject | null
+  toolUseId?: string | null
+  turnId?: string | null
+  risk?: string | null
+  permissionDecision?: string | null
+  toolResponse?: HookCallbackToolResponse | null
+  stopHookActive?: boolean | null
+}
+
+export type HookCallbackDecision = "allow" | "deny" | "ask" | "defer" | "approve" | "block"
+
+export type HookCallbackReply = {
+  decision?: HookCallbackDecision | null
+  reason?: string | null
+  additionalContext?: string | null
+}
+
 export type HookRefusal = {
   detail: string
   reason?: string | null
@@ -3768,6 +3810,8 @@ export interface HooksService {
   registerRuntime(request: RegisterHooksPlugin): Promise<void>
   /** @throws {HooksFaceErrorThrown} */
   withdrawRuntime(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  registerCallback(declaration: RegisterHookCallback, handler: (arg0: HookCallbackEvent, arg1: () => Promise<void>) => HookCallbackReply | Promise<HookCallbackReply>): Promise<void>
   /** @throws {HooksFaceErrorThrown} */
   plugins(): Promise<string[]>
   refusal(request: HooksPluginRequest): Promise<HookRefusal | null>
@@ -3962,10 +4006,10 @@ export interface DimAccount {
 }
 
 export type CatalogRequest = {
-  request: import('./plugin.js').StoreCatalogRequest
+  request?: import('./plugin.js').StoreCatalogRequest
   agent?: string | null
-  version: number
-  hosts: string[]
+  version?: number
+  hosts?: string[]
   closed?: string[]
 }
 
@@ -3988,8 +4032,22 @@ export type SessionIdRequest = {
   sessionId: string
 }
 
+export type KeyedQueryScope = {
+  key: TimelineKey
+  through?: number | bigint | null
+  segments?: TimelineReadSegment[] | null
+}
+
+export type BranchQueryScope = {
+  sessionId: string
+  branchId: string
+  through?: number | bigint | null
+}
+
+export type StoreQueryScope = KeyedQueryScope | BranchQueryScope
+
 export type TimelineQueryRequest = {
-  scope: TimelineReadScope
+  scope: StoreQueryScope
   query: QuerySpec
   page?: QueryPage | null
 }
@@ -4026,7 +4084,7 @@ export interface StoreService {
   /** @throws {StoreErrorThrown} */
   sessionConfig(request: SessionIdRequest): Promise<import('./plugin.js').SessionConfig | null>
   /** @throws {StoreErrorThrown} */
-  query(request: TimelineQueryRequest): Promise<QueryResult>
+  query(request: TimelineQueryRequest): Promise<TimelineQueryReply>
   /** @throws {StoreErrorThrown} */
   metadata(request: SessionIdRequest): Promise<SessionMetadata>
   /** @throws {StoreErrorThrown} */
@@ -4772,7 +4830,7 @@ export type PermissionRulesErrorThrown = RustError<"PermissionRulesError", "fail
 export type PermissionUpdateErrorThrown = RustError<"PermissionUpdateError", "conflict" | "closed" | "failed", PermissionUpdateError>
 
 /** What a method returning `Err(PluginFileError)` throws. */
-export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
+export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "raw_file_not_versioned_text" | "versioned_text_not_raw" | "rejected" | "unsynced" | "io", PluginFileError>
 
 /** What a method returning `Err(ProcessActivityError)` throws. */
 export type ProcessActivityErrorThrown = RustError<"ProcessActivityError", "paused" | "cancelled" | "work_failed", ProcessActivityError>
@@ -5160,3 +5218,707 @@ export interface SessionMethods {
 export interface Sessions {
   call<C extends SessionsCall>(request: C): Promise<RoutedReply<C>>
 }
+
+export type InputAppliedData = {
+  input_id: string
+  mode?: InputMode
+}
+
+export type InputConsumedData = {
+  input_id: string
+}
+
+export type InputDeletedData = {
+  input_id: string
+}
+
+export type InterruptScope = "turn" | "branch"
+
+export type StopInterruptData = {
+  reason: string
+  scope: InterruptScope
+}
+
+export type ApprovalRespondData = {
+  approval_id: string
+  decision: ApprovalDecision
+  reason?: string
+}
+
+export type ApprovalCancelledData = {
+  approval_id: string
+  reason: string
+}
+
+export type PermissionChangedData = {
+  policy: import('./plugin.js').PermissionPolicy
+}
+
+export type ExecStartedData = {
+  turn_id: string
+  request_id: string
+  call_id: string
+  task_id: string
+  description: string
+  title?: string
+  output_path: string
+  env?: string
+}
+
+export type TurnStartData = {
+  turn_id: string
+}
+
+export type TurnOutcome =
+  | { status: "completed"; reason: string }
+  | { status: "failed"; error: string }
+  | { status: "cancelled"; reason: string }
+
+export type TurnEndData = {
+  turn_id: string
+} & TurnOutcome
+
+export type PromptReference = {
+  timeline: string
+  revision: string
+}
+
+export type PromptChangeReason = "initialize" | "refresh"
+
+export type PromptChange =
+  | { op: "set"; entry: PromptEntry }
+  | { op: "revoke"; source: string; scope: PromptScope }
+
+export type PromptChangedData = {
+  timeline: string
+  revision: string
+  previous?: PromptReference
+  reason: PromptChangeReason
+  changes: PromptChange[]
+  inputs?: string[]
+}
+
+export type PromptConfigureControlData = {
+  operation_id: string
+}
+
+export type ContextConfiguredData = {
+  timeline: string
+  revision: string
+  previous?: PromptReference
+  prompt?: PromptReference
+  settings: ModelConfiguration
+  system?: SystemPrompt
+  system_source?: string
+}
+
+export type ContextScopeStatus = "started" | "ended"
+
+export type ContextScopeData = {
+  scope: PromptScope
+  status: ContextScopeStatus
+}
+
+export type ProviderOutputBudgetFacts = {
+  inputTokens: number
+  contextWindow: number
+  requestedMaxTokens: number
+  allowedMaxTokens: number
+  ratio: number
+}
+
+export type FailureChain = {
+  from_request_id: string
+  attempts: number
+  waited_ms: number | bigint
+}
+
+export type ContextPrepareData = {
+  turn_id: string
+  request_id: string
+  through: number | bigint
+  request: ModelRequest
+  configuration?: PromptReference
+  prompt?: PromptReference
+  recovery?: ProviderOutputBudgetFacts
+  failure_chain?: FailureChain
+}
+
+export type ContextCompactData = Record<string, never>
+
+export type CompactionTrigger = "threshold" | "provider_output_budget_exhausted" | "manual"
+
+export type ContextCompactionStartData = {
+  turn_id?: string
+  request_id?: string
+  command?: number | bigint
+  through: number | bigint
+  trigger: CompactionTrigger
+  strategy: string
+}
+
+export type CompactionReason = "auto" | "manual"
+
+export type InsufficientSpacePartName = "systemPrompt" | "tools" | "appendedMessages" | "keyedBaseline" | "pinnedInputs" | "digest" | "summary"
+
+export type InsufficientSpacePart = {
+  part: InsufficientSpacePartName
+  tokens: number
+}
+
+export type InsufficientSpace = {
+  parts: InsufficientSpacePart[]
+}
+
+export type CompactionStrategyRecord = {
+  kind: string
+} & import('./plugin.js').BridgeJsonObject
+
+export type CompactionDiagnosticsRecord = {
+  reason: CompactionReason
+  trigger: CompactionTrigger
+  retainFrom?: string
+  retainLimit?: string
+  estimatedInputTokens: number
+  estimatedOutputTokens?: number
+  entriesReplaced: number | bigint
+  modelCallCount: number | bigint
+  durationMs: number | bigint
+  modelUsage?: import('./plugin.js').ProviderUsage
+  insufficientSpace?: InsufficientSpace
+  strategy: CompactionStrategyRecord
+}
+
+export type ContextBaselineEntry = {
+  key: string
+  sourceEvent: string
+  message: Message
+}
+
+export type ReplacementParts = {
+  strategy: number | bigint
+  digest: number | bigint
+}
+
+export type DigestEntries = {
+  entries: import('./plugin.js').ToolEffect[]
+  dropped: boolean
+}
+
+export type ContextCompactionResult =
+  | { status: "completed"; retain_from: string; replacement: Message[]; strategy: string; diagnostics: CompactionDiagnosticsRecord; context_baseline?: ContextBaselineEntry[]; replacement_parts?: ReplacementParts; pinned_inputs?: string[]; digest_entries?: DigestEntries }
+  | { status: "skipped"; reason: string; diagnostics: CompactionDiagnosticsRecord }
+  | { status: "failed"; error: string; diagnostics?: CompactionDiagnosticsRecord }
+  | { status: "cancelled"; reason: string }
+
+export type ContextCompactionData = {
+  turn_id?: string
+  request_id?: string
+  command?: number | bigint
+  start?: number | bigint
+  through: number | bigint
+} & ContextCompactionResult
+
+export type ContextBudgetData = {
+  turn_id: string
+  request_id: string
+  boundary?: string
+  estimatedInputTokens: number
+  baselineSource: BaselineSource
+  baselinePromptTokens?: number
+  deltaTokens?: number
+  contextWindow: number
+  outputTokens: number
+}
+
+export type ModelCallData = {
+  turn_id: string
+  request_id: string
+  request: ModelRequest
+  configuration?: PromptReference
+  prompt?: PromptReference
+  failure_chain?: FailureChain
+}
+
+export type ModelUsageData = {
+  turn_id: string
+  request_id: string
+  usage: import('./plugin.js').ProviderUsage
+}
+
+export type StepData = {
+  turn_id: string
+  request_id: string
+}
+
+export type ModelStartData = StepData
+
+export type DeltaData = {
+  turn_id: string
+  request_id: string
+  delta: string
+}
+
+export type ThinkingData = DeltaData
+
+export type TextData = DeltaData
+
+export type ToolUseStartData = {
+  turn_id: string
+  request_id: string
+  call_id: string
+  name: string
+}
+
+export type ToolUseData = {
+  turn_id: string
+  request_id: string
+  call: { id: string; name: string; input: { [key: string]: unknown } }
+}
+
+export type ModelContentData = {
+  turn_id: string
+  request_id: string
+  content: MessagePart[]
+  response_output?: ProviderResponseOutput
+}
+
+export type FinishReason = "end_turn" | "tool_use" | "stop_sequence"
+
+export type ProviderPresentation = {
+  source: string
+  reason: string
+  serverMessage?: string
+  requestId?: string
+  action?: string
+}
+
+export type ModelFailure = {
+  kind: ModelFailureKind
+  status?: number
+  providerCode?: string
+  requestId?: string
+  reason?: string
+  cause?: string[]
+  attempts: number
+  waitedMs: number | bigint
+  retryAfterMs?: number | bigint
+  retryForbidden?: boolean
+  retried?: boolean
+  thinkingPartId?: string
+}
+
+export type ModelOutputOutcome =
+  | { status: "completed"; finish_reason: FinishReason }
+  | { status: "failed"; error: string; budget?: ProviderOutputBudgetFacts; presentation?: ProviderPresentation; failure?: ModelFailure }
+  | { status: "cancelled"; reason: string }
+
+export type ModelOutputEndData = {
+  turn_id: string
+  request_id: string
+} & ModelOutputOutcome
+
+export type ProviderToolOutput = {
+  callId: string
+  name: string
+  input: import('./plugin.js').BridgeJsonObject
+  output: import('./plugin.js').BridgeJsonObject
+  isError: boolean
+}
+
+export type ProviderToolData = {
+  turn_id: string
+  request_id: string
+  call: ProviderToolOutput
+}
+
+export type SourceReference = {
+  id: string
+  url: string
+  title?: string
+  providerMetadata?: import('./plugin.js').BridgeJsonObject
+}
+
+export type SourceData = {
+  turn_id: string
+  request_id: string
+  source: SourceReference
+}
+
+export type ToolCallData = {
+  turn_id: string
+  request_id: string
+  calls: ({ id: string; name: string; input: { [key: string]: unknown } })[]
+}
+
+export type ToolStartData = {
+  turn_id: string
+  request_id: string
+  call_event_id: string
+  call_id: string
+}
+
+export type ToolCompletedData = {
+  turn_id: string
+  request_id: string
+  call_id: string
+  result: import('./plugin.js').ToolResult
+  call_event_id: string
+}
+
+export type ToolCallResult = {
+  call_id: string
+  result: import('./plugin.js').ToolResult
+}
+
+export type ToolResultData = {
+  turn_id: string
+  request_id: string
+  call_event_id?: string
+  results: ToolCallResult[]
+}
+
+export type BranchCreateAt =
+  | { kind: "sequence"; sequence: number | bigint }
+  | { kind: "create" }
+
+export type BranchCreateData = {
+  at: BranchCreateAt
+  source: BranchSource
+  branch: string
+  prompt: string
+  title?: string
+  creation_key?: string
+  replace?: boolean
+}
+
+export type BranchStartData = {
+  parent?: string
+  createEvent?: number | bigint
+}
+
+export type BranchResumeData = Record<string, never>
+
+export type BranchCreateFailedData =
+  | { status: "failed"; branch: string; createEvent: number | bigint; error: string }
+  | { status: "cancelled"; branch: string; createEvent: number | bigint; reason: string }
+
+export type BranchEndedData = {
+  branch: string
+  endEvent: number | bigint
+  source: BranchSource
+  ancestor?: string
+}
+
+export type BranchDefaultData = {
+  branch: string
+  from?: string
+  source: BranchSource
+}
+
+export type CollaborationTarget =
+  | { kind: "agent"; agent_id: string }
+  | { kind: "temporary"; profile: import('./plugin.js').AgentProfile }
+  | { kind: "member"; agent_id: string; session_id: string }
+
+export type CollaborationRequestData = {
+  turn_id: string
+  request_id: string
+  call_id: string
+  target: CollaborationTarget
+  prompt: string
+  title?: string
+}
+
+export type CollaborationPeerData = {
+  turn_id: string
+  request_id: string
+  call_id: string
+  agent_id: string
+  session_id: string
+}
+
+export type CollaborationMessageData = {
+  turn_id: string
+  request_id: string
+  call_id: string
+  agent_id: string
+  session_id: string
+  mode: CollaborationMessageMode
+  content: string
+}
+
+export type CollaborationCancelOutcome = "cancelled" | "idle"
+
+export type CollaborationErrorCode = "invalid_input" | "agent_not_found" | "member_create_failed" | "team_member_not_found" | "busy" | "member_closed" | "interrupted" | "closed"
+
+export type CollaborationDelivery =
+  | { status: "ok"; agent_id: string; session_id: string; input_event_id?: string; outcome?: CollaborationCancelOutcome }
+  | { status: "error"; error: CollaborationErrorCode }
+
+export type CollaborationDeliveredData = {
+  op_event_id: string
+} & CollaborationDelivery
+
+export type CollaborationResultData = {
+  request_event_id: string
+  agent_id: string
+  session_id: string
+  last_turn_id?: string
+  text: string
+} & CollaborationOutcome
+
+export type SessionForkedData = Record<string, never>
+
+export type InputAttachmentRef = {
+  blockIndex: number | bigint
+  fileId: string
+  name: string
+  mediaType?: string
+  bytes: number | bigint
+}
+
+export type ReferencedAttachments = {
+  inputId: string
+  attachments: InputAttachmentRef[]
+}
+
+export type SteerCandidateAttachments = {
+  withdrawId: string
+  attachments: InputAttachmentRef[]
+}
+
+export type ReviewOutcome = "allow" | "deny" | "require_user_approval" | "fallback"
+
+export type ReviewRisk = "low" | "medium" | "high"
+
+export type AutoReviewDecisionRecord = {
+  callId?: string
+  toolName: string
+  outcome: ReviewOutcome
+  reason: string
+  risk?: ReviewRisk
+  model?: ModelId
+  decisionModel?: ModelId
+  usage?: import('./plugin.js').ProviderUsage
+}
+
+export type GoalEventState =
+  | { kind: "active" }
+  | { kind: "paused"; text: string }
+  | { kind: "completed"; text: string }
+  | { kind: "blocked"; text: string }
+  | { kind: "none" }
+
+export type GoalEventJudge = "model" | "evaluator"
+
+export type GoalStateData = {
+  schema: string
+  operation: string
+  objective: string | null
+  state: GoalEventState
+  judge: GoalEventJudge
+  input_id: string | null
+}
+
+export type BranchExternalCursor = {
+  dimSessionId: string
+  dimBranchId: string
+  externalSessionId: string
+  resumeToken?: string
+}
+
+export type HostConfigCreatedData = {
+  appendBytes: number | bigint | null
+}
+
+export type HostConfigOrigin = "created" | "update" | "text"
+
+export type InstructionMode = "auto" | "off"
+
+export type HostConfigSettings = {
+  tools?: string[]
+  origin?: HostConfigOrigin
+  appendSystemPrompt?: string
+  basePrompt?: string
+  skillsInstructions?: string
+  skills?: string[]
+  projectInstructions?: InstructionMode
+  userInstructions?: InstructionMode
+  projectGeneration?: number | bigint
+  userGeneration?: number | bigint
+}
+
+export type HostConfigUpdatedData = {
+  settings: HostConfigSettings
+  creation: HostConfigCreatedData | null
+}
+
+export type HostConfigAdoptedData = {
+  separated: boolean
+  version: number | bigint
+  tools: string[] | null
+  skills?: string[]
+}
+
+export type TimelinePosition = {
+  branch_id: string
+  sequence: number | bigint
+}
+
+export type PromptEntryReference = {
+  source: string
+  scope: PromptScope
+  event_id: string
+  element_index: number | bigint
+}
+
+export type PromptRecoveryState = {
+  entries: PromptEntryReference[]
+  revision: PromptReference | null
+  system_revision: PromptReference | null
+}
+
+export type PromptStateRecoveredData = {
+  schema: string
+  changed_through: TimelinePosition | null
+  state: PromptRecoveryState
+}
+
+export type ContextUsageCoveredData = {
+  schema: string
+  result_id: string
+  source_through: number | bigint
+}
+
+export type ContextUsageRecoveredData = import('./plugin.js').BridgeJsonObject & {
+  schema: string
+  source_through: number | bigint
+}
+
+export type PortableImportProvenanceData = {
+  formatVersion: number | bigint
+  source: string
+  importedEventCount: number | bigint
+  meaning: string
+  sourceSessionId?: string
+  sourceBranchId?: string
+  cutSeq?: number | bigint
+  exportedAtMs?: number | bigint
+}
+
+export type MigrationImportProvenanceData = {
+  version: number | bigint
+  source: string
+  sourceId: string
+  meaning: string
+}
+
+export type ImportProvenanceData = PortableImportProvenanceData | MigrationImportProvenanceData
+
+export type LegacyMigrationProvenanceData = {
+  version: number | bigint
+  source: string
+  sourceSessionId: string
+  meaning: string
+}
+
+export type BranchEventEnvelope = {
+  id: string
+  sequence: number | bigint
+  create_at: number | bigint
+  tags?: string[]
+  parent_call_id?: string
+}
+
+export type CoreBranchEvent =
+  | (BranchEventEnvelope & { type: "input"; name: "message"; data: InputMessageData })
+  | (BranchEventEnvelope & { type: "input"; name: "applied"; data: InputAppliedData })
+  | (BranchEventEnvelope & { type: "input"; name: "consumed"; data: InputConsumedData })
+  | (BranchEventEnvelope & { type: "input"; name: "withdraw"; data: InputWithdrawData })
+  | (BranchEventEnvelope & { type: "input"; name: "deleted"; data: InputDeletedData })
+  | (BranchEventEnvelope & { type: "stop"; name: "interrupt"; data: StopInterruptData })
+  | (BranchEventEnvelope & { type: "approval"; name: "request"; data: ApprovalRequestData })
+  | (BranchEventEnvelope & { type: "approval"; name: "respond"; data: ApprovalRespondData })
+  | (BranchEventEnvelope & { type: "approval"; name: "cancelled"; data: ApprovalCancelledData })
+  | (BranchEventEnvelope & { type: "permission"; name: "changed"; data: PermissionChangedData })
+  | (BranchEventEnvelope & { type: "exec"; name: "started"; data: ExecStartedData })
+  | (BranchEventEnvelope & { type: "exec"; name: "ended"; data: ExecEndedData })
+  | (BranchEventEnvelope & { type: "turn"; name: "start"; data: TurnStartData })
+  | (BranchEventEnvelope & { type: "turn"; name: "end"; data: TurnEndData })
+  | (BranchEventEnvelope & { type: "prompt"; name: "changed"; data: PromptChangedData })
+  | (BranchEventEnvelope & { type: "prompt"; name: "configure-request"; data: PromptConfigureControlData })
+  | (BranchEventEnvelope & { type: "prompt"; name: "configure-result"; data: PromptConfigureControlData })
+  | (BranchEventEnvelope & { type: "context"; name: "configured"; data: ContextConfiguredData })
+  | (BranchEventEnvelope & { type: "context"; name: "scope"; data: ContextScopeData })
+  | (BranchEventEnvelope & { type: "context"; name: "prepare"; data: ContextPrepareData })
+  | (BranchEventEnvelope & { type: "context"; name: "compact"; data: ContextCompactData })
+  | (BranchEventEnvelope & { type: "context"; name: "compaction-start"; data: ContextCompactionStartData })
+  | (BranchEventEnvelope & { type: "context"; name: "compaction"; data: ContextCompactionData })
+  | (BranchEventEnvelope & { type: "context"; name: "budget"; data: ContextBudgetData })
+  | (BranchEventEnvelope & { type: "model"; name: "call"; data: ModelCallData })
+  | (BranchEventEnvelope & { type: "model"; name: "usage"; data: ModelUsageData })
+  | (BranchEventEnvelope & { type: "step"; name: "model-start"; data: ModelStartData })
+  | (BranchEventEnvelope & { type: "step"; name: "thinking"; data: ThinkingData })
+  | (BranchEventEnvelope & { type: "step"; name: "text"; data: TextData })
+  | (BranchEventEnvelope & { type: "step"; name: "tool-use-start"; data: ToolUseStartData })
+  | (BranchEventEnvelope & { type: "step"; name: "tool-use"; data: ToolUseData })
+  | (BranchEventEnvelope & { type: "step"; name: "model-content"; data: ModelContentData })
+  | (BranchEventEnvelope & { type: "step"; name: "model-output-end"; data: ModelOutputEndData })
+  | (BranchEventEnvelope & { type: "step"; name: "provider-tool"; data: ProviderToolData })
+  | (BranchEventEnvelope & { type: "step"; name: "source"; data: SourceData })
+  | (BranchEventEnvelope & { type: "step"; name: "tool-call"; data: ToolCallData })
+  | (BranchEventEnvelope & { type: "step"; name: "tool-start"; data: ToolStartData })
+  | (BranchEventEnvelope & { type: "step"; name: "tool-completed"; data: ToolCompletedData })
+  | (BranchEventEnvelope & { type: "step"; name: "tool-result"; data: ToolResultData })
+  | (BranchEventEnvelope & { type: "branch"; name: "create"; data: BranchCreateData })
+  | (BranchEventEnvelope & { type: "branch"; name: "start"; data: BranchStartData })
+  | (BranchEventEnvelope & { type: "branch"; name: "resume"; data: BranchResumeData })
+  | (BranchEventEnvelope & { type: "branch"; name: "create-failed"; data: BranchCreateFailedData })
+  | (BranchEventEnvelope & { type: "branch"; name: "end"; data: BranchEndData })
+  | (BranchEventEnvelope & { type: "branch"; name: "ended"; data: BranchEndedData })
+  | (BranchEventEnvelope & { type: "branch"; name: "default"; data: BranchDefaultData })
+  | (BranchEventEnvelope & { type: "collaboration"; name: "request"; data: CollaborationRequestData })
+  | (BranchEventEnvelope & { type: "collaboration"; name: "cancel"; data: CollaborationPeerData })
+  | (BranchEventEnvelope & { type: "collaboration"; name: "close"; data: CollaborationPeerData })
+  | (BranchEventEnvelope & { type: "collaboration"; name: "message"; data: CollaborationMessageData })
+  | (BranchEventEnvelope & { type: "collaboration"; name: "delivered"; data: CollaborationDeliveredData })
+  | (BranchEventEnvelope & { type: "collaboration"; name: "result"; data: CollaborationResultData })
+  | (BranchEventEnvelope & { type: "session"; name: "forked"; data: SessionForkedData })
+
+export type BuiltinExtensionBranchEvent =
+  | (BranchEventEnvelope & { type: "attachments"; name: "referenced"; data: ReferencedAttachments; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "attachments"; name: "steer-candidate"; data: SteerCandidateAttachments; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "auto-review"; name: "decision"; data: AutoReviewDecisionRecord; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "goal"; name: "state"; data: GoalStateData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "external_agent"; name: "cursor"; data: BranchExternalCursor; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "host-config"; name: "created"; data: HostConfigCreatedData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "host-config"; name: "updated"; data: HostConfigUpdatedData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "host-config"; name: "adopted"; data: HostConfigAdoptedData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "prompt-state"; name: "recovered"; data: PromptStateRecoveredData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "context-usage"; name: "covered"; data: ContextUsageCoveredData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "context-usage"; name: "recovered"; data: ContextUsageRecoveredData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "import"; name: "imported"; data: ImportProvenanceData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "migration"; name: "imported"; data: LegacyMigrationProvenanceData; context_render?: boolean; context_state?: boolean })
+
+export type KnownBranchEvent = CoreBranchEvent | BuiltinExtensionBranchEvent
+
+export type ReservedEventDomain = CoreBranchEvent['type']
+
+type InvalidEventSegment = '' | `${string}/${string}` | `${string}*${string}`
+
+export type CustomBranchEvent<
+  Domain extends string,
+  Name extends string,
+  Data = import('./plugin.js').BridgeJsonObject,
+> = Domain extends ReservedEventDomain | InvalidEventSegment
+  ? never
+  : Name extends InvalidEventSegment
+    ? never
+    : BranchEventEnvelope & {
+        type: Domain
+        name: Name
+        data: Data
+        context_render?: boolean
+        context_state?: boolean
+      }

@@ -3,7 +3,7 @@ import { ChevronRight, Puzzle, X } from "lucide-react"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 import { watch } from "@vue/reactivity"
 import type { ExtensionDirectory, PanelActivity, PanelDeclaration, PanelEnvironment, PanelModule } from "../../../npm/ui"
-import { createPanelContext, panelTitle, panelUnavailable, resourceUrl } from "../features/extensions/context"
+import { createPanelContext, panelNeedsSessionMethods, panelTitle, panelUnavailable, resourceUrl } from "../features/extensions/context"
 import { messages } from "../features/extensions/messages"
 import { appLocale } from "./i18n"
 import { readSessionMethods } from "../rpc/read"
@@ -32,7 +32,7 @@ export function ExtensionMenu({ sessionId, directory, directoryError, connected,
   const [read, setRead] = useState<{ methods?: string[]; error?: string }>()
   const panels = (directory?.extensions ?? []).flatMap((extension) => extension.panels.map((panel) => ({ extension, panel })))
     .sort((a, b) => a.extension.pluginName.localeCompare(b.extension.pluginName) || a.panel.id.localeCompare(b.panel.id))
-  const needsMethods = panels.some(({ panel }) => panel.methods.length > 0) && connection.supports("session.methods")
+  const needsMethods = panels.some(({ panel }) => panelNeedsSessionMethods(panel)) && connection.supports("session.methods")
 
   useEffect(() => {
     setRead(undefined)
@@ -64,7 +64,7 @@ export function ExtensionMenu({ sessionId, directory, directoryError, connected,
         <Popover.Dialog aria-label={plugins}>
           {panels.map(({ extension, panel }) => {
             const reason = !connected ? labels.disconnected
-              : panel.methods.length > 0 && read?.methods === undefined ? read?.error || labels.checking
+              : panelNeedsSessionMethods(panel) && connection.supports("session.methods") && read?.methods === undefined ? read?.error || labels.checking
                 : panelUnavailable(panel, connection.supports, read?.methods ?? [])
             return <Button className="rw-extension-option" size="sm" variant="tertiary" key={JSON.stringify([extension.pluginName, panel.id])}
               isDisabled={Boolean(reason)} onPress={() => {
@@ -174,7 +174,7 @@ export function ExtensionPanel({ sessionId, branchId, extension, panel, connecte
     }
     async function mount(panel: PanelDeclaration, generation: string) {
       try {
-        const methods = panel.methods.length && connection.supports("session.methods")
+        const methods = panelNeedsSessionMethods(panel) && connection.supports("session.methods")
           ? await connection.client.call("session.methods", { sessionId }, readSessionMethods) : []
         if (!valid) return
         const unavailable = panelUnavailable(panel, connection.supports, methods)

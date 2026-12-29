@@ -311,6 +311,14 @@ impl Owners {
                     };
                     if let Err(error) = catalog.withdraw(request).await {
                         tracing::warn!(%plugin, %error, "Skills withdrawal refused");
+                        let failure = ContentError {
+                            detail: error.to_string(),
+                            reason: "previous skills could not be withdrawn",
+                        };
+                        self.keep_refusal(plugin, Kind::Skills, &failure);
+                        outcome
+                            .refused
+                            .push(refused_content(Kind::Skills, &failure));
                     }
                 }
             }
@@ -357,6 +365,12 @@ impl Owners {
                         .await
                     {
                         tracing::warn!(%plugin, %error, "MCP withdrawal refused");
+                        let failure = ContentError {
+                            detail: error.to_string(),
+                            reason: "previous MCP servers could not be withdrawn",
+                        };
+                        self.keep_refusal(plugin, Kind::Mcp, &failure);
+                        outcome.refused.push(refused_content(Kind::Mcp, &failure));
                     }
                 }
             }
@@ -407,6 +421,12 @@ impl Owners {
                         .await
                     {
                         tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
+                        let failure = ContentError {
+                            detail: error.to_string(),
+                            reason: "previous hooks could not be withdrawn",
+                        };
+                        self.keep_refusal(plugin, Kind::Hooks, &failure);
+                        outcome.refused.push(refused_content(Kind::Hooks, &failure));
                     }
                 }
             }
@@ -439,7 +459,16 @@ impl Owners {
                     Ok(()) => self.clear_refusal(plugin, Kind::Skills),
                     Err(error) => {
                         tracing::warn!(%plugin, %error, "Skills withdrawal refused");
-                        errors.push((Kind::Skills, error.to_string()));
+                        let detail = error.to_string();
+                        self.keep_refusal(
+                            plugin,
+                            Kind::Skills,
+                            &ContentError {
+                                detail: detail.clone(),
+                                reason: "previous skills could not be withdrawn",
+                            },
+                        );
+                        errors.push((Kind::Skills, detail));
                     }
                 },
                 None => self.clear_refusal(plugin, Kind::Skills),
@@ -456,7 +485,16 @@ impl Owners {
                     Ok(()) => self.clear_refusal(plugin, Kind::Mcp),
                     Err(error) => {
                         tracing::warn!(%plugin, %error, "MCP withdrawal refused");
-                        errors.push((Kind::Mcp, error.to_string()));
+                        let detail = error.to_string();
+                        self.keep_refusal(
+                            plugin,
+                            Kind::Mcp,
+                            &ContentError {
+                                detail: detail.clone(),
+                                reason: "previous MCP servers could not be withdrawn",
+                            },
+                        );
+                        errors.push((Kind::Mcp, detail));
                     }
                 },
                 None => self.clear_refusal(plugin, Kind::Mcp),
@@ -473,7 +511,16 @@ impl Owners {
                     Ok(()) => self.clear_refusal(plugin, Kind::Hooks),
                     Err(error) => {
                         tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
-                        errors.push((Kind::Hooks, error.to_string()));
+                        let detail = error.to_string();
+                        self.keep_refusal(
+                            plugin,
+                            Kind::Hooks,
+                            &ContentError {
+                                detail: detail.clone(),
+                                reason: "previous hooks could not be withdrawn",
+                            },
+                        );
+                        errors.push((Kind::Hooks, detail));
                     }
                 },
                 None => self.clear_refusal(plugin, Kind::Hooks),
@@ -518,70 +565,62 @@ impl Owners {
         {
             found.push(refused(Kind::Ui, error));
         }
-        if manifest.skills.is_some()
-            && let Some(catalog) = self.ctx.get_at(&self.skills)
-        {
-            let own = self
+        if let Some(catalog) = self.ctx.get_at(&self.skills) {
+            let own_skills = self
                 .refusals
                 .lock()
                 .unwrap()
                 .get(&(plugin.to_owned(), Kind::Skills))
                 .cloned();
-            match own {
-                Some((detail, reason)) => found.push((Kind::Skills, detail, Some(reason))),
-                None => match catalog
+            if let Some((detail, reason)) = own_skills {
+                found.push((Kind::Skills, detail, Some(reason)));
+            } else if manifest.skills.is_some() {
+                match catalog
                     .issues(PluginRoot {
                         plugin: plugin.into(),
                     })
                     .await
                 {
                     Ok(issues) => {
-                        found.extend(skill_issues(issues).map(|e| refused(Kind::Skills, e)))
+                        found.extend(skill_issues(issues).map(|e| refused(Kind::Skills, e)));
                     }
                     Err(error) => found.push(refused(Kind::Skills, error)),
-                },
+                }
             }
         }
-        if manifest.mcp.is_some()
-            && let Some(mcp) = self.ctx.get_at(&self.mcp)
-        {
-            let own = self
+        if let Some(mcp) = self.ctx.get_at(&self.mcp) {
+            let own_mcp = self
                 .refusals
                 .lock()
                 .unwrap()
                 .get(&(plugin.to_owned(), Kind::Mcp))
                 .cloned();
-            match own {
-                Some((detail, reason)) => found.push((Kind::Mcp, detail, Some(reason))),
-                None => {
-                    if let Some((error, reason)) = mcp.refusal(crate::mcp::McpPluginRequest {
-                        plugin: plugin.into(),
-                    }) {
-                        found.push((Kind::Mcp, error, reason));
-                    }
-                }
+            if let Some((detail, reason)) = own_mcp {
+                found.push((Kind::Mcp, detail, Some(reason)));
+            } else if manifest.mcp.is_some()
+                && let Some((error, reason)) = mcp.refusal(crate::mcp::McpPluginRequest {
+                    plugin: plugin.into(),
+                })
+            {
+                found.push((Kind::Mcp, error, reason));
             }
         }
-        if manifest.hooks.is_some()
-            && let Some(hooks) = self.ctx.get_at(&self.hooks)
-        {
-            let own = self
+        if let Some(hooks) = self.ctx.get_at(&self.hooks) {
+            let own_hooks = self
                 .refusals
                 .lock()
                 .unwrap()
                 .get(&(plugin.to_owned(), Kind::Hooks))
                 .cloned();
-            match own {
-                Some((detail, reason)) => found.push((Kind::Hooks, detail, Some(reason))),
-                None => {
-                    if let Some(refusal) =
-                        hooks.refusal(crate::plugin_manager::hooks_settings::HooksPluginRequest {
-                            plugin: plugin.into(),
-                        })
-                    {
-                        found.push((Kind::Hooks, refusal.detail, refusal.reason));
-                    }
-                }
+            if let Some((detail, reason)) = own_hooks {
+                found.push((Kind::Hooks, detail, Some(reason)));
+            } else if manifest.hooks.is_some()
+                && let Some(refusal) =
+                    hooks.refusal(crate::plugin_manager::hooks_settings::HooksPluginRequest {
+                        plugin: plugin.into(),
+                    })
+            {
+                found.push((Kind::Hooks, refusal.detail, refusal.reason));
             }
         }
         found

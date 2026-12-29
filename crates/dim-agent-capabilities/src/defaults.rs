@@ -23,6 +23,16 @@ use dim_agent_runtime::{AgentBuilder, Feature, Names};
 use rutis::Error;
 use std::sync::Arc;
 
+pub fn install_headless(
+    builder: &mut AgentBuilder,
+    model_driver: Arc<dyn ModelDriver>,
+    tool_driver: Arc<dyn ToolDriver>,
+) {
+    mock_model_hosts_with_model(builder, HistoryRenderer::default(), model_driver);
+    tool_host(builder, tool_driver);
+    install(builder);
+}
+
 pub fn install(builder: &mut AgentBuilder) {
     install_with_prompt(builder, Arc::new(EmptyPrompt), None);
 }
@@ -68,7 +78,7 @@ fn install_profile(
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
     branch_text: BranchToolConfig,
 ) {
-    crate::prompt::sources::install_fixed(builder, host, initial);
+    crate::prompt::sources::install_fixed_raw(builder, host, initial);
     builder.session_value(Arc::new(PermissionRules::empty()));
     install_with_prompt_capability_and_branch(builder, model, true, branch_text);
 }
