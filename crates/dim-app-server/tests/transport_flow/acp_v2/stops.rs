@@ -1682,7 +1682,15 @@ async fn two_queued_cancel_during_reconnect_stops_consumed_opener() {
         "{stops:?}"
     );
     settled("cancelled B", second_call.closed()).await;
-    f.peer.ended_after_message(&opened).await;
+    f.peer.wait_update(|u| u["messageId"] == opened).await;
+    let previous = f
+        .peer
+        .updates
+        .iter()
+        .take_while(|u| u["messageId"] != opened)
+        .filter(|u| u.get("stopReason").is_some())
+        .count();
+    f.peer.ended(previous + 1).await;
     assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "cancelled");
     f.finish().await;
     forward.await.unwrap();

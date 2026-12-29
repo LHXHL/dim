@@ -4790,4 +4790,78 @@ async fn redirect_cancel_holds_keyed_resend_until_in_flight_stop_settles() {
     h.finish().await;
 }
 
+#[tokio::test]
+async fn consumed_submission_still_stops_after_reconnect_while_turn_is_open() {
+    let (mut h, mut c) = open(false).await;
+    let sid = release_before_start(&mut h, &mut c).await;
+    h.cancel().await;
+    let first = c.stop_submission().await;
+    assert_eq!(
+        first["params"],
+        json!({"sessionId":"session","submissionId":sid})
+    );
+    c.event("main", turn("first", 11, None));
+    h.state("running").await;
+    c.event("main", terminal("one", 12, "consumed"));
+    c.event("other", turn("other-turn", 12, Some("done")));
+    h.barrier(&mut c, 4).await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer(
+        "session.attach",
+        json!({"sequence":12,"model":{"providerId":"test","modelId":"model"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.history", page(12, json!([]))).await;
+    let retry = c.stop_submission().await;
+    assert_eq!(
+        retry["params"],
+        json!({"sessionId":"session","submissionId":sid})
+    );
+    c.ok(&retry, turn_stopped(13));
+    c.event("main", turn("first", 13, Some("cancelled")));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 10).await.is_empty());
+    h.finish().await;
+
+    let (mut h, mut c) = open(false).await;
+    let sid = release_before_start(&mut h, &mut c).await;
+    h.unkeyed(4, "later").await;
+    let later = c.queued("b", 11).await;
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    let stop_b = c.stop_submission().await;
+    assert_eq!(
+        stop_b["params"]["submissionId"],
+        later["data"]["submission_id"]
+    );
+    c.event("main", turn("first", 12, None));
+    h.state("running").await;
+    c.event("main", terminal("one", 13, "consumed"));
+    c.event("other", turn("other-turn", 13, Some("done")));
+    h.barrier(&mut c, 6).await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer(
+        "session.attach",
+        json!({"sequence":13,"model":{"providerId":"test","modelId":"model"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.history", page(13, json!([]))).await;
+    let again_b = c.stop_submission().await;
+    assert_eq!(again_b["params"], stop_b["params"]);
+    c.ok(&again_b, withdrawn(14));
+    assert_eq!(h.answer(4).await["error"]["code"], -32800);
+    let stop_a = c.stop_submission().await;
+    assert_eq!(
+        stop_a["params"],
+        json!({"sessionId":"session","submissionId":sid})
+    );
+    c.ok(&stop_a, turn_stopped(15));
+    c.event("main", turn("first", 15, Some("cancelled")));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 20).await.is_empty());
+    h.finish().await;
+}
+
 mod interactions;
