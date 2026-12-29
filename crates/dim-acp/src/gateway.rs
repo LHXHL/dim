@@ -1871,7 +1871,7 @@ impl Gateway {
                     }
                     (
                         args.cwd.into_inner(),
-                        0,
+                        args.additional_directories.len(),
                         crate::mcp::v2_servers(
                             args.mcp_servers,
                             rpc.supports("mcp.temporary.stdio"),

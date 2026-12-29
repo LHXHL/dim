@@ -288,6 +288,21 @@ async fn session_configuration_title_listing_close_and_delete() {
         .await;
     peer.error("session/new", json!({"cwd":"relative"}), -32602)
         .await;
+    let extra = temp_dir("dim-acp-v2-extra-");
+    let data = peer
+        .error(
+            "session/new",
+            json!({"cwd":cwd,"additionalDirectories":[extra.path()]}),
+            -32602,
+        )
+        .await;
+    assert_eq!(data["code"], "unsupported_additional_directories");
+    assert_eq!(
+        native
+            .rpc("session.summaries", json!({"includeClosed":true}))
+            .await["result"],
+        json!([])
+    );
     let mode = json!({"configId":"mode","type":"id","value":"workspace-write"});
     peer.error(
         "session/new",
