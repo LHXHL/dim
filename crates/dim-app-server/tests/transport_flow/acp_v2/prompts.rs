@@ -2809,7 +2809,11 @@ async fn compaction_update_matches_live_and_replay_on_real_server() {
         .cloned()
         .collect();
     assert_eq!(replayed, live, "replayed={replayed:?} live={live:?}");
+    observer
+        .wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
     observer.finish().await;
+    peer.ok("session/close", json!({"sessionId": id})).await;
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
@@ -2926,6 +2930,8 @@ async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_
         "completed"
     );
     peer.wait_update(|u| u["state"] == "idle").await;
+    peer.wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
     let later = std::mem::take(&mut peer.updates);
 
     peer.finish().await;
