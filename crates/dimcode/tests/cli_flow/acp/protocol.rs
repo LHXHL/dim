@@ -200,15 +200,25 @@ fn acp_auto_lody_approves_answers_cancels_and_resumes_after_stdio_disconnect() {
         peer
     };
     let mut peer = connect();
-    peer.send(
-        2,
-        "session/new",
-        json!({"cwd":home.0,"configOptions":[
-            {"configId":"mode","type":"id","value":"workspace-write"}
-        ]}),
-    );
+    peer.send(2, "session/new", json!({"cwd":home.0}));
     let created = peer.response(2);
     let id = created["result"]["sessionId"].as_str().unwrap();
+    peer.send(
+        6,
+        "session/set_config_option",
+        json!({"sessionId":id,"configId":"mode","type":"id","value":"workspace-write"}),
+    );
+    let configured = peer.response(6);
+    assert!(
+        configured["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| {
+                option["configId"] == "mode" && option["currentValue"] == "workspace-write"
+            }),
+        "{configured}"
+    );
     let mut answered = Value::Null;
     for (number, text, method) in [
         (3, "ACP_GRANT_ACCESS", "session/request_permission"),
