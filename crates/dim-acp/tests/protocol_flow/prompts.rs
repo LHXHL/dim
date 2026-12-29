@@ -1712,6 +1712,10 @@ async fn cancel_after_second_submission(named: bool) {
     let first = a;
     let second = b;
     assert_eq!(
+        first["params"]["submissionId"],
+        first_ev["data"]["submission_id"]
+    );
+    assert_eq!(
         second["params"]["submissionId"],
         submit["params"]["submissionId"]
     );
@@ -1970,7 +1974,7 @@ async fn reconnect_queued(h: &mut Harness, c: &mut Controls) -> (Value, Value) {
 async fn a_failed_reconnect_read_does_not_replace_withdrawal_on_cancel_or_close() {
     for close in [false, true] {
         let (mut h, mut c) = open(false).await;
-        let (_, read) = reconnect_queued(&mut h, &mut c).await;
+        let (event, read) = reconnect_queued(&mut h, &mut c).await;
         if close {
             h.request(5, "session/close", json!({"sessionId":"session"}))
                 .await;
@@ -1980,6 +1984,7 @@ async fn a_failed_reconnect_read_does_not_replace_withdrawal_on_cancel_or_close(
         h.barrier(&mut c, 6).await;
         c.reject(&read, "service_reloading");
         let w = c.stop_submission().await;
+        assert_eq!(w["params"]["submissionId"], event["data"]["submission_id"]);
         c.ok(&w, withdrawn(11));
         assert_eq!(h.answer(3).await["error"]["code"], -32800);
         if close {
@@ -3572,6 +3577,10 @@ async fn prestart_cancel_does_not_wait_for_another_branch() {
     }
     let withdraw = a;
     let opening = b;
+    assert_eq!(
+        withdraw["params"]["submissionId"],
+        read["params"]["submissionId"]
+    );
     assert_eq!(opening["params"]["submissionId"], sid);
     c.ok(&opening, turn_stopped(14));
     let first = collect_stops(&mut h, &mut c, 20).await;
@@ -3954,10 +3963,14 @@ async fn compaction_end_after_attach_expires_the_pending_stop() {
         };
         let (mut h, mut c) = open_with_history(true, "session", history).await;
         h.unkeyed(3, "held").await;
-        c.queued("held", 10).await;
+        let held = c.queued("held", 10).await;
         h.barrier(&mut c, 4).await;
         h.cancel().await;
         let withdraw = c.stop_submission().await;
+        assert_eq!(
+            withdraw["params"]["submissionId"],
+            held["data"]["submission_id"]
+        );
         c.event("main", compacted(11, 8, "completed"));
         if known {
             assert_eq!(h.state("idle").await["stopReason"], "end_turn");
@@ -4732,10 +4745,12 @@ async fn none_after_in_flight_binding_recovers_on_disconnect_and_repeat_cancel()
     c.event("main", queued.clone());
     c.ok(&submit, inserted(&submit, queued.clone()));
     h.barrier(&mut c, 4).await;
+    tokio::time::pause();
     c.ok(&stop, stop_none());
     h.barrier(&mut c, 5).await;
     h.cancel().await;
     h.barrier(&mut c, 6).await;
+    tokio::time::resume();
     c.event("main", terminal("held", 11, "deleted"));
     let lookup = c.call("session.input_lookup").await;
     assert_eq!(lookup["params"]["submissionId"], sid);

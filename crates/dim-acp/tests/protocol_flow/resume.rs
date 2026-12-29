@@ -1330,10 +1330,11 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
         h.answer(2).await;
         c.event("main", turn("old", 9, None));
         h.state("running").await;
-        if disconnected {
+        let queued_sid = if disconnected {
             c.frames.send(json!("fixture")).unwrap();
             c.answer("session.attach", json!({"sequence":12})).await;
             c.directory("child").await;
+            None
         } else {
             h.unkeyed(3, "queued").await;
             let submit = c.call("session.submit").await;
@@ -1351,7 +1352,8 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
             let stale = c.call("session.branches").await;
             c.event("main", changed("child", 12));
             c.ok(&stale, json!({"defaultBranchId":"middle","branches":[]}));
-        }
+            Some(submit["params"]["submissionId"].clone())
+        };
         let current = c.call("session.turn.get").await;
         assert_eq!(current["params"]["branchId"], "child");
         c.ok(&current,json!({"branchId":"child","through":43,"turn":{"sequence":10,"turnId":"last","ended":true}}));
@@ -1379,8 +1381,9 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
         c.ok(&pending, tasks("child", 43));
         let verify = c.call("session.branches").await;
         h.cancel().await;
-        if !disconnected {
+        if let Some(sid) = queued_sid {
             let withdraw = c.stop_submission().await;
+            assert_eq!(withdraw["params"]["submissionId"], sid);
             c.ok(&withdraw, withdrawn(13));
             assert_eq!(h.answer(3).await["error"]["code"], -32800);
         }
