@@ -433,8 +433,21 @@ async fn resume_can_cancel_a_shared_compaction_during_model_resolution() {
     let home = temp_dir("acp-compact-");
     let opened = owner.ok("session/new", json!({"cwd":home.path()})).await;
     let id = opened["sessionId"].as_str().unwrap();
+    owner
+        .wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
     owner.ok("session/prompt", prompt(id, "hello")).await;
     owner.ended(1).await;
+    while owner
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "usage_update")
+        .count()
+        < 2
+    {
+        let frame = owner.read().await;
+        owner.update(frame);
+    }
     gate.hold_resolution.store(true, Ordering::SeqCst);
     owner.ok("session/prompt", prompt(id, "/compact")).await;
     settled("resolving the compaction model", gate.ready.notified()).await;

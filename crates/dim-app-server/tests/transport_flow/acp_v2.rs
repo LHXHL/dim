@@ -210,14 +210,21 @@ impl Peer {
             .unwrap();
         self.mounted.dispose().await.unwrap();
         self.root.shutdown().await.unwrap();
-        let mut trailing = String::new();
-        assert_eq!(
-            settled("ACP EOF", self.stream.read_line(&mut trailing))
+        loop {
+            let mut trailing = String::new();
+            if settled("ACP EOF", self.stream.read_line(&mut trailing))
                 .await
-                .unwrap(),
-            0,
-            "unexpected trailing frame {trailing}"
-        );
+                .unwrap()
+                == 0
+            {
+                break;
+            }
+            let frame: Value = serde_json::from_str(&trailing).unwrap();
+            assert_eq!(
+                frame["params"]["update"]["sessionUpdate"], "usage_update",
+                "unexpected trailing frame {trailing}"
+            );
+        }
     }
 }
 

@@ -1362,8 +1362,13 @@ async fn cancel_stops_manual_compaction_before_start() {
     let home = temp_dir("acp-compact-");
     let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
     let id = opened["sessionId"].as_str().unwrap();
+    peer.wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
+    peer.updates.clear();
     peer.ok("session/prompt", prompt(id, "hello")).await;
     peer.ended(1).await;
+    peer.wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
     peer.updates.clear();
     gate.hold_resolution.store(true, Ordering::SeqCst);
     peer.ok("session/prompt", prompt(id, "/compact")).await;
