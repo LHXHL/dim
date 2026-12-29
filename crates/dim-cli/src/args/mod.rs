@@ -421,17 +421,18 @@ Exit codes:
   3 interactive approval or answer required, 130 interrupted.
 "#;
 
-pub const ACP_HELP: &str = r#"Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID]
+pub const ACP_HELP: &str = r#"Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID] [--protocol v1|auto]
 
 Run the Agent Client Protocol (ACP) stdio NDJSON gateway for editors and IDEs.
 
 Protocol & framing:
   - Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (logs go to stderr only)
-  - Negotiated version: ACP v1 (initialize -> session/new or session/load -> session/prompt)
+  - Negotiated version: ACP v1 by default. With auto, the client selects v1 or v2 (preview).
   - Max single frame size: 16 MiB (oversized lines return JSON-RPC -32600 frame_too_large)
 
 Options:
   --agent ID             Default agent profile ID for new ACP sessions
+  --protocol v1|auto     Use v1 (default) or negotiate during initialize
   --home PATH            Isolated Dim state directory (defaults to ~/.dimcode)
   --model-config PATH    Explicit model configuration JSON for this daemon profile
 "#;
@@ -3700,6 +3701,8 @@ mod worktree_tests {
                 "acp",
                 "--agent",
                 "ops",
+                "--protocol",
+                "auto",
                 "--help",
             ])
             .unwrap()
@@ -3712,10 +3715,13 @@ mod worktree_tests {
         ));
         assert!(
             ACP_HELP.starts_with(
-                "Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID]\n"
+                "Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID] [--protocol v1|auto]\n"
             )
         );
         assert!(ACP_HELP.contains("Protocol & framing:"));
+        assert!(ACP_HELP.contains("Negotiated version: ACP v1 by default"));
+        assert!(ACP_HELP.contains("the client selects v1 or v2 (preview)"));
+        assert!(ACP_HELP.contains("\n  --protocol v1|auto "));
         assert!(ACP_HELP.contains("Max single frame size: 16 MiB"));
         assert!(ACP_HELP.contains("frame_too_large"));
         assert!(ACP_HELP.contains("--agent ID"));
