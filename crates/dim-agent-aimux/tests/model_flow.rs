@@ -120,22 +120,28 @@ async fn limit_tool_input(
     State(endpoint): State<Endpoint>,
     Json(request): Json<Value>,
 ) -> Response {
-    let partial = if request["messages"].to_string().contains("partial") {
+    let messages = request["messages"].to_string();
+    let partial = if messages.contains("partial") {
         r#"{"text":"#
     } else {
         "{}"
     };
     endpoint.requests.lock().unwrap().push(request);
-    let body = sse_value(&[
+    let mut frames = vec![
         json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"test-model","usage":{"input_tokens":3,"output_tokens":0}}}),
         json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"echo","input":{}}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":partial}}),
+    ];
+    if messages.contains("closed partial") {
+        frames.push(json!({"type":"content_block_stop","index":0}));
+    }
+    frames.extend([
         json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}}),
         json!({"type":"message_stop"}),
     ]);
     Response::builder()
         .header("content-type", "text/event-stream")
-        .body(Body::from(body))
+        .body(Body::from(sse_value(&frames)))
         .unwrap()
 }
 
@@ -851,12 +857,12 @@ async fn interrupt_releases_native_request_and_keeps_other_branches_usable() {
 }
 
 #[tokio::test]
-async fn anthropic_output_limits_never_dispatch_an_unclosed_tool() {
+async fn anthropic_output_limits_never_dispatch_a_truncated_tool() {
     let server = TestServer::start().await;
     let mut config = configuration(&server.url);
     config.providers[0].kind = ModelProtocol::Anthropic;
     let agent = model_agent(Arc::new(AimuxModels::from_config(config).unwrap()), None).await;
-    for prompt in ["partial", "valid object"] {
+    for prompt in ["partial", "valid object", "closed partial"] {
         let session = agent
             .create_session(session_config(), Default::default())
             .await
@@ -878,6 +884,16 @@ async fn anthropic_output_limits_never_dispatch_an_unclosed_tool() {
             EventKind::ModelOutputEnd(data) if matches!(&data.outcome,
                 ModelOutputOutcome::Failed { failure: Some(failure), .. }
                     if failure.kind == ModelFailureKind::OutputLimit))));
+        assert!(
+            matches!(
+                events.iter().rev().find_map(|event| match &event.kind {
+                    EventKind::TurnEnd(data) => Some(&data.outcome),
+                    _ => None,
+                }),
+                Some(TurnOutcome::Completed { reason }) if reason == "output_limit"
+            ),
+            "{prompt}: {events:?}"
+        );
         for event in &events {
             match &event.kind {
                 EventKind::ToolCall(_) => panic!("truncated call was dispatched"),
