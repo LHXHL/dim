@@ -3460,6 +3460,15 @@ async fn stop_queued_behind_pending_steer_during_unpublished_turn_end_withdraws(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_queued_during_unpublished_compaction_withdraws_and_runs_followup() {
+    withdraw_during_unpublished_compaction(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_withdraw_during_unpublished_compaction_withdraws_and_runs_followup() {
+    withdraw_during_unpublished_compaction(false).await;
+}
+
+async fn withdraw_during_unpublished_compaction(by_submission: bool) {
     use super::branch_context::{CompactionGate, launch_context};
     use dim_app_server::storage::timeline_testing::hold_publication;
     let gate = Arc::new(CompactionGate::default());
@@ -3550,19 +3559,29 @@ async fn stop_queued_during_unpublished_compaction_withdraws_and_runs_followup()
     gate.proceed.notify_one();
     settled("compaction completion held unpublished", hold.arrived()).await;
     let through = line.timeline().committed();
-    let stop = stopper
-        .send(
+    let (method, params) = if by_submission {
+        (
             "session.stop",
             json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
         )
-        .await;
+    } else {
+        (
+            "session.input.withdraw",
+            json!({"sessionId": id, "branchId": "main", "inputId": b_id}),
+        )
+    };
+    let stop = stopper.send(method, params).await;
     wait_committed_kind(&line, through + 1, "input/withdraw").await;
     hold.release();
 
-    let reply = settled("stop B reply", stopper.response(stop)).await;
-    assert_eq!(reply["result"]["stopped"], true, "{reply}");
-    assert_eq!(reply["result"]["outcome"], "withdrawn", "{reply}");
-    assert!(reply["result"]["sequence"].as_u64().is_some(), "{reply}");
+    let reply = settled("withdraw B reply", stopper.response(stop)).await;
+    if by_submission {
+        assert_eq!(reply["result"]["stopped"], true, "{reply}");
+        assert_eq!(reply["result"]["outcome"], "withdrawn", "{reply}");
+        assert!(reply["result"]["sequence"].as_u64().is_some(), "{reply}");
+    } else {
+        assert_eq!(reply["result"]["status"], "deleted", "{reply}");
+    }
     let completed = settled("compaction reply", client.response(compact)).await;
     assert_eq!(completed["result"]["status"], "completed", "{completed}");
     settled("session idle", session.idle("main")).await.unwrap();
