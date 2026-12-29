@@ -61,6 +61,16 @@ struct Member {
     branch: Option<String>,
 }
 
+impl Member {
+    fn set_title(&mut self, title: Option<String>) -> Option<String> {
+        let update = title.filter(|t| self.title.as_deref() != Some(t.as_str()));
+        if let Some(t) = &update {
+            self.title = Some(t.clone());
+        }
+        update
+    }
+}
+
 #[derive(Default)]
 pub(in crate::gateway) struct Subagents {
     pending: HashMap<String, Option<String>>,
@@ -275,105 +285,111 @@ impl Subagents {
         }
     }
 
+    pub(in crate::gateway) fn announced_sessions(&self) -> impl Iterator<Item = String> + '_ {
+        self.members
+            .values()
+            .filter(|member| member.announced)
+            .map(|member| member.session.clone())
+    }
+
     pub(in crate::gateway) fn adopt(
         &mut self,
         mut snapshot: Self,
         current_branch: &str,
-        same_branch: bool,
-    ) {
-        if same_branch {
-            for (member_id, next) in &mut snapshot.members {
-                if let Some(previous) = self.members.get(member_id)
-                    && next.current.is_some()
-                    && previous.current == next.current
-                    && matches!(
-                        previous.state,
-                        Some(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
-                    )
-                {
-                    next.state = previous.state.clone();
-                }
-            }
-        }
-        for (member_id, mut previous) in std::mem::take(&mut self.members) {
-            let Some(op) = previous.current.clone() else {
-                continue;
-            };
-            if previous.branch.as_deref() == Some(current_branch)
-                || snapshot
-                    .members
-                    .get(&member_id)
-                    .is_some_and(|next| next.current.is_some())
-            {
-                continue;
-            }
-            previous.announced = false;
-            snapshot.ops.insert(op, member_id.clone());
-            snapshot.members.insert(member_id, previous);
-        }
-        *self = snapshot;
-    }
-
-    pub(in crate::gateway) fn adopt_switch(
-        &mut self,
-        snapshot: Self,
-        current_branch: &str,
-        moved: bool,
     ) -> Vec<Sent> {
         let mut sent = Vec::new();
-        if !moved {
-            self.adopt(snapshot, current_branch, true);
-            return sent;
+        for (op, member_id) in snapshot.ops {
+            self.ops.entry(op).or_insert(member_id);
+        }
+        let existing_ids: Vec<String> = self.members.keys().cloned().collect();
+        for member_id in existing_ids {
+            let next = snapshot.members.remove(&member_id);
+            let (report_state, title_update) = {
+                let existing = self.members.get_mut(&member_id).unwrap();
+                match next {
+                    Some(next) if next.current.is_some() => {
+                        let same_op = existing.current == next.current;
+                        existing.current = next.current;
+                        existing.branch = next.branch;
+                        let title = existing.set_title(next.title);
+                        let state = (!same_op || existing.state.is_none())
+                            .then_some(next.state)
+                            .flatten();
+                        (state, title)
+                    }
+                    Some(next)
+                        if existing.current.is_some()
+                            && existing.branch.as_deref() == Some(current_branch) =>
+                    {
+                        existing.current = None;
+                        existing.branch = None;
+                        let title = existing.set_title(next.title);
+                        let state = next
+                            .state
+                            .unwrap_or_else(|| StateUpdate::Idle(v2::IdleStateUpdate::new()));
+                        (Some(state), title)
+                    }
+                    Some(next) if existing.current.is_none() => {
+                        let title = existing.set_title(next.title);
+                        let state = next
+                            .state
+                            .filter(|state| existing.state.as_ref() != Some(state));
+                        (state, title)
+                    }
+                    None if existing.branch.as_deref() == Some(current_branch)
+                        && existing
+                            .current
+                            .as_deref()
+                            .is_some_and(|op| !snapshot.pending.contains_key(op)) =>
+                    {
+                        existing.current = None;
+                        existing.branch = None;
+                        (Some(StateUpdate::Idle(v2::IdleStateUpdate::new())), None)
+                    }
+                    _ => (None, None),
+                }
+            };
+            if let Some(state) = report_state {
+                let was_announced = self.members[&member_id].announced;
+                self.announce_if_needed(&member_id, &mut sent);
+                self.report(
+                    &member_id,
+                    state,
+                    was_announced.then_some(title_update).flatten(),
+                    &mut sent,
+                );
+            }
         }
         for (op, title) in snapshot.pending {
             self.pending.entry(op).or_insert(title);
         }
-        for (op, member_id) in snapshot.ops {
-            self.ops.entry(op).or_insert(member_id);
-        }
         for (member_id, next) in snapshot.members {
-            if let Some(existing) = self.members.get_mut(&member_id) {
-                if next.current.is_some() && existing.current != next.current {
-                    existing.current = next.current;
-                    existing.branch = next.branch;
-                    let title_update = next
-                        .title
-                        .filter(|title| existing.title.as_deref() != Some(title.as_str()));
-                    if let Some(title) = &title_update {
-                        existing.title = Some(title.clone());
-                    }
-                    if let Some(state) = next.state {
-                        self.report(&member_id, state, title_update, &mut sent);
-                    }
-                }
-            } else {
-                let state = next.state.clone();
-                self.members.insert(
-                    member_id.clone(),
-                    Member {
-                        announced: false,
-                        state: None,
-                        ..next
-                    },
-                );
-                self.announce_if_needed(&member_id, &mut sent);
-                if let Some(state) = state {
-                    self.report(&member_id, state, None, &mut sent);
-                }
+            let state = next.state.clone();
+            self.members.insert(
+                member_id.clone(),
+                Member {
+                    announced: false,
+                    state: None,
+                    ..next
+                },
+            );
+            self.announce_if_needed(&member_id, &mut sent);
+            if let Some(state) = state {
+                self.report(&member_id, state, None, &mut sent);
             }
         }
         sent
     }
 
-    pub(in crate::gateway) fn resync(
+    pub(in crate::gateway) fn announce_all(
         &mut self,
-        replayed: &HashSet<String>,
+        announced: &mut HashSet<String>,
         send_markers: bool,
         markers_sent: &mut HashSet<String>,
     ) -> Vec<Sent> {
         let mut sent = Vec::new();
         for member in self.members.values_mut() {
-            if !replayed.contains(&member.session) {
+            if announced.insert(member.session.clone()) {
                 let mut announce = v2::SubagentUpdate::new(member.session.clone());
                 if let Some(title) = &member.title {
                     announce = announce.title(title.clone());
@@ -388,8 +404,18 @@ impl Subagents {
                 ));
             }
         }
+        sent
+    }
+
+    pub(in crate::gateway) fn resync(
+        &mut self,
+        announced: &mut HashSet<String>,
+        send_markers: bool,
+        markers_sent: &mut HashSet<String>,
+    ) -> Vec<Sent> {
+        let mut sent = self.announce_all(announced, send_markers, markers_sent);
         if send_markers {
-            for child in replayed {
+            for child in announced.iter() {
                 if markers_sent.insert(child.clone()) {
                     sent.push(Sent::Child(
                         child.clone(),
@@ -448,13 +474,8 @@ impl Subagents {
         if let Some(member) = self.members.get_mut(session_id) {
             member.current = Some(op_event_id.to_owned());
             member.branch = Some(branch.to_owned());
-            if let Some(next) = title
-                && member.title.as_deref() != Some(next.as_str())
-            {
-                member.title = Some(next.clone());
-                return member.announced.then_some(next);
-            }
-            return None;
+            let announced = member.announced;
+            return member.set_title(title).filter(|_| announced);
         }
         self.members.insert(
             session_id.to_owned(),

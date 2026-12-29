@@ -518,6 +518,16 @@ pub(super) fn decode_event(method: &str, params: &Value) -> Result<EventNotice, 
     }
 }
 
+fn matches_current_state(last: &v2::StateUpdate, current: &v2::StateUpdate) -> bool {
+    match (last, current) {
+        (v2::StateUpdate::Idle(a), v2::StateUpdate::Idle(b)) => {
+            a.background == b.background
+                && (b.stop_reason.is_none() || a.stop_reason == b.stop_reason)
+        }
+        _ => last == current,
+    }
+}
+
 fn default_changed(method: &str, params: &Value) -> bool {
     let event = notice_event(method, params);
     params["branchId"] == ROOT_BRANCH_ID && event["type"] == "branch" && event["name"] == "default"
@@ -1986,10 +1996,9 @@ impl Gateway {
                         let old = if moved { s.switch_v2() } else { None };
                         s.v2.tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
-                        let subagent_sent = s.v2.subagents.adopt_switch(
+                        let subagent_sent = s.v2.subagents.adopt(
                             std::mem::take(&mut session.v2.subagents),
                             &session.projection.branch,
-                            moved,
                         );
                         s.adopt(*session, questions);
                         if snapshot_is_current {
@@ -2498,8 +2507,14 @@ impl Gateway {
         };
         let retired = self.mcp.replace(&id, staged);
         self.tasks.spawn(retired);
-        let Ready { state, attached } = *ready;
-        let mut replayed_children = HashSet::new();
+        let Ready {
+            mut state,
+            attached,
+        } = *ready;
+        let mut announced = match &mut state {
+            ResumeState::Snapshot(snapshot) => std::mem::take(&mut snapshot.replayed_children),
+            ResumeState::Live(_) => HashSet::new(),
+        };
         let mut markers_sent = HashSet::new();
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
@@ -2510,16 +2525,25 @@ impl Gateway {
             && let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id)
             && previous.projection.branch != snapshot.session.projection.branch
         {
+            let pre_sync = previous.v2.subagents.announce_all(
+                &mut announced,
+                pending.replay,
+                &mut markers_sent,
+            );
+            for sent in pre_sync {
+                previous.send_subagent(&self.cx, &self.outbox, &id, sent)?;
+            }
             if pending.replay {
                 previous.v2.delivery.replay_markers = Some(std::mem::take(&mut markers_sent));
             }
             (requests, member_approvals) = self
                 .drain_held(&id, std::mem::take(&mut pending.held))
                 .await?;
-            if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id)
-                && let Some(markers) = previous.v2.delivery.replay_markers.take()
-            {
-                markers_sent = markers;
+            if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
+                if let Some(markers) = previous.v2.delivery.replay_markers.take() {
+                    markers_sent = markers;
+                }
+                announced.extend(previous.v2.subagents.announced_sessions());
             }
         }
         let mut moved_idle = None;
@@ -2542,10 +2566,8 @@ impl Gateway {
                 mut session,
                 mut updates,
                 questions,
-                replayed_children: children,
                 ..
             }) => {
-                replayed_children = children;
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
                     let same_branch = previous.projection.branch == session.projection.branch;
                     if !same_branch {
@@ -2574,10 +2596,9 @@ impl Gateway {
                             .tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
                     }
-                    previous.v2.subagents.adopt(
+                    let _ = previous.v2.subagents.adopt(
                         std::mem::take(&mut session.v2.subagents),
                         &session.projection.branch,
-                        same_branch,
                     );
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
@@ -2600,7 +2621,7 @@ impl Gateway {
             }
             let subagent_sync =
                 s.v2.subagents
-                    .resync(&replayed_children, pending.replay, &mut markers_sent);
+                    .resync(&mut announced, pending.replay, &mut markers_sent);
             for sent in subagent_sync {
                 s.send_subagent(&self.cx, &self.outbox, &id, sent)?;
             }
@@ -2619,8 +2640,15 @@ impl Gateway {
         };
         let state = match s.interaction_update(&id, &self.interactions, InteractionChange::Resumed)
         {
-            None if !s.v2.activity.reported => s.snapshot(None),
-            state => state,
+            Some(update) => Some(update),
+            None => s.snapshot(None).filter(|update| {
+                !s.v2.activity.reported
+                    || !matches!(
+                        (s.v2.delivery.last.as_ref(), update),
+                        (Some(last), Update::StateUpdate(current))
+                            if matches_current_state(last, current)
+                    )
+            }),
         };
         let response = v2::ResumeSessionResponse::new()
             .config_options(s.config.v2_options())
