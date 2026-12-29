@@ -288,11 +288,11 @@ pub async fn stop_submission(
     initial_sequence: u64,
     reason: Option<String>,
 ) -> Result<SubmissionStopOutcome> {
-    let queue = line.service::<input_queue::InputQueue>()?;
     let branch = line.id().to_owned();
     let mut input_id = initial_input_id.to_owned();
     let mut input_seq = initial_sequence;
     let wait_seq = loop {
+        let queue = line.service::<input_queue::InputQueue>()?;
         queue.wait_dispatched(input_seq).await?;
         match input_queue::inspect_for_stop(&queue, &input_id, reason.clone(), line)? {
             input_queue::StopInspection::Ended => return Ok(SubmissionStopOutcome::None),

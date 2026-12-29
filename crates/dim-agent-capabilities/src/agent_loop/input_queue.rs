@@ -516,6 +516,9 @@ pub(crate) fn inspect_for_stop(
     line: &dim_agent_runtime::Line,
 ) -> Result<StopInspection> {
     let mut state = queue.state.lock().unwrap();
+    if queue.lifecycle.is_cancelled() {
+        return Err(AgentError::Closed("InputQueue".into()));
+    }
     if state.ending || line.ended() {
         return Ok(StopInspection::Ended);
     }
@@ -829,6 +832,9 @@ impl InputQueue {
             }
 
             let mut state = self.state.lock().unwrap();
+            if self.lifecycle.is_cancelled() {
+                return Err(AgentError::Closed("InputQueue".into()));
+            }
             let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
                 return Ok(InputUpdateOutcome {
                     update: InputUpdate::NotHeld,

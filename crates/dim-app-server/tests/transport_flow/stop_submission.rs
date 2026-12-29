@@ -1963,10 +1963,32 @@ async fn submission_end_race(released: bool, end_first: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn submission_stop_waits_for_withdrawal_after_waiter_drops() {
+    withdrawal_wait(WithdrawalWait::Dropped).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_reload_during_submission_stop() {
+    withdrawal_wait(WithdrawalWait::ReloadStop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_reload_during_edit() {
+    withdrawal_wait(WithdrawalWait::ReloadEdit).await;
+}
+
+enum WithdrawalWait {
+    Dropped,
+    ReloadStop,
+    ReloadEdit,
+}
+
+async fn withdrawal_wait(case: WithdrawalWait) {
     use dim_agent_capabilities::agent_loop::{
         SubmissionStopOutcome, input_queue::InputQueue, stop_submission,
+        testing::hold_external_stop,
     };
     use dim_agent_capabilities::timeline_tree::session_tree;
+    use dim_agent_runtime::AgentError;
     use dim_app_server::storage::timeline_testing::hold_publication;
     let store = super::deletion::Store::new();
     let (server, _client, session, child, held) = held_submission_branch(&store).await;
@@ -1978,8 +2000,13 @@ async fn submission_stop_waits_for_withdrawal_after_waiter_drops() {
         .unwrap();
     line.reached(queued.sequence).await.unwrap();
     let mut gate = hold_publication(session.id(), &child, "input/withdraw");
-    {
-        let queue = line.service::<InputQueue>().unwrap();
+    let queue = line.service::<InputQueue>().unwrap();
+    if matches!(case, WithdrawalWait::ReloadEdit) {
+        let stop = stop_submission(&line, &tree, &queued.id, queued.sequence, None);
+        tokio::pin!(stop);
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        settled("stop committed", gate.arrived()).await;
+    } else {
         let withdrawal = queue.withdraw(dim_agent_types::InputWithdrawData {
             input_id: queued.id.clone(),
             reason: None,
@@ -1990,15 +2017,88 @@ async fn submission_stop_waits_for_withdrawal_after_waiter_drops() {
         settled("withdrawal committed", gate.arrived()).await;
     }
     let through = line.timeline().committed();
-    let stop = stop_submission(&line, &tree, &queued.id, queued.sequence, None);
-    tokio::pin!(stop);
-    assert!(futures_util::poll!(&mut stop).is_pending());
+    let stop = {
+        let line = line.clone();
+        let queued = queued.clone();
+        async move { stop_submission(&line, &tree, &queued.id, queued.sequence, None).await }
+    };
+    let mut stop = Box::pin(stop);
+    let runtime = tokio::runtime::Handle::current();
+    let (done, result) = tokio::sync::oneshot::channel();
+    let resume = if matches!(case, WithdrawalWait::ReloadEdit) {
+        let (arrived, resume) = hold_external_stop(queued.id.clone());
+        let request = serde_json::from_value(json!({
+            "inputId": queued.id,
+            "user": {"content": [{"type": "text", "text": "edited B"}]},
+        }))
+        .unwrap();
+        std::thread::spawn(move || {
+            let edit = runtime.block_on(queue.update(request));
+            done.send(edit).unwrap();
+        });
+        settled("edit waiting for withdrawal", arrived)
+            .await
+            .unwrap();
+        Some(resume)
+    } else {
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        None
+    };
     assert_eq!(line.timeline().committed(), through);
-    gate.release();
-    assert_eq!(
-        settled("stop after dropped waiter", stop).await.unwrap(),
-        SubmissionStopOutcome::None
-    );
+    if matches!(case, WithdrawalWait::Dropped) {
+        gate.release();
+        assert_eq!(
+            settled("stop after dropped waiter", stop).await.unwrap(),
+            SubmissionStopOutcome::None
+        );
+    } else {
+        let id = session
+            .branch_diagnostics(&child)
+            .unwrap()
+            .plugins
+            .iter()
+            .find(|part| part.name == "InputQueue")
+            .unwrap()
+            .id;
+        let view = server.root().view(id).unwrap();
+        let restart = view.restart();
+        tokio::pin!(restart);
+        tokio::select! {
+            result = &mut restart => panic!("restart finished before publication: {result:?}"),
+            _ = settled("old queue unloaded", async {
+                while line.service::<InputQueue>().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            }) => {}
+        }
+        gate.release();
+        settled("queue restarted", restart).await.unwrap();
+        line.reached(through).await.unwrap();
+        if let Some(resume) = resume {
+            resume.send(()).unwrap();
+            let edit = tokio::time::timeout(Duration::from_secs(5), result)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(edit, Err(AgentError::Closed(_))), "{edit:?}");
+        } else {
+            let (send, recv) = tokio::sync::oneshot::channel();
+            let handle = tokio::runtime::Handle::current();
+            std::thread::spawn(move || send.send(handle.block_on(stop)).unwrap());
+            let stopped = tokio::time::timeout(Duration::from_secs(5), recv)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    stopped,
+                    Ok(SubmissionStopOutcome::None)
+                        | Err(AgentError::Closed(_) | AgentError::Reloading(_))
+                ),
+                "{stopped:?}"
+            );
+        }
+    }
     let events = branch_events(&session, &child, ..).await.unwrap();
     let withdrawals = events.iter().filter(
         |event| matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == queued.id),
